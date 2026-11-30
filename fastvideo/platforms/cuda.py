@@ -191,9 +191,14 @@ class CudaPlatformBase(Platform):
                 from fastvideo.attention.backends.flashinfer import (  # noqa: F401
                     FlashInferBackend)
             except ImportError as e:
+                cudnn_hint = ""
+                if prefill_backend == "cudnn":
+                    cudnn_hint = (" The cuDNN prefill path also needs "
+                                  "`cudnn_batch_prefill_with_kv_cache`; install "
+                                  "`flashinfer-python>=0.6.18` or use the default single path.")
                 raise ImportError("FLASHINFER selected but flashinfer-python is not importable. "
                                   "Install the FastVideo Linux dependencies or "
-                                  "`uv pip install flashinfer-python`.") from e
+                                  f"`uv pip install flashinfer-python`.{cudnn_hint}") from e
             if head_size not in FlashInferBackend.get_supported_head_sizes():
                 raise ValueError(f"FLASHINFER does not safely support head size {head_size}; "
                                  f"supported sizes are {FlashInferBackend.get_supported_head_sizes()}.")

@@ -204,10 +204,10 @@ surface closely):
 !!! warning "FP4 version compatibility"
     The historical GB200 validation used `quack-kernels==0.4.1`,
     `flashinfer-python==0.6.8`, `CUTE_DSL_ENABLE_TVM_FFI=1`, and `FASTVIDEO_FA4=1`.
-    That combination does not satisfy this checkout's Linux requirement of
-    `flashinfer-python>=0.6.18` and is not a supported installation recipe for
-    this checkout. FP4/FA4 still needs revalidation with the current FlashInfer
-    requirement; the cuDNN prefill tests do not validate FP4/FA4 compatibility.
+    It remains historical: the cuDNN prefill path needs a FlashInfer that
+    provides `cudnn_batch_prefill_with_kv_cache` (0.6.18 or newer), and the
+    cuDNN prefill tests do not validate FP4/FA4 compatibility. Revalidate FP4/FA4
+    before pairing the two.
 
 `FASTVIDEO_FA4=1` is required alongside the fork: it ships no compiled
 FlashAttention-2, so dense attention paths raise ImportError without the FA4
