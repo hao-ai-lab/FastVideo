@@ -17,10 +17,14 @@ included, keeps them as opaque calls: their fake implementations give the output
 symbolic. Load this file once per process (as ``vsa2_train``): the ops register when it is imported.
 """
 
+import atexit
 import functools
 import importlib.util
 import os
+import shutil
+import socket
 import sys
+import tempfile
 
 import torch
 from torch import Tensor
@@ -49,13 +53,19 @@ def _own(path, name):
 
 @functools.lru_cache(maxsize=None)
 def _module():
-    """The extension built from solution/, once per process. Builds are kept in VSA2_TRAIN_BUILD_DIR (default
-    ~/.cache/fastvideo/vsa2_train), one directory per local rank, and reused while the sources and flags match."""
+    """The extension built from solution/, once per process, in a build directory of the process's own under
+    VSA2_TRAIN_BUILD_DIR (default ~/.cache/fastvideo/vsa2_train), removed when the process exits.
+
+    Processes that build at once each write only their own directory. Finished builds go to the cache beside them,
+    keyed by the sources, flags and toolchain and added by an atomic rename, so later processes copy one instead of
+    building again."""
     loader = _own(os.path.join(HERE, "tools", "loader.py"), "loader")
     base = os.environ.get("VSA2_TRAIN_BUILD_DIR", os.path.expanduser("~/.cache/fastvideo/vsa2_train"))
-    build_dir = os.path.join(base, f"rank{os.environ.get('LOCAL_RANK', '0')}")
-    os.makedirs(base, exist_ok=True)
-    return loader.load(os.path.join(HERE, "solution"), build_dir=build_dir, chdir=False).module
+    cache = os.path.join(base, "cache")
+    os.makedirs(cache, exist_ok=True)
+    build_dir = tempfile.mkdtemp(prefix=f"build-{socket.gethostname()}-{os.getpid()}-", dir=base)
+    atexit.register(shutil.rmtree, build_dir, True)
+    return loader.load(os.path.join(HERE, "solution"), build_dir=build_dir, chdir=False, cache=cache).module
 
 
 @functools.lru_cache(maxsize=64)

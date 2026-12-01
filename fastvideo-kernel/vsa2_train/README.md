@@ -34,8 +34,9 @@ out, selection = vsa2_attention(q, k, v, gate, t, h, w, text, topk)
 out.backward(dout)  # q.grad, k.grad, v.grad, gate.grad
 ```
 
-The first call builds the extension from `solution/` (about 20 s) into `$VSA2_TRAIN_BUILD_DIR` (default
-`~/.cache/fastvideo/vsa2_train`, one directory per `LOCAL_RANK`), and later processes reuse the build. The raw entry
+The first call builds the extension from `solution/` (about 20 s) in a per-process directory under
+`$VSA2_TRAIN_BUILD_DIR` (default `~/.cache/fastvideo/vsa2_train`) and stores the finished build atomically in the shared
+cache beside it, keyed by sources, flags and toolchain, so later processes copy it instead of rebuilding. The raw entry
 points are `forward`, `backward` and `run` in `solution/binding.cpp`, all destination-passing and on the current
 stream. The backward reads only what the forward returned (`out`, `lse`, `selection`), so the two halves can run at
 different times, as autograd runs them.

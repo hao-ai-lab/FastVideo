@@ -80,7 +80,6 @@ NUM_FRAMES = 121
 OUTPUT_PATH = "video_samples_fastpan2/fastpan2_t2v_5s.mp4"
 MODEL_PATH = os.environ.get("FASTPAN2_MODEL_PATH", "IFM/FastPAN2")
 
-# A first frame for image-to-video; None runs text-to-video.
 IMAGE_PATH = None
 
 

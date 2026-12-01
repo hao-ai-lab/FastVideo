@@ -118,31 +118,44 @@ class PAN2PDDDenoisingStage(PAN2DenoisingStage):
                     "" if builder is None else f", VSA-H3 ({pipeline_config.vsa_variant or 'vsa'})")
 
         weights = plan.integration_weights
-        timesteps = []
-        with profiler_region("inference_denoising"), self.progress_bar(total=plan.num_steps) as progress_bar:
-            for step in range(plan.num_steps):
-                start, end = plan.block(step)
-                timestep = pan2_pdd_transformer_timestep(plan.fine_grid[start:start + 1], shift).to(device)
-                timesteps.append(timestep)
-                model_input = torch.cat([state.permute(0, 2, 1, 3, 4).to(dtype), condition], dim=1)
-                with transformer.fuse_pdd_block(start, end, weights, torch.float32), torch.autocast(
-                        device.type, dtype=dtype), set_forward_context(current_timestep=timestep,
-                                                                       attn_metadata=attn_metadata):
-                    output = transformer(hidden_states=model_input,
-                                         encoder_hidden_states=prompt_embeds,
-                                         timestep=timestep)
-                velocity = output.permute(0, 2, 1, 3, 4).to(torch.float32)
-                scale = weights["video"][start:end].sum().to(device=device, dtype=torch.float32)
-                state = state + velocity * scale
-                batch.step_index = step
-                progress_bar.update()
+        timesteps: list[torch.Tensor] = []
+        trajectory_latents: list[torch.Tensor] = []
+        trajectory_timesteps: list[torch.Tensor] = []
+        record_trajectory = bool(batch.return_trajectory_latents or batch.return_trajectory_decoded)
+        try:
+            with profiler_region("inference_denoising"), self.progress_bar(total=plan.num_steps) as progress_bar:
+                for step in range(plan.num_steps):
+                    if getattr(self, "interrupt", False):
+                        break
+                    start, end = plan.block(step)
+                    timestep = pan2_pdd_transformer_timestep(plan.fine_grid[start:start + 1], shift).to(device)
+                    timesteps.append(timestep)
+                    model_input = torch.cat([state.permute(0, 2, 1, 3, 4).to(dtype), condition], dim=1)
+                    with transformer.fuse_pdd_block(start, end, weights, torch.float32), torch.autocast(
+                            device.type, dtype=dtype), set_forward_context(current_timestep=timestep,
+                                                                           attn_metadata=attn_metadata):
+                        output = transformer(hidden_states=model_input,
+                                             encoder_hidden_states=prompt_embeds,
+                                             timestep=timestep)
+                    velocity = output.permute(0, 2, 1, 3, 4).to(torch.float32)
+                    scale = weights["video"][start:end].sum().to(device=device, dtype=torch.float32)
+                    state = state + velocity * scale
+                    batch.step_index = step
+                    if record_trajectory:
+                        trajectory_latents.append(state.permute(0, 2, 1, 3, 4).contiguous().cpu())
+                        trajectory_timesteps.append(timestep.detach().cpu())
+                    progress_bar.update()
+        finally:
+            if fastvideo_args.dit_layerwise_offload:
+                manager = getattr(transformer, "_layerwise_offload_manager", None)
+                if manager is not None and getattr(manager, "enabled", False):
+                    manager.release_all()
 
-        batch.timesteps = torch.cat(timesteps)
+        batch.timesteps = torch.cat(timesteps) if timesteps else torch.empty(0, device=device, dtype=torch.float32)
         batch.latents = state.permute(0, 2, 1, 3, 4).contiguous()
-        if fastvideo_args.dit_layerwise_offload:
-            manager = getattr(transformer, "_layerwise_offload_manager", None)
-            if manager is not None and getattr(manager, "enabled", False):
-                manager.release_all()
+        if trajectory_latents:
+            batch.trajectory_latents = torch.stack(trajectory_latents, dim=1)
+            batch.trajectory_timesteps = torch.cat(trajectory_timesteps, dim=0)
         return batch
 
     def verify_input(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> VerificationResult:

@@ -164,8 +164,8 @@ pipeline loads (`PAN2PipelineConfig.resolve_checkpoint_settings`):
 
 VSA2 runs on data-center Blackwell GPUs only: B200 and GB200 (sm_100a) and B300 (sm_103a). On any other GPU, loading
 FastPAN2 raises an error naming the GPU. The kernels are not part of the `fastvideo-kernel` wheel: like the Wan2.2
-decoder, they build from the source checkout on first use, in about 20 s, into `VSA2_TRAIN_BUILD_DIR` (default
-`~/.cache/fastvideo/vsa2_train`, one directory per local rank). `FASTVIDEO_VSA2_TRAIN_DIR` points FastVideo at another
+decoder, they build from the source checkout on first use, in about 20 s, under `VSA2_TRAIN_BUILD_DIR` (default
+`~/.cache/fastvideo/vsa2_train`, in a per-process directory backed by a shared toolchain-keyed cache). `FASTVIDEO_VSA2_TRAIN_DIR` points FastVideo at another
 copy of `fastvideo-kernel/vsa2_train`. The 29B DiT is held in bf16 on every GPU; on one GPU the example offloads the
 text encoder to the CPU between requests.
 

@@ -17,8 +17,10 @@
 
 namespace {
 
-void check_tensor(const at::Tensor& x, const char* name, at::ScalarType dtype, at::IntArrayRef shape) {
+void check_tensor(const at::Tensor& x, const char* name, at::Device device, at::ScalarType dtype,
+                  at::IntArrayRef shape) {
   TORCH_CHECK(x.is_cuda(), name, " must be a CUDA tensor");
+  TORCH_CHECK(x.device() == device, name, " must be on ", device, ", got ", x.device());
   TORCH_CHECK(x.scalar_type() == dtype, name, " must be ", dtype, ", got ", x.scalar_type());
   TORCH_CHECK(x.is_contiguous(), name, " must be contiguous");
   TORCH_CHECK(x.sizes() == shape, name, " has shape ", x.sizes(), ", expected ", shape);
@@ -44,13 +46,15 @@ vsa2t::Geo geometry(const at::Tensor& q, int64_t t, int64_t h, int64_t w, int64_
 
 void forward(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, const at::Tensor& gate, int64_t t,
              int64_t h, int64_t w, int64_t text, int64_t topk, at::Tensor out, at::Tensor selection, at::Tensor lse) {
-  const at::cuda::CUDAGuard guard(q.device());
+  TORCH_CHECK(q.is_cuda(), "q must be a CUDA tensor");
+  const at::Device device = q.device();
+  const at::cuda::CUDAGuard guard(device);
   const vsa2t::Geo g = geometry(q, t, h, w, text, topk);
   const auto B = q.size(0), H = q.size(1);
-  for (auto* x : {&q, &k, &v, &gate}) check_tensor(*x, "q, k, v and gate", at::kBFloat16, {B, H, g.S, vsa2t::kDim});
-  check_tensor(out, "out", at::kBFloat16, {B, H, g.S, vsa2t::kDim});
-  check_tensor(selection, "selection", at::kFloat, {B, H, g.Nv, g.Nv});
-  check_tensor(lse, "lse", at::kFloat, {B, H, g.S});
+  for (auto* x : {&q, &k, &v, &gate}) check_tensor(*x, "q, k, v and gate", device, at::kBFloat16, {B, H, g.S, vsa2t::kDim});
+  check_tensor(out, "out", device, at::kBFloat16, {B, H, g.S, vsa2t::kDim});
+  check_tensor(selection, "selection", device, at::kFloat, {B, H, g.Nv, g.Nv});
+  check_tensor(lse, "lse", device, at::kFloat, {B, H, g.S});
   at::Tensor scratch = at::empty({(int64_t)vsa2t::forward_scratch_bytes(g)}, q.options().dtype(at::kByte));
   vsa2t::forward(g, q.data_ptr(), k.data_ptr(), v.data_ptr(), gate.data_ptr(), out.data_ptr(),
                  selection.data_ptr<float>(), lse.data_ptr<float>(), scratch.data_ptr(),
@@ -61,15 +65,18 @@ void backward(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, con
               const at::Tensor& out, const at::Tensor& lse, const at::Tensor& selection, const at::Tensor& dout,
               int64_t t, int64_t h, int64_t w, int64_t text, at::Tensor dq, at::Tensor dk, at::Tensor dv,
               at::Tensor dgate) {
-  const at::cuda::CUDAGuard guard(q.device());
+  TORCH_CHECK(q.is_cuda(), "q must be a CUDA tensor");
+  const at::Device device = q.device();
+  const at::cuda::CUDAGuard guard(device);
   // The backward needs no topk: the selection holds it.
   const vsa2t::Geo g = geometry(q, t, h, w, text, 0);
   const auto B = q.size(0), H = q.size(1);
   for (auto* x : {&q, &k, &v, &gate, &out, &dout})
-    check_tensor(*x, "q, k, v, gate, out and dout", at::kBFloat16, {B, H, g.S, vsa2t::kDim});
-  check_tensor(lse, "lse", at::kFloat, {B, H, g.S});
-  check_tensor(selection, "selection", at::kFloat, {B, H, g.Nv, g.Nv});
-  for (auto* x : {&dq, &dk, &dv, &dgate}) check_tensor(*x, "dq, dk, dv and dgate", at::kBFloat16, {B, H, g.S, vsa2t::kDim});
+    check_tensor(*x, "q, k, v, gate, out and dout", device, at::kBFloat16, {B, H, g.S, vsa2t::kDim});
+  check_tensor(lse, "lse", device, at::kFloat, {B, H, g.S});
+  check_tensor(selection, "selection", device, at::kFloat, {B, H, g.Nv, g.Nv});
+  for (auto* x : {&dq, &dk, &dv, &dgate})
+    check_tensor(*x, "dq, dk, dv and dgate", device, at::kBFloat16, {B, H, g.S, vsa2t::kDim});
   at::Tensor scratch = at::empty({(int64_t)vsa2t::backward_scratch_bytes(g)}, q.options().dtype(at::kByte));
   vsa2t::backward(g, q.data_ptr(), k.data_ptr(), v.data_ptr(), gate.data_ptr(), out.data_ptr(), lse.data_ptr<float>(),
                   selection.data_ptr<float>(), dout.data_ptr(), dq.data_ptr(), dk.data_ptr(), dv.data_ptr(),

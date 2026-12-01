@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 
 import pytest
 import torch
 
+import fastvideo.attention.layer as attention_layer
 import fastvideo.envs as envs
 from fastvideo.attention import DistributedAttention
 from fastvideo.attention.backends.video_sparse_attn_h3 import (MiniMaxH3VSAImpl, MiniMaxH3VSAMetadataBuilder,
@@ -178,9 +180,6 @@ def test_vsa_gate_exists_only_where_vsa_h3_resolves(monkeypatch, cpu_attention, 
         assert not hasattr(refiner.attn, "to_gate_compress")
 
 
-# ---- joint [video; text] attention under the VSA-H3 backend ---------------------------------------------------------
-
-
 class _DenseOverTilesImpl:
     """The H3 backend's real tiling around a dense, bidirectional kernel: the answer sparse attention gives when it
     keeps every tile. Pad rows of partial tiles never serve as keys."""
@@ -284,9 +283,6 @@ def test_vsa128_geometry_of_a_pan2_clip():
     # Every packed row has exactly one place in the tiled sequence.
     assert metadata.untile_combined_index.unique().numel() == metadata.total_seq_length
     assert int(metadata.variable_block_sizes.sum()) == metadata.total_seq_length
-
-
-# ---- PAN2's VSA layout: tile placement, compression keys, native tile 128 ------------------------------------------
 
 
 def test_axis_tile_policies_place_the_partial_tile():
@@ -397,3 +393,128 @@ def test_sharded_text_rows_match_replicated_text_rows(cpu_attention, single_proc
             torch.testing.assert_close(text, expected_text)
     with pytest.raises(AssertionError, match="exclusive"):
         dense(q, k, v, video_len, **replicated, **secondary)
+
+
+def _pad_and_shard(x: torch.Tensor, world_size: int) -> list[torch.Tensor]:
+    rem = x.shape[1] % world_size
+    if rem:
+        x = torch.nn.functional.pad(x, (0, 0, 0, 0, 0, world_size - rem))
+    return list(x.chunk(world_size, dim=1))
+
+
+@pytest.mark.parametrize("latent_shape,text_len", [((6, 10, 14), 9), ((5, 10, 14), 10)])
+@pytest.mark.parametrize("with_gate", [False, True])
+def test_sharded_text_rows_match_replicated_text_rows_across_two_ranks(monkeypatch, cpu_attention, single_process_group,
+                                                                       latent_shape, text_len, with_gate):
+    """Across two sequence-parallel ranks with unequal video/text padding, the sharded-text exchange matches
+    replicated text for both streams, dense and sparse."""
+    world_size, num_heads, head_size = 2, 4, 16
+    video_len = latent_shape[0] * (latent_shape[1] // 2) * (latent_shape[2] // 2)
+    assert (video_len % world_size) != (text_len % world_size)
+    metadatas = [_tile128_metadata(latent_shape, text_len) for _ in range(world_size)]
+
+    generator = torch.Generator().manual_seed(17 + text_len + int(with_gate))
+
+    def rand(length):
+        return torch.randn(1, length, num_heads, head_size, generator=generator)
+
+    q, k, v = rand(video_len), rand(video_len), rand(video_len)
+    text_q, text_k, text_v = rand(text_len), rand(text_len), rand(text_len)
+    gate = rand(video_len) if with_gate else None
+
+    rank_state = threading.local()
+    barrier = threading.Barrier(world_size)
+    mailbox: list[torch.Tensor | None] = [None] * world_size
+
+    def fake_all_to_all_4d(x: torch.Tensor, scatter_dim: int = 2, gather_dim: int = 1) -> torch.Tensor:
+        rank = rank_state.rank
+        mailbox[rank] = x
+        barrier.wait()
+        chunks = [mailbox[src].chunk(world_size, dim=scatter_dim)[rank] for src in range(world_size)]
+        out = torch.cat(chunks, dim=gather_dim).contiguous()
+        barrier.wait()
+        return out
+
+    def fake_all_gather(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        rank = rank_state.rank
+        mailbox[rank] = x
+        barrier.wait()
+        out = torch.cat(mailbox, dim=dim).contiguous()
+        barrier.wait()
+        return out
+
+    monkeypatch.setattr(attention_layer, "get_sp_world_size", lambda: world_size)
+    monkeypatch.setattr(attention_layer, "get_sp_parallel_rank", lambda: rank_state.rank)
+    monkeypatch.setattr(attention_layer, "sequence_model_parallel_all_to_all_4D", fake_all_to_all_4d)
+    monkeypatch.setattr(attention_layer, "sequence_model_parallel_all_gather", fake_all_gather)
+
+    q_shards, k_shards, v_shards = (_pad_and_shard(t, world_size) for t in (q, k, v))
+    tq_shards, tk_shards, tv_shards = (_pad_and_shard(t, world_size) for t in (text_q, text_k, text_v))
+    gate_shards = _pad_and_shard(gate, world_size) if gate is not None else [None] * world_size
+
+    def make_layers(kind: str):
+        layers = []
+        for _ in range(world_size):
+            if kind == "dense":
+                layers.append(
+                    DistributedAttention(num_heads=num_heads, head_size=head_size, causal=False,
+                                         supported_attention_backends=(AttentionBackendEnum.TORCH_SDPA, )))
+            else:
+                layer = DistributedAttention_VSA(num_heads=num_heads, head_size=head_size, causal=False,
+                                                 supported_attention_backends=(AttentionBackendEnum.TORCH_SDPA, ))
+                layer.backend = AttentionBackendEnum.VIDEO_SPARSE_ATTN_H3
+                layer.attn_impl = _DenseOverTilesImpl(num_heads, head_size)
+                layers.append(layer)
+        return layers
+
+    def run_two_ranks(fn):
+        results: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * world_size
+        errors: list[BaseException] = []
+
+        def worker(rank: int):
+            rank_state.rank = rank
+            try:
+                results[rank] = fn(rank)
+            except BaseException as exc:
+                errors.append(exc)
+                barrier.abort()
+
+        threads = [threading.Thread(target=worker, args=(rank, )) for rank in range(world_size)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert not errors, errors[0]
+        return results
+
+    with torch.no_grad(), set_forward_context(current_timestep=0, attn_metadata=None,
+                                              forward_batch=ForwardBatch(data_type="dummy")):
+        for kind in ("dense", "sparse"):
+            layers = make_layers(kind)
+
+            def call_replicated(r: int, *, _layers=layers, _kind=kind):
+                extra = {} if _kind == "dense" else dict(gate_compress=gate_shards[r], attn_metadata=metadatas[r])
+                return _layers[r](q_shards[r], k_shards[r], v_shards[r], video_len, replicated_q=text_q,
+                                  replicated_k=text_k, replicated_v=text_v, **extra)
+
+            def call_sharded(r: int, *, _layers=layers, _kind=kind):
+                extra = {} if _kind == "dense" else dict(gate_compress=gate_shards[r], attn_metadata=metadatas[r])
+                return _layers[r](q_shards[r], k_shards[r], v_shards[r], video_len, secondary_q=tq_shards[r],
+                                  secondary_k=tk_shards[r], secondary_v=tv_shards[r], secondary_seq_len=text_len,
+                                  **extra)
+
+            replicated_runs = run_two_ranks(call_replicated)
+            sharded_runs = run_two_ranks(call_sharded)
+
+            expected_video = torch.cat([run[0] for run in replicated_runs], dim=1)[:, :video_len]
+            expected_text = replicated_runs[0][1]
+            torch.testing.assert_close(replicated_runs[1][1], expected_text)
+
+            actual_video_padded = torch.cat([run[0] for run in sharded_runs], dim=1)
+            actual_text_padded = torch.cat([run[1] for run in sharded_runs], dim=1)
+            torch.testing.assert_close(actual_video_padded[:, :video_len], expected_video)
+            torch.testing.assert_close(actual_text_padded[:, :text_len], expected_text)
+            if actual_video_padded.shape[1] > video_len:
+                assert not bool(actual_video_padded[:, video_len:].any())
+            if actual_text_padded.shape[1] > text_len:
+                assert not bool(actual_text_padded[:, text_len:].any())

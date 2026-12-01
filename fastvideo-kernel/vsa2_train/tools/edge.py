@@ -16,6 +16,7 @@ Exits 0 when every output passes. --solution and --reference choose other copies
 """
 
 import argparse
+import importlib.util
 import math
 import os
 import sys
@@ -23,10 +24,26 @@ import sys
 import torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
-import emulate as E  # noqa: E402
-import loader  # noqa: E402
-import spec as S  # noqa: E402
+
+
+def _sibling(name):
+    full = f"vsa2_train_{name}"
+    module = sys.modules.get(full)
+    if module is None:
+        module_spec = importlib.util.spec_from_file_location(full, os.path.join(HERE, f"{name}.py"))
+        module = importlib.util.module_from_spec(module_spec)
+        sys.modules[full] = module
+        try:
+            module_spec.loader.exec_module(module)
+        except BaseException:
+            del sys.modules[full]
+            raise
+    return module
+
+
+E = _sibling("emulate")
+loader = _sibling("loader")
+S = _sibling("spec")
 
 FACTOR = 3.0  # how much worse than the bf16 flash-style implementation an output may be
 

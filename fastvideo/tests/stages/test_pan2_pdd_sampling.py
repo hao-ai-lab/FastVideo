@@ -69,9 +69,6 @@ def _checkpoint(root: Path, inference_file: dict | None, *, pdd_steps: int | Non
     return str(root)
 
 
-# ------------------------------------------------- the contract file
-
-
 def test_contract_round_trips_through_a_checkpoint(tmp_path) -> None:
     contract = build_pan2_pdd_inference_file(**_TRAINED)
     assert contract["guidance_scale"] == 1.0 and contract["conditioning"] == "first_latent_frame"
@@ -128,9 +125,6 @@ def test_contract_needs_exactly_its_fields_and_the_files_it_repeats(tmp_path) ->
         read_pan2_pdd_inference_file(_checkpoint(tmp_path / "shift", contract, shift=5.0))
     with pytest.raises(ValueError, match="not a PAN2 PDD inference file"):
         read_pan2_pdd_inference_file(_checkpoint(tmp_path / "other", {"schema": "fasth3-inference-contract-v1"}))
-
-
-# ------------------------------------------------- run and request settings
 
 
 def _run_args(model_path: str, config_settings: dict | None = None, **run_settings) -> FastVideoArgs:
@@ -221,8 +215,6 @@ def test_a_request_samples_the_trained_blocks_without_guidance() -> None:
     base = SamplingParam(num_inference_steps=50, guidance_scale=3.0)
     assert PAN2PipelineConfig().apply_request_constraints(request, base) is base
 
-
-# ------------------------------------------------- the sampler
 
 _GRID, _LATENT_CHANNELS = 8, 4
 _ARCH = dict(
@@ -338,3 +330,90 @@ def test_the_sampler_refuses_guidance_and_non_pdd_checkpoints(single_process_gro
     fastvideo_args.pipeline_config = PAN2PipelineConfig(pdd_step_indices=(0, 4, 8))
     with pytest.raises(ValueError, match="without classifier-free guidance"):
         stage.forward(ForwardBatch(data_type="video", guidance_scale=3.0), fastvideo_args)
+
+
+def _sampler_args(indices: tuple[int, ...], *, layerwise_offload: bool = False):
+    pipeline_config = PAN2PipelineConfig(dit_config=PAN2VideoConfig(arch_config=PAN2ArchConfig(**_ARCH,
+                                                                                               pdd_steps=_GRID)),
+                                         pdd_step_indices=indices)
+    args = type("Args", (), {})()
+    args.pipeline_config = pipeline_config
+    args.dit_cpu_offload = False
+    args.dit_layerwise_offload = layerwise_offload
+    args.use_fsdp_inference = False
+    args.VSA_tile_size = 128
+    return args
+
+
+def _sampler_batch(indices: tuple[int, ...], **extra) -> ForwardBatch:
+    generator = torch.Generator().manual_seed(7)
+    latents = torch.randn(1, _LATENT_CHANNELS, 3, 4, 6, generator=generator)
+    condition = torch.zeros(1, _LATENT_CHANNELS + 1, 3, 4, 6)
+    prompt = torch.randn(1, 5, _ARCH["text_embed_dim"], generator=generator)
+    return ForwardBatch(data_type="video",
+                        latents=latents,
+                        image_latent=condition,
+                        prompt_embeds=[prompt],
+                        guidance_scale=1.0,
+                        num_inference_steps=len(indices) - 1,
+                        **extra)
+
+
+@pytest.mark.parametrize("flags", [
+    dict(return_trajectory_latents=True, return_trajectory_decoded=False),
+    dict(return_trajectory_latents=True, return_trajectory_decoded=True),
+    dict(return_trajectory_latents=False, return_trajectory_decoded=True),
+])
+def test_the_sampler_records_trajectory_latents_and_timesteps(monkeypatch, flags, single_process_group) -> None:
+    indices = (0, 2, 4, 8)
+    student = _student()
+    monkeypatch.setattr("fastvideo.pipelines.basic.pan2.pdd_denoising.get_local_torch_device",
+                        lambda: torch.device("cpu"))
+    stage = PAN2PDDDenoisingStage(transformer=student, scheduler=FlowMatchEulerDiscreteScheduler(shift=9.0))
+    sampled = stage.forward(_sampler_batch(indices, **flags), _sampler_args(indices))
+
+    num_steps = len(indices) - 1
+    assert sampled.trajectory_latents is not None and sampled.trajectory_timesteps is not None
+    assert sampled.trajectory_latents.device.type == "cpu"
+    assert sampled.trajectory_timesteps.device.type == "cpu"
+    assert sampled.trajectory_latents.shape == (1, num_steps, _LATENT_CHANNELS, 3, 4, 6)
+    assert sampled.trajectory_timesteps.shape == (num_steps, )
+    torch.testing.assert_close(sampled.trajectory_latents[:, -1], sampled.latents.cpu())
+    torch.testing.assert_close(sampled.trajectory_timesteps, sampled.timesteps.cpu())
+
+
+@pytest.mark.parametrize("cancel_at_step", [0, 1])
+def test_the_sampler_stops_when_interrupted(monkeypatch, cancel_at_step, single_process_group) -> None:
+    indices = (0, 2, 4, 8)
+    student = _student()
+    released = []
+    student._layerwise_offload_manager = type("Mgr", (), {"enabled": True, "release_all": lambda self: released.append(True)})()
+    monkeypatch.setattr("fastvideo.pipelines.basic.pan2.pdd_denoising.get_local_torch_device",
+                        lambda: torch.device("cpu"))
+    stage = PAN2PDDDenoisingStage(transformer=student, scheduler=FlowMatchEulerDiscreteScheduler(shift=9.0))
+    calls = 0
+    original_forward = student.forward
+
+    def tracked_forward(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        out = original_forward(*args, **kwargs)
+        if calls == cancel_at_step:
+            stage.interrupt = True
+        return out
+
+    monkeypatch.setattr(student, "forward", tracked_forward)
+    if cancel_at_step == 0:
+        stage.interrupt = True
+
+    sampled = stage.forward(_sampler_batch(indices, return_trajectory_latents=True),
+                            _sampler_args(indices, layerwise_offload=True))
+    assert calls == cancel_at_step
+    assert stage.interrupt is True
+    assert released == [True]
+    assert sampled.timesteps.numel() == cancel_at_step
+    if cancel_at_step == 0:
+        assert sampled.trajectory_latents is None
+    else:
+        assert sampled.trajectory_latents is not None
+        assert sampled.trajectory_latents.shape[1] == cancel_at_step

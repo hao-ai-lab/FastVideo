@@ -359,14 +359,15 @@ def stage(solution_dir, build_dir=None, arch=None, extra_cuda_cflags=(), cache=N
     """Writes the sources into build_dir (a fresh temporary directory if None) and builds them there.
 
     Returns (workdir, spec, build seconds or None when an earlier build was reused). A build_dir that already holds
-    a build of the same sources and flags is reused, so CI builds each solution once for its rounds. With a cache
-    (cache_dir(): a development build), a build of the same key is copied from it, and one made is put there."""
+    a build of the same sources, flags, arch and toolchain is reused, so CI builds each solution once for its rounds.
+    With a cache (cache_dir(): a development build), a build of the same key is copied from it, and one made is put
+    there."""
     spec, files = read(solution_dir)
     arch = arch or gpu_arch()
     flags = compile_flags(spec, arch)
     # Flags a tool adds that do not change the code, such as -lineinfo for source-level profiles.
     flags[1].extend(extra_cuda_cflags)
-    digest = hashlib.sha256(json.dumps([spec, flags, sorted(files.items())]).encode()).hexdigest()
+    digest = cache_key(spec, files, flags, arch, toolchain())
     if build_dir is None:
         build_dir = tempfile.mkdtemp(prefix="solution-")
         atexit.register(shutil.rmtree, build_dir, True)
@@ -378,8 +379,7 @@ def stage(solution_dir, build_dir=None, arch=None, extra_cuda_cflags=(), cache=N
                 return build_dir, spec, None
     except OSError:
         pass
-    key = cache and cache_key(spec, files, flags, arch, toolchain())
-    if key and fetch(cache, key, build_dir):
+    if cache and fetch(cache, digest, build_dir):
         return build_dir, spec, None
     shutil.rmtree(build_dir, ignore_errors=True)
     os.makedirs(build_dir)
@@ -401,8 +401,8 @@ def stage(solution_dir, build_dir=None, arch=None, extra_cuda_cflags=(), cache=N
         raise SolutionError(f"the build failed after {seconds:.0f} s:\n{_errors(log)}")
     with open(stamp, "w") as f:
         f.write(digest)
-    if key:
-        store(cache, key, build_dir, files)
+    if cache:
+        store(cache, digest, build_dir, files)
     return build_dir, spec, seconds
 
 

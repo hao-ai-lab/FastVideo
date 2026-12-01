@@ -79,11 +79,28 @@ import traceback  # noqa: E402
 
 import torch  # noqa: E402
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import audit  # noqa: E402
-import bounds  # noqa: E402
-import loader  # noqa: E402
-import spec  # noqa: E402
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _sibling(name):
+    full = f"vsa2_train_{name}"
+    module = sys.modules.get(full)
+    if module is None:
+        module_spec = importlib.util.spec_from_file_location(full, os.path.join(HERE, f"{name}.py"))
+        module = importlib.util.module_from_spec(module_spec)
+        sys.modules[full] = module
+        try:
+            module_spec.loader.exec_module(module)
+        except BaseException:
+            del sys.modules[full]
+            raise
+    return module
+
+
+audit = _sibling("audit")
+bounds = _sibling("bounds")
+loader = _sibling("loader")
+spec = _sibling("spec")
 
 WARMUP, TRIALS, REPS = 10, 3, 50
 WARMUP_S, TRIAL_S = 1.0, 2.0
@@ -485,6 +502,8 @@ def main():
     for r in results:
         r.pop("rows", None)
     finish()
+    if any("error" in r or r.get("passed") is False for r in results):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

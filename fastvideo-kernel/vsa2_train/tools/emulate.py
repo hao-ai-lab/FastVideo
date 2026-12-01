@@ -8,13 +8,30 @@ and dK products and P before the dV product; fp32 accumulation and statistics; t
 outputs. Its backward is written out by hand, so it is also an independent check of the reference's gradients.
 """
 
+import importlib.util
 import os
 import sys
 
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import reference as R  # noqa: E402
+
+def _load_reference():
+    name = "vsa2_train_reference"
+    module = sys.modules.get(name)
+    if module is None:
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "reference.py")
+        module_spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(module_spec)
+        sys.modules[name] = module
+        try:
+            module_spec.loader.exec_module(module)
+        except BaseException:
+            del sys.modules[name]
+            raise
+    return module
+
+
+R = _load_reference()
 
 
 def bf16(x):
