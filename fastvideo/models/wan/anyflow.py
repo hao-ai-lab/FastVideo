@@ -52,6 +52,7 @@ class AnyFlowTransformer3DModel(WanTransformer3DModel):
     condition_embedder_cls = AnyFlowTimeTextEmbedding
     dense_block_cls = AnyFlowTransformerBlock
     output_norm_cls = AnyFlowOutputNorm
+    _keep_in_fp32_modules = ("condition_embedder.time_embedder", )
     _supported_attention_backends = (AttentionBackendEnum.TORCH_SDPA, AttentionBackendEnum.FLASH_ATTN,
                                      AttentionBackendEnum.FLASHINFER, AttentionBackendEnum.SAGE_ATTN)
 
@@ -60,8 +61,6 @@ class AnyFlowTransformer3DModel(WanTransformer3DModel):
         if backend == AttentionBackendEnum.VIDEO_SPARSE_ATTN:
             raise ValueError("AnyFlow uses dense Wan attention; select a dense attention backend")
         super().__init__(config, hf_config)
-        norm_groups = tuple(f"blocks.{i}.self_attn_residual_norm.norm" for i in range(len(self.blocks)))
-        self._keep_in_fp32_modules = ("condition_embedder.time_embedder", *norm_groups)
 
     def _get_parameter_dtype(self, name: str, default_dtype: torch.dtype) -> torch.dtype:
         if name.endswith("scale_shift_table") or name.startswith("condition_embedder.time_embedder."):

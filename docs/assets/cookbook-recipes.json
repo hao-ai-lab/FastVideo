@@ -22,6 +22,25 @@
       "expected_artifact": "MP4 videos under outputs_video_dmd_1.3B/"
     },
     {
+      "id": "wan-anyflow",
+      "family": "wan",
+      "stage": "inference",
+      "task": "Text to video",
+      "label": "AnyFlow Wan2.1 1.3B",
+      "summary": "Generate text-to-video clips with the published AnyFlow checkpoint and a configurable denoising step count.",
+      "model": "nvidia/AnyFlow-Wan2.1-T2V-1.3B-Diffusers",
+      "source": "examples/inference/basic/basic_wan_anyflow.py",
+      "serving": {
+        "source": "examples/serving/openai_wan_anyflow_1_3b.yaml",
+        "install": "UV_TORCH_BACKEND=cu130 uv pip install -e ."
+      },
+      "command": "python examples/inference/basic/basic_wan_anyflow.py",
+      "gpu_types": ["NVIDIA"],
+      "hardware": {"gpu_count": 1, "evidence": "source-configured"},
+      "evidence": "Source-backed",
+      "expected_artifact": "MP4 video under video_samples/"
+    },
+    {
       "id": "wan22-t2v",
       "family": "wan",
       "stage": "inference",

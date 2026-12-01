@@ -67,6 +67,15 @@ export const recipePages = [
     tags: ["Text to video", "1.3B", "3-step"],
   },
   {
+    id: "wan-anyflow",
+    family: "Wan",
+    title: "AnyFlow Wan2.1 1.3B",
+    mark: "Wan",
+    path: "/cookbook/wan/wan-anyflow",
+    description: "Generate video from text with a configurable denoising step count.",
+    tags: ["Text to video", "1.3B", "Any-step"],
+  },
+  {
     id: "wan21-i2v",
     family: "Wan",
     title: "Wan2.1 I2V 14B",
@@ -146,6 +155,7 @@ const backendModels: Record<string, string> = {
   "FastVideo/FastH3-OmniRef-NVFP4-QAD": "fasth3-omniref",
   "Efficient-Large-Model/Open-H3-Regenerate-2K": "open-h3-regenerate-2k",
   "FastVideo/FastWan2.1-T2V-1.3B-Diffusers": "fastwan21",
+  "nvidia/AnyFlow-Wan2.1-T2V-1.3B-Diffusers": "wan-anyflow",
   "Wan-AI/Wan2.1-I2V-14B-480P-Diffusers": "wan21-i2v",
   "FastVideo/LTX2-Distilled-Diffusers": "ltx2-distilled",
   "IFM/PAN2": "pan2",

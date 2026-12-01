@@ -26,10 +26,12 @@ from fastvideo.entrypoints.openai.request_adapter import (
 )
 from fastvideo.pipelines.basic.hunyuan15.presets import HUNYUAN15_I2V_480P_DISTILLED
 from fastvideo.pipelines.basic.pan2.presets import PAN2_T2V
+from fastvideo.pipelines.basic.wan.presets import WAN_ANYFLOW_T2V_1_3B
 
 ROOT = Path(__file__).resolve().parents[3]
 
 BASELINES = {
+    "openai_wan_anyflow_1_3b.yaml": "t2v",
     "openai_wan21_t2v_14b.yaml": "t2v",
     "openai_wan22_i2v_a14b.yaml": "i2v",
     "openai_hunyuan15_t2v_480p.yaml": "t2v",
@@ -72,6 +74,21 @@ def test_family_baseline_declares_workload_and_parses(name: str, workload: str) 
     config = _load(name)
     assert config.generator.pipeline.workload_type == workload
     assert config.server.served_model_name
+
+
+def test_anyflow_serving_defaults_follow_the_registered_preset(tmp_path: Path) -> None:
+    config = _load("openai_wan_anyflow_1_3b.yaml")
+    request = build_generation_request(
+        "anyflow_test",
+        VideoGenerationRequest(prompt="A paper boat"),
+        _args(config, "t2v"),
+        served_model_name=config.server.served_model_name or "",
+        output_dir=str(tmp_path),
+        default_request=config.default_request,
+    )
+    assert request.prompt == "A paper boat"
+    for field in ("height", "width", "num_frames", "fps", "num_inference_steps", "guidance_scale"):
+        assert getattr(request.sampling, field) == WAN_ANYFLOW_T2V_1_3B.defaults[field], field
 
 
 @pytest.mark.parametrize("device", ["rtx5090", "rtx_pro6000", "spark"])

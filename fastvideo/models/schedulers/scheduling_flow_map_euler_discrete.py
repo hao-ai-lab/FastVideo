@@ -163,7 +163,8 @@ class FlowMapEulerDiscreteScheduler(BaseScheduler):
         if num_inference_steps <= 0:
             raise ValueError("num_inference_steps must be positive")
         sigmas = torch.linspace(1.0, 0.0, num_inference_steps + 1, device="cpu", dtype=torch.float64)
-        self.sigmas = self.apply_shift(sigmas).to(device)
+        dtype = torch.float32 if device.type in {"mps", "npu"} else torch.float64
+        self.sigmas = self.apply_shift(sigmas).to(device=device, dtype=dtype)
         self.timesteps = self.sigmas * self.num_train_timesteps
 
     def step_inference(

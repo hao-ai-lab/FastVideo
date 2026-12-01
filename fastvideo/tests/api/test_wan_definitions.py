@@ -273,7 +273,7 @@ def test_legacy_pipeline_config_aliases_and_pickle_transport():
     legacy = importlib.import_module("fastvideo.configs.pipelines.wan")
     for name in legacy.__all__:
         assert getattr(legacy, name) is getattr(pipeline_config, name)
-    for name in {case[1] for case in LEGACY_VARIANTS}:
+    for name in {definition.pipeline_config for definition in WAN_MODEL_DEFINITIONS}:
         original = getattr(pipeline_config, name)()
         payload = pickle.dumps(original, protocol=0)
         legacy_payload = payload.replace(b"fastvideo.models.wan.pipeline_config\n", b"fastvideo.configs.pipelines.wan\n")

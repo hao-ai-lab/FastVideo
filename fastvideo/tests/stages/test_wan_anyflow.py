@@ -4,12 +4,55 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch.distributed.fsdp import MixedPrecisionPolicy
 
+from fastvideo.models.loader import fsdp_load
 from fastvideo.models.schedulers.scheduling_flow_map_euler_discrete import FlowMapEulerDiscreteScheduler
-from fastvideo.models.wan.anyflow import AnyFlowResidualNorm
+from fastvideo.models.wan import transformer as wan_transformer
+from fastvideo.models.wan.anyflow import AnyFlowResidualNorm, AnyFlowTransformer3DModel
+from fastvideo.models.wan.config import WanAnyFlowVideoConfig, WanVideoArchConfig
 from fastvideo.models.wan.pipeline_config import WanAnyFlowT2VConfig
 from fastvideo.pipelines.basic.wan.stages import anyflow
 from fastvideo.pipelines.pipeline_batch_info import ForwardBatch
+
+
+def test_anyflow_fsdp_keeps_fp32_norms_replicated_inside_sharded_blocks(monkeypatch):
+    monkeypatch.setattr(wan_transformer, "get_sp_world_size", lambda: 1)
+    arch = WanVideoArchConfig(num_attention_heads=2, attention_head_dim=64, ffn_dim=256, num_layers=1,
+                              text_dim=128, freq_dim=64, r_embedder=True, r_embedder_fusion="gated")
+    with torch.device("meta"):
+        model = AnyFlowTransformer3DModel(WanAnyFlowVideoConfig(arch_config=arch), {})
+
+    sharded = {}
+    monkeypatch.setattr(fsdp_load, "fully_shard", lambda module, **kwargs: sharded.update({module: kwargs}))
+    fsdp_load.shard_model(model, cpu_offload=False, mp_policy=MixedPrecisionPolicy(param_dtype=torch.bfloat16),
+                          fsdp_shard_conditions=arch._fsdp_shard_conditions)
+    block = model.blocks[0]
+    norm = block.self_attn_residual_norm.norm
+    norm_params = set(norm.parameters())
+    assert norm_params
+    assert norm not in sharded
+    assert norm_params <= sharded[block]["ignored_params"]
+    assert norm_params <= sharded[model]["ignored_params"]
+    assert sharded[model.condition_embedder.time_embedder]["mp_policy"].param_dtype == torch.float32
+
+
+@pytest.mark.parametrize("device_type", ["mps", "npu"])
+def test_anyflow_scheduler_moves_fp32_sigmas_to_devices_without_fp64(monkeypatch, device_type):
+    device = SimpleNamespace(type=device_type)
+    original_to = torch.Tensor.to
+
+    def to_cpu(tensor, *, device, dtype):
+        assert device.type == device_type
+        assert tensor.dtype == torch.float64
+        return original_to(tensor, dtype=dtype)
+
+    monkeypatch.setattr(torch.Tensor, "to", to_cpu)
+    scheduler = FlowMapEulerDiscreteScheduler(shift=5.0)
+    scheduler.set_inference_timesteps(4, device)
+    assert scheduler.sigmas.dtype == scheduler.timesteps.dtype == torch.float32
+    assert scheduler.sigmas.numel() == 5
+    assert scheduler.sigmas[-1] == 0.0
 
 
 def test_anyflow_normalizes_the_rounded_attention_residual():

@@ -18,7 +18,15 @@ Keep guidance at 1.0: guidance is already fused into the released weights.
 Custom sizes must be multiples of 16 in both dimensions and use a frame
 count of the form `4n + 1`.
 
-This recipe is for offline text-to-video. See the [distillation guide](../distillation/anyflow.md)
+For HTTP inference, use the [AnyFlow Cookbook recipe](../cookbook/wan.md) or
+start the single-GPU baseline:
+
+```bash
+fastvideo serve --config examples/serving/openai_wan_anyflow_1_3b.yaml
+```
+
+The baseline uses Torch SDPA and offloads the text encoder to CPU. Its
+minimum VRAM is not established. See the [distillation guide](../distillation/anyflow.md)
 for training.
 
 The released weights are subject to the model card's

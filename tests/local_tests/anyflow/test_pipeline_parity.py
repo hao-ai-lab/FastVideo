@@ -21,7 +21,7 @@ PROMPT = ("An astronaut runs smoothly and appears almost weightless on the lunar
 @pytest.mark.parametrize(("precision", "cases"), [
     ("fp32", ((64, 96, 9, 1), (64, 96, 9, 4), (64, 96, 9, 8))),
     ("bf16", ((480, 832, 81, 4),)),
-], ids=("fp32-trajectories", "bf16-video"))
+], ids=("fp32-trajectories", "bf16-fsdp-video"))
 def test_anyflow_matches_diffusers(tmp_path, precision, cases):
     if not torch.cuda.is_available():
         pytest.skip("AnyFlow checkpoint parity requires a CUDA GPU")
@@ -69,7 +69,7 @@ def test_anyflow_matches_diffusers(tmp_path, precision, cases):
                                                pipeline_config=WanAnyFlowT2VConfig(dit_precision=precision),
                                                num_gpus=1,
                                                attention_backend="TORCH_SDPA",
-                                               use_fsdp_inference=False,
+                                               use_fsdp_inference=precision == "bf16",
                                                dit_layerwise_offload=False,
                                                dit_cpu_offload=False,
                                                text_encoder_cpu_offload=True)
