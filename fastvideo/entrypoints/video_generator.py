@@ -1075,11 +1075,11 @@ class VideoGenerator:
         # Read the geometry from `output_batch.output` (a shape-only access,
         # no D->H copy): when `return_frames=False` the `samples` mirror
         # stays an empty placeholder and no longer carries the decoded
-        # shape. Metadata-only calls keep the request fallback and never
-        # inspect the (possibly dropped) worker output.
+        # shape. Metadata-only calls use the size recorded by the worker
+        # before it discarded the pixels.
         output_size = _resolve_output_size(
             output_batch.output if needs_frame_output else samples,
-            (target_height, target_width, batch.num_frames),
+            output_batch.extra.get("decoded_size", (target_height, target_width, batch.num_frames)),
             pixel_output=not is_latent_output and not audio_only,
         )
 

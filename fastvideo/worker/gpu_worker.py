@@ -178,7 +178,12 @@ class Worker:
             and not output_batch.extra.get("audio_only"))
         if output_batch.output is not None and not needs_output:
             # Drop the decoded tensor before multiprocessing or Ray transports
-            # the worker result back to the generator.
+            # the worker result back to the generator. Keep the actual pixel
+            # geometry for metadata-only requests, including cropped PJiT images.
+            if (self.fastvideo_args.is_output_rank and fastvideo_args.output_type != "latent"
+                    and not output_batch.extra.get("audio_only") and output_batch.output.ndim == 5):
+                frames, height, width = output_batch.output.shape[-3:]
+                output_batch.extra["decoded_size"] = (height, width, frames)
             output_batch.output = torch.empty(0, device="cpu")
         if not self.fastvideo_args.is_output_rank:
             for key in _NON_OUTPUT_EXTRA_KEYS:

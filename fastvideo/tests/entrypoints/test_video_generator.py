@@ -614,7 +614,7 @@ def test_generate_output_path_uses_effective_request_options(monkeypatch, tmp_pa
 def test_generate_single_video_metadata_only_skips_output_materialization(monkeypatch, tmp_path):
     output_batch = _single_video_output_batch(
         _NoCpuMaterializationOutput(),
-        extra={"peak_memory_mb": 42.0},
+        extra={"peak_memory_mb": 42.0, "decoded_size": (33, 65, 1)},
     )
     fastvideo_args = _single_video_args()
     generator = _single_video_generator(output_batch, fastvideo_args)
@@ -642,6 +642,7 @@ def test_generate_single_video_metadata_only_skips_output_materialization(monkey
     assert result["frames"] is None
     assert result["video_path"] is None
     assert result["peak_memory_mb"] == 42.0
+    assert result["size"] == (33, 65, 1)
     assert empty_calls == [((0, ), {"device": "cpu"})]
 
 
