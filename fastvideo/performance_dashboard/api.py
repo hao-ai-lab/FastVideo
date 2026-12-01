@@ -20,7 +20,7 @@ from .service import build_latest_summary, build_trends, filter_records
 DEFAULT_TRACKING_ROOT = "/tmp/fastvideo-perf-dashboard"
 DEFAULT_DAYS = 90
 FRONTEND_DIST = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "..", "performance_dashboard", "frontend", "dist"))
+    os.path.join(os.path.dirname(__file__), "..", "..", "apps", "performance_dashboard", "frontend", "dist"))
 
 
 def _matches_display_filters(record: dict[str, Any], model_id: str | None, gpu_type: str | None) -> bool:
