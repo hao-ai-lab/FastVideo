@@ -323,6 +323,25 @@ def test_instance_support_is_used(backend_construction, monkeypatch):
     assert captured == [(SDPA,)]
 
 
+def test_default_config_keeps_transformer_only_flashinfer(backend_construction, monkeypatch):
+    # FLASHINFER lives on the Wan transformer class, not the shared arch default
+    # (#1827); an un-narrowed config must still let it reach both attentions.
+    selections = []
+
+    def backend(selected_backend, head_size, dtype):
+        selections.append(selected_backend)
+        return __name__ + ".FakeSDPA"
+
+    monkeypatch.setattr(current_platform, "get_attn_backend_cls", backend)
+    config = _tiny_wan_config(WanVideoConfig())
+    assert Backend.FLASHINFER not in config._supported_attention_backends
+    with selector._component_attention_backend_scope(Backend.FLASHINFER, component="transformer"):
+        selector.record_resolved_attention_backend(config)
+    model = wan.WanTransformer3DModel(config, {})
+    assert model._supported_attention_backends == wan.WanTransformer3DModel._supported_attention_backends
+    assert selections.count(Backend.FLASHINFER) == 2
+
+
 def test_metadata_uses_actual_fallback_from_instance_support(backend_construction):
     config = _tiny_wan_config(WanVideoConfig())
     config.arch_config._supported_attention_backends = (SDPA,)

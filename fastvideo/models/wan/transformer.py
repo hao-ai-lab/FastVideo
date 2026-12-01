@@ -32,6 +32,8 @@ from fastvideo.distributed.parallel_state import get_sp_world_size
 
 logger = init_logger(__name__)
 
+_WAN_ARCH_DEFAULT_ATTENTION_BACKENDS = WanVideoConfig()._supported_attention_backends
+
 
 @torch.library.custom_op(
     "fastvideo::_wan_modulation_forward",
@@ -263,6 +265,12 @@ class WanTimeTextImageEmbedding(nn.Module):
 
 
 class WanSelfAttention(nn.Module):
+    _supported_attention_backends = (
+        AttentionBackendEnum.FLASH_ATTN,
+        AttentionBackendEnum.TORCH_SDPA,
+        AttentionBackendEnum.ATTN_QAT_INFER,
+        AttentionBackendEnum.FLASHINFER,
+    )
 
     def __init__(self,
                  dim: int,
@@ -273,6 +281,7 @@ class WanSelfAttention(nn.Module):
                  parallel_attention=False,
                  quant_config: QuantizationConfig | None = None,
                  prefix: str = "",
+                 supported_attention_backends: tuple[AttentionBackendEnum, ...] | None = None,
                  requested_backend: AttentionBackendEnum | _NoRequest | None = NO_REQUEST) -> None:
         assert dim % num_heads == 0
         super().__init__()
@@ -292,15 +301,16 @@ class WanSelfAttention(nn.Module):
         self.norm_q = RMSNorm(dim, eps=eps) if qk_norm else nn.Identity()
         self.norm_k = RMSNorm(dim, eps=eps) if qk_norm else nn.Identity()
 
-        # Scaled dot product attention
+        if supported_attention_backends is None:
+            supported_attention_backends = WanVideoConfig()._supported_attention_backends
+        cross_backends = tuple(backend for backend in self._supported_attention_backends
+                               if backend in supported_attention_backends)
         self.attn = LocalAttention(num_heads=num_heads,
                                    head_size=self.head_dim,
                                    dropout_rate=0,
                                    softmax_scale=None,
                                    causal=False,
-                                   supported_attention_backends=(AttentionBackendEnum.FLASH_ATTN,
-                                                                 AttentionBackendEnum.TORCH_SDPA,
-                                                                 AttentionBackendEnum.ATTN_QAT_INFER),
+                                   supported_attention_backends=cross_backends,
                                    requested_backend=requested_backend)
 
     def forward(self, x: torch.Tensor, context: torch.Tensor, context_lens: int):
@@ -371,7 +381,7 @@ class WanI2VCrossAttention(WanSelfAttention):
                          window_size,
                          qk_norm,
                          eps,
-                         supported_attention_backends,
+                         supported_attention_backends=supported_attention_backends,
                          quant_config=quant_config,
                          prefix=prefix,
                          requested_backend=requested_backend)
@@ -476,6 +486,7 @@ class WanTransformerBlock(nn.Module):
                                               qk_norm=qk_norm,
                                               eps=eps,
                                               quant_config=quant_config,
+                                              supported_attention_backends=supported_attention_backends,
                                               requested_backend=requested_backend,
                                               prefix=f"{prefix}.attn2")
         else:
@@ -485,6 +496,7 @@ class WanTransformerBlock(nn.Module):
                                               qk_norm=qk_norm,
                                               eps=eps,
                                               quant_config=quant_config,
+                                              supported_attention_backends=supported_attention_backends,
                                               requested_backend=requested_backend,
                                               prefix=f"{prefix}.attn2")
         self.cross_attn_residual_norm = ScaleResidualLayerNormScaleShift(dim,
@@ -653,6 +665,7 @@ class WanTransformerBlock_VSA(nn.Module):
                                               qk_norm=qk_norm,
                                               eps=eps,
                                               quant_config=quant_config,
+                                              supported_attention_backends=supported_attention_backends,
                                               requested_backend=requested_backend,
                                               prefix=f"{prefix}.attn2")
         else:
@@ -662,6 +675,7 @@ class WanTransformerBlock_VSA(nn.Module):
                                               qk_norm=qk_norm,
                                               eps=eps,
                                               quant_config=quant_config,
+                                              supported_attention_backends=supported_attention_backends,
                                               requested_backend=requested_backend,
                                               prefix=f"{prefix}.attn2")
         self.cross_attn_residual_norm = ScaleResidualLayerNormScaleShift(dim,
@@ -752,7 +766,19 @@ class WanTransformer3DModel(BaseDiT):
     _preserve_auto_attention_backend = True
     _fsdp_shard_conditions = WanVideoConfig()._fsdp_shard_conditions
     _compile_conditions = WanVideoConfig()._compile_conditions
-    _supported_attention_backends = WanVideoConfig()._supported_attention_backends
+    _supported_attention_backends = (
+        AttentionBackendEnum.SAGE_ATTN,
+        AttentionBackendEnum.FLASH_ATTN,
+        AttentionBackendEnum.TORCH_SDPA,
+        AttentionBackendEnum.VIDEO_SPARSE_ATTN,
+        AttentionBackendEnum.VMOBA_ATTN,
+        AttentionBackendEnum.SAGE_ATTN_THREE,
+        AttentionBackendEnum.ATTN_QAT_INFER,
+        AttentionBackendEnum.ATTN_QAT_TRAIN,
+        AttentionBackendEnum.SLA_ATTN,
+        AttentionBackendEnum.SAGE_SLA_ATTN,
+        AttentionBackendEnum.FLASHINFER,
+    )
     param_names_mapping = WanVideoConfig().param_names_mapping
     reverse_param_names_mapping = WanVideoConfig().reverse_param_names_mapping
     lora_param_names_mapping = WanVideoConfig().lora_param_names_mapping
@@ -774,7 +800,13 @@ class WanTransformer3DModel(BaseDiT):
                              "use TORCH_SDPA, FLASH_ATTN, or automatic selection.")
         config._resolved_attention_backend = requested
         config._attention_backend_resolved = True
-        self._supported_attention_backends = config._supported_attention_backends
+        supported = config._supported_attention_backends
+        if tuple(supported) == _WAN_ARCH_DEFAULT_ATTENTION_BACKENDS:
+            # The config kept the arch default, so also allow backends only this
+            # transformer implements (FLASHINFER). A narrowed config such as
+            # FullAttn stays authoritative.
+            supported = type(self)._supported_attention_backends
+        self._supported_attention_backends = supported
         self.quant_config = config.quant_config
 
         inner_dim = config.num_attention_heads * config.attention_head_dim
@@ -821,7 +853,7 @@ class WanTransformer3DModel(BaseDiT):
                               config.cross_attn_norm,
                               config.eps,
                               config.added_kv_proj_dim,
-                              config._supported_attention_backends,
+                              supported,
                               requested_backend=requested,
                               quant_config=config.quant_config,
                               prefix=f"{config.prefix}.blocks.{i}") for i in range(config.num_layers)
