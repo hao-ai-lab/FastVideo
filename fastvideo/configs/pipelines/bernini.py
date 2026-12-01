@@ -20,6 +20,7 @@ def clean_bernini_prompt(prompt: str) -> str:
 class BerniniRPipelineConfig(WanT2V480PConfig):
     dit_config: BerniniRConfig = field(default_factory=BerniniRConfig)
     # Official reference encodes and decodes the Wan VAE in float32.
+    vae_precision: str = "fp32"
     vae_decode_precision: str = "fp32"
     # BerniniRendererModel defaults its UMT5 and DiT to bf16 (VAE stays fp32).
     text_encoder_precisions: tuple[str, ...] = field(default_factory=lambda: ("bf16", ))

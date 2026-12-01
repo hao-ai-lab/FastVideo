@@ -57,11 +57,14 @@ def test_bernini_prompt_cleaning():
     ({"sp_size": 2}, "num_gpus=sp_size=tp_size=1"),
     ({"tp_size": 2}, "num_gpus=sp_size=tp_size=1"),
     ({"num_gpus": 2}, "num_gpus=sp_size=tp_size=1"),
-    ({"pipeline_config": SimpleNamespace(vae_precision="bf16")}, "FP32 VAE"),
+    ({"pipeline_config": SimpleNamespace(vae_precision="bf16", vae_decode_precision="fp32")}, "FP32 VAE"),
+    ({"pipeline_config": SimpleNamespace(vae_precision="fp32", vae_decode_precision="bf16")}, "FP32 VAE"),
+    ({"pipeline_config": SimpleNamespace(vae_precision="bf16", vae_decode_precision=None)}, "FP32 VAE"),
 ])
 def test_bernini_rejects_unsupported_runtime_before_loading(changes, match):
     from fastvideo.pipelines.basic.bernini.bernini_pipeline import BerniniRPipeline
-    fields = dict(sp_size=1, tp_size=1, num_gpus=1, pipeline_config=SimpleNamespace(vae_precision="fp32"))
+    fields = dict(sp_size=1, tp_size=1, num_gpus=1,
+                  pipeline_config=SimpleNamespace(vae_precision="fp32", vae_decode_precision="fp32"))
     fields.update(changes)
     with pytest.raises(ValueError, match=match):
         BerniniRPipeline.load_modules(None, SimpleNamespace(**fields))

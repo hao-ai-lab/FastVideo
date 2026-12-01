@@ -14,8 +14,11 @@ class BerniniRPipeline(LoRAPipeline, ComposedPipelineBase):
     def load_modules(self, fastvideo_args, loaded_modules=None):
         if fastvideo_args.sp_size != 1 or fastvideo_args.tp_size != 1 or fastvideo_args.num_gpus != 1:
             raise ValueError("Bernini-R currently requires num_gpus=sp_size=tp_size=1")
-        if fastvideo_args.pipeline_config.vae_precision != "fp32":
-            raise ValueError("Bernini-R requires FP32 VAE encoding; set vae_precision='fp32'")
+        pipeline_config = fastvideo_args.pipeline_config
+        decode_precision = pipeline_config.vae_decode_precision or pipeline_config.vae_precision
+        if pipeline_config.vae_precision != "fp32" or decode_precision != "fp32":
+            raise ValueError("Bernini-R requires an FP32 VAE for encoding and decoding; "
+                             "set vae_precision='fp32' and vae_decode_precision='fp32'")
         return super().load_modules(fastvideo_args, loaded_modules)
 
     def create_pipeline_stages(self, fastvideo_args):

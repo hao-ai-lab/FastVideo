@@ -66,3 +66,27 @@ def test_bernini_condition_changes_target_and_output_shape(distributed_setup):
         changed = model(x, text, torch.tensor([500.0], device="cuda"), source_latents=source * 0)
     assert actual.shape == x.shape and torch.isfinite(actual).all()
     assert not torch.allclose(actual, changed)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_bernini_declared_fp32_groups_resolve_for_fsdp(distributed_setup):
+    from fastvideo.models.loader.fsdp_load import _mixed_precision_module_groups
+
+    arch = BerniniRArchConfig(num_attention_heads=2, attention_head_dim=16, num_layers=2,
+                              ffn_dim=64, text_dim=24, freq_dim=8)
+    model = BerniniRTransformer3DModel(BerniniRConfig(arch_config=arch), {})
+    modules = dict(model.named_modules())
+    assert all(name in modules for name in model._keep_in_fp32_modules)
+
+    groups, ungrouped = _mixed_precision_module_groups(model, torch.bfloat16)
+    assert [name for name, _ in groups] == [
+        "condition_embedder.time_embedder",
+        "blocks.0.self_attn_residual_norm.norm",
+        "blocks.1.self_attn_residual_norm.norm",
+    ]
+    # scale_shift_table sits beside BF16 weights, so only the dtype selector covers it.
+    names = {parameter: name for name, parameter in model.named_parameters()}
+    assert sorted(names[parameter] for parameter in ungrouped) == [
+        "blocks.0.scale_shift_table", "blocks.1.scale_shift_table", "scale_shift_table"
+    ]

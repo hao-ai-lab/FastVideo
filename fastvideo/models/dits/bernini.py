@@ -79,9 +79,11 @@ class BerniniRTransformerBlock(WanTransformerBlock):
 
 class BerniniRTransformer3DModel(WanTransformer3DModel):
     _supported_attention_backends = (AttentionBackendEnum.FLASH_ATTN, AttentionBackendEnum.TORCH_SDPA)
-    _keep_in_fp32_modules = [
-        "condition_embedder.time_embedder", "scale_shift_table", "self_attn_residual_norm.norm"
-    ]
+    # FSDP matches declared FP32 groups by exact module name. The per-block
+    # residual norms are appended in __init__; scale_shift_table is a bare
+    # parameter on mixed-dtype modules, so _get_parameter_dtype alone keeps it
+    # FP32 and it cannot form an FSDP group.
+    _keep_in_fp32_modules = ["condition_embedder.time_embedder"]
 
     def _get_parameter_dtype(self, name: str, default_dtype: torch.dtype) -> torch.dtype:
         # Mirror the official loader's time_embedder/scale_shift_table/norm2
@@ -103,6 +105,10 @@ class BerniniRTransformer3DModel(WanTransformer3DModel):
                                      quant_config=config.quant_config, prefix=f"{config.prefix}.blocks.{i}")
             for i in range(config.num_layers)
         ])
+        self._keep_in_fp32_modules = [
+            *type(self)._keep_in_fp32_modules,
+            *(f"blocks.{i}.self_attn_residual_norm.norm" for i in range(config.num_layers)),
+        ]
 
     def forward(self, hidden_states: torch.Tensor, encoder_hidden_states: torch.Tensor,
                 timestep: torch.Tensor, source_latents: torch.Tensor | None = None, **kwargs) -> torch.Tensor:
