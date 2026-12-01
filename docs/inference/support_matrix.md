@@ -79,6 +79,7 @@ column links a runnable script in `examples/inference/basic/` where one exists.
 | stable_audio | `FastVideo/stable-audio-open-1.0-Diffusers` | T2V | [basic_stable_audio.py](https://github.com/hao-ai-lab/FastVideo/blob/main/examples/inference/basic/basic_stable_audio.py) |
 | stable_audio | `FastVideo/stable-audio-open-small-Diffusers` | T2V | [basic_stable_audio_small.py](https://github.com/hao-ai-lab/FastVideo/blob/main/examples/inference/basic/basic_stable_audio_small.py) |
 | wan | `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` | T2V | [basic.py](https://github.com/hao-ai-lab/FastVideo/blob/main/examples/inference/basic/basic.py) |
+| wan | `nvidia/AnyFlow-Wan2.1-T2V-1.3B-Diffusers` | T2V | [basic_wan_anyflow.py](https://github.com/hao-ai-lab/FastVideo/blob/main/examples/inference/basic/basic_wan_anyflow.py) |
 | wan | `Wan-AI/Wan2.1-T2V-14B-Diffusers`<br />`FastVideo/Wan2.1-VSA-T2V-14B-720P-Diffusers` | T2V | — |
 | wan | `Wan-AI/Wan2.1-I2V-14B-480P-Diffusers` | I2V | — |
 | wan | `Wan-AI/Wan2.1-I2V-14B-720P-Diffusers` | I2V | — |
