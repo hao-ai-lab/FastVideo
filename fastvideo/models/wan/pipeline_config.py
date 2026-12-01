@@ -296,7 +296,8 @@ class FastWan2_2_TI2V_5B_FullAttn_Config(FastWan2_2_TI2V_5B_Config):
                                                                      AttentionBackendEnum.TORCH_SDPA,
                                                                      AttentionBackendEnum.SAGE_ATTN,
                                                                      AttentionBackendEnum.SAGE_ATTN_THREE,
-                                                                     AttentionBackendEnum.ATTN_QAT_INFER)
+                                                                     AttentionBackendEnum.ATTN_QAT_INFER,
+                                                                     AttentionBackendEnum.FLASHINFER)
 
     def validate_runtime_request(self, workload: str, attention_backend: AttentionBackendEnum | str | None) -> None:
         """Reject unsupported requests before the dense checkpoint is loaded.

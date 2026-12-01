@@ -342,6 +342,26 @@ def test_default_config_keeps_transformer_only_flashinfer(backend_construction, 
     assert selections.count(Backend.FLASHINFER) == 2
 
 
+def test_fullattn_config_allows_flashinfer(backend_construction, monkeypatch):
+    # FlashInfer is a dense backend, so the narrowed FullAttn tuple keeps it.
+    selections = []
+
+    def backend(selected_backend, head_size, dtype):
+        selections.append(selected_backend)
+        return __name__ + ".FakeSDPA"
+
+    monkeypatch.setattr(current_platform, "get_attn_backend_cls", backend)
+    args = FastVideoArgs.from_kwargs(model_path=FULL, workload_type="t2v", attention_backend="FLASHINFER")
+    config = _tiny_wan_config(args.pipeline_config.dit_config)
+    assert Backend.FLASHINFER in config._supported_attention_backends
+    assert VSA not in config._supported_attention_backends
+    with selector._component_attention_backend_scope(Backend.FLASHINFER, component="transformer"):
+        selector.record_resolved_attention_backend(config)
+    model = wan.WanTransformer3DModel(config, {})
+    assert model._supported_attention_backends == config._supported_attention_backends
+    assert selections.count(Backend.FLASHINFER) == 2
+
+
 def test_metadata_uses_actual_fallback_from_instance_support(backend_construction):
     config = _tiny_wan_config(WanVideoConfig())
     config.arch_config._supported_attention_backends = (SDPA,)
