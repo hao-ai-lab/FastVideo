@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Single-image inference with Linum's pixel-space Pyramid-JiT checkpoint."""
 
-from dataclasses import dataclass, field
+import math
+from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, ClassVar
 
 from fastvideo.configs.models.dits.pjit import PJiTConfig
@@ -9,6 +10,8 @@ from fastvideo.configs.models.encoders.qwen3_5 import Qwen3_5TextConfig
 from fastvideo.configs.pipelines.base import PipelineConfig
 
 if TYPE_CHECKING:
+    from fastvideo.api.sampling_param import SamplingParam
+    from fastvideo.api.schema import GenerationRequest
     from fastvideo.fastvideo_args import FastVideoArgs
 
 
@@ -48,6 +51,8 @@ class PJiTPipelineConfig(PipelineConfig):
             raise ValueError("P-JiT uses the PyramidJiT transformer class. Leave override_transformer_cls_name unset.")
         if args.output_type == "latent":
             raise ValueError("P-JiT outputs RGB pixels. Latent output is unsupported.")
+        if args.disable_autocast:
+            raise ValueError("P-JiT requires BF16 autocast for the transformer. Set engine.disable_autocast to false.")
 
     def check_pipeline_config(self) -> None:
         super().check_pipeline_config()
@@ -57,3 +62,20 @@ class PJiTPipelineConfig(PipelineConfig):
             raise ValueError("P-JiT requires fp32 transformer weights and a bf16 Qwen text encoder.")
         if self.noise_sm_count is not None and (type(self.noise_sm_count) is not int or self.noise_sm_count < 1):
             raise ValueError("noise_sm_count must be a positive integer or None.")
+        for name in ("noise_scale", "apg_momentum", "apg_eta", "apg_rescale"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+                raise ValueError(f"P-JiT {name} must be a finite number.")
+
+    def apply_request_constraints(self, request: "GenerationRequest",
+                                  sampling_param: "SamplingParam") -> "SamplingParam":
+        # The public API also accepts media and controls for video families. PJiT consumes only
+        # caption files and optional initial pixel noise from this section of the request.
+        for option in fields(request.inputs):
+            if option.name in ("prompt_path", "latents"):
+                continue
+            value = getattr(request.inputs, option.name)
+            if value is None or (isinstance(value, str | list | tuple) and not value):
+                continue
+            raise ValueError(f"P-JiT does not support request.inputs.{option.name} for text-to-image generation.")
+        return sampling_param

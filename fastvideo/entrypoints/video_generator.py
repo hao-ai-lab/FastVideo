@@ -909,8 +909,8 @@ class VideoGenerator:
 
         # Log parameters
         debug_str = f"""
-                      height: {target_height}
-                       width: {target_width}
+            requested_height: {sampling_param.height}
+             requested_width: {sampling_param.width}
                 video_length: {sampling_param.num_frames}
                       prompt: {sampling_param.prompt}
                       image_path: {sampling_param.image_path}

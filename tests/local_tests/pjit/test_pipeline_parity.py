@@ -48,6 +48,7 @@ def test_pjit_official_seed2_portrait(tmp_path, device):
     upstream = Path(os.environ["PJIT_REFERENCE_ROOT"]).resolve()
     revision = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip()
     assert revision == REFERENCE_REVISION, f"Unexpected Linum reference revision {revision}"
+    subprocess.run(["git", "diff", "--exit-code", "HEAD", "--", "generate.py", "pjit_21k"], cwd=upstream, check=True)
     weights = _weights("PJIT_MODEL_DIR", "Linum-AI/pjit-21k", "251725ad9a0618f0a4ba3cdf4a488d35312be352")
     qwen = _weights("PJIT_QWEN_MODEL_DIR", "Qwen/Qwen3.5-4B", "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a")
     ref_dir = tmp_path / "linum"
@@ -66,11 +67,16 @@ def test_pjit_official_seed2_portrait(tmp_path, device):
     # Use the literal caption saved by Linum, without invoking a prompt upsampler.
     recipe = json.loads((ref_dir / "prompt.json").read_text())
     assert recipe["seeds"] == [2] and recipe["upsampled"] is False
+    # Python starts with the example's directory on sys.path. An editable install
+    # can otherwise resolve fastvideo from a different worktree.
+    native_env = os.environ.copy()
+    native_env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(ROOT), native_env.get("PYTHONPATH"))))
+    native_env["FASTVIDEO_ATTENTION_BACKEND"] = "TORCH_SDPA"
     subprocess.run([
         sys.executable, str(ROOT / "examples/inference/basic/basic_pjit_21k.py"), "--model-path", weights,
         "--qwen-model-path", qwen, "--prompt", recipe["caption"], "--width", "864", "--height", "1216",
         "--steps", "50", "--seed", "2", "--output", str(native_png),
-    ], cwd=ROOT, env={**os.environ, "FASTVIDEO_ATTENTION_BACKEND": "TORCH_SDPA"}, check=True)
+    ], cwd=ROOT, env=native_env, check=True)
 
     ref_png = ref_dir / "seed_2.png"
     with Image.open(ref_png) as ref, Image.open(native_png) as native:
@@ -85,4 +91,7 @@ def test_pjit_official_seed2_portrait(tmp_path, device):
         "identical_rgb_pixel_fraction": float((delta == 0).all(axis=-1).mean()),
     }
     print(json.dumps(report, indent=2))
-    assert ms_ssim >= 0.98, report
+    if device == "mps":
+        assert not delta.any(), f"Same-device MPS reference and FastVideo RGB pixels differ: {report}"
+    else:
+        assert ms_ssim >= 0.98, report

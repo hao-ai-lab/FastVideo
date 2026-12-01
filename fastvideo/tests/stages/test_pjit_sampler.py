@@ -2,6 +2,7 @@
 """Check P-JiT's sampler against release arithmetic without loading a checkpoint."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -85,6 +86,15 @@ def test_philox_noise_matches_local_cuda_launch():
     ({"prompt": ["coast", "city"]}, "one caption"),
     ({"prompt_embeds": [torch.zeros(1, 4)]}, "floating-point caption embedding"),
     ({"num_inference_steps": 0}, "positive integer number of Euler steps"),
+    ({"sigmas": [1., .125]}, "uniform Euler schedule"),
+    ({"guidance_scale": float("nan")}, "guidance_scale must be finite"),
+    ({"guidance_scale_2": 8.}, "adaptive projected guidance"),
+    ({"true_cfg_scale": 3.}, "adaptive projected guidance"),
+    ({"guidance_rescale": .2}, "adaptive projected guidance"),
+    ({"use_embedded_guidance": True}, "adaptive projected guidance"),
+    ({"max_sequence_length": 0}, "max_sequence_length"),
+    ({"max_sequence_length": 257}, "max_sequence_length"),
+    ({"max_sequence_length": 1, "prompt_embeds": [torch.zeros(2, 7680)]}, "exceeds max_sequence_length"),
     ({"height": 32 * 1024 + 1}, "RoPE table length"),
 ])
 def test_pjit_rejects_invalid_requests_before_encoding(overrides, message):
@@ -98,3 +108,19 @@ def test_pjit_validation_accepts_odd_image_dimensions():
     args = SimpleNamespace(pipeline_config=PJiTPipelineConfig(), enable_stage_verification=True)
     batch = ForwardBatch(data_type="image", height=33, width=65, prompt="coast")
     assert stages.PJiTInputValidationStage()(batch, args) is batch
+
+
+def test_prompt_and_negative_caption_use_requested_token_limit(monkeypatch):
+    device = torch.device("cpu")
+    monkeypatch.setattr(stages, "get_local_torch_device", lambda: device)
+    encoder = torch.nn.Linear(1, 1)
+    tokenizer = object()
+    conditioner = Mock(return_value=[torch.ones(2, 4)])
+    factory = Mock(return_value=conditioner)
+    monkeypatch.setattr(stages, "PJiTTextConditioner", factory)
+    config = PJiTPipelineConfig()
+    args = SimpleNamespace(pipeline_config=config, enable_stage_verification=True)
+    batch = ForwardBatch(data_type="image", prompt="coast", negative_prompt="city", max_sequence_length=32)
+    stages.PJiTTextEncodingStage(encoder, tokenizer)(batch, args)
+    factory.assert_called_once_with(encoder, tokenizer, config.dit_config.arch_config.text_layers, 32, device=device)
+    assert [call.args for call in conditioner.call_args_list] == [(["coast"],), (["city"],)]

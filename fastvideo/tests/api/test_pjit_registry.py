@@ -42,13 +42,26 @@ def test_default_generator_exports_one_image():
         ({"pipeline": {"workload_type": "t2v"}}, "workload_type='t2i'"),
         ({"engine": {"num_gpus": 2}}, "single-device"),
         ({"engine": {"use_fsdp_inference": True}}, "FSDP disabled"),
+        ({"engine": {"disable_autocast": True}}, "requires BF16 autocast"),
         ({"engine": {"quantization": {"transformer_quant": "NVFP4"}}}, "transformer quantization"),
         ({"pipeline": {"components": {"lora_path": "adapter"}}}, "LoRA adapter"),
         ({"pipeline": {"components": {"transformer_weights": "replacement.safetensors"}}}, "checkpoint directory"),
         ({"pipeline": {"components": {"override_transformer_cls_name": "OtherDiT"}}}, "PyramidJiT transformer class"),
         ({"pipeline": {"experimental": {"output_type": "latent"}}}, "Latent output"),
+        ({"pipeline": {"experimental": {"noise_scale": float("nan")}}}, "noise_scale must be a finite number"),
+        ({"pipeline": {"experimental": {"apg_rescale": float("inf")}}}, "apg_rescale must be a finite number"),
     ],
 )
 def test_unsupported_options_fail_during_generator_config_resolution(overrides, message):
     with pytest.raises(ValueError, match=message):
         generator_config_to_fastvideo_args({"model_path": "Linum-AI/pjit-21k", **overrides})
+
+
+@pytest.mark.parametrize("field,value", [("audio_path", "speech.wav"), ("action_path", "actions.json"),
+                                         ("pose_video_path", "pose.mp4")])
+def test_pjit_rejects_unsupported_conditioning(field, value):
+    model_id = "Linum-AI/pjit-21k"
+    request = normalize_generation_request({"prompt": "a teapot", "inputs": {field: value}})
+    params = request_to_sampling_param(request, model_path=model_id)
+    with pytest.raises(ValueError, match=rf"request\.inputs\.{field}"):
+        PJiTPipelineConfig().apply_request_constraints(request, params)

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import cast
 
 import torch
@@ -60,8 +61,19 @@ class PJiTInputValidationStage(PipelineStage):
             raise ValueError("P-JiT requires positive integer image dimensions.")
         if not V.positive_int(batch.num_inference_steps):
             raise ValueError("P-JiT requires a positive integer number of Euler steps.")
+        if batch.sigmas is not None:
+            raise ValueError("P-JiT uses a uniform Euler schedule. Set num_inference_steps instead of sigmas.")
+        if not math.isfinite(batch.guidance_scale):
+            raise ValueError("P-JiT guidance_scale must be finite.")
+        if (batch.guidance_scale_2 != batch.guidance_scale or batch.true_cfg_scale != 1.0
+                or batch.guidance_rescale != 0.0 or batch.use_embedded_guidance):
+            raise ValueError("P-JiT uses guidance_scale for adaptive projected guidance. Secondary, rescaled, "
+                             "and embedded CFG are unsupported.")
 
         arch = cast(PJiTPipelineConfig, fastvideo_args.pipeline_config).dit_config.arch_config
+        limit = batch.max_sequence_length
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= arch.text_len):
+            raise ValueError(f"P-JiT max_sequence_length must be an integer from 1 to {arch.text_len}.")
         _, patch_height, patch_width = arch.patch
         if height > patch_height * arch.rope_max_positions or width > patch_width * arch.rope_max_positions:
             raise ValueError("P-JiT image dimensions exceed the checkpoint's RoPE table length.")
@@ -71,7 +83,9 @@ class PJiTInputValidationStage(PipelineStage):
         )
         for caption, embeddings in captions:
             if embeddings:
-                _one_caption_embedding(embeddings, arch)
+                embedding = _one_caption_embedding(embeddings, arch)
+                if limit is not None and embedding.size(0) > limit:
+                    raise ValueError("Precomputed P-JiT caption embedding exceeds max_sequence_length.")
             else:
                 _one_caption(caption)
         return batch
@@ -104,7 +118,7 @@ class PJiTTextEncodingStage(PipelineStage):
             encode = PJiTTextConditioner(self.text_encoder,
                                          self.tokenizer,
                                          arch.text_layers,
-                                         arch.text_len,
+                                         batch.max_sequence_length or arch.text_len,
                                          device=device)
             # Linum runs Qwen twice with no batch padding, including the empty negative caption.
             with set_forward_context(current_timestep=0, attn_metadata=None):

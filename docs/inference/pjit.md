@@ -6,6 +6,8 @@ The FastVideo preview takes a caption and saves one RGB PNG per request on one d
 
 Write a detailed caption of roughly 50–80 words. FastVideo passes the caption directly
 to the text encoder, so you can run the model without a prompt-rewriting service.
+Choose a subject that works without lettering. Linum filtered rendered text from training
+and reports that the checkpoint struggles with signs, posters, and text in images.
 [Linum's caption guidance](https://github.com/Linum-AI/pjit-21k#your-own-prompts)
 
 ## Run inference
@@ -47,6 +49,12 @@ The examples use lazy loading to release Qwen after text encoding before loading
 The `pjit_21k` preset starts from noise at scale 4 and runs 50 Euler steps with
 adaptive projected guidance at scale 15 and an empty negative caption. It defaults
 to a 1024 × 1024 image and seed 0. The checked-in YAML sets seed 2.
+
+Use `request.sampling.num_inference_steps` to change the number of uniformly spaced
+Euler steps and `request.sampling.guidance_scale` to change the strength of adaptive
+projected guidance. The transformer keeps FP32 weights and runs with BF16 autocast.
+The Qwen tokenizer truncates each caption, including chat-template tokens, to 256
+tokens by default. Set `request.sampling.max_sequence_length` to use a shorter limit.
 
 | Aspect ratio | Width × height |
 | --- | ---: |

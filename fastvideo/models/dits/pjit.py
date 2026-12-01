@@ -2,10 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Native single-device Pyramid-JiT image denoiser, adapted from Linum-AI/pjit-21k.
 
-The three transformer stacks operate on image tokens, caption tokens, and their
-concatenation. Their padding masks are local to each stack. We pass these to
-FastVideo's attention implementations directly instead of using a single
-sequence-parallel attention context for the entire denoising step.
+The three stacks attend to image tokens, caption tokens, and their concatenation.
+SDPA uses a key-padding mask for each stack. FlashAttention receives dense image
+tokens and separately packed valid prefixes for the caption and joint stacks.
 """
 from __future__ import annotations
 
@@ -15,6 +14,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from fastvideo.attention.backends.abstract import PackedAttentionMetadata, PackedSequenceMetadata
 from fastvideo.attention.backends.sdpa import SDPAMetadata
 from fastvideo.attention.selector import effective_attention_backend, get_attn_backend
 from fastvideo.configs.models.dits.pjit import PJiTConfig
@@ -85,10 +85,10 @@ class _Attention(nn.Module):
         self.gate_proj = ReplicatedLinear(dim, heads)
         self.heads = heads
         self.use_flash = backend.get_name() == "FLASH_ATTN"
-        self.impl = backend.get_impl_cls()(num_heads=heads, head_size=config.head_dim,
+        self.impl = backend.get_impl_cls()(num_heads=heads, head_size=config.head_dim, nvfp4_fa4=False,
                                            softmax_scale=config.head_dim ** -0.5, causal=False, num_kv_heads=heads)
 
-    def forward(self, x, mask, rope, metadata):
+    def forward(self, x, mask, rope, metadata, indices):
         padding = ~mask.unsqueeze(-1)
         q = self.norm_q(self.q(x)[0].masked_fill(padding, 0)).unflatten(-1, (self.heads, -1))
         k = self.norm_k(self.k(x)[0].masked_fill(padding, 0)).unflatten(-1, (self.heads, -1))
@@ -99,7 +99,18 @@ class _Attention(nn.Module):
             # The upstream packed flash kernel receives bf16 explicitly. In
             # SDPA the surrounding autocast context controls compute precision.
             q, k, v = q.bfloat16(), k.bfloat16(), v.bfloat16()
-        attended = self.impl.forward(q, k, v, metadata).to(dtype)
+        if indices is None:
+            attended = self.impl.forward(q, k, v, metadata)
+        else:
+            # Each caption (or image + caption) is a separate attention document.
+            # Scatter valid query results back before applying the per-token gate.
+            def pack(tensor):
+                return tensor.flatten(0, 1).index_select(0, indices).unsqueeze(0)
+
+            packed = self.impl.forward(pack(q), pack(k), pack(v), metadata).squeeze(0)
+            restored = packed.new_zeros((q.size(0) * q.size(1), *q.shape[2:]))
+            attended = restored.index_copy_(0, indices, packed).view_as(q)
+        attended = attended.to(dtype)
         gate = self.gate_proj(x)[0].masked_fill(padding, -1e4).sigmoid().unsqueeze(-1)
         return self.o((attended * gate).flatten(2))[0].masked_fill(padding, 0)
 
@@ -129,9 +140,9 @@ class _Block(nn.Module):
         self.post_norm2 = _RMSNorm(config.dim, config.eps)
         self.adaln_up = ReplicatedLinear(config.adaln_rank, 4 * config.dim)
 
-    def forward(self, x, c, mask, rope, metadata):
+    def forward(self, x, c, mask, rope, metadata, indices):
         sa, ga, sf, gf = self.adaln_up(c)[0].unsqueeze(1).chunk(4, dim=-1)
-        attn = self.attn(self.norm1(x) * (1 + sa), mask, rope, metadata)
+        attn = self.attn(self.norm1(x) * (1 + sa), mask, rope, metadata, indices)
         x = x + ga.tanh() * (self.post_norm1(attn) * mask.unsqueeze(-1))
         ffn = self.ffn(self.norm2(x) * (1 + sf))
         return x + gf.tanh() * (self.post_norm2(ffn) * mask.unsqueeze(-1))
@@ -188,6 +199,7 @@ class PyramidJiT(BaseDiT):
         backend = get_attn_backend(config.head_dim, torch.bfloat16, self._supported_attention_backends,
                                    default_backend=AttentionBackendEnum.TORCH_SDPA,
                                    requested=effective_attention_backend(config))
+        self.use_flash = backend.get_name() == "FLASH_ATTN"
         self.blocks = nn.ModuleList(_Block(config, config.ffn_dim, backend) for _ in range(config.num_layers))
         self.image_refiner = nn.ModuleList(_Block(config, config.refiner_ffn_dim, backend)
                                            for _ in range(config.refiner_blocks))
@@ -206,20 +218,29 @@ class PyramidJiT(BaseDiT):
         angles = torch.outer(positions, torch.pow(10000., -powers))
         return self.time_embed(torch.cat([angles.cos(), angles.sin()], -1).to(dtype).to(device))
 
-    @staticmethod
-    def _run_blocks(blocks, x, c, mask, rope):
-        # The shared backend takes a key-padding mask. Projection and residual
-        # masks in each block also zero padded queries, as in Linum's implementation.
-        metadata = SDPAMetadata(current_timestep=0, attn_mask=mask)
+    def _run_blocks(self, blocks, x, c, mask, rope, lengths=None):
+        indices = None
+        if not self.use_flash:
+            metadata = SDPAMetadata(current_timestep=0, attn_mask=mask)
+        elif lengths is None:
+            metadata = None  # The image-only stack contains no padded tokens.
+        else:
+            packed = PackedSequenceMetadata.from_lengths(lengths, device=x.device)
+            metadata = PackedAttentionMetadata(current_timestep=0, packed_sequence=packed)
+            # Each batch row contains a valid prefix followed by padding.
+            indices = torch.cat([torch.arange(i * x.size(1), i * x.size(1) + length, device=x.device)
+                                 for i, length in enumerate(lengths)])
         for block in blocks:
-            x = block(x, c, mask, rope, metadata)
+            x = block(x, c, mask, rope, metadata, indices)
         return x
 
     def forward(self, x_t, text, text_lens, t):
         """Map noisy [B,3,1,H,W] pixels and padded caption embeddings to clean pixels."""
         frames, height, width = x_t.shape[2:]
         pt, ph, pw = self.patch
-        x_t = F.pad(x_t, (0, -width % pw, 0, -height % ph, 0, -frames % pt))
+        padding = (0, -width % pw, 0, -height % ph, 0, -frames % pt)
+        if any(padding):
+            x_t = F.pad(x_t, padding)
         image = self.patch_embed(x_t)
         grid = image.shape[2:]
         image = image.flatten(2).transpose(1, 2).contiguous()
@@ -231,10 +252,15 @@ class PyramidJiT(BaseDiT):
         e = self._time_embedding(t, image.dtype)
         c_image = self.image_adaln(e)
         image = self._run_blocks(self.image_refiner, image, c_image, image_mask, image_rope)
-        text = self._run_blocks(self.text_refiner, self.text_proj(text), self.text_adaln(e), text_mask, text_rope)
+        # Resolve lengths once per model call for the shared FlashAttention routes.
+        lengths = text_lens.tolist() if self.use_flash else None
+        text = self._run_blocks(self.text_refiner, self.text_proj(text), self.text_adaln(e),
+                                text_mask, text_rope, lengths)
         mask = torch.cat([image_mask, text_mask], dim=1)
         tokens = torch.cat([image, text], dim=1).masked_fill(~mask.unsqueeze(-1), 0)
-        tokens = self._run_blocks(self.blocks, tokens, c_image, mask, torch.cat([image_rope, text_rope], dim=0))
+        joint_lengths = [image_count + length for length in lengths] if lengths is not None else None
+        tokens = self._run_blocks(self.blocks, tokens, c_image, mask,
+                                  torch.cat([image_rope, text_rope], dim=0), joint_lengths)
         patches = self.head(tokens[:, :image_count], e)
         fp, hp, wp = grid
         pixels = patches.reshape(x_t.size(0), fp, hp, wp, pt, ph, pw, self.config.out_channels)

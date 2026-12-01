@@ -5,9 +5,9 @@ For inference commands and the current device scope, see the
 
 ## Compare with Linum
 
-Use these source and checkpoint revisions. The pipeline test verifies the Linum
-checkout's revision and reads the supplied local weight directories or already
-cached, pinned snapshots.
+Use these source and checkpoint revisions. The pipeline test checks the Linum
+revision and requires its generator and package files to match that commit.
+It reads the supplied local weight directories or already cached, pinned snapshots.
 
 | Source | Revision |
 | --- | --- |
@@ -30,12 +30,19 @@ PJIT_RUN_MPS_PARITY=1 pytest -s -rs tests/local_tests/pjit/test_pipeline_parity.
 PJIT_RUN_CUDA_PARITY=1 pytest -s -rs tests/local_tests/pjit/test_pipeline_parity.py -k cuda
 ```
 
+The tiny DiT comparison runs on CPU and available accelerators. On a BF16-capable
+NVIDIA GPU it compares FastVideo's SDPA and, when installed, FlashAttention against
+Linum's SDPA on the same GPU using identical weights and unequal caption lengths.
+Each case checks the selected backend and compares all three transformer stacks.
+
 The pipeline comparisons run Linum and the public FastVideo Python example at
 864 × 1216, seed 2, 50 Euler steps, and guidance scale 15 with Torch SDPA. The MPS
 helper adapts the reference to share the CPU noise stream, execute FP64 operations
 on CPU, and use BF16 autocast on Metal. The CUDA case invokes Linum's unchanged
 `generate.py` with prompt rewriting disabled. Both tests report MS-SSIM, absolute
-8-bit pixel errors, and the fraction of identical RGB pixels.
+8-bit pixel errors, and the fraction of identical RGB pixels. The MPS test checks
+for exact agreement on the runner, as observed on the M5 Pro. The CUDA test uses
+a provisional MS-SSIM floor of 0.98 pending target-GPU measurements.
 
 ## Device-specific regression
 
