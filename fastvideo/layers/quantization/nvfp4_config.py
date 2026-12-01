@@ -168,6 +168,21 @@ def dense_transformer_safetensors(weight_paths: list[str]) -> list[str]:
     return [path for path in weight_paths if not is_minimax_h3_nvfp4_dit_export_path(path)]
 
 
+_KANDINSKY6_NVFP4_LINEAR = re.compile(
+    r"^(?:Kandinsky6\.)?(?:"
+    r"visual_transformer_blocks\.\d+\.(?:"
+    r"(?:videoT|audioT)\.(?:(?:self_attention|cross_attention)\.(?:to_query|to_key|to_value|out_layer)"
+    r"|feed_forward\.mlp\.(?:fc_in|fc_out))"
+    r"|(?:va_cross_attention|av_cross_attention)\.(?:to_query|to_key|to_value|out_layer))"
+    r"|(?:video|audio)_text_transformer_blocks\.\d+\.(?:self_attention\.(?:to_query|to_key|to_value|out_layer)"
+    r"|feed_forward\.mlp\.(?:fc_in|fc_out)))$")
+
+
+def is_kandinsky6_nvfp4_linear_prefix(prefix: str) -> bool:
+    """Recognize native FastVideo module names, with an optional model prefix."""
+    return _KANDINSKY6_NVFP4_LINEAR.fullmatch(prefix) is not None
+
+
 def _is_ltx2_refine_only_prefix(prefix: str) -> bool:
     return any(prefix.endswith(suffix) for suffix in _LTX2_REFINE_ONLY_SUFFIXES)
 
@@ -418,6 +433,12 @@ def _mm_fp4(
         raise TypeError(f"Unsupported kwargs for _mm_fp4: {sorted(kwargs)}")
     if alpha is not None and not torch.is_tensor(alpha):
         alpha = torch.tensor(alpha, device=a.device, dtype=torch.float32)
+    if (out is None and backend == "cudnn" and block_size == 16 and use_nvfp4 and not use_8x4_sf_layout
+            and (a.shape[0], a.shape[1], b.shape[1]) == (14859, 2688, 28672) and a.dtype == torch.uint8
+            and a_scale.ndim == 2 and a_scale.shape[0] >= a.shape[0] and a.is_cuda
+            and not torch.compiler.is_compiling() and envs.FASTVIDEO_NVFP4_MM_ROW_SPLIT.get() != "off"
+            and _is_dgx_spark(a.device.index or 0)):
+        return _mm_fp4_direct_rows(a, b, a_scale, b_scale, alpha, out_dtype, 8)
     if (out is None and backend == "cudnn" and a.shape[0] >= _SPLIT_MIN_ROWS
             and envs.FASTVIDEO_NVFP4_MM_ROW_SPLIT.get() != "off" and not torch.compiler.is_compiling()):
         return _mm_fp4_row_split(a, b, a_scale, b_scale, alpha, out_dtype, block_size, use_8x4_sf_layout, backend,
@@ -460,6 +481,27 @@ def _mm_fp4_row_chunks(a: torch.Tensor, a_scale: torch.Tensor, parts: int) -> li
         scale_hi = min(((hi + 127) // 128) * 128, a_scale.shape[0])
         chunks.append((a[lo:hi], a_scale[lo:scale_hi]))
     return chunks
+
+
+def _mm_fp4_direct_rows(a, b, a_scale, b_scale, alpha, out_dtype, parts: int) -> torch.Tensor:
+    _, mm_fp4, _ = _require_flashinfer()
+    out = torch.empty((a.shape[0], b.shape[1]), device=a.device, dtype=out_dtype)
+    offset = 0
+    for chunk, scale in _mm_fp4_row_chunks(a, a_scale, parts):
+        rows = chunk.shape[0]
+        mm_fp4(chunk,
+               b,
+               scale,
+               b_scale,
+               alpha,
+               out_dtype,
+               out[offset:offset + rows],
+               block_size=16,
+               use_8x4_sf_layout=False,
+               backend="cudnn",
+               use_nvfp4=True)
+        offset += rows
+    return out
 
 
 def _mm_fp4_chunked(a, b, a_scale, b_scale, alpha, out_dtype, block_size, use_8x4_sf_layout, backend, use_nvfp4,
@@ -758,9 +800,9 @@ class NVFP4Config(QuantizationConfig):
         if any(isinstance(b, bool) or not isinstance(b, int) or b < 0 for b in skip_blocks):
             raise ValueError(f"NVFP4Config.skip_blocks must be non-negative block indices, got {skip_blocks!r}")
         self.skip_blocks: tuple[int, ...] = tuple(sorted(set(skip_blocks)))
-        if layer_profile not in ("base", "refine", "h3_dit", "h3_dit_ffn", "h3_dit_vsa"):
+        if layer_profile not in ("base", "refine", "h3_dit", "h3_dit_ffn", "h3_dit_vsa", "kandinsky6"):
             raise ValueError("NVFP4Config.layer_profile must be one of 'base', 'refine', 'h3_dit', "
-                             f"'h3_dit_ffn', or 'h3_dit_vsa', got {layer_profile!r}")
+                             f"'h3_dit_ffn', 'h3_dit_vsa', or 'kandinsky6', got {layer_profile!r}")
         self.layer_profile = layer_profile
         # Original bf16 ``layer.weight`` retention after FP4 conversion.
         # Default (None/False): purge the purgeable originals -- every
@@ -813,6 +855,8 @@ class NVFP4Config(QuantizationConfig):
                       or _MINIMAX_H3_NVFP4_VSA_GATE_PREFIX.search(prefix) is not None)
         elif self.layer_profile == "h3_dit_ffn":
             tagged = is_minimax_h3_nvfp4_linear_prefix(prefix)
+        elif self.layer_profile == "kandinsky6":
+            tagged = is_kandinsky6_nvfp4_linear_prefix(prefix)
         else:
             tagged = is_ltx2_nvfp4_linear_prefix(prefix) or is_minimax_h3_nvfp4_linear_prefix(prefix)
         if tagged:
@@ -884,6 +928,10 @@ def convert_model_to_nvfp4(model: torch.nn.Module) -> None:
             else:
                 purged_bytes += weight.numel() * weight.element_size()
                 purged += 1
+                # Preserve weight placement after purge.
+                mod.register_buffer("weight_device",
+                                    torch.empty(0, device=weight.device, dtype=weight.dtype),
+                                    persistent=False)
                 mod.register_parameter("weight", None)
 
     if purged or retained:
@@ -935,7 +983,7 @@ def load_minimax_h3_nvfp4_dit_export(
         for name, module in modules.items() if isinstance(getattr(module, "quant_method", None), NVFP4QuantizeMethod)
     }
     groups: dict[str, dict[str, str]] = {}
-    with safe_open(path, framework="pt", device="cpu") as reader:
+    with safe_open(path, framework="pt", device=str(device)) as reader:
         for key in reader.keys():  # noqa: SIM118
             if H3_NVFP4_DIT_KEY_SEP not in key:
                 raise ValueError(f"MiniMax-H3 NVFP4 DiT export key {key!r} is missing {H3_NVFP4_DIT_KEY_SEP!r}")
@@ -959,7 +1007,7 @@ def load_minimax_h3_nvfp4_dit_export(
             for buffer_name in H3_NVFP4_DIT_BUFFER_NAMES + (H3_NVFP4_DIT_INPUT_SF_NAME, ):
                 if buffer_name not in buffers:
                     continue
-                tensor = reader.get_tensor(buffers[buffer_name]).to(device=device)
+                tensor = reader.get_tensor(buffers[buffer_name])
                 module.register_buffer(buffer_name, tensor, persistent=False)
             module.register_parameter("weight", None)
             loaded_names.add(next(name for name, candidate in modules.items() if candidate is module))
