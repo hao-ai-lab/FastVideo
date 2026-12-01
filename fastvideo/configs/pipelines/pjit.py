@@ -2,11 +2,14 @@
 """Single-image inference with Linum's pixel-space Pyramid-JiT checkpoint."""
 
 from dataclasses import dataclass, field
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 from fastvideo.configs.models.dits.pjit import PJiTConfig
 from fastvideo.configs.models.encoders.qwen3_5 import Qwen3_5TextConfig
 from fastvideo.configs.pipelines.base import PipelineConfig
+
+if TYPE_CHECKING:
+    from fastvideo.fastvideo_args import FastVideoArgs
 
 
 @dataclass
@@ -20,10 +23,37 @@ class PJiTPipelineConfig(PipelineConfig):
     qwen_revision: str = "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
     vae_tiling: bool = False
     vae_sp: bool = False
-    scheduler_step_in_fp32: bool = True
     # Linum's published CUDA noise draw uses the H100 SXM's 132 SMs.
     noise_sm_count: int | None = 132
     noise_scale: float = 4.0
     apg_momentum: float = -0.75
     apg_eta: float = 0.0
     apg_rescale: float = 10.0
+
+    def resolve_checkpoint_settings(self, fastvideo_args: "FastVideoArgs") -> None:
+        # Validate before the worker can normalize away an explicit FSDP request.
+        from fastvideo.fastvideo_args import WorkloadType
+
+        args = fastvideo_args
+        if args.workload_type != WorkloadType.T2I:
+            raise ValueError("P-JiT requires workload_type='t2i'.")
+        if args.num_gpus != 1 or args.sp_size not in (-1, 1) or args.tp_size not in (-1, 1) or args.use_fsdp_inference:
+            raise ValueError("P-JiT supports single-device inference with sp_size=1, tp_size=1 and FSDP disabled.")
+        if args.lora_path is not None:
+            raise ValueError("P-JiT runs the released base transformer and does not support a LoRA adapter.")
+        if args.init_weights_from_safetensors or args.init_weights_from_safetensors_2:
+            raise ValueError("P-JiT loads transformer weights from the checkpoint directory. Set model_path to the "
+                             "directory containing config.json and model.safetensors.")
+        if args.override_transformer_cls_name is not None:
+            raise ValueError("P-JiT uses the PyramidJiT transformer class. Leave override_transformer_cls_name unset.")
+        if args.output_type == "latent":
+            raise ValueError("P-JiT outputs RGB pixels. Latent output is unsupported.")
+
+    def check_pipeline_config(self) -> None:
+        super().check_pipeline_config()
+        if self.dit_config.quant_config is not None:
+            raise ValueError("P-JiT requires fp32 master weights and does not support transformer quantization.")
+        if self.dit_precision != "fp32" or tuple(self.text_encoder_precisions) != ("bf16", ):
+            raise ValueError("P-JiT requires fp32 transformer weights and a bf16 Qwen text encoder.")
+        if self.noise_sm_count is not None and (type(self.noise_sm_count) is not int or self.noise_sm_count < 1):
+            raise ValueError("noise_sm_count must be a positive integer or None.")

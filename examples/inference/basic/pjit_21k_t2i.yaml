@@ -12,6 +12,7 @@ request:
   prompt: >-
     A ceramic blue teapot rests on a folded linen cloth near a kitchen window.
     Soft morning light catches the spout, leaving a faint shadow across the warm wooden table.
+    A half-filled cup sits beside it, and fine speckles catch the light on the teapot's glaze.
     Behind it, an out-of-focus garden fills the window with shades of green.
   sampling:
     seed: 2

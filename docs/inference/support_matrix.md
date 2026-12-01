@@ -16,10 +16,10 @@ actively maintained `main` inference path.
 
 ## Registered Model IDs
 
-Every Hugging Face model ID registered in `fastvideo/registry.py` on `main`,
-grouped by family. Any ID below can
-be passed to `VideoGenerator.from_pretrained(...)`; FastVideo resolves the
-matching pipeline and sampling defaults. The **Family** column is a
+The table groups Hugging Face model IDs registered in `fastvideo/registry.py`
+on `main` by family. Preview integrations are listed separately below. Any ID
+in the table can be passed to `VideoGenerator.from_pretrained(...)`, which
+resolves the matching pipeline and sampling defaults. The **Family** column is a
 documentation grouping: it follows each registration's declared `model_family`,
 except `black-forest-labs/FLUX.1-dev`, which declares none and is listed under
 `flux` for readability. The **Workloads** column shows each
@@ -75,7 +75,6 @@ column links a runnable script in `examples/inference/basic/` where one exists.
 | open_h3_regenerate_2k | `Efficient-Large-Model/Open-H3-Regenerate-2K` | — | [basic_open_h3_regenerate_2k.py](https://github.com/hao-ai-lab/FastVideo/blob/main/examples/inference/basic/basic_open_h3_regenerate_2k.py) |
 | pan2 | `IFM/PAN2` | T2V, I2V | [basic_pan2.py](https://github.com/hao-ai-lab/FastVideo/blob/main/examples/inference/basic/basic_pan2.py) |
 | sd35 | `stabilityai/stable-diffusion-3.5-medium` | T2I | [basic_sd35_t2i.py](https://github.com/hao-ai-lab/FastVideo/blob/main/examples/inference/basic/basic_sd35_t2i.py) |
-| pjit | `Linum-AI/pjit-21k` | T2I | [Python example](../../examples/inference/basic/basic_pjit_21k.py) · [validation and device scope](../../tests/local_tests/pjit/README.md) |
 | qwen_image21 | `Qwen/Qwen-Image-2.1` | T2I, I2I | [basic_qwen_image21.py](https://github.com/hao-ai-lab/FastVideo/blob/main/examples/inference/basic/basic_qwen_image21.py) |
 | stable_audio | `FastVideo/stable-audio-open-1.0-Diffusers` | T2V | [basic_stable_audio.py](https://github.com/hao-ai-lab/FastVideo/blob/main/examples/inference/basic/basic_stable_audio.py) |
 | stable_audio | `FastVideo/stable-audio-open-small-Diffusers` | T2V | [basic_stable_audio_small.py](https://github.com/hao-ai-lab/FastVideo/blob/main/examples/inference/basic/basic_stable_audio_small.py) |
@@ -207,6 +206,13 @@ optimizations: absence means **untested**, not incompatible.
 | Matrix Game 3.0 Base Distilled | `FastVideo/Matrix-Game-3.0-Base-Distilled-Diffusers` | 720x1280 | ⭕ | ⭕ | ⭕ | ⭕ |
 | GEN3C Cosmos 7B | `FastVideo/GEN3C-Cosmos-7B-Diffusers` | 704px1280p | ❌ | ❌ | ❌ | ⭕ |
 
+## Preview integrations
+
+[Pyramid-JiT 21K](pjit.md) registers `Linum-AI/pjit-21k` for single-device
+text-to-image inference. One full-quality image matched the adapted Linum
+reference on PyTorch MPS with Torch SDPA. Comparison against Linum's unchanged
+CUDA generator and the target-GPU SSIM baseline are pending.
+
 ## Apple Silicon native runtime
 
 | Release path | Model | Mode | Validated hardware | Status |
@@ -218,8 +224,8 @@ optimizations: absence means **untested**, not incompatible.
 | MLX FastH3 V2 T2VA | [`FastVideo/FastVideo-FastH3-8-Step-V2`](https://huggingface.co/FastVideo/FastVideo-FastH3-8-Step-V2) + locally converted DiT | 480p / 720p, 124 frames, 8-step DMD2, INT8 **weight-only** DiT with `--include-vsa`, trained VSA 0.8 / tile 64, native video + audio VAE; AdaLN cache from `fastvideo_inference.json` | Apple M4 Max, 36 GB unified memory | Source runtime; T2VA only |
 | MLX FastH3 OmniRef Ref2VA | [`FastVideo/FastVideo-FastH3-Omni-8-Step-V1`](https://huggingface.co/FastVideo/FastVideo-FastH3-Omni-8-Step-V1) + base MiniMax-H3 snapshot + locally converted `transformer_ref` | Ordered image/video/audio references, 124 frames at 480p / 720p, the export's fused-block PDD ladder, INT8/INT6/INT4 **weight-only** DiT with `--include-vsa`, native video + audio VAE encoders for the references | Apple M4 Max, 36 GB unified memory | Source runtime |
 
-Apple Silicon uses the native MLX runtime. FastMetal-QAD is the packaged Wan
-release. FastH3 V1 and FastH3 V2 use a source checkout and local DiT conversion.
+The releases in this table use the native MLX runtime. FastMetal-QAD is the
+packaged Wan release. FastH3 V1 and FastH3 V2 use a source checkout and local DiT conversion.
 CUDA FastWan-QAD (`FastVideo/FastWan-QAD-1.3B`,
 `FastVideo/FastWan-QAD-FP8-1.3B`) is the NVIDIA release. See the
 [MLX install guide](../getting_started/installation/mlx.md) (and, for
@@ -279,7 +285,8 @@ Per the installation guides:
   [Pair two NVIDIA DGX Sparks](../getting_started/installation/spark_pair.md).
 - **Apple silicon** — macOS 14 or newer; MLX runtime for FastMetal-QAD, FastH3
   V1, and FastH3 V2. See the
-  [MLX install guide](../getting_started/installation/mlx.md). The older
+  [MLX install guide](../getting_started/installation/mlx.md). See the
+  [Pyramid-JiT 21K preview](pjit.md) for text-to-image on PyTorch MPS. The older
   [`basic_mps.py`](https://github.com/hao-ai-lab/FastVideo/blob/main/examples/inference/basic/basic_mps.py)
   demo is PyTorch MPS only.
 

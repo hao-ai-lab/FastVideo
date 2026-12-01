@@ -17,7 +17,7 @@ class _Predictor:
     def __call__(self, *, x_t, t, text, text_lens):
         assert x_t.dtype == torch.float32 and torch.equal(x_t, x_t.bfloat16().float())
         assert torch.equal(x_t[0], x_t[1])
-        assert text.shape == (2, 4, 2)
+        assert text.shape == (2, 4, 2) and text.dtype == torch.bfloat16
         assert text_lens.dtype == torch.int32 and text_lens.tolist() == [2, 1]
         assert not text[:, 2:].count_nonzero() and not text[1, 1:].count_nonzero()
         offset = (text.float().sum(dim=(1, 2)) / 20)[:, None, None, None, None]
@@ -30,6 +30,7 @@ def test_euler_apg_matches_release_sampler(monkeypatch, supply_state):
     monkeypatch.setattr(stages, "get_local_torch_device", lambda: torch.device("cpu"))
     config = PJiTPipelineConfig(apg_eta=.2, apg_rescale=.4, noise_sm_count=None)
     config.dit_config.arch_config.text_len = 4
+    config.dit_config.arch_config.text_dim = 2
     args = SimpleNamespace(pipeline_config=config, dit_cpu_offload=False, enable_stage_verification=True)
     batch = ForwardBatch(data_type="image",
                          height=2,
@@ -37,7 +38,7 @@ def test_euler_apg_matches_release_sampler(monkeypatch, supply_state):
                          seed=19,
                          num_inference_steps=4,
                          guidance_scale=1.6,
-                         prompt_embeds=[torch.tensor([[.5, 1.5], [-.5, .3]], dtype=torch.bfloat16)],
+                         prompt_embeds=[torch.tensor([[[.5, 1.5], [-.5, .3]]], dtype=torch.float32)],
                          negative_prompt_embeds=[torch.tensor([[.7, -.8]], dtype=torch.bfloat16)],
                          return_trajectory_latents=True,
                          return_trajectory_decoded=True)
@@ -77,30 +78,23 @@ def test_philox_noise_matches_local_cuda_launch():
     assert rng.get_offset() == ref_gen.get_offset()
 
 
-def test_multiple_image_request_fails_before_encoding():
-    args = SimpleNamespace()
-    batch = ForwardBatch(data_type="image", height=32, width=32, prompt="coast", num_videos_per_prompt=2)
-    with pytest.raises(ValueError, match="one image"):
-        stages.PJiTTextEncodingStage(None, None).forward(batch, args)
-
-
-@pytest.mark.parametrize("option, message", [("parallel", "single-device"), ("lora", "LoRA"),
-                                             ("quant", "quantization")])
-def test_unsupported_model_options_fail_before_loading(option, message):
-    from fastvideo.pipelines.basic.pjit.pjit_pipeline import PJiTPipeline
-
-    config = PJiTPipelineConfig()
-    args = SimpleNamespace(num_gpus=1,
-                           tp_size=1,
-                           sp_size=1,
-                           use_fsdp_inference=False,
-                           lora_path=None,
-                           pipeline_config=config)
-    if option == "parallel":
-        args.num_gpus = 2
-    elif option == "lora":
-        args.lora_path = "adapter"
-    else:
-        config.dit_config.quant_config = object()
+@pytest.mark.parametrize(("overrides", "message"), [
+    ({"num_videos_per_prompt": 2}, "one image"),
+    ({"references": ["reference.png"]}, "without image or video conditioning"),
+    ({"last_image": torch.zeros(3, 1, 1)}, "without image or video conditioning"),
+    ({"prompt": ["coast", "city"]}, "one caption"),
+    ({"prompt_embeds": [torch.zeros(1, 4)]}, "floating-point caption embedding"),
+    ({"num_inference_steps": 0}, "positive integer number of Euler steps"),
+    ({"height": 32 * 1024 + 1}, "RoPE table length"),
+])
+def test_pjit_rejects_invalid_requests_before_encoding(overrides, message):
+    args = SimpleNamespace(pipeline_config=PJiTPipelineConfig(), enable_stage_verification=False)
+    batch = ForwardBatch(**({"data_type": "image", "height": 33, "width": 65, "prompt": "coast"} | overrides))
     with pytest.raises(ValueError, match=message):
-        PJiTPipeline.__new__(PJiTPipeline).load_modules(args)
+        stages.PJiTInputValidationStage()(batch, args)
+
+
+def test_pjit_validation_accepts_odd_image_dimensions():
+    args = SimpleNamespace(pipeline_config=PJiTPipelineConfig(), enable_stage_verification=True)
+    batch = ForwardBatch(data_type="image", height=33, width=65, prompt="coast")
+    assert stages.PJiTInputValidationStage()(batch, args) is batch

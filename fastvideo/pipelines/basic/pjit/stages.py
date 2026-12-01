@@ -5,10 +5,13 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 import torch
 import torch.nn.functional as F
 from torch.distributed.tensor import DTensor
 
+from fastvideo.configs.models.dits.pjit import PJiTArchConfig
 from fastvideo.configs.pipelines.pjit import PJiTPipelineConfig
 from fastvideo.distributed import get_local_torch_device
 from fastvideo.fastvideo_args import FastVideoArgs
@@ -22,18 +25,64 @@ from fastvideo.pipelines.stages.validators import StageValidators as V
 from fastvideo.pipelines.stages.validators import VerificationResult
 
 
+def _one_caption(prompt: str | list[str] | None) -> str:
+    if isinstance(prompt, list) and len(prompt) == 1:
+        prompt = prompt[0]
+    if not isinstance(prompt, str):
+        raise ValueError("P-JiT requires one caption per request.")
+    return prompt
+
+
+def _one_caption_embedding(embeddings: list[torch.Tensor], arch: PJiTArchConfig) -> torch.Tensor:
+    if len(embeddings) != 1 or not isinstance(embeddings[0], torch.Tensor):
+        raise ValueError("P-JiT requires one tensor per caption embedding.")
+    embedding = embeddings[0]
+    if embedding.ndim == 3 and embedding.shape[0] == 1:
+        embedding = embedding[0]  # Precomputed embeddings may include a singleton batch dimension.
+    if (embedding.ndim != 2 or not 1 <= embedding.shape[0] <= arch.text_len or embedding.shape[1] != arch.text_dim
+            or not embedding.is_floating_point()):
+        raise ValueError(f"P-JiT requires a floating-point caption embedding of shape [L, {arch.text_dim}] "
+                         f"with 1 <= L <= {arch.text_len}. Got {tuple(embedding.shape)} with dtype {embedding.dtype}.")
+    return embedding
+
+
+class PJiTInputValidationStage(PipelineStage):
+    """Validate the single-image request before loading the caption encoder."""
+
+    def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
+        if batch.num_frames != 1 or batch.num_videos_per_prompt != 1:
+            raise ValueError("P-JiT generates one image per request (num_frames=1, num_videos_per_prompt=1).")
+        if (batch.image_path or batch.video_path or batch.references or batch.pil_image is not None
+                or batch.last_image is not None):
+            raise ValueError("P-JiT accepts text-to-image requests without image or video conditioning.")
+        height, width = batch.height, batch.width
+        if not isinstance(height, int) or not isinstance(width, int) or min(height, width) < 1:
+            raise ValueError("P-JiT requires positive integer image dimensions.")
+        if not V.positive_int(batch.num_inference_steps):
+            raise ValueError("P-JiT requires a positive integer number of Euler steps.")
+
+        arch = cast(PJiTPipelineConfig, fastvideo_args.pipeline_config).dit_config.arch_config
+        _, patch_height, patch_width = arch.patch
+        if height > patch_height * arch.rope_max_positions or width > patch_width * arch.rope_max_positions:
+            raise ValueError("P-JiT image dimensions exceed the checkpoint's RoPE table length.")
+        captions = (
+            (batch.prompt, batch.prompt_embeds),
+            (batch.negative_prompt or "", batch.negative_prompt_embeds),
+        )
+        for caption, embeddings in captions:
+            if embeddings:
+                _one_caption_embedding(embeddings, arch)
+            else:
+                _one_caption(caption)
+        return batch
+
+
 class PJiTTextEncodingStage(PipelineStage):
     performance_component_metric = "text_encoder_time_s"
 
     def __init__(self, text_encoder, tokenizer):
         self.text_encoder = text_encoder
         self.tokenizer = tokenizer
-
-    def verify_input(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> VerificationResult:
-        result = VerificationResult()
-        if not batch.prompt_embeds:
-            result.add_check("prompt", batch.prompt, V.string_or_list_strings)
-        return result
 
     def verify_output(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> VerificationResult:
         result = VerificationResult()
@@ -43,18 +92,10 @@ class PJiTTextEncodingStage(PipelineStage):
 
     @torch.inference_mode()
     def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
-        if batch.num_frames != 1 or batch.num_videos_per_prompt != 1:
-            raise ValueError("P-JiT generates one image per request (num_frames=1, num_videos_per_prompt=1).")
-        if batch.image_path or batch.video_path or batch.pil_image is not None:
-            raise ValueError("P-JiT accepts text-to-image requests.")
-        if not isinstance(batch.height, int) or not isinstance(batch.width, int) or min(batch.height, batch.width) < 1:
-            raise ValueError("P-JiT requires positive image dimensions.")
-        if batch.num_inference_steps < 1:
-            raise ValueError("P-JiT requires at least one Euler step.")
-        arch = fastvideo_args.pipeline_config.dit_config.arch_config
-        device = get_local_torch_device()
         if batch.prompt_embeds and batch.negative_prompt_embeds:
             return batch
+        arch = cast(PJiTPipelineConfig, fastvideo_args.pipeline_config).dit_config.arch_config
+        device = get_local_torch_device()
         param = next(self.text_encoder.parameters(), None)
         move = param is not None and not isinstance(param, DTensor) and param.device.type != device.type
         if move:
@@ -77,26 +118,15 @@ class PJiTTextEncodingStage(PipelineStage):
         return batch
 
 
-def _one_caption(prompt: str | list[str] | None) -> str:
-    if isinstance(prompt, list) and len(prompt) == 1:
-        prompt = prompt[0]
-    if not isinstance(prompt, str):
-        raise ValueError("P-JiT requires one caption per request.")
-    return prompt
-
-
-def _pad_captions(embeddings: list[torch.Tensor], length: int,
+def _pad_captions(embeddings: tuple[torch.Tensor, torch.Tensor], length: int,
                   device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-    rows = []
-    lengths = []
-    for embedding in embeddings:
-        if embedding.ndim == 3 and embedding.shape[0] == 1:
-            embedding = embedding[0]  # Public precomputed prompt_embeds can include the batch dimension.
-        if embedding.ndim != 2 or embedding.shape[0] > length:
-            raise ValueError(f"Expected a P-JiT caption embedding [L, D] with L <= {length}, got {embedding.shape}.")
-        lengths.append(embedding.shape[0])
-        rows.append(F.pad(embedding, (0, 0, 0, length - embedding.shape[0])))
-    return torch.stack(rows).to(device), torch.tensor(lengths, dtype=torch.int32, device=device)
+    # A caller can supply CPU embeddings alongside a caption just encoded on-device.
+    rows = [
+        F.pad(embedding.to(device=device, dtype=torch.bfloat16), (0, 0, 0, length - embedding.shape[0]))
+        for embedding in embeddings
+    ]
+    lengths = torch.tensor([embedding.shape[0] for embedding in embeddings], dtype=torch.int32, device=device)
+    return torch.stack(rows), lengths
 
 
 def _apg_step(state: torch.Tensor, rounded: torch.Tensor, clean_cond: torch.Tensor, clean_uncond: torch.Tensor,
@@ -145,12 +175,12 @@ class PJiTDenoisingStage(PipelineStage):
 
     @torch.inference_mode()
     def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
-        config = fastvideo_args.pipeline_config
+        config = cast(PJiTPipelineConfig, fastvideo_args.pipeline_config)
         device = get_local_torch_device()
-        if len(batch.prompt_embeds) != 1 or not batch.negative_prompt_embeds or len(batch.negative_prompt_embeds) != 1:
-            raise ValueError("P-JiT requires one conditional and one unconditional caption embedding.")
-        text, lengths = _pad_captions([batch.prompt_embeds[0], batch.negative_prompt_embeds[0]],
-                                      config.dit_config.arch_config.text_len, device)
+        arch = config.dit_config.arch_config
+        caption = _one_caption_embedding(batch.prompt_embeds, arch)
+        negative_caption = _one_caption_embedding(batch.negative_prompt_embeds or [], arch)
+        text, lengths = _pad_captions((caption, negative_caption), arch.text_len, device)
         if not isinstance(batch.height, int) or not isinstance(batch.width, int):
             raise ValueError("P-JiT requires a height and width.")
         shape = (1, 3, 1, batch.height, batch.width)

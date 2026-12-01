@@ -34,3 +34,21 @@ def test_default_generator_exports_one_image():
     request = normalize_generation_request({"prompt": "A red teapot", "sampling": {"seed": 2}})
     params = request_to_sampling_param(request, model_path=model_id)
     assert (params.num_frames, params.guidance_scale, params.negative_prompt, params.seed) == (1, 15.0, "", 2)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"pipeline": {"workload_type": "t2v"}}, "workload_type='t2i'"),
+        ({"engine": {"num_gpus": 2}}, "single-device"),
+        ({"engine": {"use_fsdp_inference": True}}, "FSDP disabled"),
+        ({"engine": {"quantization": {"transformer_quant": "NVFP4"}}}, "transformer quantization"),
+        ({"pipeline": {"components": {"lora_path": "adapter"}}}, "LoRA adapter"),
+        ({"pipeline": {"components": {"transformer_weights": "replacement.safetensors"}}}, "checkpoint directory"),
+        ({"pipeline": {"components": {"override_transformer_cls_name": "OtherDiT"}}}, "PyramidJiT transformer class"),
+        ({"pipeline": {"experimental": {"output_type": "latent"}}}, "Latent output"),
+    ],
+)
+def test_unsupported_options_fail_during_generator_config_resolution(overrides, message):
+    with pytest.raises(ValueError, match=message):
+        generator_config_to_fastvideo_args({"model_path": "Linum-AI/pjit-21k", **overrides})

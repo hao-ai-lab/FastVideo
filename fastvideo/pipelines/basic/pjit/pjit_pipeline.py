@@ -21,8 +21,8 @@ from fastvideo.distributed import get_local_torch_device
 from fastvideo.fastvideo_args import FastVideoArgs
 from fastvideo.logger import init_logger
 from fastvideo.models.dits.pjit import PyramidJiT
-from fastvideo.models.loader.component_loader import TextEncoderLoader, TokenizerLoader
-from fastvideo.pipelines.basic.pjit.stages import PJiTDenoisingStage, PJiTTextEncodingStage
+from fastvideo.models.loader.component_loader import PipelineComponentLoader, TextEncoderLoader, TokenizerLoader
+from fastvideo.pipelines.basic.pjit.stages import PJiTDenoisingStage, PJiTInputValidationStage, PJiTTextEncodingStage
 from fastvideo.pipelines.composed_pipeline_base import ComposedPipelineBase
 from fastvideo.pipelines.lazy_module import LazyModule
 from fastvideo.utils import maybe_download_model
@@ -30,10 +30,11 @@ from fastvideo.utils import maybe_download_model
 logger = init_logger(__name__)
 
 
-def _load_transformer(path: Path, config: PJiTConfig, device: torch.device) -> PyramidJiT:
+def _load_transformer(path: Path, config: PJiTConfig, device: torch.device, args: FastVideoArgs) -> PyramidJiT:
     # Allocate only the checkpoint's master weights. Casting those weights to bf16 before
     # the AdaLN and RMSNorm operations changes the model even under bf16 matmul autocast.
-    with torch.device("meta"):
+    with PipelineComponentLoader.attention_scope("transformer", args), torch.device("meta"):
+        record_resolved_attention_backend(config)
         model = PyramidJiT(config=config, hf_config={})
     state = load_file(str(path / "model.safetensors"), device="cpu")
     model.load_state_dict(state, strict=True, assign=True)
@@ -51,13 +52,14 @@ def _load_qwen(path: str, args: FastVideoArgs):
     # The Qwen release bundles a vision encoder and language-model head. All DiT conditioning
     # comes from the text tower, whose geometry is under text_config in the raw checkpoint.
     config.update_model_arch({**hf["text_config"], "architectures": ["Qwen3_5TextModel"]})
-    record_resolved_attention_backend(config)
-    return TextEncoderLoader().load_model(path,
-                                          config,
-                                          get_local_torch_device(),
-                                          args,
-                                          dtype="bf16",
-                                          use_text_encoder_override=True)
+    with PipelineComponentLoader.attention_scope("text_encoder", args):
+        record_resolved_attention_backend(config)
+        return TextEncoderLoader().load_model(path,
+                                              config,
+                                              get_local_torch_device(),
+                                              args,
+                                              dtype="bf16",
+                                              use_text_encoder_override=True)
 
 
 class PJiTPipeline(ComposedPipelineBase):
@@ -71,30 +73,21 @@ class PJiTPipeline(ComposedPipelineBase):
     def get_hf_download_allow_patterns(cls) -> list[str]:
         return ["config.json", "model.safetensors"]
 
-    def load_modules(self, fastvideo_args: FastVideoArgs, loaded_modules: dict | None = None) -> dict[str, Any]:
+    def load_modules(self,
+                     fastvideo_args: FastVideoArgs,
+                     loaded_modules: dict[str, Any] | None = None) -> dict[str, Any]:
         args = fastvideo_args
-        if args.num_gpus != 1 or args.sp_size != 1 or args.tp_size != 1 or args.use_fsdp_inference:
-            raise ValueError("P-JiT supports single-device inference with sp_size=1, tp_size=1 and FSDP disabled.")
-        if args.lora_path is not None:
-            raise ValueError("P-JiT runs the released base transformer and does not support a LoRA adapter.")
-        if args.pipeline_config.dit_config.quant_config is not None:
-            raise ValueError("P-JiT requires fp32 master weights and does not support transformer quantization.")
         if args.dit_layerwise_offload:
             logger.warning("P-JiT uses whole-component DiT offload for this checkpoint.")
             args.dit_layerwise_offload = False
             args.dit_cpu_offload = True
         config = args.pipeline_config
-        if config.dit_precision != "fp32" or tuple(config.text_encoder_precisions) != ("bf16", ):
-            raise ValueError("P-JiT requires fp32 transformer weights and a bf16 Qwen text encoder.")
-        if config.noise_sm_count is not None and config.noise_sm_count < 1:
-            raise ValueError("noise_sm_count must be a positive SM count or None.")
         self.model_path = maybe_download_model(self.model_path,
                                                revision=args.revision,
                                                allow_patterns=self.get_hf_download_allow_patterns())
         root = Path(self.model_path)
         with (root / "config.json").open() as handle:
             config.dit_config.arch_config = PJiTArchConfig(**json.load(handle)["architecture"])
-        record_resolved_attention_backend(config.dit_config)
         modules = dict(loaded_modules or {})
         lazy = self._lazy_module_load_enabled(args)
 
@@ -109,10 +102,11 @@ class PJiTPipeline(ComposedPipelineBase):
             add_component("tokenizer", partial(TokenizerLoader().load, qwen, args))
             add_component("text_encoder", partial(_load_qwen, qwen, args))
         device = torch.device("cpu") if args.dit_cpu_offload and not lazy else get_local_torch_device()
-        add_component("transformer", partial(_load_transformer, root, config.dit_config, device))
+        add_component("transformer", partial(_load_transformer, root, config.dit_config, device, args))
         return modules
 
     def create_pipeline_stages(self, fastvideo_args: FastVideoArgs) -> None:
+        self.add_stage("input_validation_stage", PJiTInputValidationStage())
         self.add_stage("text_encoding_stage",
                        PJiTTextEncodingStage(self.get_module("text_encoder"), self.get_module("tokenizer")))
         self.add_stage("denoising_stage", PJiTDenoisingStage(self.get_module("transformer")))
