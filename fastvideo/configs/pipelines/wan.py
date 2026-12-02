@@ -20,6 +20,8 @@ from fastvideo.models.wan.pipeline_config import (
     Wan2_2_T2V_A14B_Config,
     Wan2_2_TI2V_5B_Config,
     WanAnimate14BConfig,
+    WanAnyFlowT2VConfig,
+    WanAnyFlowVideoConfig,
     WanI2V480PConfig,
     WanI2V720PConfig,
     WanS2V14BConfig,
@@ -29,6 +31,7 @@ from fastvideo.models.wan.pipeline_config import (
     WanVAEConfig,
     WanVideoArchConfig,
     WanVideoConfig,
+    anyflow_preprocess_text,
     t5_postprocess_text,
 )
 
@@ -51,6 +54,8 @@ __all__ = [
     "Wan2_2_T2V_A14B_Config",
     "Wan2_2_TI2V_5B_Config",
     "WanAnimate14BConfig",
+    "WanAnyFlowT2VConfig",
+    "WanAnyFlowVideoConfig",
     "WanI2V480PConfig",
     "WanI2V720PConfig",
     "WanS2V14BConfig",
@@ -60,5 +65,6 @@ __all__ = [
     "WanVAEConfig",
     "WanVideoArchConfig",
     "WanVideoConfig",
+    "anyflow_preprocess_text",
     "t5_postprocess_text",
 ]

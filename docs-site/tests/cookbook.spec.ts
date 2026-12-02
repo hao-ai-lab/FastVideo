@@ -126,6 +126,19 @@ test("deployment changes reset edits and support MLX and streaming", async ({ pa
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Wan2.1 I2V 14B");
 });
 
+test("AnyFlow edits its denoising budget while preserving fused guidance", async ({ page }) => {
+  await page.goto("/FastVideo/cookbook/wan/wan-anyflow");
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("AnyFlow Wan2.1 1.3B");
+  await output(page, "config.yaml");
+  const yaml = page.getByLabel("Generated YAML", { exact: true });
+  const steps = page.getByLabel("Denoising steps", { exact: true });
+  await expect(steps).toHaveValue("4");
+  await steps.fill("8");
+  await expect(yaml).toContainText('"num_inference_steps": 8');
+  await expect(yaml).toContainText('"guidance_scale": 1');
+  await expect(yaml).toContainText('"attention_backend": "TORCH_SDPA"');
+});
+
 test("runtime and hardware choices support browser back", async ({ page }) => {
   await page.goto(route);
   await expect(page.locator(".recipe-matrix")).toBeVisible({ timeout: 30000 });
@@ -223,7 +236,7 @@ test("inherited values, explicit false, zero and null retain their meanings", as
 test("catalog discovery opens dedicated model recipes and filters by family and task", async ({ page }) => {
   await page.goto("/FastVideo/cookbook");
   const cards = page.locator(".recipe-card");
-  await expect(cards).toHaveCount(40);
+  await expect(cards).toHaveCount(41);
   await expect(cards.first()).toContainText("FastH3 Omni v1");
   await page.getByLabel("Model family", { exact: true }).selectOption("Wan");
   await page.getByLabel("Search recipes").fill("Wan2.1 I2V");
@@ -276,7 +289,7 @@ test("output tabs support keyboard navigation and precision chips use the backen
   await page.getByLabel("Search recipes").fill("does not exist");
   await expect(page.getByRole("heading", { name: "No matching recipes" })).toBeVisible();
   await page.getByRole("button", { name: "Clear filters" }).click();
-  await expect(page.locator(".recipe-card")).toHaveCount(40);
+  await expect(page.locator(".recipe-card")).toHaveCount(41);
 });
 
 test("cookbook cards and controls remain readable in dark mode and reflow at 320px", async ({ page }) => {
@@ -809,7 +822,7 @@ test("MLX Omni discovery and its original route expose the MLX launch command", 
 
 test("category counts match visible cards and exclude retired Preview", async ({ page }) => {
   await page.goto("/FastVideo/cookbook");
-  await expect(page.locator(".recipe-card")).toHaveCount(40);
+  await expect(page.locator(".recipe-card")).toHaveCount(41);
   for (const category of ["All models", "Video", "Image", "Audio", "World"]) {
     const button = page.getByRole("button", { name: category, exact: true });
     const count = Number(await button.locator(".recipe-filter-count").innerText());

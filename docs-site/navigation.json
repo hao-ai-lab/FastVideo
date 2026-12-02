@@ -206,8 +206,16 @@
             "href": "/cookbook/wan/fastwan21"
           },
           {
+            "label": "AnyFlow Wan2.1 1.3B",
+            "href": "/cookbook/wan/wan-anyflow"
+          },
+          {
             "label": "Wan2.1 I2V 14B",
             "href": "/cookbook/wan/wan21-i2v"
+          },
+          {
+            "label": "AnyFlow inference guide",
+            "href": "/inference/anyflow"
           },
           {
             "label": "Family guide",
