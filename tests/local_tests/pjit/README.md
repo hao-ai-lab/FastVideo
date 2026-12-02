@@ -36,9 +36,14 @@ Linum's SDPA on the same GPU using identical weights and unequal caption lengths
 Each case checks the selected backend and compares all three transformer stacks.
 
 The pipeline comparisons run Linum and the public FastVideo Python example at
-864 × 1216, seed 2, 50 Euler steps, and guidance scale 15 with Torch SDPA. The MPS
-helper adapts the reference to share the CPU noise stream, execute FP64 operations
-on CPU, and use BF16 autocast on Metal. The CUDA case invokes Linum's unchanged
+864 × 1216 with 50 Euler steps, guidance scale 15, and Torch SDPA. The single-image
+case uses seed 2. The batched case generates seeds 2 and 3 together in each
+implementation and compares each saved PNG against the matching Linum seed. Run
+only the batched comparison with `-k 'mps and batched'` or `-k 'cuda and batched'`.
+Matching batch sizes matters because changing the batch can change kernel rounding.
+
+The MPS helper adapts the reference to share the CPU noise stream, execute FP64
+operations on CPU, and use BF16 autocast on Metal. The CUDA case invokes Linum's unchanged
 `generate.py` with prompt rewriting disabled. Both tests report MS-SSIM, absolute
 8-bit pixel errors, and the fraction of identical RGB pixels. The MPS test checks
 for exact agreement on the runner, as observed on the M5 Pro. The CUDA test uses

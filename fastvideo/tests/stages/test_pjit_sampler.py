@@ -15,19 +15,26 @@ from fastvideo.pipelines.pipeline_batch_info import ForwardBatch
 
 class _Predictor:
 
+    def __init__(self, num_images):
+        self.num_images = num_images
+
     def __call__(self, *, x_t, t, text, text_lens):
+        batch_size = self.num_images
         assert x_t.dtype == torch.float32 and torch.equal(x_t, x_t.bfloat16().float())
-        assert torch.equal(x_t[0], x_t[1])
-        assert text.shape == (2, 4, 2) and text.dtype == torch.bfloat16
-        assert text_lens.dtype == torch.int32 and text_lens.tolist() == [2, 1]
-        assert not text[:, 2:].count_nonzero() and not text[1, 1:].count_nonzero()
+        assert x_t.shape[0] == 2 * batch_size and torch.equal(x_t[:batch_size], x_t[batch_size:])
+        assert t.shape == (2 * batch_size,) and (t == t[0]).all()
+        assert text.shape == (2 * batch_size, 4, 2) and text.dtype == torch.bfloat16
+        assert text_lens.dtype == torch.int32 and text_lens.tolist() == [2] * batch_size + [1] * batch_size
+        assert not text[:, 2:].count_nonzero() and not text[batch_size:, 1:].count_nonzero()
         offset = (text.float().sum(dim=(1, 2)) / 20)[:, None, None, None, None]
         channel = torch.tensor([-1., 0.5, 2.]).view(1, 3, 1, 1, 1)
         return (.13 * x_t + offset * channel + (t.float() / 1000).view(-1, 1, 1, 1, 1) * .01).bfloat16()
 
 
-@pytest.mark.parametrize("supply_state", [False, True])
-def test_euler_apg_matches_release_sampler(monkeypatch, supply_state):
+@pytest.mark.parametrize(("seeds", "source"), [
+    ([19], "seed"), ([19, 20], "seed"), ([20, 19], "seeds"), ([19, 20], "latents"),
+])
+def test_euler_apg_matches_release_sampler(monkeypatch, seeds, source):
     monkeypatch.setattr(stages, "get_local_torch_device", lambda: torch.device("cpu"))
     config = PJiTPipelineConfig(apg_eta=.2, apg_rescale=.4, noise_sm_count=None)
     config.dit_config.arch_config.text_len = 4
@@ -37,23 +44,31 @@ def test_euler_apg_matches_release_sampler(monkeypatch, supply_state):
                          height=2,
                          width=3,
                          seed=19,
+                         num_videos_per_prompt=len(seeds),
                          num_inference_steps=4,
                          guidance_scale=1.6,
                          prompt_embeds=[torch.tensor([[[.5, 1.5], [-.5, .3]]], dtype=torch.float32)],
                          negative_prompt_embeds=[torch.tensor([[.7, -.8]], dtype=torch.bfloat16)],
                          return_trajectory_latents=True,
                          return_trajectory_decoded=True)
-    if supply_state:
-        batch.latents = 4 * torch.randn((1, 3, 1, 2, 3), generator=torch.Generator().manual_seed(19))
+    if source == "seeds":
+        batch.seeds = seeds
+    if source == "latents":
+        batch.latents = 4 * torch.stack([
+            torch.randn((3, 1, 2, 3), generator=torch.Generator().manual_seed(seed)) for seed in seeds
+        ])
         batch.seed = None
-    out = stages.PJiTDenoisingStage(_Predictor())(batch, args)
-    # Linum sampler.py @ 9540393 with the same toy predictor and native CPU seeded noise.
-    release = [144, 125, 141, 89, 124, 95, 159, 152, 166, 153, 121, 131, 174, 174, 148, 157, 151, 160]
-    assert out.output.shape == (1, 3, 1, 2, 3)
+    out = stages.PJiTDenoisingStage(_Predictor(len(seeds)))(batch, args)
+    # Linum sampler.py @ 9540393 with seeds [19, 20], this toy predictor, and native CPU seeded noise.
+    release = {
+        19: [144, 125, 141, 89, 124, 95, 159, 152, 166, 153, 121, 131, 174, 174, 148, 157, 151, 160],
+        20: [121, 122, 99, 111, 80, 113, 97, 149, 152, 128, 111, 131, 170, 145, 196, 169, 147, 173],
+    }
+    assert out.output.shape == (len(seeds), 3, 1, 2, 3)
     assert out.output.dtype == torch.uint8
-    assert out.output.flatten().tolist() == release
+    assert out.output.flatten(start_dim=1).tolist() == [release[seed] for seed in seeds]
     assert out.trajectory_timesteps.tolist() == [1000, 750, 500, 250]
-    assert out.trajectory_latents.shape == (1, 4, 3, 1, 2, 3)
+    assert out.trajectory_latents.shape == (len(seeds), 4, 3, 1, 2, 3)
     assert torch.equal(out.trajectory_decoded[-1], out.output.float() / 255)
 
 
@@ -80,7 +95,8 @@ def test_philox_noise_matches_local_cuda_launch():
 
 
 @pytest.mark.parametrize(("overrides", "message"), [
-    ({"num_videos_per_prompt": 2}, "one image"),
+    ({"num_frames": 2}, "num_frames=1"),
+    ({"num_videos_per_prompt": 0}, "positive integer"),
     ({"references": ["reference.png"]}, "without image or video conditioning"),
     ({"last_image": torch.zeros(3, 1, 1)}, "without image or video conditioning"),
     ({"prompt": ["coast", "city"]}, "one caption"),

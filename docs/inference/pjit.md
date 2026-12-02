@@ -1,7 +1,8 @@
 # Pyramid-JiT 21K text to image
 
 Pyramid-JiT 21K is Linum's 2.18B-parameter pixel-space diffusion transformer.
-The FastVideo preview takes a caption and saves one RGB PNG per request on one device.
+The FastVideo preview takes a caption and generates a batch of RGB images on one device.
+The default batch size is one.
 [Model card](https://huggingface.co/Linum-AI/pjit-21k)
 
 Write a detailed caption of roughly 50–80 words. FastVideo passes the caption directly
@@ -35,6 +36,34 @@ FASTVIDEO_ATTENTION_BACKEND=TORCH_SDPA \
   python examples/inference/basic/basic_pjit_21k.py \
   --prompt "$caption" --width 1024 --height 1024 --seed 2 --output outputs/pjit/image.png
 ```
+
+This command generates two variations of the YAML example's caption in one denoising run.
+
+```bash
+fastvideo generate --config examples/inference/basic/pjit_21k_t2i.yaml \
+  --request.sampling.seed 2 --request.sampling.num_videos_per_prompt 2
+```
+
+The Python example accepts the equivalent `--seed 2 --num-images 2`. Each image
+has its own noise draw. In an empty output directory the YAML command writes
+`teapot.png` for seed 2 and `teapot_1.png` for seed 3. The saved paths appear
+in seed order in `result.image_paths`. With `return_frames=True`, `result.frames`
+contains one RGB image per seed. Larger batches use more device memory. To reproduce
+exact pixels, keep the batch size as well as the seed and backend fixed.
+
+In Python, a request mapping inherits the PJiT preset.
+
+```python
+result = generator.generate({
+    "prompt": caption,
+    "sampling": {"seed": 2, "num_videos_per_prompt": 2},
+    "output": {"output_path": "outputs/pjit/image.png", "save_video": True},
+})
+print(result.image_paths)
+```
+
+If you construct `SamplingConfig` directly, set `num_frames=1` for still images
+and supply the dimensions and guidance scale you want.
 
 Both examples download the original Linum checkpoint and the separate
 [`Qwen/Qwen3.5-4B`](https://huggingface.co/Qwen/Qwen3.5-4B) checkpoint on first use.
@@ -70,11 +99,12 @@ generator, so reusing a seed across platforms can produce different images.
 
 ## Validation
 
-The 864 × 1216 portrait at seed 2 and 50 steps matched every RGB pixel of the
-MPS-adapted Linum reference on an Apple M5 Pro with 48 GB of unified memory,
-PyTorch 2.12.0, Transformers 5.15.1, and Torch SDPA. MS-SSIM was 1.0 and the
-maximum absolute 8-bit pixel error was zero. Both runs used the same CPU noise
-stream and ran FP64 operations on CPU.
+The seed-2 portrait and a two-image batch with seeds 2 and 3 were checked
+at 864 × 1216 and 50 steps on an Apple M5 Pro with 48 GB of unified memory,
+PyTorch 2.12.0, Transformers 5.15.1, and Torch SDPA. Each image matched every
+RGB pixel of its counterpart from the MPS-adapted Linum sampler at the same
+batch size (MS-SSIM 1.0). Both implementations drew initial noise on CPU and
+ran FP64 operations on CPU.
 
 Comparison against Linum's unchanged CUDA generator, the target-GPU SSIM
 baseline, FlashAttention parity, and minimum device memory are pending. See the

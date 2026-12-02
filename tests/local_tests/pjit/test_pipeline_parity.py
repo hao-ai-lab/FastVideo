@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare the public FastVideo example with Linum's seed-2, 50-step portrait.
+"""Compare single-image and batched FastVideo generation with Linum's reference.
 
 Set PJIT_RUN_CUDA_PARITY=1 for the unchanged Linum CLI, or PJIT_RUN_MPS_PARITY=1
 for the Metal reference helper. Set PJIT_REFERENCE_ROOT to the pinned Linum checkout.
@@ -41,9 +41,13 @@ def _weights(env: str, repo: str, revision: str) -> str:
     pytest.param("mps", marks=pytest.mark.skipif(os.environ.get("PJIT_RUN_MPS_PARITY") != "1",
                                                   reason="set PJIT_RUN_MPS_PARITY=1 on Metal")),
 ])
-def test_pjit_official_seed2_portrait(tmp_path, device):
+@pytest.mark.parametrize("seeds", [
+    pytest.param([2], id="single"),
+    pytest.param([2, 3], id="batched"),
+])
+def test_pjit_official_pipeline(tmp_path, device, seeds):
     available = torch.cuda.is_available() if device == "cuda" else torch.backends.mps.is_available()
-    assert available, f"Requested full-quality PJiT parity requires {device}"
+    assert available, f"Requested PJiT parity requires {device}"
     assert "PJIT_REFERENCE_ROOT" in os.environ, "Set PJIT_REFERENCE_ROOT to Linum's reference checkout"
     upstream = Path(os.environ["PJIT_REFERENCE_ROOT"]).resolve()
     revision = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip()
@@ -56,17 +60,18 @@ def test_pjit_official_seed2_portrait(tmp_path, device):
     if device == "cuda":
         subprocess.run([
             sys.executable, "generate.py", "--weights", weights, "--qwen_model_path", qwen, "--no_upsample",
-            "--aspect_ratio", "tall", "--seeds", "2", "--sampling_steps", "50", "--guidance_scale", "15",
+            "--aspect_ratio", "tall", "--seeds", ",".join(map(str, seeds)), "--sampling_steps", "50",
+            "--guidance_scale", "15",
             "--attention_backend", "sdpa", "--out_dir", str(ref_dir),
         ], cwd=upstream, check=True)
     else:
         subprocess.run([
             sys.executable, str(Path(__file__).with_name("run_linum_mps.py")), "--reference", str(upstream),
-            "--weights", weights, "--qwen", qwen, "--output-dir", str(ref_dir),
+            "--weights", weights, "--qwen", qwen, "--output-dir", str(ref_dir), "--seeds", *map(str, seeds),
         ], check=True)
     # Use the literal caption saved by Linum, without invoking a prompt upsampler.
     recipe = json.loads((ref_dir / "prompt.json").read_text())
-    assert recipe["seeds"] == [2] and recipe["upsampled"] is False
+    assert recipe["seeds"] == seeds and recipe["upsampled"] is False
     # Python starts with the example's directory on sys.path. An editable install
     # can otherwise resolve fastvideo from a different worktree.
     native_env = os.environ.copy()
@@ -75,16 +80,23 @@ def test_pjit_official_seed2_portrait(tmp_path, device):
     subprocess.run([
         sys.executable, str(ROOT / "examples/inference/basic/basic_pjit_21k.py"), "--model-path", weights,
         "--qwen-model-path", qwen, "--prompt", recipe["caption"], "--width", "864", "--height", "1216",
-        "--steps", "50", "--seed", "2", "--output", str(native_png),
+        "--steps", "50", "--seed", str(seeds[0]), "--num-images", str(len(seeds)), "--output", str(native_png),
     ], cwd=ROOT, env=native_env, check=True)
 
-    ref_png = ref_dir / "seed_2.png"
+    outputs = [native_png] + [tmp_path / f"fastvideo_{i}.png" for i in range(1, len(seeds))]
+    assert set(tmp_path.glob("*.png")) == set(outputs)
+    for seed, output in zip(seeds, outputs, strict=True):
+        _assert_image_parity(ref_dir / f"seed_{seed}.png", output, device, seed)
+
+
+def _assert_image_parity(ref_png: Path, native_png: Path, device: str, seed: int) -> None:
     with Image.open(ref_png) as ref, Image.open(native_png) as native:
         assert ref.size == native.size == (864, 1216)
         assert ref.mode == native.mode == "RGB"
         delta = np.abs(np.asarray(ref, dtype=np.int16) - np.asarray(native, dtype=np.int16))
     ms_ssim = float(compute_video_ssim_torchvision(str(ref_png), str(native_png))[0])
     report = {
+        "seed": seed,
         "reference_png": str(ref_png), "fastvideo_png": str(native_png),
         "device": torch.cuda.get_device_name() if device == "cuda" else "mps", "torch": torch.__version__, "ms_ssim": ms_ssim,
         "max_abs_8bit": int(delta.max()), "mean_abs_8bit": float(delta.mean()),

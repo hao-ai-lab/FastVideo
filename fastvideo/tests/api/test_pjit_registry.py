@@ -5,6 +5,7 @@ import pytest
 
 from fastvideo.api.compat import generator_config_to_fastvideo_args, normalize_generation_request, request_to_sampling_param
 from fastvideo.api.sampling_param import SamplingParam
+from fastvideo.api.schema import GenerationRequest, SamplingConfig
 from fastvideo.configs.pipelines.pjit import PJiTPipelineConfig
 from fastvideo.fastvideo_args import WorkloadType
 from fastvideo.registry import get_model_info, get_preset_selection
@@ -64,4 +65,13 @@ def test_pjit_rejects_unsupported_conditioning(field, value):
     request = normalize_generation_request({"prompt": "a teapot", "inputs": {field: value}})
     params = request_to_sampling_param(request, model_path=model_id)
     with pytest.raises(ValueError, match=rf"request\.inputs\.{field}"):
+        PJiTPipelineConfig().apply_request_constraints(request, params)
+
+
+@pytest.mark.parametrize("count", [-2, 1.5, True])
+def test_pjit_rejects_invalid_image_count_before_dispatch(count):
+    request = normalize_generation_request(
+        GenerationRequest(prompt="a teapot", sampling=SamplingConfig(num_videos_per_prompt=count)))
+    params = request_to_sampling_param(request, model_path="Linum-AI/pjit-21k")
+    with pytest.raises(ValueError, match="num_videos_per_prompt must be a positive integer"):
         PJiTPipelineConfig().apply_request_constraints(request, params)

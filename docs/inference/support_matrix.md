@@ -209,8 +209,8 @@ optimizations: absence means **untested**, not incompatible.
 ## Preview integrations
 
 [Pyramid-JiT 21K](pjit.md) registers `Linum-AI/pjit-21k` for single-device
-text-to-image inference. One full-quality image matched the adapted Linum
-reference on PyTorch MPS with Torch SDPA. Comparison against Linum's unchanged
+text-to-image inference. Single-image and two-image runs matched the adapted
+Linum reference pixel for pixel on PyTorch MPS with Torch SDPA. Comparison against Linum's unchanged
 CUDA generator and the target-GPU SSIM baseline are pending.
 
 ## Apple Silicon native runtime

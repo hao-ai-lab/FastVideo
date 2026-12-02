@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Single-image inference with Linum's pixel-space Pyramid-JiT checkpoint."""
+"""Text-to-image inference with Linum's pixel-space Pyramid-JiT checkpoint."""
 
 import math
 from dataclasses import dataclass, field, fields
@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 @dataclass
 class PJiTPipelineConfig(PipelineConfig):
     default_workload_type: ClassVar[str] = "t2i"
+    separate_image_outputs: ClassVar[bool] = True
     dit_config: PJiTConfig = field(default_factory=PJiTConfig)
     dit_precision: str = "fp32"
     text_encoder_configs: tuple[Qwen3_5TextConfig, ...] = field(default_factory=lambda: (Qwen3_5TextConfig(), ))
@@ -69,6 +70,12 @@ class PJiTPipelineConfig(PipelineConfig):
 
     def apply_request_constraints(self, request: "GenerationRequest",
                                   sampling_param: "SamplingParam") -> "SamplingParam":
+        # The generator sizes its CPU output buffer before worker-stage validation.
+        count = sampling_param.num_videos_per_prompt
+        if type(count) is not int or count < 1:
+            raise ValueError("P-JiT num_videos_per_prompt must be a positive integer.")
+        if sampling_param.num_frames != 1:
+            raise ValueError("P-JiT generates still images and requires num_frames=1.")
         # The public API also accepts media and controls for video families. PJiT consumes only
         # caption files and optional initial pixel noise from this section of the request.
         for option in fields(request.inputs):

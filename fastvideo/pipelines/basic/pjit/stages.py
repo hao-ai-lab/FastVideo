@@ -48,11 +48,13 @@ def _one_caption_embedding(embeddings: list[torch.Tensor], arch: PJiTArchConfig)
 
 
 class PJiTInputValidationStage(PipelineStage):
-    """Validate the single-image request before loading the caption encoder."""
+    """Validate a batch of still images sharing one caption before loading the encoder."""
 
     def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
-        if batch.num_frames != 1 or batch.num_videos_per_prompt != 1:
-            raise ValueError("P-JiT generates one image per request (num_frames=1, num_videos_per_prompt=1).")
+        if batch.num_frames != 1:
+            raise ValueError("P-JiT generates still images and requires num_frames=1.")
+        if type(batch.num_videos_per_prompt) is not int or batch.num_videos_per_prompt < 1:
+            raise ValueError("P-JiT num_videos_per_prompt must be a positive integer.")
         if (batch.image_path or batch.video_path or batch.references or batch.pil_image is not None
                 or batch.last_image is not None):
             raise ValueError("P-JiT accepts text-to-image requests without image or video conditioning.")
@@ -132,15 +134,16 @@ class PJiTTextEncodingStage(PipelineStage):
         return batch
 
 
-def _pad_captions(embeddings: tuple[torch.Tensor, torch.Tensor], length: int,
+def _pad_captions(embeddings: tuple[torch.Tensor, torch.Tensor], length: int, num_images: int,
                   device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     # A caller can supply CPU embeddings alongside a caption just encoded on-device.
-    rows = [
-        F.pad(embedding.to(device=device, dtype=torch.bfloat16), (0, 0, 0, length - embedding.shape[0]))
-        for embedding in embeddings
-    ]
-    lengths = torch.tensor([embedding.shape[0] for embedding in embeddings], dtype=torch.int32, device=device)
-    return torch.stack(rows), lengths
+    rows = []
+    lengths = []
+    for embedding in embeddings:
+        padded = F.pad(embedding.to(device=device, dtype=torch.bfloat16), (0, 0, 0, length - embedding.shape[0]))
+        rows.append(padded.expand(num_images, -1, -1))
+        lengths.extend([embedding.shape[0]] * num_images)
+    return torch.cat(rows), torch.tensor(lengths, dtype=torch.int32, device=device)
 
 
 def _apg_step(state: torch.Tensor, rounded: torch.Tensor, clean_cond: torch.Tensor, clean_uncond: torch.Tensor,
@@ -194,14 +197,21 @@ class PJiTDenoisingStage(PipelineStage):
         arch = config.dit_config.arch_config
         caption = _one_caption_embedding(batch.prompt_embeds, arch)
         negative_caption = _one_caption_embedding(batch.negative_prompt_embeds or [], arch)
-        text, lengths = _pad_captions((caption, negative_caption), arch.text_len, device)
+        num_images = batch.num_videos_per_prompt
+        text, lengths = _pad_captions((caption, negative_caption), arch.text_len, num_images, device)
         if not isinstance(batch.height, int) or not isinstance(batch.width, int):
             raise ValueError("P-JiT requires a height and width.")
-        shape = (1, 3, 1, batch.height, batch.width)
+        shape = (num_images, 3, 1, batch.height, batch.width)
         if batch.latents is None:
-            if batch.seed is None:
-                raise ValueError("P-JiT requires a seed to draw initial noise.")
-            state = config.noise_scale * pixel_noise(shape, batch.seed, device, config.noise_sm_count)
+            if batch.seeds is None:
+                if batch.seed is None:
+                    raise ValueError("P-JiT requires a seed to draw initial noise.")
+                batch.seeds = [batch.seed + index for index in range(num_images)]
+            if len(batch.seeds) != num_images:
+                raise ValueError("P-JiT requires one seed per image.")
+            # Linum initializes a fresh RNG stream for each image, including on CUDA.
+            state = config.noise_scale * torch.stack(
+                [pixel_noise(shape[1:], seed, device, config.noise_sm_count) for seed in batch.seeds])
         else:
             # A supplied x(t=1) already includes noise_scale.
             if not isinstance(batch.latents, torch.Tensor) or batch.latents.shape != shape:
@@ -227,7 +237,7 @@ class PJiTDenoisingStage(PipelineStage):
                                          forward_batch=batch), torch.autocast(device_type=device.type,
                                                                               dtype=torch.bfloat16):
                     cond, uncond = self.transformer(x_t=torch.cat((rounded, rounded)),
-                                                    t=model_times[i].expand(2),
+                                                    t=model_times[i].expand(2 * num_images),
                                                     text=text,
                                                     text_lens=lengths).chunk(2)
                 state, momentum = _apg_step(state, rounded, cond, uncond, times[i], times[i + 1], momentum,

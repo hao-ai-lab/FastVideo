@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Run the pinned Linum portrait reference on Apple Metal, isolated from FastVideo.
+"""Run the pinned Linum image sampler on Apple Metal, isolated from FastVideo.
 
 Invoked by test_pipeline_parity.py. Only the reference's device-specific
 operations are adapted. All caption, model, guidance and solver code comes
@@ -21,6 +21,7 @@ def main():
     parser.add_argument("--weights", required=True)
     parser.add_argument("--qwen", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--seeds", type=int, nargs="+", default=[2])
     args = parser.parse_args()
 
     sys.path.insert(0, str(args.reference.resolve()))
@@ -64,13 +65,14 @@ def main():
     # Upstream uses fp32 real/imaginary components when multiplying rotations.
     denoiser.freqs = denoiser.freqs.to(torch.complex64)
     denoiser = denoiser.to(device)
-    image, = sampler.generate(model=denoiser, text_encoder=lambda prompts: [captions[p] for p in prompts],
-                              prompt=DEFAULT_PROMPT, seeds=[2], sampler=SamplerConfig(height=1216, width=864,
-                                                                                     noise_sm_count=None),
-                              device="mps")
+    config = SamplerConfig(height=1216, width=864, sampling_steps=50, noise_sm_count=None)
+    images = sampler.generate(model=denoiser, text_encoder=lambda prompts: [captions[p] for p in prompts],
+                              prompt=DEFAULT_PROMPT, seeds=args.seeds, sampler=config, device="mps")
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    save_png(image, str(args.output_dir / "seed_2.png"))
-    (args.output_dir / "prompt.json").write_text(json.dumps({"caption": DEFAULT_PROMPT, "seeds": [2], "upsampled": False}))
+    for seed, image in zip(args.seeds, images, strict=True):
+        save_png(image, str(args.output_dir / f"seed_{seed}.png"))
+    (args.output_dir / "prompt.json").write_text(json.dumps({"caption": DEFAULT_PROMPT, "seeds": args.seeds,
+                                                            "upsampled": False}))
 
 
 if __name__ == "__main__":
