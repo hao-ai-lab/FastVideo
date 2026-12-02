@@ -17,7 +17,6 @@ if TYPE_CHECKING:
 
 @dataclass
 class PJiTPipelineConfig(PipelineConfig):
-    default_workload_type: ClassVar[str] = "t2i"
     separate_image_outputs: ClassVar[bool] = True
     dit_config: PJiTConfig = field(default_factory=PJiTConfig)
     dit_precision: str = "fp32"

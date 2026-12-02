@@ -40,8 +40,9 @@ def test_transformer_uses_resolved_backend_on_materialization(tmp_path, monkeypa
     requests.clear()
 
     with envs.FASTVIDEO_ATTENTION_BACKEND.override("TORCH_SDPA"):
-        args = FastVideoArgs.from_kwargs(model_path=str(checkpoint), attention_backend=explicit_backend,
-                                        lazy_module_load=lazy_load, dit_layerwise_offload=False)
+        args = FastVideoArgs.from_kwargs(model_path=str(checkpoint), workload_type="t2i",
+                                        attention_backend=explicit_backend, lazy_module_load=lazy_load,
+                                        dit_layerwise_offload=False)
     pipeline = pjit_pipeline.PJiTPipeline.__new__(pjit_pipeline.PJiTPipeline)
     pipeline.model_path = str(checkpoint)
     with envs.FASTVIDEO_ATTENTION_BACKEND.override("SAGE_ATTN"):

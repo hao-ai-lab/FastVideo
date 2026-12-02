@@ -26,13 +26,9 @@ def test_pjit_registry_and_sampling_defaults(tmp_path, local_dir):
     assert (params.num_inference_steps, params.guidance_scale, params.negative_prompt) == (50, 15.0, "")
 
 
-def test_default_generator_exports_one_image():
-    model_id = "Linum-AI/pjit-21k"
-    args = generator_config_to_fastvideo_args({"model_path": model_id})
-    assert args.workload_type == WorkloadType.T2I
-    request = normalize_generation_request({"prompt": "A red teapot", "sampling": {"seed": 2}})
-    params = request_to_sampling_param(request, model_path=model_id)
-    assert (params.num_frames, params.guidance_scale, params.negative_prompt, params.seed) == (1, 15.0, "", 2)
+def test_pjit_requires_explicit_image_workload():
+    with pytest.raises(ValueError, match="workload_type='t2i'"):
+        generator_config_to_fastvideo_args({"model_path": "Linum-AI/pjit-21k"})
 
 
 @pytest.mark.parametrize(
@@ -53,7 +49,11 @@ def test_default_generator_exports_one_image():
 )
 def test_unsupported_options_fail_during_generator_config_resolution(overrides, message):
     with pytest.raises(ValueError, match=message):
-        generator_config_to_fastvideo_args({"model_path": "Linum-AI/pjit-21k", **overrides})
+        generator_config_to_fastvideo_args({
+            "model_path": "Linum-AI/pjit-21k",
+            **overrides,
+            "pipeline": {"workload_type": "t2i", **overrides.get("pipeline", {})},
+        })
 
 
 @pytest.mark.parametrize("field,value", [("audio_path", "speech.wav"), ("action_path", "actions.json"),

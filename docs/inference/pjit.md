@@ -13,6 +13,9 @@ and reports that the checkpoint struggles with signs, posters, and text in image
 
 ## Run inference
 
+Set `generator.pipeline.workload_type` to `t2i` when creating your own config.
+Both examples below already set it.
+
 Run these from a FastVideo source checkout with its PyTorch dependencies installed.
 On Apple silicon the example uses PyTorch MPS. Both commands select Torch SDPA,
 the attention backend used in the validated run.
