@@ -761,7 +761,7 @@ class VideoGenerator:
         )
 
     def _is_image_workload(self) -> bool:
-        """Return True when the workload produces a single image (t2i, i2i …)."""
+        """Return True for image workloads (t2i, i2i, …)."""
         args = getattr(self, "fastvideo_args", None)
         if args is None:
             return False
@@ -861,6 +861,32 @@ class VideoGenerator:
             counter += 1
             candidate_name = f"{name_part}_{counter}{ext_part}"
 
+    @staticmethod
+    def _save_image_batch(images: list[np.ndarray], output_path: str) -> list[str]:
+        """Save individual images in sample order, rolling back a partial batch on failure."""
+        paths: list[str] = []
+        stem, extension = os.path.splitext(output_path)
+        index = 0
+        try:
+            for image in images:
+                while True:
+                    path = output_path if index == 0 else f"{stem}_{index}{extension}"
+                    index += 1
+                    try:
+                        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+                    except FileExistsError:
+                        continue
+                    paths.append(path)
+                    with os.fdopen(fd, "wb") as stream:
+                        imageio.imwrite(stream, image, format=extension)
+                    break
+        except BaseException:
+            for path in paths:
+                with suppress(FileNotFoundError):
+                    os.unlink(path)
+            raise
+        return paths
+
     def _generate_single_video(
         self,
         prompt: str,
@@ -909,8 +935,8 @@ class VideoGenerator:
 
         # Log parameters
         debug_str = f"""
-                      height: {target_height}
-                       width: {target_width}
+            requested_height: {sampling_param.height}
+             requested_width: {sampling_param.width}
                 video_length: {sampling_param.num_frames}
                       prompt: {sampling_param.prompt}
                       image_path: {sampling_param.image_path}
@@ -1030,6 +1056,11 @@ class VideoGenerator:
             write_draft_bundle(batch.extra[BUNDLE_PATH_EXTRA_KEY], draft_bundle)
 
         audio_only = bool(output_batch.extra.get("audio_only"))
+        separate_images = getattr(fastvideo_args.pipeline_config, "separate_image_outputs", False)
+        if separate_images and (needs_samples_out or needs_frame_output):
+            shape = output_batch.output.shape
+            if len(shape) != 5 or shape[0] != batch.num_videos_per_prompt or shape[2] != 1:
+                raise RuntimeError(f"Expected {batch.num_videos_per_prompt} single-frame image samples, got {shape}.")
         if not needs_samples_out:
             # Nothing downstream reads ``samples`` (the result dict
             # returns None when neither output is requested); keep the empty
@@ -1075,11 +1106,11 @@ class VideoGenerator:
         # Read the geometry from `output_batch.output` (a shape-only access,
         # no D->H copy): when `return_frames=False` the `samples` mirror
         # stays an empty placeholder and no longer carries the decoded
-        # shape. Metadata-only calls keep the request fallback and never
-        # inspect the (possibly dropped) worker output.
+        # shape. Metadata-only calls use the size recorded by the worker
+        # before it discarded the pixels.
         output_size = _resolve_output_size(
             output_batch.output if needs_frame_output else samples,
-            (target_height, target_width, batch.num_frames),
+            output_batch.extra.get("decoded_size", (target_height, target_width, batch.num_frames)),
             pixel_output=not is_latent_output and not audio_only,
         )
 
@@ -1089,6 +1120,9 @@ class VideoGenerator:
             frames = [] if audio_only and batch.return_frames else None
         elif not needs_frame_output:
             frames = None
+        elif separate_images:
+            images = _quantize_video_frames_to_uint8(output_batch.output)[0]
+            frames = list(images.permute(0, 2, 3, 1).contiguous().numpy())
         else:
             # `samples` above is just the pinned-CPU mirror of `output_batch.output` (`samples.copy_(output)` or
             # `output.cpu()`) with no intervening preprocessing, so reading `output_batch.output` here is the same
@@ -1105,6 +1139,7 @@ class VideoGenerator:
             logging_info.add_stage_execution_time("PostDecodeFrameProcessStage", postprocess_time)
 
         save_to_disk = batch.save_video and not is_latent_output
+        image_paths = None
         save_video_time = 0.0
         audio_mux_time = 0.0
         if save_to_disk:
@@ -1122,12 +1157,16 @@ class VideoGenerator:
                 save_video_time = time.perf_counter() - save_start
                 logger.info("Saved audio to %s", output_path)
             elif self._is_image_workload():
-                # Image workloads (t2i, i2i, …): save the first frame as PNG.
                 assert frames is not None  # implied by save_to_disk and not audio_only
                 save_start = time.perf_counter()
-                imageio.imwrite(output_path, frames[0])
+                if separate_images:
+                    image_paths = self._save_image_batch(frames, output_path)
+                    output_path = image_paths[0]
+                    logger.info("Saved image files: %s", image_paths)
+                else:
+                    imageio.imwrite(output_path, frames[0])
+                    logger.info("Saved image to %s", output_path)
                 save_video_time = time.perf_counter() - save_start
-                logger.info("Saved image to %s", output_path)
             else:
                 assert frames is not None  # implied by save_to_disk and not audio_only
                 # ``batch`` is the request-side batch. A pipeline that derives the frame rate from its input (Kandinsky6
@@ -1207,6 +1246,8 @@ class VideoGenerator:
             "video_path": output_path if save_to_disk else None,
             "peak_memory_mb": output_batch.extra.get("peak_memory_mb"),
         }
+        if image_paths is not None:
+            result["image_paths"] = image_paths
 
         return result
 

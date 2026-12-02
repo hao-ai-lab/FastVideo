@@ -26,6 +26,8 @@ class GenerationResult:
     peak_memory_mb: float | None = None
     state: ContinuationState | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+    # Individual files for pipelines that save one image per batch row, in sample order.
+    image_paths: list[str] | None = None
 
     @classmethod
     def from_legacy_result(
@@ -53,6 +55,7 @@ class GenerationResult:
                 "trajectory_timesteps",
                 "trajectory_decoded",
                 "video_path",
+                "image_paths",
                 "peak_memory_mb",
                 "state",
             }
@@ -72,6 +75,7 @@ class GenerationResult:
             trajectory_timesteps=result.get("trajectory_timesteps"),
             trajectory_decoded=result.get("trajectory_decoded"),
             video_path=result.get("video_path"),
+            image_paths=result.get("image_paths"),
             peak_memory_mb=result.get("peak_memory_mb"),
             state=result.get("state"),
             extra=extra,
@@ -98,6 +102,8 @@ class GenerationResult:
             result["prompt"] = self.prompt
         if self.state is not None:
             result["state"] = self.state
+        if self.image_paths is not None:
+            result["image_paths"] = self.image_paths
         result.update(self.extra)
         return result
 

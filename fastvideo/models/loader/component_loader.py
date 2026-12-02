@@ -7,7 +7,7 @@ import os
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Generator, Iterable
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
 from typing import Any, cast
 
@@ -1695,6 +1695,16 @@ class PipelineComponentLoader:
     """
 
     @staticmethod
+    def attention_scope(module_name: str, fastvideo_args: FastVideoArgs) -> AbstractContextManager[None]:
+        """Use a role-level request when active, otherwise use the run's default."""
+        if _active_component_attention_backend_scope() is not None:
+            return nullcontext()
+        resolved = coerce_attn_backend(getattr(fastvideo_args, "attention_backend", None))
+        if resolved is None:
+            return nullcontext()
+        return _component_attention_backend_scope(resolved, component=module_name)
+
+    @staticmethod
     def load_module(
         module_name: str,
         component_model_path: str,
@@ -1724,22 +1734,9 @@ class PipelineComponentLoader:
         # Get the appropriate loader for this module type
         loader = ComponentLoader.for_module_type(module_name, transformers_or_diffusers)
 
-        # Resolve this component's attention backend ONCE, here, from the
-        # explicit request and the environment. A per-role request already
-        # resolved upstream (the train stack's moduleloader) wins; otherwise
-        # fastvideo_args.attention_backend is the process-wide default, applied
-        # per component.
-        #
         # The loaders record the decision on their own config rather than this
         # function doing it after the fact, because a loader may narrow it for
         # one component: the DMD teacher/critic transformers build dense inside
         # a nested scope (see `record_resolved_attention_backend`).
-        if _active_component_attention_backend_scope() is not None:
-            attention_context = nullcontext()
-        else:
-            resolved = coerce_attn_backend(getattr(fastvideo_args, "attention_backend", None))
-            attention_context = (_component_attention_backend_scope(resolved, component=module_name)
-                                 if resolved is not None else nullcontext())
-
-        with attention_context:
+        with PipelineComponentLoader.attention_scope(module_name, fastvideo_args):
             return loader.load(component_model_path, fastvideo_args)
