@@ -8,7 +8,10 @@ import torch
 import torch.nn as nn
 
 from fastvideo.attention import (DistributedAttention, DistributedAttention_VSA, LocalAttention)
-from fastvideo.attention.selector import effective_attention_backend
+from fastvideo.attention.selector import (
+    NO_REQUEST, _NoRequest, _active_component_attention_backend_scope,
+    component_attention_backend, get_env_variable_attn_backend,
+)
 from fastvideo.models.wan.config import WanVideoConfig
 from fastvideo.distributed.communication_op import (sequence_model_parallel_all_gather_with_unpad,
                                                     sequence_model_parallel_shard)
@@ -28,6 +31,8 @@ from fastvideo.layers.quantization import QuantizationConfig
 from fastvideo.distributed.parallel_state import get_sp_world_size
 
 logger = init_logger(__name__)
+
+_WAN_ARCH_DEFAULT_ATTENTION_BACKENDS = WanVideoConfig()._supported_attention_backends
 
 
 @torch.library.custom_op(
@@ -276,7 +281,8 @@ class WanSelfAttention(nn.Module):
                  parallel_attention=False,
                  quant_config: QuantizationConfig | None = None,
                  prefix: str = "",
-                 supported_attention_backends: tuple[AttentionBackendEnum, ...] | None = None) -> None:
+                 supported_attention_backends: tuple[AttentionBackendEnum, ...] | None = None,
+                 requested_backend: AttentionBackendEnum | _NoRequest | None = NO_REQUEST) -> None:
         assert dim % num_heads == 0
         super().__init__()
         self.dim = dim
@@ -304,7 +310,8 @@ class WanSelfAttention(nn.Module):
                                    dropout_rate=0,
                                    softmax_scale=None,
                                    causal=False,
-                                   supported_attention_backends=cross_backends)
+                                   supported_attention_backends=cross_backends,
+                                   requested_backend=requested_backend)
 
     def forward(self, x: torch.Tensor, context: torch.Tensor, context_lens: int):
         r"""
@@ -367,6 +374,7 @@ class WanI2VCrossAttention(WanSelfAttention):
         | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        requested_backend: AttentionBackendEnum | _NoRequest | None = NO_REQUEST,
     ) -> None:
         super().__init__(dim,
                          num_heads,
@@ -375,7 +383,8 @@ class WanI2VCrossAttention(WanSelfAttention):
                          eps,
                          supported_attention_backends=supported_attention_backends,
                          quant_config=quant_config,
-                         prefix=prefix)
+                         prefix=prefix,
+                         requested_backend=requested_backend)
 
         self.add_k_proj = ReplicatedLinear(dim, dim, quant_config=quant_config, prefix=f"{prefix}.add_k_proj")
         self.add_v_proj = ReplicatedLinear(dim, dim, quant_config=quant_config, prefix=f"{prefix}.add_v_proj")
@@ -424,7 +433,14 @@ class WanTransformerBlock(nn.Module):
                  supported_attention_backends: tuple[AttentionBackendEnum, ...]
                  | None = None,
                  quant_config: QuantizationConfig | None = None,
-                 prefix: str = ""):
+                 prefix: str = "",
+                 requested_backend: AttentionBackendEnum | _NoRequest | None = NO_REQUEST):
+        """Build one Wan transformer block.
+
+        Pass the component's backend request to self- and cross-attention at
+        construction time. Each layer may still fall back to a supported dense
+        backend; neither layer needs to reread the process-wide environment.
+        """
         super().__init__()
 
         # 1. Self-attention
@@ -438,6 +454,7 @@ class WanTransformerBlock(nn.Module):
                                           head_size=dim // num_heads,
                                           causal=False,
                                           supported_attention_backends=supported_attention_backends,
+                                          requested_backend=requested_backend,
                                           prefix=f"{prefix}.attn1")
         self.hidden_dim = dim
         self.num_attention_heads = num_heads
@@ -469,8 +486,9 @@ class WanTransformerBlock(nn.Module):
                                               qk_norm=qk_norm,
                                               eps=eps,
                                               quant_config=quant_config,
-                                              prefix=f"{prefix}.attn2",
-                                              supported_attention_backends=supported_attention_backends)
+                                              supported_attention_backends=supported_attention_backends,
+                                              requested_backend=requested_backend,
+                                              prefix=f"{prefix}.attn2")
         else:
             # T2V
             self.attn2 = WanT2VCrossAttention(dim,
@@ -478,8 +496,9 @@ class WanTransformerBlock(nn.Module):
                                               qk_norm=qk_norm,
                                               eps=eps,
                                               quant_config=quant_config,
-                                              prefix=f"{prefix}.attn2",
-                                              supported_attention_backends=supported_attention_backends)
+                                              supported_attention_backends=supported_attention_backends,
+                                              requested_backend=requested_backend,
+                                              prefix=f"{prefix}.attn2")
         self.cross_attn_residual_norm = ScaleResidualLayerNormScaleShift(dim,
                                                                          norm_type="layer",
                                                                          eps=eps,
@@ -594,7 +613,9 @@ class WanTransformerBlock_VSA(nn.Module):
                  supported_attention_backends: tuple[AttentionBackendEnum, ...]
                  | None = None,
                  quant_config: QuantizationConfig | None = None,
-                 prefix: str = ""):
+                 prefix: str = "",
+                 requested_backend: AttentionBackendEnum | _NoRequest | None = NO_REQUEST):
+        """Keep VSA self-attention and dense cross-attention on one component request."""
         super().__init__()
 
         # 1. Self-attention
@@ -612,6 +633,7 @@ class WanTransformerBlock_VSA(nn.Module):
                                               head_size=dim // num_heads,
                                               causal=False,
                                               supported_attention_backends=supported_attention_backends,
+                                              requested_backend=requested_backend,
                                               prefix=f"{prefix}.attn1")
         self.hidden_dim = dim
         self.num_attention_heads = num_heads
@@ -643,8 +665,9 @@ class WanTransformerBlock_VSA(nn.Module):
                                               qk_norm=qk_norm,
                                               eps=eps,
                                               quant_config=quant_config,
-                                              prefix=f"{prefix}.attn2",
-                                              supported_attention_backends=supported_attention_backends)
+                                              supported_attention_backends=supported_attention_backends,
+                                              requested_backend=requested_backend,
+                                              prefix=f"{prefix}.attn2")
         else:
             # T2V
             self.attn2 = WanT2VCrossAttention(dim,
@@ -652,8 +675,9 @@ class WanTransformerBlock_VSA(nn.Module):
                                               qk_norm=qk_norm,
                                               eps=eps,
                                               quant_config=quant_config,
-                                              prefix=f"{prefix}.attn2",
-                                              supported_attention_backends=supported_attention_backends)
+                                              supported_attention_backends=supported_attention_backends,
+                                              requested_backend=requested_backend,
+                                              prefix=f"{prefix}.attn2")
         self.cross_attn_residual_norm = ScaleResidualLayerNormScaleShift(dim,
                                                                          norm_type="layer",
                                                                          eps=eps,
@@ -739,6 +763,7 @@ class WanTransformerBlock_VSA(nn.Module):
 
 
 class WanTransformer3DModel(BaseDiT):
+    _preserve_auto_attention_backend = True
     _fsdp_shard_conditions = WanVideoConfig()._fsdp_shard_conditions
     _compile_conditions = WanVideoConfig()._compile_conditions
     _supported_attention_backends = (
@@ -760,6 +785,28 @@ class WanTransformer3DModel(BaseDiT):
 
     def __init__(self, config: WanVideoConfig, hf_config: dict[str, Any]) -> None:
         super().__init__(config=config, hf_config=hf_config)
+        # Stamp the constructor's opt-in on the instance: subclasses such as
+        # DreamX that bypass this constructor still use unported layer plumbing.
+        # An instance stamp also survives FSDP's dynamic class wrapping.
+        self._preserve_auto_attention_backend = True
+        requested = component_attention_backend(self)
+        if requested is NO_REQUEST:
+            # Compatibility for direct construction outside a component loader.
+            scope = _active_component_attention_backend_scope()
+            requested = scope.backend if scope is not None else get_env_variable_attn_backend()
+        if (requested is AttentionBackendEnum.VIDEO_SPARSE_ATTN
+                and requested not in config._supported_attention_backends):
+            raise ValueError("Wan FullAttn/dense configuration is incompatible with VIDEO_SPARSE_ATTN; "
+                             "use TORCH_SDPA, FLASH_ATTN, or automatic selection.")
+        config._resolved_attention_backend = requested
+        config._attention_backend_resolved = True
+        supported = config._supported_attention_backends
+        if tuple(supported) == _WAN_ARCH_DEFAULT_ATTENTION_BACKENDS:
+            # The config kept the arch default, so also allow backends only this
+            # transformer implements (FLASHINFER). A narrowed config such as
+            # FullAttn stays authoritative.
+            supported = type(self)._supported_attention_backends
+        self._supported_attention_backends = supported
         self.quant_config = config.quant_config
 
         inner_dim = config.num_attention_heads * config.attention_head_dim
@@ -794,10 +841,10 @@ class WanTransformer3DModel(BaseDiT):
 
         # 3. Transformer blocks
         # The block type must match the backend that this model's attention
-        # layers follow (see fastvideo/attention/AGENTS.md).
-        attn_backend = effective_attention_backend(config)
+        # layers follow (see fastvideo/attention/AGENTS.md): ``requested`` is
+        # threaded into every layer below.
         transformer_block = (WanTransformerBlock_VSA
-                             if attn_backend == AttentionBackendEnum.VIDEO_SPARSE_ATTN else WanTransformerBlock)
+                             if requested is AttentionBackendEnum.VIDEO_SPARSE_ATTN else WanTransformerBlock)
         self.blocks = nn.ModuleList([
             transformer_block(inner_dim,
                               config.ffn_dim,
@@ -806,10 +853,13 @@ class WanTransformer3DModel(BaseDiT):
                               config.cross_attn_norm,
                               config.eps,
                               config.added_kv_proj_dim,
-                              self._supported_attention_backends,
+                              supported,
+                              requested_backend=requested,
                               quant_config=config.quant_config,
                               prefix=f"{config.prefix}.blocks.{i}") for i in range(config.num_layers)
         ])
+        if self.blocks:
+            self._self_attention_backend = self.blocks[0].attn1.backend
 
         # 4. Output norm & projection
         self.norm_out = LayerNormScaleShift(inner_dim,
