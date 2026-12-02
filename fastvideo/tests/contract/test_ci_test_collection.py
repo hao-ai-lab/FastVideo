@@ -53,7 +53,6 @@ SLURM_LANES = [
     ("api", "api-ci", "api_server", "api_server_ci", "api-server", False, "run-ci"),
     ("train-framework", "train-framework-ci", "train_framework", "train_framework_ci", "train-framework", False,
      "run-ci"),
-    ("eval", "eval-ci", "eval", "eval_ci", "eval", False, "run-ci"),
 ]
 
 # Directories that intentionally have no CI lane today. Every entry needs a
@@ -122,7 +121,7 @@ def test_local_tests_stays_out_of_ci():
 
 SPARK_CAPABLE_LANES = frozenset({
     "unit", "dreamverse", "encoder", "vae", "transformer", "kernel-tests", "lora-inference", "lora-extraction",
-    "inference-vmoba", "api-server", "eval", "train-framework", "golden-gate"
+    "inference-vmoba", "api-server", "train-framework", "golden-gate"
 })
 SPARK_BACKEND_TAG = "${FV_SPARK_BACKEND:-slurm}"
 
@@ -142,7 +141,7 @@ def test_all_gpu_ci_routes_use_the_trusted_slurm_dispatcher():
     steps = _pipeline_steps()
     valid_line = next(line for line in slash_commands.splitlines() if line.strip().startswith("VALID="))
     valid_names = set(valid_line.split('"', maxsplit=2)[1].split())
-    assert len(steps) == len(SLURM_LANES) == 20
+    assert len(steps) == len(SLURM_LANES) == 19
     by_key = {step["key"]: step for step in steps}
     assert len(by_key) == len(steps)
 
@@ -474,7 +473,7 @@ def test_slurm_lane_status_contexts_are_unique_and_aggregatable():
     assert "'buildkite/ci/test-tube-'," in aggregate
     assert "'buildkite/ci/bar-chart-'," in aggregate
     assert "fastcheck.size === 6" in aggregate
-    assert "fullSuiteOnly.size === 14" in aggregate
+    assert "fullSuiteOnly.size === 13" in aggregate
     assert "fastcheckPassed" in aggregate
 
 
