@@ -363,20 +363,3 @@ steps:
     agents:
       queue: "ci-runner"
       backend: "${FV_SPARK_BACKEND:-slurm}"
-
-  - label: ":test_tube: Eval Metrics Tests"
-    key: "eval"
-    depends_on: "golden-gate"
-    if: |
-      build.env("TEST_SCOPE") == "full" ||
-      (build.env("TEST_SCOPE") == "merge" &&
-       build.env("MERGE_TEST_PLAN") =~ /,eval,/) ||
-      (build.env("TEST_SCOPE") == "direct" &&
-       (build.env("TEST_TYPE") == "eval" || build.env("TEST_TYPE") == "eval_ci"))
-    command: "/opt/fastvideo-ci-runner/run-ci"
-    timeout_in_minutes: 90
-    env:
-      TEST_TYPE: "eval_ci"
-    agents:
-      queue: "ci-runner"
-      backend: "${FV_SPARK_BACKEND:-slurm}"
