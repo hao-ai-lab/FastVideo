@@ -44,6 +44,7 @@ FastVideo has the following features:
   - See this [page](https://haoailab.com/FastVideo/inference/support_matrix/) for full list of supported models, hardware assumptions, and optimization compatibility.
 - Realtime video generation & editing
   - [Dreamverse](apps/dreamverse/README.md): stream and "vibe direct" video in realtime ([live demo](https://dreamverse.fastvideo.org/)), deployable on local GPU, a self-hosted B200 server, Docker, or serverless Modal
+  - [DreamVerse Harness](https://github.com/fastvideo-project/dreamverse-harness): open-source AI filmmaking on your own GPUs, rendering through a FastVideo server
 
 ## Getting Started
 
@@ -71,6 +72,11 @@ Sparse distillation reaches >50× denoising speedup. See the [distillation guide
 and editing platform — "vibe directing" a video as it streams. It lives in the
 monorepo under [`apps/dreamverse/`](apps/dreamverse/) and ships its own backend
 (`dreamverse-server`) plus a web UI.
+
+For the full filmmaking workflow on top of FastVideo — an agent that writes,
+storyboards, renders and cuts a film on a timeline — see
+[DreamVerse Harness](https://github.com/fastvideo-project/dreamverse-harness)
+and its [blog](https://haoailab.com/blogs/dreamverse-harness/).
 
 Try the [live demo](https://dreamverse.fastvideo.org/), read the
 [blog](https://haoailab.com/blogs/dreamverse/), or run it yourself. Dreamverse
