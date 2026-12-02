@@ -54,6 +54,9 @@ Start from a maintained recipe, then use the
 
 ## Next Steps
 
+- [DreamVerse Harness](https://github.com/fastvideo-project/dreamverse-harness) -
+  Open-source AI filmmaking on your own GPUs, rendering through the server from
+  this guide
 - [Inference Cookbook](../cookbook/index.md) - Choose a maintained recipe
 - [Installation Guide](installation.md) - Detailed installation instructions
 - [Configuration](../inference/configuration.md) - Learn about configuration options

@@ -2,6 +2,10 @@
 
 Dreamverse is the FastVideo realtime video generation & editing platform. It lives in this monorepo under `apps/dreamverse/`.
 
+Building a film rather than a live stream? See
+[DreamVerse Harness](https://github.com/fastvideo-project/dreamverse-harness),
+the open-source AI filmmaking app on top of FastVideo.
+
 **Deploy on:** [local GPU](#quick-start-local-gpu) · [self-hosted B200 (SSH)](#server-b200-deployment-ssh) · [Docker](docker/README.md) · [Modal](scripts/modal/README.md)
 
 ## Install Dreamverse

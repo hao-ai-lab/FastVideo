@@ -13,7 +13,10 @@ JavaScript clients use that API, but requests go to FastVideo. You do not need a
 OpenAI account or cloud key.
 
 This guide covers FastH3 V1 (four forwards) and FastH3 V2 (eight forwards). For
-direct Python generation, see the [H3 cookbook](minimax-h3.md).
+direct Python generation, see the [H3 cookbook](minimax-h3.md). For the app built
+on this server, see
+[DreamVerse Harness](https://github.com/fastvideo-project/dreamverse-harness):
+open-source AI filmmaking on your own GPUs.
 
 ## Install and start the server
 
