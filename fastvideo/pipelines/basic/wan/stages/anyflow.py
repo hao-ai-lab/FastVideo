@@ -15,6 +15,11 @@ from fastvideo.pipelines.stages.validators import VerificationResult
 from fastvideo.utils import PRECISION_TO_TYPE
 
 
+def align_anyflow_num_frames(num_frames: int) -> int:
+    """Round a duration-derived frame count up to AnyFlow's 4n+1 VAE grid."""
+    return max(1, (num_frames + 2) // 4 * 4 + 1)
+
+
 class AnyFlowInputValidationStage(InputValidationStage):
 
     def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
@@ -26,7 +31,7 @@ class AnyFlowInputValidationStage(InputValidationStage):
             raise ValueError("The released AnyFlow checkpoint has fused guidance; use guidance_scale=1.0")
         if batch.height is None or batch.width is None or batch.height % 16 or batch.width % 16:
             raise ValueError("AnyFlow height and width must be multiples of 16")
-        if batch.num_frames < 1 or (batch.num_frames - 1) % 4:
+        if batch.num_frames < 1 or align_anyflow_num_frames(batch.num_frames) != batch.num_frames:
             raise ValueError("AnyFlow requires 4n+1 output frames")
         if batch.sigmas is not None:
             raise ValueError("AnyFlow uses the checkpoint schedule; set num_inference_steps instead of sigmas")

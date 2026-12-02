@@ -91,6 +91,32 @@ def test_anyflow_serving_defaults_follow_the_registered_preset(tmp_path: Path) -
         assert getattr(request.sampling, field) == WAN_ANYFLOW_T2V_1_3B.defaults[field], field
 
 
+def _anyflow_request(tmp_path: Path, **body):
+    config = _load("openai_wan_anyflow_1_3b.yaml")
+    return build_generation_request(
+        "anyflow_test",
+        VideoGenerationRequest(prompt="A paper boat", **body),
+        _args(config, "t2v"),
+        served_model_name=config.server.served_model_name or "",
+        output_dir=str(tmp_path),
+        default_request=config.default_request,
+    )
+
+
+@pytest.mark.parametrize(("body", "expected"), [
+    ({"seconds": "5"}, 81),
+    ({"seconds": "4", "fps": 24}, 97),
+    ({"num_frames": 49}, 49),
+])
+def test_anyflow_duration_requests_land_on_the_vae_frame_grid(tmp_path: Path, body, expected) -> None:
+    assert _anyflow_request(tmp_path, **body).sampling.num_frames == expected
+
+
+def test_anyflow_rejects_explicit_frames_off_the_vae_grid(tmp_path: Path) -> None:
+    with pytest.raises(RequestAdaptationError, match="next valid value is 81"):
+        _anyflow_request(tmp_path, num_frames=80)
+
+
 @pytest.mark.parametrize("device", ["rtx5090", "rtx_pro6000", "spark"])
 def test_omniref_serving_matches_its_maintained_inference_recipe(device: str) -> None:
     served = yaml.safe_load((ROOT / "examples" / "serving" / f"openai_fasth3_omniref_{device}.yaml").read_text())
