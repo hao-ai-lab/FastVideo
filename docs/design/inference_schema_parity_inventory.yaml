@@ -501,6 +501,10 @@ surfaces:
       pika_resolution_tier:
         target: generator.pipeline.experimental.pika_resolution_tier
         sources: [fastvideo.configs.pipelines.pika_h3_flex.PikaH3FlexPipelineConfig]
+      allowed_resolutions:
+        sources:
+          - fastvideo.configs.pipelines.kandinsky_s2v.KandinskyS2VDistilledConfig
+          - fastvideo.configs.pipelines.kandinsky_s2v.KandinskyS2VDistilledHDConfig
     compatibility_only:
       batch_size: "Gen3C inference-only tuning field pending typed batching design."
       gradient_checkpointing: "Gen3C inference-only compatibility field pending typed batching design."
@@ -527,6 +531,9 @@ surfaces:
       vocoder_precision: "Precision override pending dedicated component precision design."
       audio_sample_rate: "Kandinsky6 audio-latent length constant (audio VAE sample rate); tied to the checkpoint, not a request knob."
       audio_downsample_factor: "Kandinsky6 audio-latent length constant (audio VAE downsample factor); tied to the checkpoint, not a request knob."
+      num_latent_frames: "Kandinsky S2V latent frames per chunk; tied to the checkpoint's training length, not a request knob."
+      scale_factor: "Kandinsky S2V RoPE scale per (T, H, W) axis; tied to the checkpoint, not a request knob."
+      output_shape_from_input: "Kandinsky S2V marker: frame count and size come from the speech track and the reference frame, not from the request."
 
   sampling_param_base:
     moved:
