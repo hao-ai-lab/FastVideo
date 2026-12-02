@@ -22,7 +22,7 @@ def main() -> None:
     if args.num_images < 1:
         parser.error("--num-images must be positive")
 
-    generator = VideoGenerator.from_pretrained(
+    generator = VideoGenerator.from_config(
         GeneratorConfig(
             model_path=args.model_path,
             engine=EngineConfig(num_gpus=1, offload=OffloadConfig(dit_layerwise=False, lazy_module_load=True)),
