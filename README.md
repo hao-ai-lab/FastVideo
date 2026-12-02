@@ -42,8 +42,7 @@ FastVideo has the following features:
   - Support H100, A100, 4090
   - Support Linux, Windows, MacOS
   - See this [page](https://haoailab.com/FastVideo/inference/support_matrix/) for full list of supported models, hardware assumptions, and optimization compatibility.
-- Realtime video generation & editing
-  - [Dreamverse](apps/dreamverse/README.md): stream and "vibe direct" video in realtime ([live demo](https://dreamverse.fastvideo.org/)), deployable on local GPU, a self-hosted B200 server, Docker, or serverless Modal
+- Apps built on FastVideo
   - [DreamVerse Harness](https://github.com/fastvideo-project/dreamverse-harness): open-source AI filmmaking on your own GPUs, rendering through a FastVideo server
 
 ## Getting Started
@@ -66,23 +65,14 @@ To have a coding agent do the install, give it the [agent install prompt](https:
 
 Sparse distillation reaches >50× denoising speedup. See the [distillation guide](https://haoailab.com/FastVideo/distillation/dmd/) and the [blog](https://haoailab.com/blogs/fastvideo_post_training/); the training recipes live under [`examples/distill/`](examples/distill/) with the [FastVideo Synthetic datasets](https://huggingface.co/FastVideo).
 
-## Dreamverse — Realtime Video Generation & Editing
+## DreamVerse Harness — AI Filmmaking on Your Own GPUs
 
-[Dreamverse](apps/dreamverse/README.md) is FastVideo's realtime video generation
-and editing platform — "vibe directing" a video as it streams. It lives in the
-monorepo under [`apps/dreamverse/`](apps/dreamverse/) and ships its own backend
-(`dreamverse-server`) plus a web UI.
-
-For the full filmmaking workflow on top of FastVideo — an agent that writes,
-storyboards, renders and cuts a film on a timeline — see
 [DreamVerse Harness](https://github.com/fastvideo-project/dreamverse-harness)
-and its [blog](https://haoailab.com/blogs/dreamverse-harness/).
-
-Try the [live demo](https://dreamverse.fastvideo.org/), read the
-[blog](https://haoailab.com/blogs/dreamverse/), or run it yourself. Dreamverse
-deploys on a local GPU, a self-hosted B200 server over SSH, Docker, or
-serverless [Modal](apps/dreamverse/scripts/modal/README.md) — see the
-[Dreamverse README](apps/dreamverse/README.md).
+is the open-source AI filmmaking app built on FastVideo: an agent writes the
+story, locks the characters and locations, renders every shot, and cuts the
+takes on a timeline — all on your own GPUs. Read the
+[blog](https://haoailab.com/blogs/dreamverse-harness/) or get started from the
+[Harness README](https://github.com/fastvideo-project/dreamverse-harness).
 
 ## Inference
 

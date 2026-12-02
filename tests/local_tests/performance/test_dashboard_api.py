@@ -60,7 +60,7 @@ def _record(model_id, gpu_type, ts, commit, latency, throughput, success=True, *
 
 def test_frontend_dist_matches_dashboard_build_directory():
     repo_root = Path(__file__).resolve().parents[3]
-    assert Path(api.FRONTEND_DIST) == repo_root / "apps/performance_dashboard/frontend/dist"
+    assert Path(api.FRONTEND_DIST) == repo_root / "fastvideo/performance_dashboard/frontend/dist"
 
 
 def test_dashboard_serves_frontend_and_api_on_one_port(tmp_path, monkeypatch):

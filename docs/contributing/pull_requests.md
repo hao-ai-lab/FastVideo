@@ -53,7 +53,7 @@ FastVideo has three routine validation tiers plus an explicit full diagnostic:
 | Tier | Runs when | What it does |
 |---|---|---|
 | Pre-commit | Pull requests and `/test pre-commit` | Formatting, linting, typing, spelling, Markdown, workflow syntax, filename checks |
-| Fastcheck | PR Buildkite builds | Six component, kernel, unit, and app lanes on Slinky Slurm |
+| Fastcheck | PR Buildkite builds | Five component, kernel, and unit lanes on Slinky Slurm |
 | Merge gate | `/merge`, `ready`, or new pushes to ready PRs | Only path-relevant integration lanes on Slinky Slurm; Fastcheck remains the baseline |
 | Full Suite | `/test full` | Explicit all-twenty-lane diagnostic run on Slinky Slurm |
 

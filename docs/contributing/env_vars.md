@@ -120,7 +120,7 @@ FASTVIDEO_LTX2_USE_DISTILLED_SIGMAS = EnvBool(True,
 ```
 
 `get()` reads an old name only when the new name is unset, and logs a warning once. Update the uses of the old name
-in `examples/`, `scripts/`, `docs/`, `apps/`, and the tests in the same pull request. Delete the old name in the next
+in `examples/`, `scripts/`, `docs/`, and the tests in the same pull request. Delete the old name in the next
 minor release.
 
 To remove a variable that no code reads, delete its entry and add the name to `DEPRECATED_VARIABLES` in
@@ -131,7 +131,7 @@ each listed variable that is set. Delete the entry in the next minor release.
 
 The test parses every Python file under `fastvideo/`, including `fastvideo/tests/`, with Python's `ast` module. It
 skips `fastvideo/third_party/`, which is copied from upstream projects, and the registry `fastvideo/envs.py`. It does
-not check `apps/`, `examples/`, `scripts/`, `fastvideo-kernel/`, or `docs/`.
+not check `examples/`, `scripts/`, `fastvideo-kernel/`, or `docs/`.
 
 It reports each violation as `<path>: <kind> <name>`:
 
