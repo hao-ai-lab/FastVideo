@@ -134,7 +134,6 @@ fastvideo-kernel = [
 #   UV_TORCH_BACKEND=cu130 uv pip install -e ".[dev]"   # CUDA 13
 # uv reads UV_TORCH_BACKEND / --torch-backend (not a pyproject setting). The
 # supported backends (cu126, cu130) both provide torch 2.12.0.
-imagebind = { git = "https://github.com/facebookresearch/ImageBind.git", rev = "53680b02d7e37b19b124fa37bae4b6c98c38f5be" }
 # FA4 cute. This revision pins nvidia-cutlass-dsl==4.6.0.dev0; holding cutlass-dsl
 # back at 4.5.x breaks the CuTe kernels at JIT time, not at import
 # (see fastvideo-kernel/README.md).
@@ -169,43 +168,6 @@ test = [
     "pandas",
     "plotly",
 ]
-
-# Eval extras. See fastvideo/eval/README.md for which install path
-# covers which metrics. detectron2 (vbench color/object_class/etc.) is
-# CUDA-version-pinned and not cleanly pip-installable — install it
-# separately as documented in the README. decord has no aarch64 wheels
-# (upstream effectively unmaintained); it's split into its own extra so
-# the main eval extras install on ARM systems too. eval/io/video.py has
-# a PyAV fallback that covers the video-decode path without decord. The
-# judge.* metrics (eval-judge) call a remote API and need a key, so they
-# are opt-in and intentionally kept out of the default [eval] set.
-eval-vbench     = ["openai-clip", "pyiqa", "easydict"]
-eval-vqeval = [
-    # MediaPipe is deliberately not declared. VQeval's anatomical-error
-    # detector wants the legacy mp.solutions API, which only exists in
-    # mediapipe 0.10.x, and every 0.10.x pins protobuf<5 (0.10.21:
-    # protobuf<5,>=4.25.3) -- unsatisfiable next to the base
-    # protobuf>=5.28.3 pin above. mediapipe 1.x dropped mp.solutions.
-    # Upstream's artifact_detection wraps its mediapipe import in
-    # try/except and reports zero anatomical errors without it.
-    # cv2 comes from the base opencv-python pin; declaring
-    # opencv-contrib-python here too would install two providers of the
-    # cv2 package (mixed cv2 trees on version skew). Upstream's
-    # cv2.quality BRISQUE path falls back to pyiqa when contrib is absent.
-    "open_clip_torch>=2.24.0",
-    "pyiqa>=0.1.10",
-]
-eval-physics-iq = []
-eval-audio = ["jiwer", "librosa", "pyloudnorm", "hear21passt", "audiobox_aesthetics", "imagebind", "pytorchvideo"]
-eval-judge = ["google-genai"]
-eval = [
-    # ptlflow>=0.4: get_model() takes ckpt_path (0.3 called it
-    # pretrained_ckpt); unpinned, the resolver backtracked to 0.2.5.
-    "lpips", "ptlflow>=0.4", "qwen-vl-utils",
-    "fastvideo[eval-vbench]", "fastvideo[eval-physics-iq]",
-]
-eval-fast-decode = ["decord"]
-eval-full = ["fastvideo[eval]", "fastvideo[eval-audio]", "fastvideo[eval-vqeval]", "qwen-omni-utils"]
 
 dev = [ "fastvideo[lint]", "fastvideo[test]", ]
 

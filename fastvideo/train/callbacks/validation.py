@@ -859,7 +859,13 @@ class ValidationCallback(Callback):
     def _get_metric_evaluator(self) -> Any:
         if self._metric_evaluator is not None:
             return self._metric_evaluator
-        from fastvideo.eval import Evaluator
+        try:
+            from fastvideo_eval import Evaluator
+        except ImportError as exc:
+            raise ImportError(
+                "Validation metric evaluation requires the standalone `fastvideo-eval` package "
+                "(https://github.com/fastvideo-project/fastvideo-eval)."
+            ) from exc
 
         cfg = self.metrics_config
         self._metric_evaluator = Evaluator(
@@ -906,7 +912,7 @@ class ValidationCallback(Callback):
 
         try:
             evaluator = self._get_metric_evaluator()
-            from fastvideo.eval import samples_from
+            from fastvideo_eval import samples_from
 
             samples = samples_from(
                 video=video_filenames,

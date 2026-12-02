@@ -256,7 +256,6 @@ switch and VAE gates do not depend on an unused attention backend.
 | Performance | `performance` | 2 | Performance tests or benchmark policy |
 | API server | `api_server` | 1 | API, worker, or server entrypoint paths |
 | Modular train framework | `train_framework` | 1 | `fastvideo/train/` and its tests |
-| Eval metrics | `eval` | 1 | `fastvideo/eval/` and its tests |
 
 Golden-gate and SSIM selections are basenames, not arbitrary pytest arguments.
 The private host checks the comma-separated allowlist before staging, and the
