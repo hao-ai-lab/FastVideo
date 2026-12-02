@@ -24,8 +24,8 @@ be visible before readers choose an installation command.
 - One Hardware and runtimes overview links the five hardware paths. AMD is
   explicitly source-backed support with incomplete installation/device coverage,
   rather than a promise that CUDA recipes or kernels work on every AMD GPU.
-- The getting-started sidebar contains Quick start, Installation, Hardware and
-  runtimes, and Python API basics.
+- The getting-started sidebar contains Quick start, Installation, Installation
+  troubleshooting, Hardware and runtimes, and Python API basics.
 - Run inference contains shared tasks. Hardware and Integrations are expandable
   groups; individual hardware recipes do not interrupt onboarding.
 - Model-specific references sit beside their family recipes in the Cookbook
