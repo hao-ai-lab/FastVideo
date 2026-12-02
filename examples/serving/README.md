@@ -10,6 +10,10 @@ example for each checkpoint.
 Use the [H3 server cookbook](https://haoailab.com/FastVideo/cookbook/openai-api/)
 for the guided install, server, and client workflow.
 
+[DreamVerse Harness](https://github.com/fastvideo-project/dreamverse-harness) is
+the reference app client for this server: it renders shots through the same
+`/v1/videos` API surface.
+
 Launch the full FastH3 checkpoint:
 
 ```bash

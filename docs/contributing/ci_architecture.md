@@ -17,8 +17,8 @@ PR opened or updated
   |     style, lint, type, spelling, Markdown, workflow syntax, filenames
   |
   |-- Tier 2: Fastcheck
-  |     Buildkite schedules six lanes across Spark 4 and Slinky Slurm
-  |     encoder, VAE, transformer, kernel, unit, DreamVerse
+  |     Buildkite schedules five lanes across Spark 4 and Slinky Slurm
+  |     encoder, VAE, transformer, kernel, unit
   |
   |-- /merge or ready label
         |
@@ -106,8 +106,8 @@ debugging a hook implementation.
 | Definition | `.buildkite/pipeline.yml` |
 | Entrypoint | Trusted host driver -> `.buildkite/scripts/unit_test.sh` or `.buildkite/scripts/lanes/*.sh` |
 
-Fastcheck always schedules these six lanes: encoder, VAE, transformer, custom
-kernels, unit tests, and DreamVerse. Static steps replace the former
+Fastcheck always schedules these five lanes: encoder, VAE, transformer, custom
+kernels, and unit tests. Static steps replace the former
 host-side path-filter plugin: the login plane never checks out or executes PR
 code.
 
@@ -117,7 +117,7 @@ Every step keeps `queue: "ci-runner"` and adds a `backend` agent tag.
 
 | Lanes | `backend` tag |
 |---|---|
-| unit, dreamverse, encoder, vae, transformer, kernel-tests, lora-inference, lora-extraction, inference-vmoba, api-server, eval, train-framework, golden-gate | `"${FV_SPARK_BACKEND:-slurm}"` (Spark-capable) |
+| unit, encoder, vae, transformer, kernel-tests, lora-inference, lora-extraction, inference-vmoba, api-server, eval, train-framework, golden-gate | `"${FV_SPARK_BACKEND:-slurm}"` (Spark-capable) |
 | ssim, training, distillation, self-forcing, lora-training, training-vsa, performance | `"slurm"` (multi-GPU or GB200 baselines) |
 
 With `FV_SPARK_BACKEND` unset every lane routes to Slurm exactly as before.
@@ -242,7 +242,6 @@ switch and VAE gates do not depend on an unused attention backend.
 | Transformer | `transformer` | 1 | Universal Fastcheck |
 | Kernel | `kernel_tests` | 1 | Universal Fastcheck |
 | Unit | `unit_test` | 1 | Universal Fastcheck |
-| DreamVerse | `dreamverse_app` | 1 | Universal Fastcheck |
 | Golden gate | `golden_gate` | 1 | Model, pipeline, attention, layer, or output changes |
 | SSIM | `ssim` | 4 | Matching model/SSIM paths; focused files when possible |
 | LoRA inference | `inference_lora` | 1 | LoRA inference/shared LoRA paths |
@@ -438,7 +437,6 @@ Valid direct test names:
 | `/test transformer` | `transformer` |
 | `/test kernel` | `kernel_tests` |
 | `/test unit` | `unit_test` |
-| `/test dreamverse` | `dreamverse_app` |
 | `/test ssim` | `ssim` |
 | `/test golden-gate` | `golden_gate` |
 | `/test training` | `training` |
@@ -518,7 +516,6 @@ Scope labels are inferred from changed files.
 | `scope: infra` | `.github/`, `.buildkite/`, `fastvideo/tests/`, `docker/` |
 | `scope: distributed` | `fastvideo/distributed/` |
 | `scope: docs` | `docs/` |
-| `scope: studio` | `apps/fastvideo_studio/` |
 | `scope: model` | `fastvideo/models/`, `fastvideo/layers/`, `fastvideo/configs/models/` |
 
 Process labels:
@@ -605,10 +602,6 @@ for the self-hosted CI runner under the
 `py3.12-cuda13.0.0-sm100-{latest,sha-*}` tags. It carries the matching prebuilt
 kernel wheel so runner jobs can validate and install the exact source and ABI
 match instead of recompiling it in every lane.
-
-The optional Dreamverse matrix builds backend and UI images for CUDA 12.6 and
-CUDA 13 on `amd64`. Dreamverse remains `amd64`-only because its FA4 dependency
-stack is not yet validated on ARM64.
 
 The reusable implementation lives in
 `.github/workflows/_template-build-image.yml`.

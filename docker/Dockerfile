@@ -195,7 +195,7 @@ RUN --mount=type=cache,target=/opt/uv/cache \
 # Overlay the CuTe-DSL-4.6-compatible upstream FA4 cute (FA4_CUTE_REF) over the
 # wheel/source one so the image runs FA4, not the FA2 fallback. This pulls the FA4
 # runtime stack (cutlass-dsl, quack-kernels, apache-tvm-ffi, torch-c-dlpack-ext) --
-# the same deps the [dreamverse] extra already installs in CI; the installed torch
+# the same deps the FA4 runtime needs in CI; the installed torch
 # is left untouched. The cute package only ships flash_attn/cute (never
 # flash_attn/__init__.py), so FA2/varlen/bert_padding stay from the install above;
 # rmtree clears the wheel's stale cute files first to avoid an install conflict.

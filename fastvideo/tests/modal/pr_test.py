@@ -58,9 +58,6 @@ image = (modal.Image.from_registry(image_ref, add_python="3.12").run_commands("r
              "HF_REPO_ID": "FastVideo/performance-tracking",
          }))
 
-dreamverse_image = (image.run_commands("curl -fsSL https://deb.nodesource.com/setup_22.x | bash -").apt_install(
-    "nodejs").run_commands("node --version && npm --version"))
-
 # Per-job/per-invocation values are injected into the container environment at
 # RUNTIME via this secret (attached to every function below), so the image
 # stays identical across jobs. Consumers (run_test_command's checkout,
@@ -191,9 +188,9 @@ def run_test(pytest_command: str):
 def run_test_command(test_command: str, build_kernel: bool, install_command: str = 'uv pip install -e ".[test]"'):
     """Helper function to run a test suite with custom test command.
 
-    Most FastVideo CI suites need the custom kernel build. App-level tests like
-    DreamVerse's mock-backend UI checks do not, so keep the kernel build
-    optional to avoid unrelated CUDA/kernel setup in that CI path.
+    Most FastVideo CI suites need the custom kernel build; some commands manage
+    their own setup and do not, so keep the kernel build optional to avoid
+    unrelated CUDA/kernel setup in that CI path.
 
     The dependency install runs BEFORE the kernel build: pyproject pins the
     PyPI fastvideo-kernel wheel, so an install after the build silently
@@ -360,41 +357,6 @@ def run_unit_test():
 
 
 # TODO: David: GPU only used to resolve import time requirement (not needed for this test). Maybe make those imports lazy?
-@app.function(gpu="L40S:1", image=dreamverse_image, timeout=1800, secrets=[ci_env_secret])
-def run_dreamverse_app_tests():
-    run_test_command(install_command="",
-                     build_kernel=False,
-                     test_command="""
-        uv pip install -e ".[test,dreamverse]" &&
-        export PYTHONPATH=/FastVideo/apps/dreamverse:$PYTHONPATH &&
-        pytest apps/dreamverse/dreamverse/tests -q &&
-        cd apps/dreamverse/web &&
-        npm ci &&
-        npm run typecheck &&
-        npm test &&
-        npx playwright install --with-deps chromium webkit firefox &&
-        bash -c '
-            set -e
-            BACKEND_PORT="${BACKEND_PORT:-8009}"
-            python -m uvicorn dreamverse.mock_server:app --host 127.0.0.1 --port "$BACKEND_PORT" &
-            MOCK_SERVER_PID=$!
-            trap "kill $MOCK_SERVER_PID 2>/dev/null || true" EXIT
-            for i in {1..30}; do
-                curl -fsS "http://127.0.0.1:$BACKEND_PORT/healthz" && break
-                sleep 1
-            done
-            curl -fsS "http://127.0.0.1:$BACKEND_PORT/healthz"
-            BACKEND_HOST=127.0.0.1 BACKEND_PORT="$BACKEND_PORT" CI=1 \
-                npm run e2e -- \
-                    --project=chromium \
-                    --project=webkit \
-                    --project=firefox \
-                    --project=mobile-safari \
-                    --project=mobile-chromium
-        '
-        """)
-
-
 @app.function(gpu="L40S:1",
               cpu=8.0,
               memory=32768,

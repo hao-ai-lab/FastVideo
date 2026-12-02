@@ -21,8 +21,8 @@ FastVideo has the following features:
   - Multiple state-of-the-art [attention backends](attention/index.md)
   - User-friendly [CLI](inference/cli.md) and Python API
   - See the [support matrix](inference/support_matrix.md) for supported models and [optimizations](inference/optimizations.md) for the full list
-- Realtime video generation and editing
-  - [Dreamverse](https://github.com/hao-ai-lab/FastVideo/tree/main/apps/dreamverse): stream and "vibe direct" video in realtime ([live demo](https://dreamverse.fastvideo.org/))
+- Apps built on FastVideo
+  - [DreamVerse Harness](https://github.com/fastvideo-project/dreamverse-harness): open-source AI filmmaking on your own GPUs, rendering through a FastVideo server
 
 ## Documentation
 

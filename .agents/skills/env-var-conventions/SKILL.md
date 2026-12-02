@@ -36,7 +36,7 @@ on a summary here.
    - Write a description that states what the variable does and its units.
    - To rename, keep the old name in `deprecated_names`. To remove, add the
      name to `DEPRECATED_VARIABLES`. Update the uses in `examples/`,
-     `scripts/`, `docs/`, `apps/`, and the tests.
+     `scripts/`, `docs/`, and the tests.
 2. **Read the variable with `envs.NAME.get()` inside a function.**
    - In tests, change the value with `envs.NAME.override(value)`, and a variable
      outside the registry with `envs.override_external(name, value)`; the

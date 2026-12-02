@@ -35,7 +35,6 @@ SLURM_LANES = [
     ("transformer", "transformer-ci", "transformer", "transformer_ci", "transformer", True, "run-ci"),
     ("kernel", "kernel-ci", "kernel_tests", "kernel_tests_ci", "kernel-tests", True, "run-ci"),
     ("unit", "unit-ci", "unit_test", "unit_test_ci", "unit", True, "run-unit"),
-    ("dreamverse", "dreamverse-ci", "dreamverse_app", "dreamverse_app_ci", "dreamverse", True, "run-ci"),
     ("golden-gate", "golden-gate-ci", "golden_gate", "golden_gate_ci", "golden-gate", False, "run-ci"),
     ("ssim", "ssim-ci", "ssim", "ssim_ci", "ssim", False, "run-ci"),
     ("lora-inference", "lora-inference-ci", "inference_lora", "inference_lora_ci", "lora-inference", False,
@@ -121,7 +120,7 @@ def test_local_tests_stays_out_of_ci():
 
 
 SPARK_CAPABLE_LANES = frozenset({
-    "unit", "dreamverse", "encoder", "vae", "transformer", "kernel-tests", "lora-inference", "lora-extraction",
+    "unit", "encoder", "vae", "transformer", "kernel-tests", "lora-inference", "lora-extraction",
     "inference-vmoba", "api-server", "eval", "train-framework", "golden-gate"
 })
 SPARK_BACKEND_TAG = "${FV_SPARK_BACKEND:-slurm}"
@@ -142,7 +141,7 @@ def test_all_gpu_ci_routes_use_the_trusted_slurm_dispatcher():
     steps = _pipeline_steps()
     valid_line = next(line for line in slash_commands.splitlines() if line.strip().startswith("VALID="))
     valid_names = set(valid_line.split('"', maxsplit=2)[1].split())
-    assert len(steps) == len(SLURM_LANES) == 20
+    assert len(steps) == len(SLURM_LANES) == 19
     by_key = {step["key"]: step for step in steps}
     assert len(by_key) == len(steps)
 
@@ -418,7 +417,7 @@ def test_expensive_integration_lanes_wait_for_selected_goldens():
     # not. Never permit allow_failure or a soft-fail dependency here.
     for step in _pipeline_steps():
         key = step["key"]
-        fastcheck = key in {"encoder", "vae", "transformer", "kernel-tests", "unit", "dreamverse"}
+        fastcheck = key in {"encoder", "vae", "transformer", "kernel-tests", "unit"}
         if fastcheck or key == "golden-gate":
             assert "depends_on" not in step
         else:
@@ -437,22 +436,6 @@ def test_gpu_tests_preserve_a_launcher_assigned_rendezvous_port():
     assert not overwrites, f"Tests overwrite the CI runner's per-lease MASTER_PORT: {overwrites}"
 
 
-def test_dreamverse_lane_keeps_arm64_browser_coverage_explicit():
-    lane = (REPO_ROOT / ".buildkite/scripts/lanes/dreamverse.sh").read_text()
-
-    assert "deb.nodesource.com" not in lane
-    assert "node_version=v22.23.2" in lane
-    assert "mktemp -d -t fastvideo-node.XXXXXX" in lane
-    assert "sha256sum --check --status" in lane
-    assert "aarch64|arm64" in lane
-    assert "--project=firefox" in lane
-    assert "--project=chromium" in lane
-    assert "--project=mobile-chromium" in lane
-    assert "--grep-invert=" in lane
-    assert "--project=webkit" in lane
-    assert "--project=mobile-safari" in lane
-
-
 def test_training_lanes_keep_tracking_offline_and_secret_free():
     lane_root = REPO_ROOT / ".buildkite/scripts/lanes"
     for lane_name in ("training.sh", "self_forcing.sh", "training_lora.sh", "training_vsa.sh"):
@@ -467,13 +450,13 @@ def test_slurm_lane_status_contexts_are_unique_and_aggregatable():
     aggregate = (REPO_ROOT / ".github/workflows/ci-aggregate-status.yml").read_text()
 
     assert len(labels) == len(set(labels))
-    assert sum(label.startswith(":microscope:") for label in labels) == 6
+    assert sum(label.startswith(":microscope:") for label in labels) == 5
     assert all(label.startswith((":microscope:", ":test_tube:", ":bar_chart:")) for label in labels)
     assert "'buildkite/pr-fastcheck/microscope-'," in aggregate
     assert "'buildkite/ci/microscope-'," in aggregate
     assert "'buildkite/ci/test-tube-'," in aggregate
     assert "'buildkite/ci/bar-chart-'," in aggregate
-    assert "fastcheck.size === 6" in aggregate
+    assert "fastcheck.size === 5" in aggregate
     assert "fullSuiteOnly.size === 14" in aggregate
     assert "fastcheckPassed" in aggregate
 
@@ -514,28 +497,12 @@ def test_allowlist_entries_are_still_real_directories():
     assert not missing, (f"Allowlisted directories no longer exist — remove them: {missing}")
 
 
-def test_arm64_chromium_filters_generation_mode_playback_but_keeps_uploads():
-    lane = (REPO_ROOT / '.buildkite/scripts/lanes/dreamverse.sh').read_text()
-    pattern = re.search(r"--grep-invert='([^']+)'", lane).group(1)
-    for mode in ('t2va', 'fl2va', 'ref2va'):
-        title = f'{mode} sends validated assets and plays a clearly labeled sample'
-        assert re.search(pattern, title), f'ARM64 Chromium cannot decode this playback test: {title}'
-    assert not re.search(pattern, "proxies a media upload larger than Next's default 10 MiB body limit")
-    assert not re.search(pattern, 'accepts a custom prompt and enters the streaming state')
-    arm_branch = lane.rsplit('if [[ $machine_arch =~ ^(aarch64|arm64)$ ]]; then', 1)[1].split('\nelse')[0]
-    firefox_command = re.search(r'npm run e2e(?:\\\n|[^\n])*', arm_branch).group(0)
-    assert '--project=firefox' in firefox_command
-    assert '--grep' not in firefox_command
-
-
 SPARK_KERNEL_SYNC = 'source "$(dirname "${BASH_SOURCE[0]}")/'
 
 
 def _lane_script(test_type: str) -> Path:
     if test_type == "unit_test":
         return REPO_ROOT / ".buildkite/scripts/unit_test.sh"
-    if test_type == "dreamverse_app":
-        return REPO_ROOT / ".buildkite/scripts/lanes/dreamverse.sh"
     return REPO_ROOT / f".buildkite/scripts/lanes/{test_type}.sh"
 
 
@@ -546,7 +513,7 @@ def test_spark_lanes_sync_the_kernel_to_the_checkout():
     assert '"${FASTVIDEO_CI_BACKEND:-}" = spark4' in sync
     assert "kernel_build_cache.py install" in sync
     for _, _, test_type, _, step_key, _, _ in SLURM_LANES:
-        if step_key not in SPARK_CAPABLE_LANES or step_key == "dreamverse":
+        if step_key not in SPARK_CAPABLE_LANES:
             continue
         lines = _lane_script(test_type).read_text().splitlines()
         relative = "spark_kernel_sync.sh" if test_type == "unit_test" else "../spark_kernel_sync.sh"
