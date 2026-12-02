@@ -43,7 +43,7 @@ FastVideo has the following features:
   - Support Linux, Windows, MacOS
   - See this [page](https://haoailab.com/FastVideo/inference/support_matrix/) for full list of supported models, hardware assumptions, and optimization compatibility.
 - Realtime video generation & editing
-  - [Dreamverse Harness](https://github.com/fastvideo-project/dreamverse-harness): open-source AI filmmaking on your own models ([live demo](https://dreamverse.fastvideo.org/)); FastVideo also ships the reference runtime under [`apps/dreamverse/`](apps/dreamverse/README.md)
+  - [Dreamverse](apps/dreamverse/README.md): stream and "vibe direct" video in realtime ([live demo](https://dreamverse.fastvideo.org/)), deployable on local GPU, a self-hosted B200 server, Docker, or serverless Modal
 
 ## Getting Started
 
@@ -67,18 +67,15 @@ Sparse distillation reaches >50× denoising speedup. See the [distillation guide
 
 ## Dreamverse — Realtime Video Generation & Editing
 
-[Dreamverse Harness](https://github.com/fastvideo-project/dreamverse-harness)
-is the open-source AI filmmaking app built on FastVideo — "vibe directing" a
-video as it streams, on your own GPUs. Start there to run or build an app: read
-the [blog](https://haoailab.com/blogs/dreamverse-harness/) or try the
-[live demo](https://dreamverse.fastvideo.org/).
+[Dreamverse](apps/dreamverse/README.md) is FastVideo's realtime video generation
+and editing platform — "vibe directing" a video as it streams. It lives in the
+monorepo under [`apps/dreamverse/`](apps/dreamverse/) and ships its own backend
+(`dreamverse-server`) plus a web UI.
 
-FastVideo keeps the reference runtime in the monorepo under
-[`apps/dreamverse/`](apps/dreamverse/), with its own backend
-(`dreamverse-server`) plus a web UI, for local GPU, self-hosted B200 over SSH,
-Docker, or serverless
-[Modal](apps/dreamverse/scripts/modal/README.md) deployments. It stays the
-reference implementation; start a new app from the Harness, and see the
+Try the [live demo](https://dreamverse.fastvideo.org/), read the
+[blog](https://haoailab.com/blogs/dreamverse/), or run it yourself. Dreamverse
+deploys on a local GPU, a self-hosted B200 server over SSH, Docker, or
+serverless [Modal](apps/dreamverse/scripts/modal/README.md) — see the
 [Dreamverse README](apps/dreamverse/README.md).
 
 ## Inference
@@ -132,7 +129,6 @@ For a more detailed guide, please see our [inference quick start](https://haoail
 
 ## Awesome work using FastVideo or our research projects
 
-- [DreamVerse Harness](https://github.com/fastvideo-project/dreamverse-harness): Open-source AI filmmaking on your own models. Built on FastVideo.
 - [SGLang](https://github.com/sgl-project/sglang/tree/main/python/sglang/multimodal_gen): SGLang's diffusion inference functionality is based on a fork of FastVideo on Sept. 24, 2025.
 - [DanceGRPO](https://github.com/XueZeyue/DanceGRPO): A unified framework to adapt Group Relative Policy Optimization (GRPO) to visual generation paradigms. Code based on FastVideo.
 - [SRPO](https://github.com/Tencent-Hunyuan/SRPO): A method to directly align the full diffusion trajectory with fine-grained human preference. Code based on FastVideo.
