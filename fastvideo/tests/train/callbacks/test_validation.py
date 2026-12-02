@@ -14,7 +14,9 @@ distributed init and is exercised by Phase 2/3 tests.
 """
 from __future__ import annotations
 
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+import builtins
+import sys
 
 import numpy as np
 import pytest
@@ -1204,6 +1206,89 @@ class TestKeepLoadedEncoderWidths:
     ) -> None:
         # Pipelines without text encoders must not raise here.
         ValidationCallback._keep_loaded_encoder_widths(validation, loaded)
+
+
+class TestOptionalFastVideoEvalImport:
+
+    def test_get_metric_evaluator_uses_installed_fastvideo_eval(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        created: list[dict] = []
+
+        class FakeEvaluator:
+
+            def __init__(self, **kwargs) -> None:
+                created.append(kwargs)
+                self.metric_names = list(kwargs["metrics"])
+
+        fake_pkg = ModuleType("fastvideo_eval")
+        fake_pkg.Evaluator = FakeEvaluator  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "fastvideo_eval", fake_pkg)
+
+        cb = ValidationCallback(
+            pipeline_target=_PIPE_TARGET,
+            dataset_file="/tmp/does_not_exist.json",
+            metrics={
+                "enabled": True,
+                "names": ["common.ssim"],
+                "device": "cpu",
+                "loader_threads": 2,
+                "prefetch_factor": 3,
+                "skip_missing_deps": True,
+            },
+        )
+
+        first = cb._get_metric_evaluator()
+        second = cb._get_metric_evaluator()
+
+        assert first is second
+        assert isinstance(first, FakeEvaluator)
+        assert created == [{
+            "metrics": ["common.ssim"],
+            "device": "cpu",
+            "num_gpus": 1,
+            "loader_threads": 2,
+            "prefetch_factor": 3,
+            "pre_upload": False,
+            "skip_missing_deps": True,
+        }]
+
+    def test_get_metric_evaluator_raises_helpful_error_when_missing(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.delitem(sys.modules, "fastvideo_eval", raising=False)
+        real_import = builtins.__import__
+
+        def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "fastvideo_eval":
+                raise ModuleNotFoundError("No module named 'fastvideo_eval'", name="fastvideo_eval")
+            return real_import(name, globals, locals, fromlist, level)
+
+        monkeypatch.setattr(builtins, "__import__", fake_import)
+        cb = _make_callback()
+
+        with pytest.raises(ImportError, match="fastvideo-eval"):
+            cb._get_metric_evaluator()
+
+    def test_get_metric_evaluator_reraises_inner_missing_dependency(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.delitem(sys.modules, "fastvideo_eval", raising=False)
+        real_import = builtins.__import__
+
+        def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "fastvideo_eval":
+                raise ModuleNotFoundError("No module named 'some_inner_dep'", name="some_inner_dep")
+            return real_import(name, globals, locals, fromlist, level)
+
+        monkeypatch.setattr(builtins, "__import__", fake_import)
+        cb = _make_callback()
+
+        with pytest.raises(ModuleNotFoundError, match="some_inner_dep"):
+            cb._get_metric_evaluator()
 
 
 # ---------------------------------------------------------------------------

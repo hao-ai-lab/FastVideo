@@ -36,7 +36,7 @@ the dataset repo you expect and that your token has access to it.
 
 ## Development
 
-Run the API:
+From the repository root, run the API:
 
 ```bash
 python -m fastvideo.performance_dashboard --host 127.0.0.1 --port 8000 --reload
@@ -45,9 +45,8 @@ python -m fastvideo.performance_dashboard --host 127.0.0.1 --port 8000 --reload
 Run the React dev server:
 
 ```bash
-cd performance_dashboard/frontend
-npm install
-npm run dev
+npm ci --prefix apps/performance_dashboard/frontend
+npm run dev --prefix apps/performance_dashboard/frontend
 ```
 
 Open `http://127.0.0.1:5173`. Vite proxies `/api/*` to the FastAPI server on
@@ -55,21 +54,20 @@ port 8000.
 
 ## Single-Port Mode For ngrok
 
-Build the frontend:
+From the repository root, build the frontend:
 
 ```bash
-cd performance_dashboard/frontend
-npm install
-npm run build
+npm ci --prefix apps/performance_dashboard/frontend
+npm run build --prefix apps/performance_dashboard/frontend
 ```
 
 Serve API and built frontend from one FastAPI process:
 
 ```bash
-python -m fastvideo.performance_dashboard --host 0.0.0.0 --port 8000
+python -m fastvideo.performance_dashboard --host 127.0.0.1 --port 8000
 ```
 
-Expose it:
+Open `http://127.0.0.1:8000` to check that the UI loads. To expose it with ngrok:
 
 ```bash
 ngrok http 8000
