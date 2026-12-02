@@ -1,6 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-import json
-
 import pytest
 
 from fastvideo.api.compat import generator_config_to_fastvideo_args, normalize_generation_request, request_to_sampling_param
@@ -11,13 +9,13 @@ from fastvideo.fastvideo_args import WorkloadType
 from fastvideo.registry import get_model_info, get_preset_selection
 
 
-@pytest.mark.parametrize("local_copy", [True, False])
-def test_pjit_registry_and_sampling_defaults(tmp_path, local_copy):
+@pytest.mark.parametrize("local_dir", [None, "pjit-21k", "models--Linum-AI--pjit-21k/snapshots/revision"])
+def test_pjit_registry_and_sampling_defaults(tmp_path, local_dir):
     path = "Linum-AI/pjit-21k"
-    if local_copy:
-        (tmp_path / "config.json").write_text(json.dumps({"model": "P-JiT 21K"}))
-        (tmp_path / "model.safetensors").touch()
-        path = str(tmp_path)
+    if local_dir:
+        checkpoint = tmp_path / local_dir
+        checkpoint.mkdir(parents=True)
+        path = str(checkpoint)
 
     info = get_model_info(path, workload_type=WorkloadType.T2I)
     assert info.pipeline_cls.__name__ == "PJiTPipeline"

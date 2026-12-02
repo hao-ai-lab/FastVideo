@@ -20,7 +20,7 @@ in the same Python environment. Follow Linum's setup for the CUDA generator.
 
 ```bash
 export PJIT_REFERENCE_ROOT=/path/to/pjit-21k-source
-export PJIT_MODEL_DIR=/path/to/pjit-21k-weights
+export PJIT_MODEL_DIR=/path/to/pjit-21k
 export PJIT_QWEN_MODEL_DIR=/path/to/qwen3.5-4b-weights
 
 pytest -q -rs tests/local_tests/transformers/test_pjit_dit_parity.py

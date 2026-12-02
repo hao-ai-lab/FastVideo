@@ -67,9 +67,11 @@ and supply the dimensions and guidance scale you want.
 
 Both examples download the original Linum checkpoint and the separate
 [`Qwen/Qwen3.5-4B`](https://huggingface.co/Qwen/Qwen3.5-4B) checkpoint on first use.
-To use local weights, pass `--model-path` with the directory containing Linum's
-`config.json` and `model.safetensors`, and `--qwen-model-path` with the Qwen
-snapshot directory containing its configuration, tokenizer, and weight shards.
+For a manual download, keep Linum's `config.json` and `model.safetensors` together
+in a directory named `pjit-21k` and pass `--model-path /path/to/pjit-21k`.
+FastVideo also recognizes the standard Hugging Face cache snapshot path.
+Pass `--qwen-model-path` with the Qwen snapshot directory containing its
+configuration, tokenizer, and weight shards.
 The YAML equivalents are `generator.model_path` and `generator.pipeline.experimental.qwen_model_path`.
 The examples use lazy loading to release Qwen after text encoding before loading the image transformer.
 

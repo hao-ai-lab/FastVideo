@@ -9,7 +9,6 @@ FastVideo's legacy behavior and mappings intact.
 from __future__ import annotations
 
 import dataclasses
-import json
 import os
 import re
 from collections.abc import Callable
@@ -264,14 +263,6 @@ def _get_config_info(
     if os.path.exists(model_path) and _is_open_h3_regenerate_2k_release(model_path):
         # The release keeps its Diffusers manifest under base_model/, so a renamed local copy has no root manifest.
         return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[OPEN_H3_REGENERATE_2K_HF_PATH])
-    if (os.path.isfile(os.path.join(model_path, "model.safetensors")) and not any(
-            os.path.isfile(os.path.join(model_path, name)) for name in ("model_index.json", "modular_model_index.json"))
-            and os.path.isfile(os.path.join(model_path, "config.json"))):
-        # Linum's single-file release identifies itself in config.json, including in renamed local snapshots.
-        with open(os.path.join(model_path, "config.json")) as f:
-            raw_config = json.load(f)
-        if isinstance(raw_config, dict) and raw_config.get("model") == "P-JiT 21K":
-            return _CONFIG_REGISTRY[_MODEL_HF_PATH_TO_NAME["Linum-AI/pjit-21k"]]
     if os.path.exists(model_path):
         config = verify_model_config_and_directory(model_path, required_component_dirs=[])
     elif allow_remote:

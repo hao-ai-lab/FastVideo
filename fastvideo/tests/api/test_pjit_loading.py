@@ -23,7 +23,9 @@ def test_transformer_uses_resolved_backend_on_materialization(tmp_path, monkeypa
     arch = dict(dim=16, num_heads=2, num_layers=1, ffn_dim=24, refiner_blocks=0,
                 adaln_rank=4, text_dim=4, text_len=4, freq_dim=8, bottleneck_dim=4, patch=(1, 2, 2),
                 rope_max_positions=4)
-    (tmp_path / "config.json").write_text(json.dumps({"model": "P-JiT 21K", "architecture": arch}), encoding="utf-8")
+    checkpoint = tmp_path / "pjit-21k"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text(json.dumps({"model": "P-JiT 21K", "architecture": arch}), encoding="utf-8")
     requests = []
 
     def record_backend(*args, requested, **kwargs):
@@ -34,14 +36,14 @@ def test_transformer_uses_resolved_backend_on_materialization(tmp_path, monkeypa
     monkeypatch.setattr(pjit_pipeline, "get_local_torch_device", lambda: torch.device("cpu"))
     with envs.FASTVIDEO_ATTENTION_BACKEND.override(None):
         model = pjit_dit.PyramidJiT(PJiTConfig(arch_config=PJiTArchConfig(**arch)))
-    save_file(model.state_dict(), tmp_path / "model.safetensors")
+    save_file(model.state_dict(), checkpoint / "model.safetensors")
     requests.clear()
 
     with envs.FASTVIDEO_ATTENTION_BACKEND.override("TORCH_SDPA"):
-        args = FastVideoArgs.from_kwargs(model_path=str(tmp_path), attention_backend=explicit_backend,
+        args = FastVideoArgs.from_kwargs(model_path=str(checkpoint), attention_backend=explicit_backend,
                                         lazy_module_load=lazy_load, dit_layerwise_offload=False)
     pipeline = pjit_pipeline.PJiTPipeline.__new__(pjit_pipeline.PJiTPipeline)
-    pipeline.model_path = str(tmp_path)
+    pipeline.model_path = str(checkpoint)
     with envs.FASTVIDEO_ATTENTION_BACKEND.override("SAGE_ATTN"):
         modules = pipeline.load_modules(args, {"text_encoder": object(), "tokenizer": object()})
         transformer = modules["transformer"]
