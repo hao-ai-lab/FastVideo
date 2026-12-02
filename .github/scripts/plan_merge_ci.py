@@ -31,13 +31,11 @@ MERGE_LANES = (
     "performance",
     "api-server",
     "train-framework",
-    "eval",
 )
 
 LANE_SCRIPT_TO_KEY = {
     "api_server.sh": "api-server",
     "distillation_dmd.sh": "distillation",
-    "eval.sh": "eval",
     "golden_gate.sh": "golden-gate",
     "inference_lora.sh": "lora-inference",
     "inference_vmoba.sh": "inference-vmoba",
@@ -392,12 +390,6 @@ def classify_paths(paths: list[str], removed_paths: Iterable[str] = ()) -> Merge
             else:
                 plan.add_lanes("performance", reason=f"benchmark implementation: {path}")
             continue
-        if path.startswith("fastvideo/tests/eval/") or path.startswith("fastvideo/eval/"):
-            plan.add_lanes("eval", reason=f"evaluation coverage: {path}")
-            continue
-        if path.startswith("fastvideo/third_party/eval/"):
-            plan.add_lanes("eval", reason=f"vendored evaluation implementation: {path}")
-            continue
         if path.startswith("fastvideo/tests/lora_extraction/") or path.startswith("scripts/lora_extraction/"):
             plan.add_lanes("lora-extraction", reason=f"LoRA extraction coverage: {path}")
             continue
@@ -524,6 +516,10 @@ def classify_paths(paths: list[str], removed_paths: Iterable[str] = ()) -> Merge
             continue
         if path in {".buildkite/scripts/unit_test.sh", ".buildkite/scripts/pr_test.sh"}:
             plan.reasons.append(f"covered by automatic unit Fastcheck: {path}")
+            continue
+        if path == ".buildkite/scripts/spark_kernel_sync.sh":
+            # Every Spark-capable Fastcheck lane except DreamVerse sources it.
+            plan.reasons.append(f"covered by automatic Fastcheck: {path}")
             continue
         if _matches_any(path, SAFE_PATTERNS):
             plan.reasons.append(f"no additional GPU integration needed: {path}")

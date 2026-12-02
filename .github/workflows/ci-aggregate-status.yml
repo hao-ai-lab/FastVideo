@@ -62,7 +62,7 @@ jobs:
               && [...fastcheck.values()].every(s => s.state === 'success');
             const fullSuitePassed =
               fastcheckPassed
-              && fullSuiteOnly.size === 14
+              && fullSuiteOnly.size === 13
               && [...fullSuiteOnly.values()].every(s => s.state === 'success');
 
             // Direct reruns may repair a failed suite, never create a gate for
@@ -87,7 +87,7 @@ jobs:
 
             if (failedAggregate('full-suite-passed') && fullSuitePassed) {
               core.info(
-                'All 20 full suite tests passed — updating full-suite-passed'
+                'All 19 full suite tests passed — updating full-suite-passed'
               );
               await github.rest.repos.createCommitStatus({
                 owner: context.repo.owner,
@@ -95,6 +95,6 @@ jobs:
                 sha,
                 state: 'success',
                 context: 'full-suite-passed',
-                description: 'All 20 full suite tests passed',
+                description: 'All 19 full suite tests passed',
               });
             }

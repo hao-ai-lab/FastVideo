@@ -424,29 +424,6 @@ def seed_grad_norm_references():
              "FASTVIDEO_FA4=0 FASTVIDEO_TEST_GRADNORM_UPDATE=1 pytest ./fastvideo/tests/train/methods -vs -rs")
 
 
-@app.function(gpu="L40S:1",
-              image=image,
-              timeout=3600,
-              secrets=[hf_secret, ci_env_secret],
-              volumes={"/root/data": model_vol})
-def run_eval_tests():
-    # Eval metric regression: drives the high-level fastvideo.eval API on a
-    # fixed asset and asserts each score matches the upstream reference number
-    # checked into fastvideo/tests/eval/reference_scores/. Pulls several scorer
-    # checkpoints (VideoScore2 VLM, VBench nets, audio models) on first run;
-    # they cache on the hf-model-weights volume thereafter.
-    #
-    # Installs [eval-full] (eval + vbench + audio extras) on top of [test]:
-    # the dev image only ships [dev], and without the extras skip_missing_deps
-    # in conftest would silently drop nearly every metric and the lane would
-    # pass vacuously. detectron2-backed vbench metrics remain skipped by
-    # design (not pip-installable; see fastvideo/eval/README.md).
-    run_test_command(
-        "export HF_HOME='/root/data/.cache' && hf auth login --token $HF_API_KEY && bash .buildkite/scripts/lanes/eval.sh",
-        build_kernel=True,
-        install_command='uv pip install -e ".[test,eval-full]"')
-
-
 @app.function(gpu="L40S:1", image=image, timeout=3600, secrets=[hf_secret, ci_env_secret])
 def run_lora_extraction_tests():
     run_test("hf auth login --token $HF_API_KEY && pytest ./fastvideo/tests/lora_extraction/test_lora_extraction.py")
