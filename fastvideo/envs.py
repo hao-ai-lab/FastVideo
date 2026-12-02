@@ -188,13 +188,6 @@ class EnvChoice(EnvField[str]):
         return value
 
 
-def get_default_cache_root() -> str:
-    return os.getenv(
-        "XDG_CACHE_HOME",
-        os.path.join(os.path.expanduser("~"), ".cache"),
-    )
-
-
 def get_default_config_root() -> str:
     return os.getenv(
         "XDG_CONFIG_HOME",
@@ -682,9 +675,6 @@ FASTVIDEO_LTX2_USE_DISTILLED_SIGMAS = EnvBool(
     category="sampling",
     doc="LTX-2 uses the distilled sigma schedule when FastVideoArgs.ltx2_use_distilled_sigmas is also true.",
     deprecated_names=("LTX2_USE_DISTILLED_SIGMAS", ))
-
-# ================== Evaluation ==================
-# Standalone evaluation variables live in fastvideo-project/fastvideo-eval.
 
 # ================== MiniMax-H3 single-GPU switches ==================
 

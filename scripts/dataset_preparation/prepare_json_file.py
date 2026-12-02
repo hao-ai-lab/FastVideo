@@ -12,15 +12,25 @@ from fastvideo.dataset.utils import read_video_tchw
 
 
 def probe_video_fps(video_path: str | Path) -> float | None:
-    """Read average FPS from a video container header via PyAV."""
+    """Read average FPS from a video container header via PyAV with decord fallback."""
+    path_str = str(video_path)
     try:
         import av
 
-        with av.open(str(video_path)) as container:
+        with av.open(path_str) as container:
             if container.streams.video:
-                rate = container.streams.video[0].average_rate
-                if rate:
+                stream = container.streams.video[0]
+                rate = stream.average_rate or stream.guessed_rate
+                if rate and float(rate) > 0:
                     return float(rate)
+    except Exception:
+        pass
+    try:
+        import decord
+
+        fps = float(decord.VideoReader(path_str).get_avg_fps())
+        if fps > 0:
+            return fps
     except Exception:
         pass
     return None

@@ -861,11 +861,11 @@ class ValidationCallback(Callback):
             return self._metric_evaluator
         try:
             from fastvideo_eval import Evaluator
-        except ImportError as exc:
-            raise ImportError(
-                "Validation metric evaluation requires the standalone `fastvideo-eval` package "
-                "(https://github.com/fastvideo-project/fastvideo-eval)."
-            ) from exc
+        except ModuleNotFoundError as exc:
+            if exc.name != "fastvideo_eval":
+                raise
+            raise ImportError("Validation metric evaluation requires the standalone `fastvideo-eval` package "
+                              "(https://github.com/fastvideo-project/fastvideo-eval).") from exc
 
         cfg = self.metrics_config
         self._metric_evaluator = Evaluator(

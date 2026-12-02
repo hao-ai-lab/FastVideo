@@ -206,8 +206,8 @@ dreamverse = [
     "uvicorn[standard]>=0.41.0",
     "cerebras-cloud-sdk",
     # PyPI forbids direct URL deps in published metadata; pin upstream cute via
-    # [tool.uv.sources] above (same pattern as imagebind) so the wheel stays
-    # publishable while uv workspace installs still get it.
+    # [tool.uv.sources] above so the wheel stays publishable while uv workspace
+    # installs still get it.
     "flash-attn-4",
     "flashinfer-python",
     "openai>=1.40",

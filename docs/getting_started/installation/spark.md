@@ -78,7 +78,7 @@ fastvideo --help
 ```
 
 Expected: a `+cu130` torch, `device: NVIDIA GB10`, and the CLI listing
-`generate / serve / router-serve / bench / eval`.
+`generate / serve / router-serve / bench`.
 
 To confirm the **compiled** CUDA kernel actually runs on the GB10 (importing
 alone doesn't execute the `.so`):
