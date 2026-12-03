@@ -82,7 +82,7 @@ class AudioEncodingStage(PipelineStage):
             import librosa
         except ImportError as exc:  # pragma: no cover - environment dependent
             raise ImportError("Speech-to-video needs librosa to decode audio. Install it with "
-                              "`uv pip install librosa` (or the `eval-audio` extra).") from exc
+                              "`uv pip install librosa`.") from exc
 
         # librosa reads local files only, but image_path already accepts URLs
         # (load_image in input_validation), so audio should behave the same way.
