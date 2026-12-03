@@ -21,6 +21,8 @@ def video_output_capabilities(args: Any) -> dict[str, Any] | None:
     except Exception as exc:  # discovery is best-effort; report unknown instead of failing the request
         logger.warning("Could not resolve output capabilities for %r: %s", args.model_path, exc)
         return None
+    if family == "pan2":
+        return _pan2_capabilities()
     if family not in {"minimax_h3", "pika_h3_flex"}:
         return None
 
@@ -62,6 +64,45 @@ def video_output_capabilities(args: Any) -> dict[str, Any] | None:
         "recommended_frame_sizes": sizes,
         "canvas_multiple": MINIMAX_H3_CANVAS_MULTIPLE,
         **_generation_tasks(args, family),
+        "hardware_capacity_verified": False,
+    }
+
+
+def _pan2_capabilities() -> dict[str, Any]:
+    """PAN 2 and FastPAN2 share one geometry: 24 fps, 5-20 s clips on the VAE's 4k + 1 frame grid, 1248x704.
+
+    The checkpoints are only validated at 16:9 landscape, so no portrait size is advertised even though the pipeline
+    accepts any width and height that are multiples of 32. ``tasks`` is omitted: one pipeline serves text-to-video and
+    first-frame image-to-video from the same request, chosen by the presence of an image reference, and the server
+    has no ``task`` selector for this family.
+    """
+    from fastvideo.pipelines.basic.pan2.geometry import (
+        PAN2_FPS,
+        PAN2_FRAME_SIZE,
+        PAN2_MAX_DURATION,
+        PAN2_MIN_DURATION,
+        PAN2_SPATIAL_MULTIPLE,
+        pan2_num_frames,
+    )
+
+    width, height = PAN2_FRAME_SIZE
+    return {
+        "schema_version": 1,
+        "fps": PAN2_FPS,
+        "duration_seconds": {
+            "min": PAN2_MIN_DURATION,
+            "max": PAN2_MAX_DURATION
+        },
+        "num_frames_by_duration_seconds": {
+            str(seconds): pan2_num_frames(seconds, PAN2_FPS)
+            for seconds in range(PAN2_MIN_DURATION, PAN2_MAX_DURATION + 1)
+        },
+        "recommended_frame_sizes": {
+            "16:9": {
+                f"{height}p": [width, height]
+            }
+        },
+        "canvas_multiple": PAN2_SPATIAL_MULTIPLE,
         "hardware_capacity_verified": False,
     }
 

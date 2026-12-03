@@ -61,6 +61,18 @@ curl --fail-with-body http://127.0.0.1:8000/v1/videos \
        "image_reference": {"image_url": "https://example.com/first-frame.png"}}'
 ```
 
+The request has no `task` field for PAN 2 or FastPAN2 (a `task` is refused with
+HTTP 400). Size comes from `size`, or `width` and `height`; length from
+`num_frames` or `seconds`. Both must be on the model's grid: width and height
+multiples of 32, and `num_frames - 1` a multiple of 4, so `seconds` is rounded up
+to `4 * ceil(seconds * 24 / 4) + 1` frames (121 for 5 s). The prompt is sent to
+the text encoder unchanged, so a one-line JSON caption works as written. Exactly
+one image reference (the first frame) is accepted, and no video or audio
+reference. `GET /v1/model_info` reports `video_output_capabilities` (24 fps,
+5-20 s, 1248×704) for both models. A prompt or video blocked by the guardrails
+returns HTTP 400 from `/v1/videos/sync`, and ends an asynchronous job with the
+error code `guardrail_violation`.
+
 Local image paths must sit under `server.media_roots`, and private or loopback
 URLs need `server.allow_private_media_urls`. Poll `/v1/videos/{id}` and download
 `/v1/videos/{id}/content` as in the [serving guide](openai-api.md). Generation

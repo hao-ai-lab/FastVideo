@@ -16,8 +16,10 @@ requests. HTTP handling and job polling remain asynchronous.
 (including FastH3 and Omni) and Pika H3 Flex. Version 1 reports the 24 fps
 frame grid, integer duration choices from 5 to 15 seconds, recommended
 480p/768p width/height pairs by aspect ratio, and the `tasks` this server
-accepts. A Ref2VA server also reports `reference_limits`. Other families return
-`null`.
+accepts. A Ref2VA server also reports `reference_limits`. PAN 2 and FastPAN2 report the
+same 24 fps, 5 to 20 second grid (`24 * seconds + 1` frames) and the 16:9 `704p`
+size `[1248, 704]`, without `tasks`: they have no `task` selector, and an image
+reference selects image-to-video. Other families return `null`.
 The family is resolved from the registry and local checkpoints only, so
 discovery never downloads a Hub manifest.
 These values describe model geometry, independently of the serve file's

@@ -38,6 +38,7 @@ from fastvideo.entrypoints.openai.utils import image_suffix, save_base64_image_t
 from fastvideo.fastvideo_args import FastVideoArgs
 from fastvideo.models.vision_utils import load_image
 from fastvideo.pipelines.basic.minimax_h3.draft_bundle import BUNDLE_MEDIA_TYPE, BUNDLE_PATH_EXTRA_KEY, BUNDLE_SUFFIX
+from fastvideo.pipelines.basic.pan2.geometry import PAN2_SPATIAL_MULTIPLE, PAN2_TEMPORAL_MULTIPLE, pan2_num_frames
 from fastvideo.registry import get_preset_selection
 
 
@@ -46,6 +47,8 @@ class RequestAdaptationError(ValueError):
 
 
 OPEN_H3_REGENERATE_2K_FAMILY = "open_h3_regenerate_2k"
+# PAN 2 and FastPAN2 share one family: a first-frame image reference selects image-to-video.
+PAN2_FAMILY = "pan2"
 OPEN_H3_REGENERATE_2K_SIZE = (2560, 1440)
 OPEN_H3_REGENERATE_2K_NUM_FRAMES = 124
 # Batch-extra keys the server sets itself. They stay in REQUEST_BATCH_EXTRA_PASSTHROUGH_FIELDS so the in-process batch
@@ -570,6 +573,9 @@ def _apply_reference_inputs(
     if model_family in H3_TASK_FAMILIES and (videos or audios):
         raise RequestAdaptationError(f"{H3_TASK_FAMILIES[model_family]} video/audio references require a server "
                                      "configured with its Ref2VA pipeline (override_pipeline_cls_name).")
+    if model_family == PAN2_FAMILY and (len(images) > 1 or videos or audios):
+        raise RequestAdaptationError("PAN 2 and FastPAN2 take at most one image reference (the first frame) and no "
+                                     "video or audio references.")
     if len(images) > 2:
         raise RequestAdaptationError("The loaded pipeline accepts at most first and last image references.")
     if task == "l2va":
@@ -607,6 +613,17 @@ def _validate_pika_geometry(kwargs: dict[str, Any], width: int | None, height: i
         raise RequestAdaptationError("Pika H3 Flex num_frames must be on the causal-VAE grid (17 * n + 5); "
                                      f"got {requested_num_frames}, next valid value is {aligned_num_frames}.")
     kwargs["num_frames"] = aligned_num_frames
+
+
+def _validate_pan2_geometry(kwargs: dict[str, Any], width: int | None, height: int | None) -> None:
+    """Reject at admission what ``PAN2InputValidationStage`` would reject after the request waited its turn."""
+    for name, value in (("width", width), ("height", height)):
+        if value is not None and value % PAN2_SPATIAL_MULTIPLE:
+            raise RequestAdaptationError(f"PAN 2 {name} must be a multiple of {PAN2_SPATIAL_MULTIPLE}, got {value}.")
+    num_frames = kwargs.get("num_frames")
+    if num_frames is not None and (num_frames - 1) % PAN2_TEMPORAL_MULTIPLE:
+        raise RequestAdaptationError(f"PAN 2 num_frames - 1 must be a multiple of {PAN2_TEMPORAL_MULTIPLE} "
+                                     f"(for example {pan2_num_frames(5)} for 5 s at 24 fps), got {num_frames}.")
 
 
 def build_generation_request(
@@ -777,6 +794,12 @@ def build_generation_request(
 
     if model_family == "pika_h3_flex":
         _validate_pika_geometry(kwargs, width, height, frames_explicit=frames_explicit)
+
+    if model_family == PAN2_FAMILY:
+        if not frames_explicit and "seconds" in body_set and request.seconds is not None:
+            # ``seconds * fps`` is not on the VAE's 4k + 1 frame grid; round up to the grid like the model card.
+            kwargs["num_frames"] = pan2_num_frames(int(request.seconds), int(kwargs["fps"]))
+        _validate_pan2_geometry(kwargs, width, height)
 
     media_dir = "audio" if is_audio else "videos"
     extension = ".wav" if is_audio else ".mp4"
