@@ -12,6 +12,7 @@ import pytest
 
 from fastvideo import registry
 from fastvideo.api.presets import get_preset
+from fastvideo.configs.pipelines.base import PipelineConfig
 from fastvideo.configs.pipelines.kandinsky_s2v import (
     KANDINSKY_S2V_HD_RESOLUTIONS,
     KANDINSKY_S2V_RESOLUTIONS,
@@ -76,6 +77,15 @@ def test_vae_decodes_framewise_and_tiles_spatially_only_in_hd():
     assert hd.vae_config.tile_sample_min_height == 256
     assert tuple(sd.allowed_resolutions) == KANDINSKY_S2V_RESOLUTIONS
     assert tuple(hd.allowed_resolutions) == KANDINSKY_S2V_HD_RESOLUTIONS
+
+
+@pytest.mark.parametrize("vae_tiling,tile", [(True, 256), (False, 1 << 16)])
+def test_vae_tiling_kwarg_sets_the_spatial_tile(vae_tiling, tile):
+    # As VideoGenerator.from_pretrained: the kwarg lands after __post_init__, the check runs before the VAE is built.
+    config = PipelineConfig.from_kwargs({"model_path": LITE_ID, "vae_tiling": vae_tiling})
+    config.check_pipeline_config()
+    assert config.vae_tiling is vae_tiling
+    assert config.vae_config.tile_sample_min_height == config.vae_config.tile_sample_min_width == tile
 
 
 @pytest.mark.parametrize("size,bucket", [((1280, 704), (512, 768)), ((704, 1280), (768, 512)),

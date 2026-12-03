@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import math
 import os
+import shutil
 import tempfile
 import urllib.request
 from pathlib import Path
@@ -60,6 +61,7 @@ SYSTEM_PROMPT = ("You are Qwen, a virtual human developed by the Qwen Team, Alib
 AUDIO_SAMPLE_RATE = 16000
 AUDIO_TOKENS_PER_SECOND = 25
 AUDIO_TOKEN_TOLERANCE = 0.95
+_AUDIO_DOWNLOAD_TIMEOUT_S = 60
 TEMPORAL_COMPRESSION_RATIO = 4
 SPATIAL_COMPRESSION_RATIO = 8
 
@@ -242,7 +244,6 @@ class KandinskyS2VInputStage(InputValidationStage):
         if waveform.shape[0] == 0:
             raise ValueError(f"the speech track {batch.audio_path} is empty")
         batch.extra[EXTRA_WAVEFORM] = waveform
-        # The original track is what goes into the saved video.
         batch.extra["audio"] = native
         batch.extra["audio_sample_rate"] = native_rate
         return batch
@@ -259,11 +260,13 @@ class KandinskyS2VInputStage(InputValidationStage):
         local_path, cleanup = audio_path, False
         if urlparse(audio_path).scheme in ("http", "https"):
             suffix = Path(urlparse(audio_path).path).suffix or ".wav"
-            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp, \
-                    urllib.request.urlopen(audio_path) as response:
-                tmp.write(response.read())
-            local_path, cleanup = tmp.name, True
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+                local_path, cleanup = tmp.name, True
         try:
+            if cleanup:
+                with urllib.request.urlopen(audio_path, timeout=_AUDIO_DOWNLOAD_TIMEOUT_S) as response, \
+                        open(local_path, "wb") as out:
+                    shutil.copyfileobj(response, out)
             waveform, _ = librosa.load(local_path, sr=AUDIO_SAMPLE_RATE)
             native, native_rate = librosa.load(local_path, sr=None, mono=False)
         finally:
@@ -458,6 +461,8 @@ class KandinskyS2VReferenceStage(PipelineStage):
         latent = vae.encode(image).sample(single_generator(batch))
         latent = (latent * vae.scaling_factor).permute(0, 2, 3, 4, 1).squeeze(1)  # (1, H/8, W/8, C)
         batch.extra[EXTRA_REFERENCE] = latent
+        if fastvideo_args.vae_cpu_offload:
+            vae.to("cpu")
         return batch
 
 
@@ -540,7 +545,6 @@ class KandinskyS2VDenoisingStage(PipelineStage):
                     )
                 latents = self.scheduler.step(noise_pred.squeeze(0).float(), t, latents, return_dict=False)[0]
             latent_chunks.append(latents)
-            # Not after the last chunk: nothing consumes that memory.
             if k + 1 < num_chunks:
                 memory = roll_memory(arch, latents)
 

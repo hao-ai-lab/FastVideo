@@ -28,6 +28,8 @@ KANDINSKY_S2V_HD_RESOLUTIONS: tuple[tuple[int, int], ...] = (
     (896, 1152),
     (1152, 896),
 )
+# Larger than any frame: the VAE then tiles in time only, as the reference decodes.
+_WHOLE_FRAME_TILE = 1 << 16
 
 
 def _omni_not_text_encoded(*args: Any) -> Any:
@@ -94,9 +96,7 @@ class KandinskyS2VDistilledConfig(PipelineConfig):
         self.vae_config.use_tiling = True
         self.vae_config.use_temporal_tiling = True
         self.vae_config.use_parallel_tiling = False
-        if not self.vae_tiling:
-            self.vae_config.tile_sample_min_height = 1 << 16
-            self.vae_config.tile_sample_min_width = 1 << 16
+        self._set_spatial_tiles()
         # The prompt is cut at 77 tokens, as the reference does, not split into windows.
         self.text_encoder_configs[1].arch_config.tokenizer_kwargs.update({
             "padding": "max_length",
@@ -105,6 +105,21 @@ class KandinskyS2VDistilledConfig(PipelineConfig):
             "add_special_tokens": True,
             "return_tensors": "pt",
         })
+
+    def check_pipeline_config(self) -> None:
+        super().check_pipeline_config()
+        # A `vae_tiling` passed to `from_pretrained` lands after `__post_init__`; this runs before the VAE is built.
+        self._set_spatial_tiles()
+
+    def _set_spatial_tiles(self) -> None:
+        vae = self.vae_config
+        if not self.vae_tiling:
+            vae.tile_sample_min_height = vae.tile_sample_min_width = _WHOLE_FRAME_TILE
+            return
+        if vae.tile_sample_min_height == _WHOLE_FRAME_TILE:
+            vae.tile_sample_min_height = VAEConfig.tile_sample_min_height
+        if vae.tile_sample_min_width == _WHOLE_FRAME_TILE:
+            vae.tile_sample_min_width = VAEConfig.tile_sample_min_width
 
 
 @dataclass

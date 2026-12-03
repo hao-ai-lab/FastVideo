@@ -94,7 +94,6 @@ def test_kandinsky_s2v_transformer_parity():
     args.device = device
     model = TransformerLoader().load(str(transformer_path), args).to(device).eval()
 
-    # Same parameters, same dtypes.
     ref_params = dict(reference.named_parameters())
     fv_params = dict(model.named_parameters())
     assert sorted(ref_params) == sorted(fv_params)
