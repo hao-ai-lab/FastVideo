@@ -46,6 +46,7 @@ from fastvideo.entrypoints.openai.stores import VIDEO_STORE
 from fastvideo.entrypoints.openai.utils import parse_size, save_image_to_path
 from fastvideo.logger import init_logger
 from fastvideo.pipelines.basic.minimax_h3.draft_bundle import BUNDLE_MEDIA_TYPE, BUNDLE_SUFFIX
+from fastvideo.pipelines.basic.pan2.guardrails import is_guardrail_violation
 from fastvideo.registry import get_preset_selection
 
 logger = init_logger(__name__)
@@ -272,7 +273,7 @@ async def _run_generation(
             {
                 "status": VideoGenerationStatus.FAILED,
                 "error": {
-                    "code": "generation_failed",
+                    "code": "guardrail_violation" if is_guardrail_violation(error) else "generation_failed",
                     "message": str(error)
                 },
                 "inference_time_s": time.perf_counter() - started if started else 0.0,
@@ -460,6 +461,9 @@ async def create_video_sync(raw_request: Request) -> FileResponse:
             result = await get_serving_engine().generate(generation_request, lora=lora)
         except Exception as error:
             logger.exception("Sync video generation failed for %s", request_id)
+            if is_guardrail_violation(error):
+                # The request's content was refused; retrying the same request cannot succeed.
+                raise HTTPException(status_code=400, detail=str(error)) from error
             raise HTTPException(status_code=500, detail=f"Video generation failed: {error}") from error
         if isinstance(result, list):
             if not result:

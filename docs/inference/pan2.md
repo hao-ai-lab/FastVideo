@@ -74,6 +74,14 @@ With sequence parallelism, the first GPU of the group loads the guard models and
 raises on its verdict. The video check reads the decoded pixels, so `output_type="latent"` is refused while the
 guardrails are on.
 
+## Serving
+
+`fastvideo serve --config examples/serving/openai_pan2.yaml` (or `openai_fastpan2.yaml`) serves one model for both
+modes through `/v1/videos`: a request without an image reference is text-to-video, and one with `image_reference` or
+`input_reference` is first-frame image-to-video. The request fields, size and frame rules, `/v1/model_info`
+capabilities and the HTTP status of a guardrail rejection are in the
+[PAN 2 cookbook](../cookbook/pan.md#serve-with-the-openai-compatible-api).
+
 ## Parallelism
 
 With `num_gpus > 1`, FastVideo runs Ulysses sequence parallelism: the video tokens are sharded across ranks and the
