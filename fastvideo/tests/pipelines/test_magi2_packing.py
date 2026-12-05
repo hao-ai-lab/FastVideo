@@ -6,7 +6,7 @@ from __future__ import annotations
 import torch
 
 from fastvideo.models.dits.magi2.layers import Modality
-from fastvideo.pipelines.basic.magi2.packing import Magi2Sample, pack, unpack
+from fastvideo.pipelines.basic.magi2.packing import Magi2RefImage, Magi2Sample, pack, unpack
 
 
 def _samples():
@@ -39,6 +39,65 @@ def test_pack_layout_and_roundtrip():
     for sample, video, audio in zip(samples, videos, audios):
         assert torch.equal(video, sample.video)
         assert torch.equal(audio, sample.audio)
+
+
+def test_pack_reference_image_block():
+    samples = _samples()
+    gen = torch.Generator().manual_seed(1)
+    image = torch.randn(48, 1, 2, 3, generator=gen)
+    special = torch.randn(32, generator=gen)
+    for sample in samples:
+        sample.ref_images = [Magi2RefImage(latent=image, special_token=special)]
+    packed = pack(samples)
+    n_video, n_image = 2 * 3 * 4, 2 * 3
+    base = n_video + 7 + 5
+    assert packed.seqlens == [base + 1 + n_image, n_video + 7 + 3 + 1 + n_image]
+    # [special token (text) | image tokens (video)] after the text.
+    assert packed.modality[base] == Modality.TEXT
+    assert (packed.modality[base + 1:base + 1 + n_image] == Modality.VIDEO).all()
+    assert torch.equal(packed.tokens[base, :32], special)
+    assert torch.equal(packed.tokens[base + 1:base + 1 + n_image, :48], image.reshape(48, n_image).T)
+    # Past the clip on the time axis (T + 2), with diffusion time 0.
+    assert (packed.coords[base:base + 1 + n_image, 0] == 2 + 2).all()
+    assert torch.equal(packed.coords[base, 1:3], torch.tensor([-1.0, -1.0]))
+    assert torch.equal(packed.time_tokens[base + 1, :32], torch.ones(32))
+    # Unpacking still returns the clip only.
+    videos, audios = unpack(packed, packed.tokens)
+    for sample, video, audio in zip(samples, videos, audios):
+        assert torch.equal(video, sample.video)
+        assert torch.equal(audio, sample.audio)
+
+
+def test_figure_reference_hint():
+    import json
+
+    from fastvideo.pipelines.basic.magi2.prompt import normalize_prompt
+    from fastvideo.pipelines.basic.magi2.reference_image import FIGURE_TOKEN, add_figure_reference
+
+    assert add_figure_reference("A cat.") == "A cat.reference_layer:The first frame refers to <Figure 1>"
+    structured = add_figure_reference(json.dumps({"global_layer": {"context": "A rainy street"}}))
+    assert json.loads(structured)["reference_layer"] == ["The first frame refers to <Figure 1>"]
+    assert FIGURE_TOKEN in normalize_prompt(structured)
+
+
+def test_reference_image_preprocessing_letterboxes():
+    import PIL.Image
+
+    from fastvideo.pipelines.basic.magi2.reference_image import preprocess_reference_image
+
+    # 16:9 at 540p: long edge 896, floored to multiples of 32 -> 480x896.
+    pixels = preprocess_reference_image(PIL.Image.new("RGB", (1920, 1080), (0, 0, 0)), 512, 896)
+    assert pixels.shape == (1, 3, 1, 480, 896) and pixels.dtype == torch.float32
+    # Portrait keeps its aspect: long edge 896, short edge floored to 384.
+    pixels = preprocess_reference_image(PIL.Image.new("RGB", (300, 700), (0, 0, 0)), 512, 896)
+    assert pixels.shape == (1, 3, 1, 896, 384)
+    # "square" letterboxes into 320x320 on white instead of cropping.
+    pixels = preprocess_reference_image(PIL.Image.new("RGB", (300, 700), (0, 0, 0)),
+                                        512,
+                                        896,
+                                        ref_image_type="square")
+    assert pixels.shape == (1, 3, 1, 320, 320)
+    assert pixels[..., 0].max() == 1.0 and pixels[..., 160].min() == -1.0
 
 
 def test_tiny_dit_forward_on_cpu(distributed_setup):
