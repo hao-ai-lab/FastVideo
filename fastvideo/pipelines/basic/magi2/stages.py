@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MAGI-2 Preview pipeline stages: prompt encoding, joint video/audio latents
-and the packed CFG denoising loop."""
+"""MAGI-2 Preview pipeline stages: reference-image encoding, prompt encoding,
+joint video/audio latents and the packed CFG denoising loop."""
 
 from __future__ import annotations
 
@@ -16,8 +16,10 @@ from fastvideo.distributed import get_local_torch_device
 from fastvideo.fastvideo_args import FastVideoArgs
 from fastvideo.forward_context import set_forward_context
 from fastvideo.logger import init_logger
-from fastvideo.pipelines.basic.magi2.packing import Magi2Sample, pack, unpack
+from fastvideo.pipelines.basic.magi2.packing import Magi2RefImage, Magi2Sample, pack, unpack
 from fastvideo.pipelines.basic.magi2.prompt import isolate_cjk_characters, normalize_prompt
+from fastvideo.pipelines.basic.magi2.reference_image import (FIGURE_TOKEN, add_figure_reference, figure_token_indices,
+                                                             pool_special_token, preprocess_reference_image)
 from fastvideo.pipelines.pipeline_batch_info import ForwardBatch
 from fastvideo.pipelines.stages.base import PipelineStage
 from fastvideo.pipelines.stages.input_validation import InputValidationStage
@@ -32,6 +34,8 @@ _SPATIAL_STRIDE = 16
 # The preview latent advances one step per 8 frames of a 25 fps clip.
 _PREVIEW_TEMPORAL_STRIDE = 8
 _BASE_FPS = 25.0
+# ForwardBatch.extra key of the reference images' special tokens, [M, C_text].
+REF_SPECIAL_TOKENS_KEY = "magi2_ref_image_special_tokens"
 
 
 def _first(value: Any) -> Any:
@@ -44,7 +48,8 @@ def clip_seconds(batch: ForwardBatch) -> float:
 
 
 class Magi2InputValidationStage(InputValidationStage):
-    """Checks the 540p geometry and fills MAGI-2's default negative prompt."""
+    """Checks the 540p geometry, fills MAGI-2's default negative prompt and
+    loads the request's ``image_path`` into ``batch.pil_image``."""
 
     def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
         if not batch.negative_prompt:
@@ -53,9 +58,56 @@ class Magi2InputValidationStage(InputValidationStage):
         height, width = _first(batch.height), _first(batch.width)
         if height % _SPATIAL_STRIDE or width % _SPATIAL_STRIDE:
             raise ValueError(f"MAGI-2 height and width must be multiples of {_SPATIAL_STRIDE}, got {height}x{width}.")
-        if batch.pil_image is not None or batch.image_path is not None:
-            raise ValueError("MAGI-2 image-to-video is not supported yet; omit image_path.")
         return batch
+
+
+class Magi2ReferenceImageStage(PipelineStage):
+    """Image-to-video: encodes the reference image and points the prompt at it.
+
+    The image is letterboxed to the generation's long edge, floored to a
+    multiple of 32, rounded through bf16 and encoded with the Wan2.2 VAE
+    (normalized posterior mean) into ``batch.image_latent`` ``[1, C, 1, h, w]``.
+    The prompt gains the release's ``<Figure 1>`` hint, which the text stage
+    pools into the image's special token. Without an image this is a no-op.
+    """
+
+    def __init__(self, vae) -> None:
+        super().__init__()
+        self.vae = vae
+
+    @torch.no_grad()
+    def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
+        batch.image_latent = None
+        batch.extra.pop(REF_SPECIAL_TOKENS_KEY, None)
+        if batch.pil_image is None:
+            return batch
+        if not isinstance(batch.prompt, str):
+            raise ValueError("MAGI-2 image-to-video takes one prompt per request.")
+        pipeline_config = fastvideo_args.pipeline_config
+        if not getattr(pipeline_config.vae_config, "load_encoder", False):
+            raise ValueError("MAGI-2 image-to-video needs the VAE encoder; set vae_config.load_encoder=True.")
+        device = get_local_torch_device()
+        pixels = preprocess_reference_image(batch.pil_image,
+                                            _first(batch.height),
+                                            _first(batch.width),
+                                            ref_image_type=pipeline_config.ref_image_type).to(device)
+        original_device = next(self.vae.parameters()).device
+        self.vae = self.vae.to(device)
+        latent = self.vae.encode(pixels).mean.float()
+        if fastvideo_args.vae_cpu_offload:
+            self.vae = self.vae.to(original_device)
+        shift = self.vae.shift_factor
+        scale = self.vae.scaling_factor
+        latent = (latent - shift.to(latent.device, latent.dtype)) * scale.to(latent.device, latent.dtype)
+        batch.image_latent = latent
+        batch.prompt = add_figure_reference(batch.prompt)
+        return batch
+
+    def verify_output(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> VerificationResult:
+        result = VerificationResult()
+        if batch.pil_image is not None:
+            result.add_check("image_latent", batch.image_latent, [V.is_tensor, V.with_dims(5)])
+        return result
 
 
 class Magi2TextEncodingStage(TextEncodingStage):
@@ -116,6 +168,18 @@ class Magi2TextEncodingStage(TextEncodingStage):
         if moved_for_forward and fastvideo_args.text_encoder_cpu_offload:
             text_encoder.to("cpu")
         return self.return_embeds([prompt_embeds], [attention_mask], return_type, return_attention_mask, [0])
+
+    def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
+        batch = super().forward(batch, fastvideo_args)
+        if batch.image_latent is not None:
+            # The image's special token: the prompt embedding pooled over the
+            # tokens that spell "<Figure 1>" (zeros if the prompt lacks it).
+            tokenizer = isolate_cjk_characters(self.tokenizers[0])
+            indices = figure_token_indices(tokenizer, normalize_prompt(batch.prompt), FIGURE_TOKEN,
+                                           fastvideo_args.pipeline_config.text_max_sequence_length)
+            special = pool_special_token(batch.prompt_embeds[0], indices)
+            batch.extra[REF_SPECIAL_TOKENS_KEY] = special.unsqueeze(0)
+        return batch
 
 
 class Magi2LatentPreparationStage(PipelineStage):
@@ -191,15 +255,27 @@ class Magi2DenoisingStage(PipelineStage):
         cond_text = batch.prompt_embeds[0][0]
         uncond_text = batch.negative_prompt_embeds[0][0] if batch.do_classifier_free_guidance else None
         time_dim = pipeline_config.dit_config.arch_config.time_channel_dim
+        cond_refs: list[Magi2RefImage] = []
+        uncond_refs: list[Magi2RefImage] = []
+        if batch.image_latent is not None:
+            # Image-to-video: the clean image follows the text in both CFG
+            # halves (zeroed in the uncond half unless ref_image_for_uncond),
+            # with the same special token.
+            image = batch.image_latent[0].to(device=device, dtype=torch.float32)
+            special = batch.extra[REF_SPECIAL_TOKENS_KEY][0]
+            cond_refs = [Magi2RefImage(latent=image, special_token=special)]
+            uncond_image = image if pipeline_config.ref_image_for_uncond else torch.zeros_like(image)
+            uncond_refs = [Magi2RefImage(latent=uncond_image, special_token=special)]
 
         latent = batch.latents.to(device=device, dtype=torch.float32)
         audio = batch.audio_latents.to(device=device, dtype=torch.float32)
         disable_tqdm = not getattr(fastvideo_args, "log_level_progress", True)
         for t in tqdm(batch.timesteps, disable=disable_tqdm):
             t_norm = t.reshape(-1)[0].to(torch.float32) / 1000.0
-            samples = [Magi2Sample(video=latent[0], audio=audio[0], text=cond_text, t=t_norm)]
+            samples = [Magi2Sample(video=latent[0], audio=audio[0], text=cond_text, t=t_norm, ref_images=cond_refs)]
             if uncond_text is not None:
-                samples.append(Magi2Sample(video=latent[0], audio=audio[0], text=uncond_text, t=t_norm))
+                samples.append(
+                    Magi2Sample(video=latent[0], audio=audio[0], text=uncond_text, t=t_norm, ref_images=uncond_refs))
             packed = pack(samples, time_channel_dim=time_dim)
             with set_forward_context(current_timestep=0, attn_metadata=None):
                 out = self.transformer(packed.tokens,
@@ -231,6 +307,7 @@ __all__ = [
     "Magi2DenoisingStage",
     "Magi2InputValidationStage",
     "Magi2LatentPreparationStage",
+    "Magi2ReferenceImageStage",
     "Magi2TextEncodingStage",
     "clip_seconds",
 ]

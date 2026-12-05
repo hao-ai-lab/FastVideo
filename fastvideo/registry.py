@@ -1247,11 +1247,11 @@ def _register_configs() -> None:
         pipeline_cls_name="PAN2ModularPipeline",
     )
 
-    # MAGI-2 Preview (SandAI): 540p text-to-video with generated audio, preview DiT only.
+    # MAGI-2 Preview (SandAI): 540p text/image-to-video with generated audio, preview DiT only.
     register_configs(
         sampling_param_cls=None,
         pipeline_config_cls=Magi2T2VConfig,
-        workload_types=(WorkloadType.T2V, ),
+        workload_types=(WorkloadType.T2V, WorkloadType.I2V),
         # The release is not in Diffusers layout; run convert_magi2_to_fastvideo.py and pass the output.
         hf_model_paths=None,
         model_detectors=[lambda path: "magi2pipeline" in path.lower() or "magi-2" in path.lower()],
