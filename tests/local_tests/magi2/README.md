@@ -10,7 +10,7 @@ the release weights `sand-ai/MAGI-2-preview` at `2dea51b64db47ee5b4402d36fd90829
 git clone https://github.com/SandAI-org/MAGI-2-preview magi2-official
 git -C magi2-official checkout 073c84f2102ec3c9287623113a103c14402770ad
 hf download sand-ai/MAGI-2-preview --revision 2dea51b64db47ee5b4402d36fd90829a0c58913b \
-    --include "preview/*" "stable-audio-open-1.0/*" "text_encoder/*.json" --local-dir MAGI-2-preview
+    --include "preview/*" "vae/*" "stable-audio-open-1.0/*" "text_encoder/*.json" --local-dir MAGI-2-preview
 python scripts/checkpoint_conversion/convert_magi2_to_fastvideo.py --src MAGI-2-preview --dst MAGI-2-preview-FastVideo
 ```
 
@@ -35,6 +35,8 @@ kernel for full-size inputs).
 | `test_magi2_packing_parity.py` | 0 | Token packing/unpacking and prompt normalization equal the official data proxy |
 | `test_magi2_text_encoder_parity.py` | 1 (~55 GB) | Qwen3.5-27B prompt embeddings equal the official encoder's, for English, CJK and JSON prompts |
 | `test_magi2_sp_parity.py` | 2 | Sequence + expert parallel forward matches the single-GPU one (bf16 tolerance; routing pinned, with a wrong-expert negative control) |
+| `test_magi2_i2v_parity.py` | 0-1 (~6 GB) | Image-to-video: the `<Figure 1>` prompt hint and special-token pooling, image preprocessing and the Wan2.2 VAE image latent equal the official code; the packed CFG step with the image block equals the official data proxy (with and without `use_ref_for_uncond`); a reduced DiT forward with the image block is bit-identical |
+| `test_magi2_i2v_pipeline_smoke.py` | 1-2 (~13 GB) | `VideoGenerator` with `image_path` on the tiny repo: the image changes the output and does not leak into a later text-to-video request |
 | `test_magi2_pipeline_smoke.py` | 1-2 (~13 GB) | `VideoGenerator` end to end on a converted-layout repo with a random-weight DiT and text encoder (`_tiny_repo.py`) and the real VAE/audio VAE: 125 frames at 512x896, muxed at 12.5 fps with 10 s of 44.1 kHz stereo audio |
 
 The bitwise tests remove every source of rounding difference: the same attention kernel on both sides,

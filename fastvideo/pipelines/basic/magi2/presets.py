@@ -32,6 +32,19 @@ MAGI2_PREVIEW_540P = InferencePreset(
     },
 )
 
-ALL_PRESETS = (MAGI2_PREVIEW_540P, )
+# Image-to-video: the same sampling as MAGI2_PREVIEW_540P plus the request's
+# image_path, which conditions the clip as clean reference tokens (the release
+# prompts it as "The first frame refers to <Figure 1>").
+MAGI2_PREVIEW_540P_I2V = InferencePreset(
+    name="magi2_preview_540p_i2v",
+    version=1,
+    model_family="magi2",
+    description="MAGI-2 Preview image-to-video with audio, 540p, 10 s",
+    workload_type="i2v",
+    stage_schemas=(_DENOISE_STAGE, ),
+    defaults=dict(MAGI2_PREVIEW_540P.defaults),
+)
 
-__all__ = ["ALL_PRESETS", "MAGI2_PREVIEW_540P"]
+ALL_PRESETS = (MAGI2_PREVIEW_540P, MAGI2_PREVIEW_540P_I2V)
+
+__all__ = ["ALL_PRESETS", "MAGI2_PREVIEW_540P", "MAGI2_PREVIEW_540P_I2V"]

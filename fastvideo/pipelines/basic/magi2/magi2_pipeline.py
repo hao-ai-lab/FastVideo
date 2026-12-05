@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MAGI-2 Preview text-to-video pipeline (540p, preview DiT only).
+"""MAGI-2 Preview text/image-to-video pipeline (540p, preview DiT only).
 
-Stage chain: input validation -> Qwen3.5 prompt encoding -> video + audio
-noise -> packed CFG denoising -> Wan2.2 VAE video decode -> Stable Audio
-waveform decode. The 1080p refiner, the Turbo VAE and image-to-video are not
-part of this pipeline yet.
+Stage chain: input validation -> reference-image encoding (image-to-video
+only) -> Qwen3.5 prompt encoding -> video + audio noise -> packed CFG
+denoising -> Wan2.2 VAE video decode -> Stable Audio waveform decode. The
+1080p refiner and the Turbo VAE are not part of this pipeline yet.
 """
 
 from __future__ import annotations
@@ -18,7 +18,8 @@ from fastvideo.fastvideo_args import FastVideoArgs
 from fastvideo.logger import init_logger
 from fastvideo.models.vaes.sa_audio import SAAudioVAEModel
 from fastvideo.pipelines.basic.magi2.stages import (Magi2DenoisingStage, Magi2InputValidationStage,
-                                                    Magi2LatentPreparationStage, Magi2TextEncodingStage)
+                                                    Magi2LatentPreparationStage, Magi2ReferenceImageStage,
+                                                    Magi2TextEncodingStage)
 from fastvideo.pipelines.basic.magi_human.stages.audio_decoding import MagiHumanAudioDecodingStage
 from fastvideo.pipelines.composed_pipeline_base import ComposedPipelineBase
 from fastvideo.pipelines.stages import DecodingStage
@@ -56,6 +57,7 @@ class Magi2Pipeline(ComposedPipelineBase):
 
     def create_pipeline_stages(self, fastvideo_args: FastVideoArgs) -> None:
         self.add_stage(stage_name="input_validation_stage", stage=Magi2InputValidationStage())
+        self.add_stage(stage_name="reference_image_stage", stage=Magi2ReferenceImageStage(vae=self.get_module("vae")))
         self.add_stage(stage_name="prompt_encoding_stage",
                        stage=Magi2TextEncodingStage(text_encoders=[self.get_module("text_encoder")],
                                                     tokenizers=[self.get_module("tokenizer")]))

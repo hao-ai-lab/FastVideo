@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MAGI-2 Preview pipeline configuration (540p text-to-video + audio).
+"""MAGI-2 Preview pipeline configuration (540p text/image-to-video + audio).
 
 Defaults follow ``configs/magi2_preview.json`` and the ``540p`` preset of
 SandAI-org/MAGI-2-preview (revision 073c84f2): the preview DiT only, no
 refiner. The DiT denoises video and audio latents jointly; the video is
 decoded with the Wan2.2 (z=48) VAE and the audio with Stable Audio Open's
-autoencoder.
+autoencoder. Image-to-video encodes its reference image with the same VAE.
 """
 
 from dataclasses import dataclass, field
@@ -69,7 +69,15 @@ class Magi2T2VConfig(PipelineConfig):
     audio_latent_channels: int = 64
     audio_time_stretch: float = 441.0 / 512.0
 
+    # Image-to-video (``image_path`` in the request). ``original`` letterboxes
+    # the image to the generation's long edge, ``square`` to 320x320. With
+    # ref_image_for_uncond the uncond CFG half keeps the image (the release's
+    # setting), so guidance steers the text alone.
+    ref_image_type: str = "original"
+    ref_image_for_uncond: bool = True
+
     def __post_init__(self) -> None:
-        self.vae_config.load_encoder = False
+        # The encoder (0.56 GiB fp32) encodes the image-to-video reference image.
+        self.vae_config.load_encoder = True
         self.vae_config.load_decoder = True
         self.text_encoder_configs[0].arch_config.output_hidden_states = True
