@@ -45,6 +45,7 @@ from fastvideo.configs.pipelines.matrixgame3 import MatrixGame3I2V720PConfig
 from fastvideo.configs.pipelines.minimax_h3 import MiniMaxH3PipelineConfig
 from fastvideo.configs.pipelines.pika_h3_flex import PikaH3FlexPipelineConfig
 from fastvideo.configs.pipelines.open_h3_regenerate_2k import OpenH3Regenerate2KPipelineConfig
+from fastvideo.configs.pipelines.magi2 import Magi2T2VConfig
 from fastvideo.configs.pipelines.pan2 import PAN2PipelineConfig
 from fastvideo.configs.pipelines.mmaudio import (
     MMAudioLarge44kV2PipelineConfig,
@@ -1246,6 +1247,19 @@ def _register_configs() -> None:
         pipeline_cls_name="PAN2ModularPipeline",
     )
 
+    # MAGI-2 Preview (SandAI): 540p text/image-to-video with generated audio, preview DiT only.
+    register_configs(
+        sampling_param_cls=None,
+        pipeline_config_cls=Magi2T2VConfig,
+        workload_types=(WorkloadType.T2V, WorkloadType.I2V),
+        # The release is not in Diffusers layout; run convert_magi2_to_fastvideo.py and pass the output.
+        hf_model_paths=None,
+        model_detectors=[lambda path: "magi2pipeline" in path.lower() or "magi-2" in path.lower()],
+        model_family="magi2",
+        default_preset="magi2_preview_540p",
+        pipeline_cls_name="Magi2Pipeline",
+    )
+
     # SD3.5
     register_configs(
         sampling_param_cls=None,
@@ -1423,6 +1437,8 @@ def _register_presets() -> None:
         ALL_PRESETS as OPEN_H3_REGENERATE_2K_PRESETS, )
     from fastvideo.pipelines.basic.mmaudio.presets import (
         ALL_PRESETS as MMAUDIO_PRESETS, )
+    from fastvideo.pipelines.basic.magi2.presets import (
+        ALL_PRESETS as MAGI2_PRESETS, )
     from fastvideo.pipelines.basic.pan2.presets import (
         ALL_PRESETS as PAN2_PRESETS, )
     from fastvideo.pipelines.basic.sd35.presets import (
@@ -1452,6 +1468,7 @@ def _register_presets() -> None:
         LINGBOTWORLD2_PRESETS,
         LINGBOTWORLD_FAST_PRESETS,
         LTX2_PRESETS,
+        MAGI2_PRESETS,
         MAGI_HUMAN_PRESETS,
         MATRIXGAME2_PRESETS,
         MATRIXGAME3_PRESETS,
