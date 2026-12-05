@@ -178,6 +178,12 @@ surfaces:
       motion_frames:
         sources:
           - fastvideo.configs.pipelines.wan.WanS2V14BConfig
+      ref_image_type:
+        sources:
+          - fastvideo.configs.pipelines.magi2.Magi2T2VConfig
+      ref_image_for_uncond:
+        sources:
+          - fastvideo.configs.pipelines.magi2.Magi2T2VConfig
       clip_frames:
         sources:
           - fastvideo.configs.pipelines.wan.WanS2V14BConfig

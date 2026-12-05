@@ -34,6 +34,22 @@ def test_magi2_preset_matches_release_540p():
     assert defaults["guidance_scale"] == 5.0
 
 
+def test_magi2_i2v_preset_shares_540p_sampling():
+    t2v = get_preset("magi2_preview_540p", "magi2")
+    i2v = get_preset("magi2_preview_540p_i2v", "magi2")
+    assert (t2v.workload_type, i2v.workload_type) == ("t2v", "i2v")
+    assert i2v.defaults == t2v.defaults
+
+
+def test_magi2_registers_t2v_and_i2v(tmp_path):
+    from fastvideo.registry import WorkloadType, _get_config_info
+    repo = tmp_path / "MAGI-2-preview-FastVideo"
+    repo.mkdir()
+    (repo / "model_index.json").write_text(json.dumps({"_class_name": "Magi2Pipeline", "_diffusers_version": "0.33.0"}))
+    info = _get_config_info(str(repo))
+    assert set(info.workload_types) == {WorkloadType.T2V, WorkloadType.I2V}
+
+
 def test_magi2_pipeline_config_defaults():
     config = Magi2T2VConfig()
     arch = config.dit_config.arch_config
@@ -42,7 +58,9 @@ def test_magi2_pipeline_config_defaults():
     assert config.audio_guidance_scale == 7.0
     assert config.text_encoder_skip_layers == 2
     assert config.text_encoder_configs[0].arch_config.output_hidden_states
-    assert not config.vae_config.load_encoder
+    # The encoder encodes the image-to-video reference image.
+    assert config.vae_config.load_encoder and config.vae_config.load_decoder
+    assert (config.ref_image_type, config.ref_image_for_uncond) == ("original", True)
 
 
 @pytest.mark.parametrize(
