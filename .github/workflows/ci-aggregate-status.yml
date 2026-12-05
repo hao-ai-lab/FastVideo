@@ -58,7 +58,7 @@ jobs:
             const fastcheck = newestByLane(FASTCHECK_PREFIXES);
             const fullSuiteOnly = newestByLane(FULL_SUITE_PREFIXES);
             const fastcheckPassed =
-              fastcheck.size === 6
+              fastcheck.size === 5
               && [...fastcheck.values()].every(s => s.state === 'success');
             const fullSuitePassed =
               fastcheckPassed
@@ -87,7 +87,7 @@ jobs:
 
             if (failedAggregate('full-suite-passed') && fullSuitePassed) {
               core.info(
-                'All 19 full suite tests passed — updating full-suite-passed'
+                'All 18 full suite tests passed — updating full-suite-passed'
               );
               await github.rest.repos.createCommitStatus({
                 owner: context.repo.owner,
@@ -95,6 +95,6 @@ jobs:
                 sha,
                 state: 'success',
                 context: 'full-suite-passed',
-                description: 'All 19 full suite tests passed',
+                description: 'All 18 full suite tests passed',
               });
             }

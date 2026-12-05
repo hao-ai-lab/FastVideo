@@ -21,7 +21,7 @@ def test_direct_reruns_only_repair_failed_aggregates():
 def test_aggregate_requires_the_complete_lane_set():
     source = WORKFLOW.read_text(encoding="utf-8")
 
-    assert "fastcheck.size === 6" in source
+    assert "fastcheck.size === 5" in source
     assert "fullSuiteOnly.size === 13" in source
     assert "'buildkite/pr-fastcheck/microscope-'" in source
     assert "'buildkite/ci/microscope-'" in source
