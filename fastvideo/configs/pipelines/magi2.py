@@ -2,10 +2,11 @@
 """MAGI-2 Preview pipeline configuration (540p text-to-video + audio).
 
 Defaults follow ``configs/magi2_preview.json`` and the ``540p`` preset of
-SandAI-org/MAGI-2-preview (revision 073c84f2): the preview DiT only, no
-refiner. The DiT denoises video and audio latents jointly; the video is
-decoded with the Wan2.2 (z=48) VAE and the audio with Stable Audio Open's
-autoencoder.
+SandAI-org/MAGI-2-preview (revision 073c84f2). The DiT denoises video and
+audio latents jointly; the video is decoded with the Wan2.2 (z=48) VAE and
+the audio with Stable Audio Open's autoencoder. The ``refiner_*`` fields
+follow ``configs/magi2_refiner.json`` and the ``1080p`` preset (preview DiT,
+then the refiner DiT, then the Turbo VAE).
 """
 
 from dataclasses import dataclass, field
@@ -69,7 +70,26 @@ class Magi2T2VConfig(PipelineConfig):
     audio_latent_channels: int = 64
     audio_time_stretch: float = 441.0 / 512.0
 
+    # 1080p refiner (configs/magi2_refiner.json; runs when the generator is
+    # built with refine_enabled=True). The preview latent is upsampled to
+    # twice the frame rate and this size, re-noised to step
+    # ``refiner_noise_level`` of a zero-terminal-SNR DDPM schedule and refined
+    # with flow UniPC at ``refiner_flow_shift``. ``refine_num_inference_steps``
+    # / ``refine_guidance_scale`` on the generator override the step count and
+    # the video CFG scale.
+    refiner_height: int = 1088
+    refiner_width: int = 1920
+    refiner_num_inference_steps: int = 5
+    refiner_guidance_scale: float = 2.0
+    refiner_flow_shift: float = 5.0
+    refiner_noise_level: int = 220
+    # Video decoder: "wan" (Wan2.2 VAE), "turbo" (the release's Turbo VAE
+    # decoder, bf16) or "auto" (Turbo after the refiner, Wan otherwise).
+    video_decoder: str = "auto"
+
     def __post_init__(self) -> None:
+        if self.video_decoder not in ("auto", "wan", "turbo"):
+            raise ValueError(f"video_decoder must be 'auto', 'wan' or 'turbo', got {self.video_decoder!r}")
         self.vae_config.load_encoder = False
         self.vae_config.load_decoder = True
         self.text_encoder_configs[0].arch_config.output_hidden_states = True

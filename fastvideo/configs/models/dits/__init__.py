@@ -28,13 +28,14 @@ from fastvideo.configs.models.dits.lingbotworld2 import LingBotWorld2CausalFastV
 from fastvideo.configs.models.dits.lingbotworld_fast import LingBotWorldFastVideoConfig
 from fastvideo.configs.models.dits.lingbot_video import LingBotVideoConfig
 from fastvideo.configs.models.dits.magi2 import Magi2PreviewConfig
+from fastvideo.configs.models.dits.magi2_refiner import Magi2RefinerConfig
 
 __all__ = [
     "HunyuanVideoConfig", "HunyuanVideo15Config", "WanVideoConfig", "CosmosVideoConfig", "Cosmos25VideoConfig",
     "FluxDiTConfig", "Flux2Config", "LTX2VideoConfig", "HYWorldConfig", "Kandinsky5VideoConfig", "Kandinsky6ArchConfig",
     "Kandinsky6VideoAudioConfig", "Kandinsky6SRArchConfig", "Kandinsky6SRConfig", "MagiHumanVideoConfig",
     "StableAudioConfig", "HeliosConfig", "LingBotWorld2CausalFastVideoConfig", "LingBotWorldFastVideoConfig",
-    "LingBotVideoConfig", "Magi2PreviewConfig", "MiniMaxH3Config", "PAN2VideoConfig", "MMAudioArchConfig",
-    "MMAudioTransformerConfig", "MMAUDIO_VARIANT_ARCHITECTURES", "MMAUDIO_TRAINING_VARIANTS",
+    "LingBotVideoConfig", "Magi2PreviewConfig", "Magi2RefinerConfig", "MiniMaxH3Config", "PAN2VideoConfig",
+    "MMAudioArchConfig", "MMAudioTransformerConfig", "MMAUDIO_VARIANT_ARCHITECTURES", "MMAUDIO_TRAINING_VARIANTS",
     "MMAUDIO_44K_TRAINING_VARIANTS", "get_mmaudio_transformer_config", "QwenImage21ArchConfig", "QwenImage21Config"
 ]

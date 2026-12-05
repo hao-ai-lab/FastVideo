@@ -1,0 +1,253 @@
+# SPDX-License-Identifier: Apache-2.0
+# Adapted from SandAI-org/MAGI-2-preview (Apache-2.0), revision 073c84f2,
+# inference/pipeline/inference_engine.py (``evaluate_magi2_refiner_with_latent``,
+# ``decode_video``, ``ZeroSNRDDPMDiscretization``) and
+# inference/pipeline/refiner_data_proxy.py (``SingleData``, ``process_input``,
+# ``process_output``).
+"""MAGI-2 1080p refinement: the refiner DiT and the Turbo VAE decode.
+
+The release's 1080p path takes the preview latent (``[1, 48, 32, 32, 56]``
+for a 10 s 896x512 clip), upsamples it trilinearly to twice the frame rate
+and the target grid (``[1, 48, 63, 68, 120]`` for 1920x1088), re-noises it
+to a fixed level of a zero-terminal-SNR DDPM schedule and runs 5 flow-UniPC
+steps (shift 5) of the refiner with video CFG 2.0 (cond and uncond as two
+forward passes). The refiner sees only video and text tokens: the audio from
+the preview is kept as is. The refined latent is decoded with the Turbo VAE
+at 25 fps.
+"""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from tqdm import tqdm
+
+from fastvideo.distributed import get_local_torch_device
+from fastvideo.fastvideo_args import FastVideoArgs
+from fastvideo.forward_context import set_forward_context
+from fastvideo.logger import init_logger
+from fastvideo.models.dits.magi2.layers import Modality, get_coords
+from fastvideo.models.dits.magi2.window_attention import video_block_order
+from fastvideo.pipelines.pipeline_batch_info import ForwardBatch
+from fastvideo.pipelines.stages.base import PipelineStage
+from fastvideo.pipelines.stages.decoding import DecodingStage
+from fastvideo.pipelines.stages.validators import StageValidators as V
+from fastvideo.pipelines.stages.validators import VerificationResult
+
+logger = init_logger(__name__)
+
+# Spatial stride of the Wan2.2 z48 latent space shared by preview and refiner.
+_SPATIAL_STRIDE = 16
+
+
+def _first(value: Any) -> Any:
+    return value[0] if isinstance(value, list) else value
+
+
+def zero_snr_sigmas(num_timesteps: int = 1000,
+                    linear_start: float = 0.00085,
+                    linear_end: float = 0.0120) -> torch.Tensor:
+    """``ZeroSNRDDPMDiscretization()(1000, do_append_zero=False, flip=True)`` of the release.
+
+    ``sqrt(alpha_bar)`` of the scaled-linear DDPM schedule, rescaled to reach
+    exactly 0 at the last step, indexed from clean (about 1.0) to pure noise (0.0).
+    """
+    betas = torch.linspace(linear_start**0.5, linear_end**0.5, num_timesteps, dtype=torch.float64)**2
+    alphas_cumprod = np.cumprod(1.0 - betas.numpy(), axis=0)
+    sqrt_ac = torch.tensor(alphas_cumprod, dtype=torch.float32).sqrt()
+    first, last = sqrt_ac[0].clone(), sqrt_ac[-1].clone()
+    sqrt_ac -= last
+    sqrt_ac *= first / (first - last)
+    # get_sigmas flips to noise-first and __call__(flip=True) flips back.
+    return sqrt_ac
+
+
+@dataclass
+class Magi2RefinerPacked:
+    """One refiner forward's inputs (tokens in window-block order)."""
+
+    tokens: torch.Tensor
+    coords: torch.Tensor
+    modality: torch.Tensor
+    restore_order: torch.Tensor
+    video_shape: tuple[int, int, int]
+    video_channels: int
+
+
+def pack_refiner(video: torch.Tensor, text: torch.Tensor, block_size: tuple[int, int, int]) -> Magi2RefinerPacked:
+    """Pack ``video [C, T, H, W]`` and ``text [L, C_text]`` like the release's refiner data proxy.
+
+    Tokens are ``[video, text]`` (patch size 1, no audio, no reference
+    tokens), zero-padded to a common width, with video RoPE coordinates on the
+    latent grid and text coordinates ``(-L..-1, 0, 0)`` against a ``(1, 1, 1)``
+    reference. The video tokens are then put in window-block order.
+    """
+    channels, t, h, w = video.shape
+    video_tokens = video.reshape(channels, -1).transpose(0, 1)
+    width = max(channels, text.shape[-1])
+    tokens = torch.cat([F.pad(video_tokens, (0, width - channels)), F.pad(text, (0, width - text.shape[-1]))], dim=0)
+    device, dtype = video.device, video.dtype
+    video_coords = get_coords((t, h, w), (t, h, w), device=device, dtype=dtype)
+    text_coords = get_coords((text.shape[0], 1, 1), (1, 1, 1),
+                             offset_thw=(-text.shape[0], 0, 0),
+                             device=device,
+                             dtype=dtype)
+    coords = torch.cat([video_coords, text_coords], dim=0)
+    modality = torch.cat([
+        torch.full((video_tokens.shape[0], ), int(Modality.VIDEO), dtype=torch.int64, device=device),
+        torch.full((text.shape[0], ), int(Modality.TEXT), dtype=torch.int64, device=device),
+    ])
+    num_video = video_tokens.shape[0]
+    order = torch.cat([
+        video_block_order((t, h, w), block_size).to(device),
+        torch.arange(num_video, tokens.shape[0], dtype=torch.int64, device=device)
+    ])
+    restore = torch.empty_like(order)
+    restore[order] = torch.arange(order.numel(), dtype=order.dtype, device=device)
+    return Magi2RefinerPacked(tokens=tokens[order],
+                              coords=coords[order],
+                              modality=modality[order],
+                              restore_order=restore,
+                              video_shape=(t, h, w),
+                              video_channels=channels)
+
+
+def unpack_refiner(packed: Magi2RefinerPacked, out: torch.Tensor) -> torch.Tensor:
+    """Model output ``[L, C_out]`` -> video velocity ``[C, T, H, W]``."""
+    t, h, w = packed.video_shape
+    out = out[packed.restore_order]
+    return out[:t * h * w, :packed.video_channels].transpose(0, 1).reshape(packed.video_channels, t, h, w).contiguous()
+
+
+def refiner_initial_latent(latent: torch.Tensor, height: int, width: int, noise_level: int,
+                           noise: torch.Tensor | None) -> torch.Tensor:
+    """Upsample the preview latent to ``2T - 1`` frames and the target grid, then re-noise it."""
+    upsampled = F.interpolate(latent.float(),
+                              size=(latent.shape[2] * 2 - 1, height // _SPATIAL_STRIDE, width // _SPATIAL_STRIDE),
+                              mode="trilinear",
+                              align_corners=True)
+    if noise_level == 0:
+        return upsampled
+    if noise is None:
+        raise ValueError("a non-zero refiner noise level needs noise")
+    sigma = zero_snr_sigmas().to(upsampled.device)[noise_level]
+    return upsampled * sigma + noise.to(upsampled.device) * (1 - sigma**2)**0.5
+
+
+class Magi2RefinerStage(PipelineStage):
+    """Refines the preview latent to the refiner resolution (video only)."""
+
+    def __init__(self, transformer, scheduler) -> None:
+        super().__init__()
+        self.transformer = transformer
+        self.scheduler = scheduler
+
+    def _velocity(self, latent: torch.Tensor, text: torch.Tensor, block_size: tuple[int, int, int]) -> torch.Tensor:
+        packed = pack_refiner(latent[0], text, block_size)
+        with set_forward_context(current_timestep=0, attn_metadata=None):
+            out = self.transformer(packed.tokens,
+                                   coords_mapping=packed.coords,
+                                   modality_mapping=packed.modality,
+                                   video_shape=packed.video_shape)
+        return unpack_refiner(packed, out).unsqueeze(0)
+
+    @torch.no_grad()
+    def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
+        pipeline_config = fastvideo_args.pipeline_config
+        device = get_local_torch_device()
+        height, width = pipeline_config.refiner_height, pipeline_config.refiner_width
+        if height % _SPATIAL_STRIDE or width % _SPATIAL_STRIDE:
+            raise ValueError(f"MAGI-2 refiner size must be a multiple of {_SPATIAL_STRIDE}, got {height}x{width}.")
+        steps = fastvideo_args.refine_num_inference_steps or pipeline_config.refiner_num_inference_steps
+        scale = fastvideo_args.refine_guidance_scale
+        scale = float(pipeline_config.refiner_guidance_scale if scale is None else scale)
+        block_size = tuple(self.transformer.arch.window_block_size)
+
+        latent = batch.latents.to(device=device, dtype=torch.float32)
+        target_shape = (1, latent.shape[1], latent.shape[2] * 2 - 1, height // _SPATIAL_STRIDE,
+                        width // _SPATIAL_STRIDE)
+        noise = None
+        if pipeline_config.refiner_noise_level != 0:
+            if fastvideo_args.refine_noise_path:
+                # Externally supplied noise (e.g. for parity runs against the release).
+                noise = torch.load(fastvideo_args.refine_noise_path, map_location="cpu", weights_only=True)
+                if tuple(noise.shape) != target_shape:
+                    raise ValueError(f"refine_noise_path must hold a tensor of shape {target_shape}, "
+                                     f"got {tuple(noise.shape)}")
+            else:
+                # Continues the request RNG after the preview's video and audio
+                # noise, as the release's global RNG does.
+                generator = _first(batch.generator)
+                gen_device = generator.device if generator is not None else device
+                noise = torch.randn(target_shape, generator=generator, device=gen_device, dtype=torch.float32)
+        latent = refiner_initial_latent(latent, height, width, pipeline_config.refiner_noise_level, noise)
+
+        scheduler = copy.deepcopy(self.scheduler)
+        scheduler.set_timesteps(steps, device=device, shift=pipeline_config.refiner_flow_shift)
+        if not batch.negative_prompt_embeds:
+            raise ValueError("The MAGI-2 refiner needs negative prompt embeddings (its CFG branch)")
+        cond_text = batch.prompt_embeds[0][0].to(device=device, dtype=torch.float32)
+        uncond_text = batch.negative_prompt_embeds[0][0].to(device=device, dtype=torch.float32)
+        cfg = torch.tensor(scale, device=device)
+
+        disable_tqdm = not getattr(fastvideo_args, "log_level_progress", True)
+        for t in tqdm(scheduler.timesteps, disable=disable_tqdm):
+            # As the release: guidance 0 runs the unconditional branch alone,
+            # any other scale runs both branches.
+            if scale == 0.0:
+                v = self._velocity(latent, uncond_text, block_size)
+            else:
+                cond = self._velocity(latent, cond_text, block_size)
+                uncond = self._velocity(latent, uncond_text, block_size)
+                v = uncond + cfg * (cond - uncond)
+            latent = scheduler.step(v, t, latent, return_dict=False)[0]
+
+        batch.latents = latent
+        # The refined clip has twice the preview's frame rate.
+        batch.extra["output_fps"] = 2 * float(_first(batch.fps))
+        return batch
+
+    def verify_input(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> VerificationResult:
+        result = VerificationResult()
+        result.add_check("latents", batch.latents, [V.is_tensor, V.with_dims(5)])
+        result.add_check("prompt_embeds", batch.prompt_embeds, V.list_not_empty)
+        return result
+
+
+class Magi2DecodingStage(DecodingStage):
+    """Video decode with the Wan2.2 VAE or the release's Turbo VAE decoder.
+
+    The Turbo VAE runs as the release does: bf16 weights and latent, its own
+    latent de-normalization and sliding-window decode, no autocast.
+    """
+
+    def __init__(self, vae, turbo_vae=None, pipeline=None) -> None:
+        super().__init__(vae=vae, pipeline=pipeline)
+        self.turbo_vae = turbo_vae
+
+    @torch.no_grad()
+    def decode(self, latents: torch.Tensor, fastvideo_args: FastVideoArgs) -> torch.Tensor:
+        if self.turbo_vae is None:
+            return super().decode(latents, fastvideo_args)
+        device = get_local_torch_device()
+        self.turbo_vae = self.turbo_vae.to(device)
+        image = self.turbo_vae.decode(latents.to(device=device, dtype=self.turbo_vae.dtype))
+        if fastvideo_args.vae_cpu_offload:
+            self.turbo_vae = self.turbo_vae.to("cpu")
+        return (image.float() / 2 + 0.5).clamp(0, 1)
+
+
+__all__ = [
+    "Magi2DecodingStage",
+    "Magi2RefinerPacked",
+    "Magi2RefinerStage",
+    "pack_refiner",
+    "refiner_initial_latent",
+    "unpack_refiner",
+    "zero_snr_sigmas",
+]

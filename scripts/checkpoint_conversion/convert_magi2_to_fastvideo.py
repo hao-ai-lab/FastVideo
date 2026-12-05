@@ -21,9 +21,16 @@ builds one, without copying the large tensors:
   renamed to FastVideo's ``OobleckVAE`` keys (see ``_oobleck_key``).
 * ``scheduler/``    <- ``FlowUniPCMultistepScheduler`` with the preview
   shift (7.0).
+* ``transformer_2/`` <- ``refiner/`` safetensors (the 1080p refiner DiT),
+  linked as-is; native names, like the preview DiT.
+* ``turbo_vae/``    <- the EMA decoder weights of ``turbo_vae/checkpoint.ckpt``
+  (the release loads ``ema_state_dict``), ``module.`` prefix stripped, as
+  safetensors; the training-only ``aligned_feature_projection_heads`` and the
+  optimizer/discriminator state are dropped. The release's JSON config is
+  copied as ``config.json``.
 
-Deferred to the refiner / Turbo-VAE follow-up: ``refiner/`` and
-``turbo_vae/`` are not written.
+``transformer_2/`` and ``turbo_vae/`` are written only when the snapshot has
+them; they are loaded with ``refine_enabled=True``.
 
 Usage::
 
@@ -92,6 +99,28 @@ TRANSFORMER_CONFIG: dict[str, Any] = {
     "time_channel_dim": 64,
 }
 
+# Mirrors magi2_refiner_arch_config and the window attention of
+# magi2_refiner_data_proxy_config in configs/magi2_refiner.json
+# (Magi2RefinerArchConfig).
+REFINER_CONFIG: dict[str, Any] = {
+    "_class_name": "Magi2RefinerTransformer",
+    "num_layers": 30,
+    "hidden_size": 4096,
+    "head_dim": 128,
+    "num_query_groups": 8,
+    "video_in_channels": 48,
+    "audio_in_channels": 64,
+    "text_in_channels": 5120,
+    "mm_layers": [0, 1, 28, 29],
+    "local_attn_layers": list(range(30)),
+    "post_norm_layers": [],
+    "enable_attn_gating": True,
+    "window_block_size": [8, 4, 4],
+    "window_block_radius": [2, 2, 2],
+}
+
+TURBO_VAE_CONFIG_NAME = "TurboV3-Wan22-TinyShallow_7_7.json"
+
 SCHEDULER_CONFIG: dict[str, Any] = {
     "_class_name": "FlowUniPCMultistepScheduler",
     "num_train_timesteps": 1000,
@@ -149,6 +178,41 @@ def write_transformer(src: Path, dst: Path, mode: str) -> None:
     with open(out / "config.json", "w") as f:
         json.dump(TRANSFORMER_CONFIG, f, indent=2)
     print(f"  transformer/: {n} shards linked")
+
+
+def write_refiner(src: Path, dst: Path, mode: str) -> bool:
+    if not any((src / "refiner").glob("*.safetensors")):
+        print("  transformer_2/: skipped (no refiner/ shards in the snapshot)")
+        return False
+    out = dst / "transformer_2"
+    n = _link_safetensors_dir(src / "refiner", out, mode)
+    with open(out / "config.json", "w") as f:
+        json.dump(REFINER_CONFIG, f, indent=2)
+    print(f"  transformer_2/: {n} refiner shards linked")
+    return True
+
+
+def write_turbo_vae(src: Path, dst: Path) -> bool:
+    turbo_dir = src / "turbo_vae"
+    if not (turbo_dir / "checkpoint.ckpt").is_file():
+        print("  turbo_vae/: skipped (no turbo_vae/checkpoint.ckpt in the snapshot)")
+        return False
+    ckpt = torch.load(turbo_dir / "checkpoint.ckpt", map_location="cpu", weights_only=True, mmap=True)
+    # The release's get_turbo_vaed: ema_state_dict, else state_dict, else the file itself.
+    state = ckpt.get("ema_state_dict") or ckpt.get("state_dict") or ckpt
+    decoder = {}
+    for key, tensor in state.items():
+        key = key[len("module."):] if key.startswith("module.") else key
+        if key.startswith("decoder."):
+            decoder[key] = tensor.contiguous()
+        elif not key.startswith("aligned_feature_projection_heads."):
+            raise KeyError(f"Unexpected Turbo VAE key {key}")
+    out = dst / "turbo_vae"
+    out.mkdir(parents=True, exist_ok=True)
+    save_file(decoder, str(out / "diffusion_pytorch_model.safetensors"))
+    shutil.copy2(turbo_dir / TURBO_VAE_CONFIG_NAME, out / "config.json")
+    print(f"  turbo_vae/: {len(decoder)} decoder tensors extracted")
+    return True
 
 
 def write_text_encoder(text_dir: Path, dst: Path, mode: str) -> None:
@@ -258,7 +322,7 @@ def write_scheduler(dst: Path) -> None:
         json.dump(SCHEDULER_CONFIG, f, indent=2)
 
 
-def write_model_index(dst: Path) -> None:
+def write_model_index(dst: Path, refiner: bool = False, turbo_vae: bool = False) -> None:
     index = {
         "_class_name": "Magi2Pipeline",
         "_diffusers_version": "0.33.0",
@@ -272,13 +336,19 @@ def write_model_index(dst: Path) -> None:
         # audio loader; a plain string keeps the base loader from touching it.
         "audio_vae": "audio_vae",
     }
+    if refiner:
+        # Loaded only with refine_enabled=True.
+        index["transformer_2"] = ["diffusers", "Magi2RefinerTransformer"]
+    if turbo_vae:
+        # Loaded by Magi2Pipeline itself, like audio_vae.
+        index["turbo_vae"] = "turbo_vae"
     with open(dst / "model_index.json", "w") as f:
         json.dump(index, f, indent=2)
 
 
 def convert(src: str | None, dst: str, wan_vae_dir: str | None, text_encoder_dir: str | None, mode: str) -> None:
     src_dir = _resolve(src, MAGI2_REPO, MAGI2_REVISION,
-                       ["preview/*", "stable-audio-open-1.0/*", "text_encoder/*.json", "*.md"])
+                       ["preview/*", "refiner/*", "turbo_vae/*", "stable-audio-open-1.0/*", "text_encoder/*.json", "*.md"])
     dst_dir = Path(dst)
     dst_dir.mkdir(parents=True, exist_ok=True)
     print(f"src: {src_dir}\ndst: {dst_dir}")
@@ -290,11 +360,13 @@ def convert(src: str | None, dst: str, wan_vae_dir: str | None, text_encoder_dir
     vae_dir = Path(wan_vae_dir) if wan_vae_dir else _resolve(None, WAN22_VAE_REPO, allow=["vae/*"]) / "vae"
 
     write_transformer(src_dir, dst_dir, mode)
+    refiner = write_refiner(src_dir, dst_dir, mode)
     write_text_encoder(text_dir, dst_dir, mode)
     write_vae(vae_dir, dst_dir, mode)
     write_audio_vae(src_dir / "stable-audio-open-1.0", dst_dir)
+    turbo_vae = write_turbo_vae(src_dir, dst_dir)
     write_scheduler(dst_dir)
-    write_model_index(dst_dir)
+    write_model_index(dst_dir, refiner=refiner, turbo_vae=turbo_vae)
     print("done")
 
 
