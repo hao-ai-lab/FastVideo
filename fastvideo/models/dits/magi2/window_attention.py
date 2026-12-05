@@ -30,6 +30,8 @@ import torch
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
 
 TILE = 128
+# Padded attention lengths are multiples of this (see ``padded_length``).
+ATTN_LENGTH_BUCKET = 2048
 
 _KIND_VIDEO = 0
 _KIND_OTHER = 1
@@ -220,6 +222,7 @@ def flex_window_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, blo
 
 
 __all__ = [
+    "ATTN_LENGTH_BUCKET",
     "Magi2WindowLayout",
     "TILE",
     "build_window_block_mask",

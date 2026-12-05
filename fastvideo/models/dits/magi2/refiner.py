@@ -36,7 +36,7 @@ from fastvideo.models.dits.base import BaseDiT
 from fastvideo.models.dits.magi2.layers import (NUM_MODALITIES, ElementWiseFourierEmbed, Modality, ModalityDispatcher,
                                                 ModalityGroupedLinear, MultiModalityRMSNorm, apply_rotary_emb_torch,
                                                 get_coords, swiglu7)
-from fastvideo.models.dits.magi2.window_attention import (Magi2WindowLayout, flex_window_attention, padded_length,
+from fastvideo.models.dits.magi2.window_attention import (ATTN_LENGTH_BUCKET, Magi2WindowLayout, flex_window_attention, padded_length,
                                                           window_block_mask)
 
 logger = init_logger(__name__)
@@ -78,7 +78,10 @@ class Magi2RefinerAttention(nn.Module):
         seq_len = q.shape[0]
         if self.use_local_attn and layout is not None:
             # FlexAttention tiles are 128 tokens; the padding keys are masked.
-            pad = padded_length(seq_len) - seq_len
+            # Lengths are bucketed so that prompts of similar length (the
+            # cond and uncond passes, later requests) share one compiled
+            # kernel; whole padding tiles are skipped for real queries.
+            pad = padded_length(seq_len, ATTN_LENGTH_BUCKET) - seq_len
             q4, k4, v4 = (F.pad(t, (0, 0, 0, 0, 0, pad)).transpose(0, 1).unsqueeze(0) for t in (q, k, v))
             out = flex_window_attention(q4, k4, v4, window_block_mask(layout, seq_len + pad, q.device))
         else:
