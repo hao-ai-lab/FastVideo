@@ -109,6 +109,10 @@ Measured for the default 540p, 10 s, 100-step request (video and audio, CFG for 
 | Denoising | 10.2 s per step, 17 min for 100 steps | 5.0 s per step, 8.3 min for 100 steps |
 | Loading | 3.4 min | 6.5-16 min (shared network filesystem) |
 
+Image-to-video adds 1,681 tokens per CFG half for a 16:9 image (about 3% of the sequence). On 2x B200 the release's
+`sample_000` example ran at 10.8 s per step (18 min for 100 steps). Peak allocation was 140.9 GiB per GPU in PyTorch
+and 151.4 GiB in `nvidia-smi`, and loading took 5.3 min.
+
 GPUs with 80 GB have not been tested. At 4 GPUs the peak allocation alone leaves them almost no headroom; 6 GPUs
 (47 GB of weights each) is the next size that divides 12.
 
