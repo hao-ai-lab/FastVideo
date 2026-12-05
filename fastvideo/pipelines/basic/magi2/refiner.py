@@ -19,6 +19,8 @@ at 25 fps.
 from __future__ import annotations
 
 import copy
+import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -139,13 +141,62 @@ def refiner_initial_latent(latent: torch.Tensor, height: int, width: int, noise_
     return upsampled * sigma + noise.to(upsampled.device) * (1 - sigma**2)**0.5
 
 
-class Magi2RefinerStage(PipelineStage):
-    """Refines the preview latent to the refiner resolution (video only)."""
+class _HostSwap:
+    """Moves a module's weights between the GPU and reusable host buffers.
 
-    def __init__(self, transformer, scheduler) -> None:
+    The release runs the preview DiT and the refiner with ``ROUNDTRIP``
+    offload: each model is on the GPU only while it samples. Here the
+    weights are swapped into host buffers (pinned when ``pin``), allocated on
+    the first swap and reused afterwards, so later swaps are plain copies.
+    """
+
+    def __init__(self, module: torch.nn.Module, pin: bool) -> None:
+        self.module = module
+        self.pin = pin
+        self._host: dict[str, torch.Tensor] = {}
+
+    def _tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
+        for name, param in self.module.named_parameters(recurse=True):
+            yield f"p:{name}", param
+        for name, buf in self.module.named_buffers(recurse=True):
+            if buf is not None:
+                yield f"b:{name}", buf
+
+    @torch.no_grad()
+    def to_host(self) -> None:
+        for key, tensor in self._tensors():
+            if tensor.device.type == "cpu":
+                continue
+            host = self._host.get(key)
+            if host is None:
+                host = torch.empty(tensor.shape, dtype=tensor.dtype, device="cpu", pin_memory=self.pin)
+                self._host[key] = host
+            host.copy_(tensor, non_blocking=self.pin)
+            tensor.data = host
+        torch.cuda.synchronize()
+
+    @torch.no_grad()
+    def to_device(self, device: torch.device) -> None:
+        for _, tensor in self._tensors():
+            if tensor.device.type == "cpu":
+                tensor.data = tensor.data.to(device, non_blocking=self.pin)
+        torch.cuda.synchronize()
+
+
+class Magi2RefinerStage(PipelineStage):
+    """Refines the preview latent to the refiner resolution (video only).
+
+    With ``preview_transformer`` set, the preview DiT's weights wait in host
+    memory while the refiner samples (the release's ``ROUNDTRIP`` offload),
+    and the refiner's weights wait there while the rest of the pipeline runs.
+    """
+
+    def __init__(self, transformer, scheduler, preview_transformer=None, pin_memory: bool = True) -> None:
         super().__init__()
         self.transformer = transformer
         self.scheduler = scheduler
+        self._preview_swap = _HostSwap(preview_transformer, pin_memory) if preview_transformer is not None else None
+        self._refiner_swap = _HostSwap(transformer, pin_memory) if preview_transformer is not None else None
 
     def _velocity(self, latent: torch.Tensor, text: torch.Tensor, block_size: tuple[int, int, int]) -> torch.Tensor:
         packed = pack_refiner(latent[0], text, block_size)
@@ -195,6 +246,29 @@ class Magi2RefinerStage(PipelineStage):
         uncond_text = batch.negative_prompt_embeds[0][0].to(device=device, dtype=torch.float32)
         cfg = torch.tensor(scale, device=device)
 
+        if self._preview_swap is not None:
+            started = time.perf_counter()
+            self._preview_swap.to_host()
+            self._refiner_swap.to_device(device)
+            logger.info("MAGI-2 refiner: preview DiT to host, refiner to GPU in %.1f s", time.perf_counter() - started)
+        try:
+            latent = self._sample(latent, scheduler, cond_text, uncond_text, cfg, scale, block_size, fastvideo_args)
+        finally:
+            if self._preview_swap is not None:
+                started = time.perf_counter()
+                self._refiner_swap.to_host()
+                self._preview_swap.to_device(device)
+                logger.info("MAGI-2 refiner: refiner to host, preview DiT to GPU in %.1f s",
+                            time.perf_counter() - started)
+
+        batch.latents = latent
+        # The refined clip has twice the preview's frame rate.
+        batch.extra["output_fps"] = 2 * float(_first(batch.fps))
+        return batch
+
+    def _sample(self, latent: torch.Tensor, scheduler, cond_text: torch.Tensor, uncond_text: torch.Tensor,
+                cfg: torch.Tensor, scale: float, block_size: tuple[int, int,
+                                                                   int], fastvideo_args: FastVideoArgs) -> torch.Tensor:
         disable_tqdm = not getattr(fastvideo_args, "log_level_progress", True)
         for t in tqdm(scheduler.timesteps, disable=disable_tqdm):
             # As the release: guidance 0 runs the unconditional branch alone,
@@ -206,11 +280,7 @@ class Magi2RefinerStage(PipelineStage):
                 uncond = self._velocity(latent, uncond_text, block_size)
                 v = uncond + cfg * (cond - uncond)
             latent = scheduler.step(v, t, latent, return_dict=False)[0]
-
-        batch.latents = latent
-        # The refined clip has twice the preview's frame rate.
-        batch.extra["output_fps"] = 2 * float(_first(batch.fps))
-        return batch
+        return latent
 
     def verify_input(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> VerificationResult:
         result = VerificationResult()

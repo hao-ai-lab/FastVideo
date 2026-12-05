@@ -91,8 +91,13 @@ class Magi2Pipeline(ComposedPipelineBase):
                                                  scheduler=self.get_module("scheduler")))
         refiner = self.get_module("transformer_2") if fastvideo_args.refine_enabled else None
         if refiner is not None:
+            offload = fastvideo_args.pipeline_config.refiner_offload_preview
             self.add_stage(stage_name="refiner_stage",
-                           stage=Magi2RefinerStage(transformer=refiner, scheduler=self.get_module("scheduler")))
+                           stage=Magi2RefinerStage(
+                               transformer=refiner,
+                               scheduler=self.get_module("scheduler"),
+                               preview_transformer=self.get_module("transformer") if offload else None,
+                               pin_memory=fastvideo_args.pin_cpu_memory))
         turbo_vae = self.get_module("turbo_vae") if self._uses_turbo_vae(fastvideo_args) else None
         self.add_stage(stage_name="decoding_stage",
                        stage=Magi2DecodingStage(vae=self.get_module("vae"), turbo_vae=turbo_vae, pipeline=self))
