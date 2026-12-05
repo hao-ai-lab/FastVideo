@@ -65,18 +65,22 @@ generator.generate({
 ## Hardware
 
 The preview DiT is 228 GB in bf16, almost all of it routed experts. Sequence parallelism also shards the experts: with
-`num_gpus=N` each GPU keeps the experts of 12/N heads plus a replicated copy of the remaining ~10 GB, so `N` must
+`num_gpus=N` each GPU keeps 217 GB / N of routed experts plus a replicated copy of the remaining 11 GB, so `N` must
 divide 12. The 27B text encoder stays on the CPU and visits the GPU only to encode the prompts. The checkpoint is
 staged in host memory while each GPU keeps its slice, so loading needs about 150 GB of RAM.
 
-Measured on 2x B200 (180 GB each) for the default 540p, 10 s, 100-step request:
+Measured for the default 540p, 10 s, 100-step request (video and audio, CFG for both in one pass):
 
-| | Per GPU / total |
-|---|---|
-| DiT weights | 123 GB per GPU |
-| Peak GPU memory | 152 GB per GPU (143 GB allocated by PyTorch) |
-| Denoising | 10.2 s per step, 17 min for 100 steps (video and audio, CFG for both in one pass) |
-| Loading | 3.4 min |
+| Per GPU | 2x B200 (180 GB) | 4x H100 (94 GB) |
+|---|---|---|
+| DiT weights | 119 GB | 65 GB |
+| Peak allocated by PyTorch | 139.7 GiB | 75.3 GiB |
+| Peak in use on the device (`nvidia-smi`) | 148.7 GiB | not recorded |
+| Denoising | 10.2 s per step, 17 min for 100 steps | 5.0 s per step, 8.3 min for 100 steps |
+| Loading | 3.4 min | 6.5-16 min (shared network filesystem) |
+
+GPUs with 80 GB have not been tested. At 4 GPUs the peak allocation alone leaves them almost no headroom; 6 GPUs
+(47 GB of weights each) is the next size that divides 12.
 
 On Blackwell the routed experts run through PyTorch grouped GEMMs; on Hopper they use the release's Triton kernel
 (vendored in `fastvideo/models/dits/magi2/mh_moe_triton.py`). Attention calls PyTorch's fused SDPA kernels directly,
@@ -93,6 +97,10 @@ required.
 - Token packing, prompt normalization, the Qwen3.5-27B prompt embeddings and the converted Stable Audio decoder match
   exactly.
 - Two-GPU sequence/expert parallelism matches the single-GPU forward within bf16 tolerance.
+- End to end on 4x H100 against SandAI's own pipeline, with its starting noise and prompt embeddings fed to FastVideo:
+  after 2 and after 100 steps the final latents differ from SandAI's no more than two FastVideo runs differ from each
+  other (bf16 MoE accumulation is not deterministic). The decoded videos show the same shot and camera move, and the
+  speech falls at the same time.
 
 See `tests/local_tests/magi2/README.md` for how to run them.
 
