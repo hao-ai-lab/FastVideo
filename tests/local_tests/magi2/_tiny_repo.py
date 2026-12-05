@@ -53,7 +53,12 @@ def build(src: Path, dst: Path, refiner: bool = False) -> None:
     dst.mkdir(parents=True)
     for sub in _SHARED:
         (dst / sub).symlink_to((src / sub).resolve(), target_is_directory=True)
-    shutil.copy(src / "model_index.json", dst / "model_index.json")
+    # Only the components built or linked here; the source may also declare the
+    # refiner and the Turbo VAE, which only ``--refiner`` adds.
+    index = json.loads((src / "model_index.json").read_text())
+    for name in ("transformer_2", "turbo_vae"):
+        index.pop(name, None)
+    (dst / "model_index.json").write_text(json.dumps(index, indent=2))
 
     dit = Magi2PreviewTransformer(tiny_fastvideo_config(), hf_config={})
     randomize_(dit, seed=0)
