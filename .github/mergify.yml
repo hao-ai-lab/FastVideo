@@ -208,14 +208,6 @@ pull_request_rules:
       label:
         add: ["scope: docs"]
 
-  - name: "label scope: studio"
-    conditions:
-      - files~=^apps/fastvideo_studio/
-      - -closed
-    actions:
-      label:
-        add: ["scope: studio"]
-
   - name: "label scope: model"
     conditions:
       - or:
