@@ -164,6 +164,7 @@ class _HostSwap:
 
     @torch.no_grad()
     def to_host(self) -> None:
+        moved = False
         for key, tensor in self._tensors():
             if tensor.device.type == "cpu":
                 continue
@@ -173,14 +174,19 @@ class _HostSwap:
                 self._host[key] = host
             host.copy_(tensor, non_blocking=self.pin)
             tensor.data = host
-        torch.cuda.synchronize()
+            moved = True
+        if moved:
+            torch.cuda.synchronize()
 
     @torch.no_grad()
     def to_device(self, device: torch.device) -> None:
+        moved = False
         for _, tensor in self._tensors():
             if tensor.device.type == "cpu":
                 tensor.data = tensor.data.to(device, non_blocking=self.pin)
-        torch.cuda.synchronize()
+                moved = True
+        if moved:
+            torch.cuda.synchronize()
 
 
 class Magi2RefinerStage(PipelineStage):
@@ -197,6 +203,10 @@ class Magi2RefinerStage(PipelineStage):
         self.scheduler = scheduler
         self._preview_swap = _HostSwap(preview_transformer, pin_memory) if preview_transformer is not None else None
         self._refiner_swap = _HostSwap(transformer, pin_memory) if preview_transformer is not None else None
+        if self._refiner_swap is not None:
+            # The loader puts the refiner on the GPU; it waits in host memory
+            # until the first refinement.
+            self._refiner_swap.to_host()
 
     def _velocity(self, latent: torch.Tensor, text: torch.Tensor, block_size: tuple[int, int, int]) -> torch.Tensor:
         packed = pack_refiner(latent[0], text, block_size)
