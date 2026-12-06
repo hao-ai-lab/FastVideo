@@ -6,14 +6,14 @@ layers 2-37 route every token's 3072 channels through 12 independent heads of 25
 hyper-connected (mHC) residual streams and attention sinks. Prompts are encoded with Qwen3.5-27B, the video is decoded
 with the Wan2.2 VAE and the audio with Stable Audio Open's autoencoder.
 
-FastVideo supports the release's 540p text-to-video path, which runs the preview DiT alone. The 1080p refiner, the
-Turbo VAE decoder and image-to-video are not supported yet.
+FastVideo supports the release's 540p text-to-video path, which runs the preview DiT alone, and its 1080p path, which
+adds a 6.7B refiner DiT and the Turbo VAE decoder. Image-to-video is not supported yet.
 
 ## Model
 
 | Source | Pipeline | Workloads | Example |
 |---|---|---|---|
-| `sand-ai/MAGI-2-preview` (converted) | `Magi2Pipeline` | T2V (with audio) | [`basic_magi2.py`](https://github.com/hao-ai-lab/FastVideo/blob/main/examples/inference/basic/basic_magi2.py) |
+| `sand-ai/MAGI-2-preview` (converted) | `Magi2Pipeline` | T2V (with audio) | [`basic_magi2.py`](https://github.com/hao-ai-lab/FastVideo/blob/main/examples/inference/basic/basic_magi2.py) (540p), [`basic_magi2_1080p.py`](https://github.com/hao-ai-lab/FastVideo/blob/main/examples/inference/basic/basic_magi2_1080p.py) (1080p) |
 
 The release is not in Diffusers layout. Convert it once; the large tensors are hard-linked (or symlinked across
 filesystems), not copied:
@@ -23,7 +23,9 @@ python scripts/checkpoint_conversion/convert_magi2_to_fastvideo.py \
     --src /path/to/MAGI-2-preview --dst /path/to/MAGI-2-preview-FastVideo
 ```
 
-The converter downloads the Diffusers Wan2.2 VAE (`Wan-AI/Wan2.2-TI2V-5B-Diffusers`, `vae/` only) and, if the release
+If the snapshot has `refiner/` and `turbo_vae/`, the converter also writes `transformer_2/` (the refiner shards, linked)
+and `turbo_vae/` (the decoder's EMA weights, extracted from the training checkpoint). The converter downloads the
+Diffusers Wan2.2 VAE (`Wan-AI/Wan2.2-TI2V-5B-Diffusers`, `vae/` only) and, if the release
 snapshot has no text-encoder weights, `Qwen/Qwen3.5-27B` (its `text_encoder/` is byte-identical to that repo). A
 directory whose name contains `magi-2`, or whose `model_index.json` declares `Magi2Pipeline`, resolves to this
 pipeline. The defaults come from the `magi2_preview_540p` preset:
@@ -40,6 +42,34 @@ pipeline. The defaults come from the `magi2_preview_540p` preset:
 MAGI-2 is trained on long structured captions (`global_layer`, `dynamic_layer`, ...). A JSON prompt is rendered to the
 same compact text the release feeds its text encoder; `basic_magi2.py` runs the release's own text-to-video example.
 The release README ships system prompts for an LLM that writes such captions from a plain description.
+
+## 1080p
+
+`refine_enabled=True` loads the refiner and the Turbo VAE and runs the release's `1080p` preset (`magi2_refiner_1080p`)
+after the 540p preview, which is unchanged:
+
+| Setting | Default |
+|---|---|
+| Upsampling | The preview latent (32 x 32 x 56) is interpolated trilinearly to twice the frame rate and the target grid (63 x 68 x 120 for 1920x1088), then re-noised to step 220 of a zero-terminal-SNR DDPM schedule |
+| Refiner | 5 flow-UniPC steps with shift 5, video CFG 2.0 (cond and uncond as two passes); video and text tokens only |
+| Window attention | Video tokens in 8x4x4-latent blocks attend to blocks within 2 blocks in t, h and w, plus the text; text attends to everything |
+| Output | 249 frames at 1920x1088, 25 fps, decoded with the Turbo VAE (bf16, sliding window); the audio is the preview's |
+
+`refine_num_inference_steps` and `refine_guidance_scale` on `VideoGenerator.from_pretrained` override the step count
+and the CFG scale; the refiner size, shift and noise level are `Magi2T2VConfig.refiner_*` fields. The refiner draws its
+noise from the request's generator after the preview's, so a seed reproduces the whole clip. The release's MagiAttention
+call is a FlexAttention block mask in FastVideo, computed from the block grid without materializing the mask. The
+attention length is padded to a multiple of 2048, so the conditional and unconditional passes (whose prompts differ in
+length) share one compiled kernel.
+
+As in the release, only one DiT is on the GPU at a time: the refiner waits in pinned host memory while the preview
+samples, and the preview's weights move there while the refiner samples
+(`Magi2T2VConfig.refiner_offload_preview`, on by default). The first 1080p request also allocates the preview's
+pinned host buffers during its swap; later requests reuse them (see [Hardware](#hardware)).
+
+`Magi2T2VConfig.video_decoder` picks the video decoder: `"auto"` (the default) uses the Turbo VAE after the refiner and
+the Wan2.2 VAE otherwise, `"turbo"` and `"wan"` force one. The release decodes its 540p output with the Turbo VAE as
+well; `video_decoder="turbo"` reproduces that.
 
 ## Usage
 
@@ -82,6 +112,21 @@ Measured for the default 540p, 10 s, 100-step request (video and audio, CFG for 
 GPUs with 80 GB have not been tested. At 4 GPUs the peak allocation alone leaves them almost no headroom; 6 GPUs
 (47 GB of weights each) is the next size that divides 12.
 
+Measured for the 1080p request (the same 540p preview, then 5 refiner steps with CFG and the Turbo VAE decode), the
+first request after loading:
+
+| Per GPU | 2x B200 (180 GB) |
+|---|---|
+| Weights on the GPU | The preview's 119 GB while it samples, the refiner's 13 GB (replicated) while it samples |
+| Peak allocated by PyTorch | 139.7 GiB in the preview, 117.1 GiB in the refiner, 149.6 GiB in the Turbo VAE decode |
+| Peak in use on the device (`nvidia-smi`) | 149.4 GiB through the refiner, 175.0 GiB while decoding and saving the video |
+| Preview | 10.2 s per step, 17 min for 100 steps |
+| Weight swap | 55 s to move the preview to host and the refiner to the GPU, 2.5 s back |
+| Refiner | 21.8 s per step (two passes), 120 s for 5 steps including the first step's compilation |
+| Turbo VAE decode | 10.2 s for 249 frames at 1920x1088 |
+| Whole request | 20.5 min |
+| Loading | 5.2 min |
+
 On Blackwell the routed experts run through PyTorch grouped GEMMs; on Hopper they use the release's Triton kernel
 (vendored in `fastvideo/models/dits/magi2/mh_moe_triton.py`). Attention calls PyTorch's fused SDPA kernels directly,
 because the sink correction needs the softmax log-sum-exp. FlashAttention-3, MagiAttention and MagiCompiler are not
@@ -97,6 +142,12 @@ required.
 - Token packing, prompt normalization, the Qwen3.5-27B prompt embeddings and the converted Stable Audio decoder match
   exactly.
 - Two-GPU sequence/expert parallelism matches the single-GPU forward within bf16 tolerance.
+- The refiner matches the official one bit for bit on a reduced configuration and on real-weight layers 0-2, with
+  FlexAttention on both sides (the official side on the mask spelled out from its own `(q_range, k_range)` pairs).
+  Its packing, window mask (including the full 1080p layout), noise schedule and re-noised starting latent match
+  exactly. Against the release's own non-Hopper attention (FlashAttention 2 per range with log-sum-exp merging) the
+  port differs as much as the official model does when it uses FlexAttention instead (relative L2 0.0063 for both).
+- The converted Turbo VAE decodes bit for bit like the official decoder with the release weights.
 - End to end on 4x H100 against SandAI's own pipeline, with its starting noise and prompt embeddings fed to FastVideo:
   after 2 and after 100 steps the final latents differ from SandAI's no more than two FastVideo runs differ from each
   other (bf16 MoE accumulation is not deterministic). The decoded videos show the same shot and camera move, and the
