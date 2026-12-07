@@ -21,8 +21,12 @@ def test_direct_reruns_only_repair_failed_aggregates():
 def test_aggregate_requires_the_complete_lane_set():
     source = WORKFLOW.read_text(encoding="utf-8")
 
-    assert "fastcheck.size === 5" in source
-    assert "fullSuiteOnly.size === 13" in source
+    assert "github.rest.repos.getContent" in source
+    assert "path: '.buildkite/pipeline.yml'" in source
+    assert "let expectedFastcheck = 5;" in source
+    assert "let expectedFullSuiteOnly = 13;" in source
+    assert "fastcheck.size === expectedFastcheck" in source
+    assert "fullSuiteOnly.size === expectedFullSuiteOnly" in source
     assert "'buildkite/pr-fastcheck/microscope-'" in source
     assert "'buildkite/ci/microscope-'" in source
 
@@ -41,6 +45,7 @@ def test_lane_counts_match_the_buildkite_pipeline():
 
     assert fastcheck, "no Fastcheck lanes found in .buildkite/pipeline.yml"
     assert full_suite, "no Full Suite lanes found in .buildkite/pipeline.yml"
-    assert f"fastcheck.size === {len(fastcheck)}" in source
-    assert f"fullSuiteOnly.size === {len(full_suite)}" in source
-    assert f"All {len(fastcheck) + len(full_suite)} full suite tests passed" in source
+    assert f"let expectedFastcheck = {len(fastcheck)};" in source
+    assert f"let expectedFullSuiteOnly = {len(full_suite)};" in source
+    assert "const totalFullSuite = expectedFastcheck + expectedFullSuiteOnly;" in source
+    assert "All ${totalFullSuite} full suite tests passed" in source

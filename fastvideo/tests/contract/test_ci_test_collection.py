@@ -455,8 +455,10 @@ def test_slurm_lane_status_contexts_are_unique_and_aggregatable():
     assert "'buildkite/ci/microscope-'," in aggregate
     assert "'buildkite/ci/test-tube-'," in aggregate
     assert "'buildkite/ci/bar-chart-'," in aggregate
-    assert "fastcheck.size === 5" in aggregate
-    assert "fullSuiteOnly.size === 13" in aggregate
+    assert "let expectedFastcheck = 5;" in aggregate
+    assert "let expectedFullSuiteOnly = 13;" in aggregate
+    assert "fastcheck.size === expectedFastcheck" in aggregate
+    assert "fullSuiteOnly.size === expectedFullSuiteOnly" in aggregate
     assert "fastcheckPassed" in aggregate
 
 
