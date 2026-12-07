@@ -208,6 +208,8 @@ class FlowUniPCMultistepScheduler(SchedulerMixin, ConfigMixin, BaseScheduler):
                 assert num_inference_steps is not None
                 sigmas = np.linspace(self.sigma_max, self.sigma_min,
                                      num_inference_steps + 1).copy()[:-1]  # pyright: ignore
+            elif not isinstance(sigmas, np.ndarray):
+                sigmas = np.asarray(sigmas, dtype=np.float64)
 
         if self.config.use_dynamic_shifting:
             assert mu is not None
@@ -216,7 +218,6 @@ class FlowUniPCMultistepScheduler(SchedulerMixin, ConfigMixin, BaseScheduler):
             if not use_karras_sigmas:
                 if shift is None:
                     shift = self.config.shift
-                assert isinstance(sigmas, np.ndarray)
                 sigmas = shift * sigmas / (1 + (shift - 1) * sigmas)  # pyright: ignore
 
         if self.config.final_sigmas_type == "sigma_min":
