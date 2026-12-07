@@ -886,6 +886,13 @@ class WanTransformer3DModel(BaseDiT):
             timestep_seq_len=ts_seq_len,
             r_timestep=r_timestep)
         if ts_seq_len is not None:
+            # Per-token timesteps (Wan2.2 TI2V, Lucy Edit) give one modulation
+            # row per token of the full sequence. hidden_states was sharded
+            # (and padded) along the sequence above, so shard the per-token
+            # modulation the same way; otherwise every block would broadcast a
+            # local shard against the full-length shift/scale/gate.
+            timestep_proj, _ = sequence_model_parallel_shard(timestep_proj, dim=1)
+            temb, _ = sequence_model_parallel_shard(temb, dim=1)
             # batch_size, seq_len, 6, inner_dim
             timestep_proj = timestep_proj.unflatten(2, (6, -1))
         else:
