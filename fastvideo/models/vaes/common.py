@@ -220,7 +220,16 @@ class ParallelTiledVAE(ABC):
             local_results.append(decoded_flat)
             local_dim_metadata.append(shape)
 
-        results = torch.cat(local_results, dim=0).contiguous()
+        if local_results:
+            results = torch.cat(local_results, dim=0).contiguous()
+        else:
+            # The ceil split hands out tiles_per_rank tiles per rank, so the
+            # trailing ranks can run out (for example 28 tiles on 8 ranks is
+            # 4,4,4,4,4,4,4,0, and fewer tiles than ranks leaves several
+            # empty). Such a rank must still join every collective below with
+            # an empty contribution, otherwise the ranks that do have tiles
+            # block in all_gather until the process group times out.
+            results = torch.empty(0, device=z.device, dtype=z.dtype)
         del local_results
         # first gather size to pad the results
         local_size = torch.tensor([results.size(0)], device=results.device, dtype=torch.int64)
