@@ -58,9 +58,6 @@ image = (modal.Image.from_registry(image_ref, add_python="3.12").run_commands("r
              "HF_REPO_ID": "FastVideo/performance-tracking",
          }))
 
-dreamverse_image = (image.run_commands("curl -fsSL https://deb.nodesource.com/setup_22.x | bash -").apt_install(
-    "nodejs").run_commands("node --version && npm --version"))
-
 # Per-job/per-invocation values are injected into the container environment at
 # RUNTIME via this secret (attached to every function below), so the image
 # stays identical across jobs. Consumers (run_test_command's checkout,
@@ -357,42 +354,6 @@ def run_self_forcing_tests():
 @app.function(gpu="L40S:1", image=image, timeout=900, secrets=[ci_env_secret])
 def run_unit_test():
     run_test("bash .buildkite/scripts/unit_test.sh")
-
-
-# TODO: David: GPU only used to resolve import time requirement (not needed for this test). Maybe make those imports lazy?
-@app.function(gpu="L40S:1", image=dreamverse_image, timeout=1800, secrets=[ci_env_secret])
-def run_dreamverse_app_tests():
-    run_test_command(install_command="",
-                     build_kernel=False,
-                     test_command="""
-        uv pip install -e ".[test,dreamverse]" &&
-        export PYTHONPATH=/FastVideo/apps/dreamverse:$PYTHONPATH &&
-        pytest apps/dreamverse/dreamverse/tests -q &&
-        cd apps/dreamverse/web &&
-        npm ci &&
-        npm run typecheck &&
-        npm test &&
-        npx playwright install --with-deps chromium webkit firefox &&
-        bash -c '
-            set -e
-            BACKEND_PORT="${BACKEND_PORT:-8009}"
-            python -m uvicorn dreamverse.mock_server:app --host 127.0.0.1 --port "$BACKEND_PORT" &
-            MOCK_SERVER_PID=$!
-            trap "kill $MOCK_SERVER_PID 2>/dev/null || true" EXIT
-            for i in {1..30}; do
-                curl -fsS "http://127.0.0.1:$BACKEND_PORT/healthz" && break
-                sleep 1
-            done
-            curl -fsS "http://127.0.0.1:$BACKEND_PORT/healthz"
-            BACKEND_HOST=127.0.0.1 BACKEND_PORT="$BACKEND_PORT" CI=1 \
-                npm run e2e -- \
-                    --project=chromium \
-                    --project=webkit \
-                    --project=firefox \
-                    --project=mobile-safari \
-                    --project=mobile-chromium
-        '
-        """)
 
 
 @app.function(gpu="L40S:1",

@@ -242,7 +242,6 @@ switch and VAE gates do not depend on an unused attention backend.
 | Transformer | `transformer` | 1 | Universal Fastcheck |
 | Kernel | `kernel_tests` | 1 | Universal Fastcheck |
 | Unit | `unit_test` | 1 | Universal Fastcheck |
-| DreamVerse | `dreamverse_app` | 1 | Universal Fastcheck |
 | Golden gate | `golden_gate` | 1 | Model, pipeline, attention, layer, or output changes |
 | SSIM | `ssim` | 4 | Matching model/SSIM paths; focused files when possible |
 | LoRA inference | `inference_lora` | 1 | LoRA inference/shared LoRA paths |
@@ -437,7 +436,6 @@ Valid direct test names:
 | `/test transformer` | `transformer` |
 | `/test kernel` | `kernel_tests` |
 | `/test unit` | `unit_test` |
-| `/test dreamverse` | `dreamverse_app` |
 | `/test ssim` | `ssim` |
 | `/test golden-gate` | `golden_gate` |
 | `/test training` | `training` |
@@ -516,7 +514,6 @@ Scope labels are inferred from changed files.
 | `scope: infra` | `.github/`, `.buildkite/`, `fastvideo/tests/`, `docker/` |
 | `scope: distributed` | `fastvideo/distributed/` |
 | `scope: docs` | `docs/` |
-| `scope: studio` | `apps/fastvideo_studio/` |
 | `scope: model` | `fastvideo/models/`, `fastvideo/layers/`, `fastvideo/configs/models/` |
 
 Process labels:
