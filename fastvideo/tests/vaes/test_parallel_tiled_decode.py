@@ -1,12 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU tests for ``ParallelTiledVAE.parallel_tiled_decode``.
-
-Each simulated sequence-parallel rank runs in its own thread, and the three
-``torch.distributed`` collectives the decode uses are replaced by a
-barrier-synchronized in-process exchange. The real tile assignment, gather and
-merge code runs unchanged and is compared bit-exactly with the serial
-``tiled_decode``.
-"""
+"""CPU tests for ``ParallelTiledVAE.parallel_tiled_decode``."""
 
 import threading
 from types import SimpleNamespace
@@ -20,11 +13,6 @@ from fastvideo.models.vaes.common import ParallelTiledVAE
 
 
 class _ToyCausalVAE(ParallelTiledVAE):
-    """Shape-faithful stand-in for a causal video VAE decoder.
-
-    Latent ``T`` frames decode to ``4 * (T - 1) + 1`` pixel frames and each
-    latent pixel becomes an 8x8 block, like HunyuanVideo's VAE.
-    """
 
     def __init__(self) -> None:
         super().__init__(
@@ -56,7 +44,6 @@ class _ToyCausalVAE(ParallelTiledVAE):
 
 
 class _ThreadedCollectives:
-    """In-process stand-in for the collectives ``parallel_tiled_decode`` calls."""
 
     def __init__(self, world_size: int) -> None:
         self.world_size = world_size
@@ -113,16 +100,10 @@ def _run_parallel_decode(monkeypatch, z: torch.Tensor, world_size: int) -> list:
 @pytest.mark.parametrize(
     ("latent_shape", "world_size"),
     [
-        # 3x3 spatial tiles, one temporal tile: 9 tiles over 4 ranks is
-        # assigned 3/3/3/0, so the last rank has nothing to decode.
-        ((1, 4, 1, 9, 9), 4),
-        # 4x7 spatial tiles (the HunyuanVideo 720x1280 single-frame layout):
-        # 28 tiles over 8 ranks is assigned 4 x 7 ranks and 0 to the last.
-        ((1, 4, 1, 12, 20), 8),
-        # Fewer tiles than ranks.
-        ((1, 4, 1, 3, 3), 4),
-        # Every rank gets work; guards the ordinary path.
-        ((1, 4, 6, 9, 9), 4),
+        pytest.param((1, 4, 1, 9, 9), 4, id="9-tiles-4-ranks-last-empty"),
+        pytest.param((1, 4, 1, 12, 20), 8, id="28-tiles-8-ranks-last-empty"),
+        pytest.param((1, 4, 1, 3, 3), 4, id="fewer-tiles-than-ranks"),
+        pytest.param((1, 4, 6, 9, 9), 4, id="every-rank-has-tiles"),
     ],
 )
 def test_parallel_tiled_decode_matches_serial_when_a_rank_has_no_tiles(monkeypatch, latent_shape, world_size):
