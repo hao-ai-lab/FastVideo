@@ -188,13 +188,6 @@ class EnvChoice(EnvField[str]):
         return value
 
 
-def get_default_cache_root() -> str:
-    return os.getenv(
-        "XDG_CACHE_HOME",
-        os.path.join(os.path.expanduser("~"), ".cache"),
-    )
-
-
 def get_default_config_root() -> str:
     return os.getenv(
         "XDG_CONFIG_HOME",
@@ -259,11 +252,6 @@ FASTVIDEO_CONFIG_ROOT = EnvPath(
     category="path",
     doc="Root directory for FastVideo configuration files, at runtime and at installation. "
     "Defaults to ~/.config/fastvideo, or $XDG_CONFIG_HOME/fastvideo when XDG_CONFIG_HOME is set.")
-FASTVIDEO_CACHE_ROOT = EnvPath(
-    lambda: os.path.expanduser(os.path.join(get_default_cache_root(), "fastvideo")),
-    category="path",
-    doc="Root directory for FastVideo cache files. "
-    "Defaults to ~/.cache/fastvideo, or $XDG_CACHE_HOME/fastvideo when XDG_CACHE_HOME is set.")
 FASTVIDEO_REASON1_WEIGHTS_PATH = EnvStr(None,
                                         category="path",
                                         doc="Local path or Hugging Face id of Reason1 weights to load instead of the "
@@ -426,6 +414,12 @@ FASTVIDEO_DISABLE_VSA64_FUSED_LAYOUT = EnvBool(
     category="attention",
     doc="VIDEO_SPARSE_ATTN keeps the original tile scatter and BSHD->BHSD transposes instead of the fused Triton "
     "layout kernel that no-grad SM100 BF16 head_dim-128 forwards with 64-token tiles use by default.")
+FASTVIDEO_FLASHINFER_PREFILL_BACKEND = EnvChoice(
+    "single",
+    choices=("single", "cudnn"),
+    category="attention",
+    doc="FlashInfer prefill implementation: single per sample or batched cuDNN SDPA.",
+)
 
 # ================== Performance ==================
 
@@ -681,24 +675,6 @@ FASTVIDEO_LTX2_USE_DISTILLED_SIGMAS = EnvBool(
     category="sampling",
     doc="LTX-2 uses the distilled sigma schedule when FastVideoArgs.ltx2_use_distilled_sigmas is also true.",
     deprecated_names=("LTX2_USE_DISTILLED_SIGMAS", ))
-
-# ================== Evaluation ==================
-
-FASTVIDEO_EVAL_CACHE = EnvPath(lambda: os.path.join(FASTVIDEO_CACHE_ROOT.get(), "eval"),
-                               category="eval",
-                               doc="Cache directory for evaluation models and datasets. Defaults to "
-                               "$FASTVIDEO_CACHE_ROOT/eval.")
-FASTVIDEO_PHYSICS_IQ_BUCKET_URL = EnvStr("https://storage.googleapis.com/physics-iq-benchmark",
-                                         category="eval",
-                                         doc="Base URL of the Physics-IQ benchmark bucket.")
-FASTVIDEO_VBENCH_FULL_INFO_JSON = EnvStr(None,
-                                         category="eval",
-                                         doc="Path to VBench_full_info.json, used instead of the vendored copy.",
-                                         deprecated_names=("VBENCH_FULL_INFO_JSON", ))
-FASTVIDEO_FVD_REF_FEATURES = EnvStr(None, category="eval", doc="Cached reference-feature file for the FVD metric.")
-FASTVIDEO_FAD_REF_FEATURES = EnvStr(None,
-                                    category="eval",
-                                    doc="Cached reference-feature file for the audio Frechet distance metric.")
 
 # ================== MiniMax-H3 single-GPU switches ==================
 
@@ -1036,6 +1012,11 @@ FASTVIDEO_TEST_HUNYUAN15_OVERFIT_OUTPUT_DIR = EnvStr("data/hunyuan15_overfit_pre
 
 # Switches and paths that only tests read. Each old name stays readable, with a
 # warning, until the next minor release.
+FASTVIDEO_PERFORMANCE_DASHBOARD_FRONTEND_DIST = EnvStr(
+    "",
+    category="path",
+    doc="Built performance dashboard frontend dist directory (e.g. from fastvideo-project/fastvideo-apps).",
+)
 FASTVIDEO_TEST_SSIM_REFERENCE_HF_REPO = EnvStr("FastVideo/ssim-reference-videos",
                                                category="test",
                                                doc="Hugging Face repository that holds the SSIM reference videos.",

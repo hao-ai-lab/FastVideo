@@ -781,7 +781,7 @@ def _load_lpips() -> object | None:
     try:
         import lpips  # noqa: PLC0415 - optional dependency.
     except ImportError:
-        print("LPIPS requested but the `lpips` package is not installed; skipping (install `.[eval]`).")
+        print("LPIPS requested but the `lpips` package is not installed; skipping (install `lpips`).")
         return None
     return lpips.LPIPS(net="alex")
 

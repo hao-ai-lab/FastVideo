@@ -25,7 +25,6 @@ fastvideo/
 ├── dataset/         # Dataloaders (pre-commit excluded — minimal lint surface)
 ├── distributed/     # SP/TP groups, device communicators, init helpers
 ├── entrypoints/     # cli/, openai/, streaming/, video_generator.py
-├── eval/            # Evaluation harnesses, datasets, and reference scores
 ├── hooks/           # Runtime hook system for pipelines
 ├── layers/          # Tensor-parallel linears + attention wrappers (port targets)
 ├── logging_utils/   # Log formatters shared by the CLI and serving paths
