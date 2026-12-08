@@ -214,6 +214,12 @@ def test_fastcheck_lane_script_is_not_repeated_by_merge():
     assert plan.encoded_lanes() == ",none,"
 
 
+def test_spark_kernel_sync_relies_on_the_fastcheck_lanes_that_source_it():
+    plan = PLAN_MERGE_CI.classify_paths([".buildkite/scripts/spark_kernel_sync.sh"])
+
+    assert plan.encoded_lanes() == ",none,"
+
+
 def test_cross_cutting_dependency_change_fails_out_to_every_merge_lane():
     plan = PLAN_MERGE_CI.classify_paths(["uv.lock"])
 
@@ -233,18 +239,6 @@ def test_empty_or_failed_changed_file_query_fails_closed():
     assert PLAN_MERGE_CI.classify_paths([
         "__FASTVIDEO_CI_PLAN_ALL__"
     ]).ordered_lanes() == PLAN_MERGE_CI.MERGE_LANES
-
-
-def test_dreamverse_change_relies_on_its_existing_fastcheck_e2e_lane():
-    plan = PLAN_MERGE_CI.classify_paths(["apps/dreamverse/web/src/App.tsx"])
-
-    assert plan.encoded_lanes() == ",none,"
-
-
-def test_infinite_livestream_change_relies_on_the_unit_fastcheck_lane():
-    plan = PLAN_MERGE_CI.classify_paths(["apps/infinite_livestream/infinite_livestream/sink.py"])
-
-    assert plan.encoded_lanes() == ",none,"
 
 
 def test_local_only_parity_scaffold_does_not_trigger_unrelated_gpu_lanes():

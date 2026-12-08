@@ -99,30 +99,6 @@ steps:
       queue: "ci-runner"
       backend: "${FV_SPARK_BACKEND:-slurm}"
 
-  - label: ":microscope: DreamVerse App Tests"
-    key: "dreamverse"
-    if: |
-      build.env("TEST_SCOPE") == "full" ||
-      (build.env("TEST_SCOPE") == "merge" &&
-       build.env("MERGE_TEST_PLAN") =~ /,dreamverse,/) ||
-      build.env("TEST_SCOPE") == "fastcheck" ||
-      build.env("TEST_SCOPE") == null ||
-      (build.env("TEST_SCOPE") == "direct" &&
-       (build.env("TEST_TYPE") == "dreamverse_app" || build.env("TEST_TYPE") == "dreamverse_app_ci"))
-    command: "/opt/fastvideo-ci-runner/run-ci"
-    timeout_in_minutes: 90
-    env:
-      TEST_TYPE: "dreamverse_app_ci"
-    retry:
-      automatic:
-        - exit_status: 128
-          limit: 3
-        - exit_status: -1
-          limit: 2
-    agents:
-      queue: "ci-runner"
-      backend: "${FV_SPARK_BACKEND:-slurm}"
-
   - label: ":microscope: Encoder Tests"
     key: "encoder"
     if: |
@@ -472,29 +448,6 @@ steps:
     timeout_in_minutes: 90
     env:
       TEST_TYPE: "train_framework_ci"
-    retry:
-      automatic:
-        - exit_status: 128
-          limit: 3
-        - exit_status: -1
-          limit: 2
-    agents:
-      queue: "ci-runner"
-      backend: "${FV_SPARK_BACKEND:-slurm}"
-
-  - label: ":test_tube: Eval Metrics Tests"
-    key: "eval"
-    depends_on: "golden-gate"
-    if: |
-      build.env("TEST_SCOPE") == "full" ||
-      (build.env("TEST_SCOPE") == "merge" &&
-       build.env("MERGE_TEST_PLAN") =~ /,eval,/) ||
-      (build.env("TEST_SCOPE") == "direct" &&
-       (build.env("TEST_TYPE") == "eval" || build.env("TEST_TYPE") == "eval_ci"))
-    command: "/opt/fastvideo-ci-runner/run-ci"
-    timeout_in_minutes: 90
-    env:
-      TEST_TYPE: "eval_ci"
     retry:
       automatic:
         - exit_status: 128

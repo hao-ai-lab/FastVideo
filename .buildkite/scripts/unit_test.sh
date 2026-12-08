@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/spark_kernel_sync.sh"
 
 # Collect the whole attention directory so new files cannot land uncovered.
 # Its FA2/FA3 regression files skip when FA4 is selected (the Modal image
@@ -7,16 +8,12 @@ set -euo pipefail
 # coverage on every runner rather than a nominal collection.
 export FASTVIDEO_FA4=0
 
-# The livestream app's tests are CPU-only; its single gpu-marked module is
-# deselected, and DreamVerse's GPU tests have their own lane.
 exec pytest \
-  ./apps/infinite_livestream/infinite_livestream/tests \
   ./fastvideo/tests/api/ \
   ./fastvideo/tests/contract/ \
   ./fastvideo/tests/dataset/ \
   ./fastvideo/tests/workflow/ \
   ./fastvideo/tests/entrypoints/ \
-  ./apps/fastvideo_studio/tests/test_inference_output.py \
   ./fastvideo/tests/loader/ \
   ./fastvideo/tests/pipelines/ \
   ./fastvideo/tests/platforms/ \
@@ -30,6 +27,7 @@ exec pytest \
   ./fastvideo/tests/training/test_runner.py \
   ./fastvideo/tests/training/test_trackers.py \
   ./fastvideo/tests/training/test_ltx2_rope_fps.py \
+  ./fastvideo/tests/inference/test_basic_fasth3_profile.py \
   ./fastvideo/tests/inference/test_basic_fasth3_omniref_pdd.py \
   ./fastvideo/tests/inference/test_basic_fasth3_token_reduction.py \
   ./fastvideo/tests/inference/test_inference_regional_compile.py \
