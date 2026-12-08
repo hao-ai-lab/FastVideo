@@ -3,6 +3,10 @@ generator:
   model_path: Linum-AI/pjit-21k
   engine:
     num_gpus: 1
+    compile:
+      enabled: false
+      backend: inductor
+      fullgraph: false
     offload:
       dit_layerwise: false
       lazy_module_load: true
@@ -15,7 +19,12 @@ request:
     A half-filled cup sits beside it, and fine speckles catch the light on the teapot's glaze.
     Behind it, an out-of-focus garden fills the window with shades of green.
   sampling:
+    height: 1024
+    width: 1024
+    num_inference_steps: 50
+    guidance_scale: 15.0
     seed: 2
   output:
     output_path: outputs/pjit/teapot.png
     save_video: true
+    return_frames: false

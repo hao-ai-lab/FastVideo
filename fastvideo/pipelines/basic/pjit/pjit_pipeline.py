@@ -71,11 +71,13 @@ class PJiTPipeline(ComposedPipelineBase):
 
     @classmethod
     def get_hf_download_allow_patterns(cls) -> list[str]:
+        """Select Linum's transformer files from the repository root."""
         return ["config.json", "model.safetensors"]
 
     def load_modules(self,
                      fastvideo_args: FastVideoArgs,
                      loaded_modules: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Load the Linum transformer and Qwen text components from separate checkpoints."""
         args = fastvideo_args
         if args.dit_layerwise_offload:
             logger.warning("P-JiT uses whole-component DiT offload for this checkpoint.")
@@ -106,6 +108,7 @@ class PJiTPipeline(ComposedPipelineBase):
         return modules
 
     def create_pipeline_stages(self, fastvideo_args: FastVideoArgs) -> None:
+        """Assemble the stages that turn a caption into RGB pixels."""
         self.add_stage("input_validation_stage", PJiTInputValidationStage())
         self.add_stage("text_encoding_stage",
                        PJiTTextEncodingStage(self.get_module("text_encoder"), self.get_module("tokenizer")))

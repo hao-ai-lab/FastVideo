@@ -9,6 +9,7 @@ PJIT_21K = InferencePreset(
     workload_type="t2i",
     stage_schemas=(PresetStageSpec(name="denoise",
                                    kind="denoising",
+                                   description="Pixel-space Euler denoising with adaptive projected guidance",
                                    allowed_overrides=frozenset({"num_inference_steps", "guidance_scale"})), ),
     defaults={
         "height": 1024,
