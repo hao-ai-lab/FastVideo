@@ -111,7 +111,9 @@ Measured for the default 540p, 10 s, 100-step request (video and audio, CFG for 
 
 Image-to-video adds 1,681 tokens per CFG half for a 16:9 image (about 3% of the sequence). On 2x B200 the release's
 `sample_000` example ran at 10.8 s per step (18 min for 100 steps). Peak allocation was 140.9 GiB per GPU in PyTorch
-and 151.4 GiB in `nvidia-smi`, and loading took 5.3 min.
+and 151.4 GiB in `nvidia-smi`, and loading took 5.3 min. On 4x H100 the same example ran at 5.23 s per step (8.7 min
+for 100 steps), with 77.5 GiB allocated by PyTorch and 90.8 GiB of the card's 93.1 GiB in use in `nvidia-smi`, so 94 GB
+GPUs have little headroom left for image-to-video.
 
 GPUs with 80 GB have not been tested. At 4 GPUs the peak allocation alone leaves them almost no headroom; 6 GPUs
 (47 GB of weights each) is the next size that divides 12.
@@ -138,6 +140,14 @@ required.
   after 2 and after 100 steps the final latents differ from SandAI's no more than two FastVideo runs differ from each
   other (bf16 MoE accumulation is not deterministic). The decoded videos show the same shot and camera move, and the
   speech falls at the same time.
+- Image-to-video end to end on 4x H100, the same way, with SandAI's image latent and image special token also fed to
+  FastVideo (the release's `sample_000`, 100 steps). The final latents differ from SandAI's by 0.263 (video) and
+  0.082 (audio) relative L2; two FastVideo runs differ by 0.250 and 0.181. The decoded frames match shot for shot, and
+  the first frame is equally close to the input image on both sides (SSIM 0.79).
+- Computed by FastVideo itself, the image latent is within 2.2e-4 (relative L2) of SandAI's. The prompt embeddings
+  differ by 6.4e-2 (1.2e-2 for the image special token, which is pooled from them). That gap comes from the software
+  environment: SandAI's own encoder code reproduces FastVideo's embeddings exactly in FastVideo's environment, and
+  SandAI's exactly in SandAI's container.
 
 See `tests/local_tests/magi2/README.md` for how to run them.
 
