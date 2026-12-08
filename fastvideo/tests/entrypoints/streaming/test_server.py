@@ -122,6 +122,29 @@ class TestSessionHandshake:
             assert err["code"] == "invalid_message"
             assert ws.receive() == {"type": "websocket.close", "code": 1003, "reason": "invalid_init"}
 
+    @pytest.mark.parametrize("image", [
+        {"mime": "image/gif", "data": "R0lGODlh"},
+        {"mime": "image/png", "data": "not base64 !!"},
+        {"mime": "image/png", "data": ""},
+    ],
+                             ids=["unsupported_mime", "invalid_base64", "empty_data"])
+    def test_rejects_invalid_initial_image_and_releases_slot(self, image):
+        client, _ = _build_client()
+        with _deadline(), client.websocket_connect("/v1/stream") as ws:
+            ws.send_json({"type": "session_init_v2", "initial_image": image})
+            err = ws.receive_json()
+            assert err["type"] == "error"
+            assert err["code"] == "invalid_message"
+            assert err["message"].startswith("initial_image rejected:")
+            assert err["retryable"] is False
+            assert ws.receive() == {"type": "websocket.close", "code": 1003, "reason": "invalid_init"}
+
+        with _deadline(), client.websocket_connect("/v1/stream") as ws:
+            ws.send_json({"type": "session_init_v2"})
+            assert ws.receive_json()["type"] == "queue_status"
+            assert ws.receive_json()["type"] == "gpu_assigned"
+            assert ws.receive_json()["type"] == "ltx2_stream_start"
+
     def test_emits_queue_and_gpu_assigned_on_valid_init(self):
         client, _ = _build_client()
         with client.websocket_connect("/v1/stream") as ws:
