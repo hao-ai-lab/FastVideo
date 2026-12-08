@@ -9,7 +9,31 @@ from pathlib import Path
 from tqdm import tqdm
 
 from fastvideo.dataset.utils import read_video_tchw
-from fastvideo.eval.io.video import probe_video_fps
+
+
+def probe_video_fps(video_path: str | Path) -> float | None:
+    """Read average FPS from a video container header via PyAV with decord fallback."""
+    path_str = str(video_path)
+    try:
+        import av
+
+        with av.open(path_str) as container:
+            if container.streams.video:
+                stream = container.streams.video[0]
+                rate = stream.average_rate or stream.guessed_rate
+                if rate and float(rate) > 0:
+                    return float(rate)
+    except Exception:
+        pass
+    try:
+        import decord
+
+        fps = float(decord.VideoReader(path_str).get_avg_fps())
+        if fps > 0:
+            return fps
+    except Exception:
+        pass
+    return None
 
 
 def get_video_info(video_path):
