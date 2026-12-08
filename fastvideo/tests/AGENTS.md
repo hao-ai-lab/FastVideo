@@ -21,7 +21,6 @@ tests/
 ├── encoders/              # Per-encoder parity (t5, clip, llama, qwen, ...)
 ├── entrypoints/           # CLI + streaming + OpenAI-compatible server
 │   └── streaming/         #   Streaming-specific tests
-├── eval/                  # Evaluation metric tests + reference scores
 ├── golden_gate/           # Model-family golden tests
 ├── hooks/                 # Runtime hook system
 ├── inference/             # End-to-end inference smoke
