@@ -62,10 +62,11 @@ call is a FlexAttention block mask in FastVideo, computed from the block grid wi
 attention length is padded to a multiple of 2048, so the conditional and unconditional passes (whose prompts differ in
 length) share one compiled kernel.
 
-As in the release, only one DiT is on the GPU at a time: the refiner waits in pinned host memory while the preview
-samples, and the preview's weights move there while the refiner samples
-(`Magi2T2VConfig.refiner_offload_preview`, on by default). The first 1080p request also allocates the preview's
-pinned host buffers during its swap; later requests reuse them (see [Hardware](#hardware)).
+As in the release, only one DiT is on the GPU at a time (`Magi2T2VConfig.refiner_offload_preview`, on by default).
+The refiner waits in pinned host memory while the preview samples. The preview's weights move there for the refiner and
+stay there through the video and audio decode; they return to the GPU at the start of the next request's denoising.
+The first 1080p request also allocates the preview's pinned host buffers during its swap; later requests reuse them
+(see [Hardware](#hardware)).
 
 `Magi2T2VConfig.video_decoder` picks the video decoder: `"auto"` (the default) uses the Turbo VAE after the refiner and
 the Wan2.2 VAE otherwise, `"turbo"` and `"wan"` force one. The release decodes its 540p output with the Turbo VAE as
@@ -126,6 +127,15 @@ first request after loading:
 | Turbo VAE decode | 10.2 s for 249 frames at 1920x1088 |
 | Whole request | 20.5 min |
 | Loading | 5.2 min |
+
+These B200 numbers were measured when the preview's weights still returned to the GPU right after the refiner, so the
+decode peaks above include them (111 GiB); they now stay in host memory until the next request. On 4x H100 94 GB that
+difference decides whether 1080p fits: with the preview back on the GPU the Turbo VAE decode ran out of memory (77.7
+GiB allocated, 7.2 GiB more requested), with the preview in host memory the GPUs stayed at or below 69 GB through the
+decode. A complete 1080p run on H100 has not been measured yet.
+
+1080p also needs host memory for the swaps: pinned copies of each GPU's share of the preview and of the refiner. On 4x
+H100, together with the text encoder on the CPU, that came to about 610 GB of shared host memory.
 
 On Blackwell the routed experts run through PyTorch grouped GEMMs; on Hopper they use the release's Triton kernel
 (vendored in `fastvideo/models/dits/magi2/mh_moe_triton.py`). Attention calls PyTorch's fused SDPA kernels directly,

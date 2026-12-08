@@ -145,3 +145,58 @@ def test_tiny_refiner_forward_on_cpu(distributed_setup):
     assert not torch.allclose(out, full, atol=1e-3)
     # Text rows produce no output.
     assert (out[packed.modality == Modality.TEXT] == 0).all()
+
+
+class _NoopScheduler:
+
+    def set_timesteps(self, *args, **kwargs) -> None:
+        pass
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="moves weights between the GPU and host memory")
+def test_preview_stays_on_host_through_decode_until_reload(monkeypatch):
+    """After refining, only the refiner returns to host memory: the preview DiT stays there (so the
+    Turbo VAE decode has the GPU) until Magi2PreviewReloadStage runs before the next denoising."""
+    from types import SimpleNamespace
+
+    from fastvideo.pipelines.basic.magi2 import refiner as refiner_module
+    from fastvideo.pipelines.basic.magi2.refiner import Magi2PreviewReloadStage, Magi2RefinerStage
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    monkeypatch.setattr(refiner_module, "get_local_torch_device", lambda: device)
+    preview = torch.nn.Linear(8, 8).to(device)
+    refiner = torch.nn.Linear(8, 8).to(device)
+    refiner.arch = SimpleNamespace(window_block_size=(2, 2, 2))
+    stage = Magi2RefinerStage(refiner, _NoopScheduler(), preview_transformer=preview, pin_memory=False)
+    assert refiner.weight.device.type == "cpu"  # waits on the host until the first refinement
+
+    def sample(latent, *args, **kwargs):
+        assert preview.weight.device.type == "cpu" and refiner.weight.device.type == "cuda"
+        return latent
+
+    monkeypatch.setattr(stage, "_sample", sample)
+    args = SimpleNamespace(pipeline_config=SimpleNamespace(refiner_height=64,
+                                                           refiner_width=96,
+                                                           refiner_num_inference_steps=1,
+                                                           refiner_guidance_scale=2.0,
+                                                           refiner_noise_level=0,
+                                                           refiner_flow_shift=5.0),
+                           refine_num_inference_steps=None,
+                           refine_guidance_scale=None,
+                           refine_noise_path=None)
+    batch = SimpleNamespace(latents=torch.zeros(1, 4, 2, 2, 3),
+                            prompt_embeds=[torch.zeros(1, 3, 8)],
+                            negative_prompt_embeds=[torch.zeros(1, 2, 8)],
+                            generator=None,
+                            fps=12.5,
+                            extra={})
+    batch = stage.forward(batch, args)
+    assert batch.latents.shape == (1, 4, 3, 4, 6)
+    assert preview.weight.device.type == "cpu" and refiner.weight.device.type == "cpu"
+
+    reload_stage = Magi2PreviewReloadStage(stage)
+    assert reload_stage.forward(batch, args) is batch
+    assert preview.weight.device.type == "cuda" and preview.bias.device.type == "cuda"
+    assert refiner.weight.device.type == "cpu"
+    reload_stage.forward(batch, args)  # already on the GPU: no-op
+    assert preview.weight.device.type == "cuda"

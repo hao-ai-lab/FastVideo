@@ -83,10 +83,11 @@ class Magi2T2VConfig(PipelineConfig):
     refiner_guidance_scale: float = 2.0
     refiner_flow_shift: float = 5.0
     refiner_noise_level: int = 220
-    # Keep the preview DiT's weights in host memory while the refiner samples
-    # (and the refiner's while the preview samples), like the release's
-    # ROUNDTRIP offload. Both models plus the refiner's 1080p activations do
-    # not fit in a 180 GB GPU at num_gpus=2.
+    # Keep the preview DiT's weights in host memory from the refiner through
+    # the video decode (and the refiner's while the preview samples), like the
+    # release's ROUNDTRIP offload. Both models plus the refiner's 1080p
+    # activations do not fit in a 180 GB GPU at num_gpus=2, and the preview
+    # plus the Turbo VAE decode do not fit in a 94 GB GPU at num_gpus=4.
     refiner_offload_preview: bool = True
     # Video decoder: "wan" (Wan2.2 VAE), "turbo" (the release's Turbo VAE
     # decoder, bf16) or "auto" (Turbo after the refiner, Wan otherwise).

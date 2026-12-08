@@ -18,7 +18,7 @@ from fastvideo.fastvideo_args import FastVideoArgs
 from fastvideo.logger import init_logger
 from fastvideo.models.vaes.magi2_turbo_vae import Magi2TurboVAE
 from fastvideo.models.vaes.sa_audio import SAAudioVAEModel
-from fastvideo.pipelines.basic.magi2.refiner import Magi2DecodingStage, Magi2RefinerStage
+from fastvideo.pipelines.basic.magi2.refiner import (Magi2DecodingStage, Magi2PreviewReloadStage, Magi2RefinerStage)
 from fastvideo.pipelines.basic.magi2.stages import (Magi2DenoisingStage, Magi2InputValidationStage,
                                                     Magi2LatentPreparationStage, Magi2TextEncodingStage)
 from fastvideo.pipelines.basic.magi_human.stages.audio_decoding import MagiHumanAudioDecodingStage
@@ -86,18 +86,22 @@ class Magi2Pipeline(ComposedPipelineBase):
                        stage=Magi2TextEncodingStage(text_encoders=[self.get_module("text_encoder")],
                                                     tokenizers=[self.get_module("tokenizer")]))
         self.add_stage(stage_name="latent_preparation_stage", stage=Magi2LatentPreparationStage())
+        refiner = self.get_module("transformer_2") if fastvideo_args.refine_enabled else None
+        refiner_stage = None
+        if refiner is not None:
+            offload = fastvideo_args.pipeline_config.refiner_offload_preview
+            refiner_stage = Magi2RefinerStage(transformer=refiner,
+                                              scheduler=self.get_module("scheduler"),
+                                              preview_transformer=self.get_module("transformer") if offload else None,
+                                              pin_memory=fastvideo_args.pin_cpu_memory)
+            if offload:
+                # The previous request's refinement left the preview DiT in host memory.
+                self.add_stage(stage_name="preview_reload_stage", stage=Magi2PreviewReloadStage(refiner_stage))
         self.add_stage(stage_name="denoising_stage",
                        stage=Magi2DenoisingStage(transformer=self.get_module("transformer"),
                                                  scheduler=self.get_module("scheduler")))
-        refiner = self.get_module("transformer_2") if fastvideo_args.refine_enabled else None
-        if refiner is not None:
-            offload = fastvideo_args.pipeline_config.refiner_offload_preview
-            self.add_stage(stage_name="refiner_stage",
-                           stage=Magi2RefinerStage(
-                               transformer=refiner,
-                               scheduler=self.get_module("scheduler"),
-                               preview_transformer=self.get_module("transformer") if offload else None,
-                               pin_memory=fastvideo_args.pin_cpu_memory))
+        if refiner_stage is not None:
+            self.add_stage(stage_name="refiner_stage", stage=refiner_stage)
         turbo_vae = self.get_module("turbo_vae") if self._uses_turbo_vae(fastvideo_args) else None
         self.add_stage(stage_name="decoding_stage",
                        stage=Magi2DecodingStage(vae=self.get_module("vae"), turbo_vae=turbo_vae, pipeline=self))

@@ -178,6 +178,11 @@ class _HostSwap:
         if moved:
             torch.cuda.synchronize()
 
+    @property
+    def on_host(self) -> bool:
+        """Whether any weight is in host memory."""
+        return any(tensor.device.type == "cpu" for _, tensor in self._tensors())
+
     @torch.no_grad()
     def to_device(self, device: torch.device) -> None:
         moved = False
@@ -192,9 +197,13 @@ class _HostSwap:
 class Magi2RefinerStage(PipelineStage):
     """Refines the preview latent to the refiner resolution (video only).
 
-    With ``preview_transformer`` set, the preview DiT's weights wait in host
-    memory while the refiner samples (the release's ``ROUNDTRIP`` offload),
-    and the refiner's weights wait there while the rest of the pipeline runs.
+    With ``preview_transformer`` set, only one DiT is on the GPU at a time, as
+    with the release's ``ROUNDTRIP`` offload: the preview DiT's weights move to
+    host memory for the refiner and stay there through the video and audio
+    decode, until :class:`Magi2PreviewReloadStage` brings them back before the
+    next preview denoising. The refiner's weights wait in host memory outside
+    refinement. Keeping the preview off the GPU during the Turbo VAE decode is
+    what lets 1080p fit on 80-94 GB GPUs at ``num_gpus=4``.
     """
 
     def __init__(self, transformer, scheduler, preview_transformer=None, pin_memory: bool = True) -> None:
@@ -264,17 +273,29 @@ class Magi2RefinerStage(PipelineStage):
         try:
             latent = self._sample(latent, scheduler, cond_text, uncond_text, cfg, scale, block_size, fastvideo_args)
         finally:
-            if self._preview_swap is not None:
+            if self._refiner_swap is not None:
+                # The preview DiT stays in host memory until the next request
+                # needs it (Magi2PreviewReloadStage), so the decode has the GPU.
                 started = time.perf_counter()
                 self._refiner_swap.to_host()
-                self._preview_swap.to_device(device)
-                logger.info("MAGI-2 refiner: refiner to host, preview DiT to GPU in %.1f s",
-                            time.perf_counter() - started)
+                torch.cuda.empty_cache()
+                logger.info(
+                    "MAGI-2 refiner: refiner to host in %.1f s; the preview DiT stays there until the "
+                    "next request",
+                    time.perf_counter() - started)
 
         batch.latents = latent
         # The refined clip has twice the preview's frame rate.
         batch.extra["output_fps"] = 2 * float(_first(batch.fps))
         return batch
+
+    def reload_preview(self, device: torch.device) -> None:
+        """Move the preview DiT back to the GPU if the last refinement left it in host memory."""
+        if self._preview_swap is None or not self._preview_swap.on_host:
+            return
+        started = time.perf_counter()
+        self._preview_swap.to_device(device)
+        logger.info("MAGI-2 refiner: preview DiT back to GPU in %.1f s", time.perf_counter() - started)
 
     def _sample(self, latent: torch.Tensor, scheduler, cond_text: torch.Tensor, uncond_text: torch.Tensor,
                 cfg: torch.Tensor, scale: float, block_size: tuple[int, int,
@@ -297,6 +318,23 @@ class Magi2RefinerStage(PipelineStage):
         result.add_check("latents", batch.latents, [V.is_tensor, V.with_dims(5)])
         result.add_check("prompt_embeds", batch.prompt_embeds, V.list_not_empty)
         return result
+
+
+class Magi2PreviewReloadStage(PipelineStage):
+    """Brings the preview DiT back to the GPU before the preview denoising.
+
+    :class:`Magi2RefinerStage` leaves the preview DiT in host memory after
+    refining; this runs before the next request's denoising stage. A no-op
+    when the preview is already on the GPU (the first request).
+    """
+
+    def __init__(self, refiner_stage: Magi2RefinerStage) -> None:
+        super().__init__()
+        self.refiner_stage = refiner_stage
+
+    def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
+        self.refiner_stage.reload_preview(get_local_torch_device())
+        return batch
 
 
 class Magi2DecodingStage(DecodingStage):
@@ -324,6 +362,7 @@ class Magi2DecodingStage(DecodingStage):
 
 __all__ = [
     "Magi2DecodingStage",
+    "Magi2PreviewReloadStage",
     "Magi2RefinerPacked",
     "Magi2RefinerStage",
     "pack_refiner",
