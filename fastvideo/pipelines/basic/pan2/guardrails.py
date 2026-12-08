@@ -29,9 +29,25 @@ T = TypeVar("T")
 
 _DISABLE_HINT = "or turn the guardrails off with `enable_guardrails=False` at your own risk."
 
+# Every violation message contains this text, so a violation is recognized after a multi-process executor has reduced
+# the exception to its message.
+GUARDRAIL_VIOLATION_MARKER = "blocked by the PAN 2 guardrails"
+
 
 class PAN2GuardrailViolationError(ValueError):
     """A prompt or a generated video was blocked by the PAN 2 guardrails."""
+
+
+def is_guardrail_violation(error: BaseException) -> bool:
+    """Whether ``error`` is a PAN 2 guardrail rejection, including one re-raised from a worker process as text.
+
+    Args:
+        error: The exception a generation call raised.
+
+    Returns:
+        True for a blocked prompt or a blocked generated video.
+    """
+    return isinstance(error, PAN2GuardrailViolationError) or GUARDRAIL_VIOLATION_MARKER in str(error)
 
 
 def _sp_rank_and_size() -> tuple[int, int]:
@@ -116,7 +132,7 @@ class PAN2Guardrails:
 
         if not self._passes(check):
             # PAN2SafetyChecker logs the reason at CRITICAL.
-            raise PAN2GuardrailViolationError("The prompt was blocked by the PAN 2 guardrails.")
+            raise PAN2GuardrailViolationError(f"The prompt was {GUARDRAIL_VIOLATION_MARKER}.")
 
     def check_video(self, frames: Callable[[], np.ndarray]) -> None:
         """``frames`` builds the uint8 ``[T, H, W, 3]`` frames, on the checking rank only."""
@@ -127,7 +143,7 @@ class PAN2Guardrails:
                 return self.checker.check_video_safety(frames()) is not None
 
         if not self._passes(check):
-            raise PAN2GuardrailViolationError("The generated video was blocked by the PAN 2 guardrails.")
+            raise PAN2GuardrailViolationError(f"The generated video was {GUARDRAIL_VIOLATION_MARKER}.")
 
 
 class PAN2PromptGuardrailStage(PipelineStage):
