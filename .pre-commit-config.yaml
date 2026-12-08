@@ -10,7 +10,6 @@ exclude: |
     scripts/.*|
     fastvideo/dataset/.*|
     fastvideo/models/(?!wan/(config|vae_config|vace_config|pipeline_config|definition|__init__)\.py$).*|
-    ^apps/dreamverse/web/.*|
     examples/.*|
     \.agents/.*|
     .github/workflows/publish-fastvideo.yml|
