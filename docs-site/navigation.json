@@ -25,6 +25,10 @@
         "href": "/getting_started/installation"
       },
       {
+        "label": "Installation troubleshooting",
+        "href": "/getting_started/installation/troubleshooting"
+      },
+      {
         "label": "Hardware and runtimes",
         "href": "/getting_started/hardware"
       },
