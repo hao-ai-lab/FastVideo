@@ -38,8 +38,9 @@ Each case checks the selected backend and compares all three transformer stacks.
 The pipeline comparisons run Linum and the public FastVideo Python example at
 864 × 1216 with 50 Euler steps, guidance scale 15, and Torch SDPA. The single-image
 case uses seed 2. The batched case generates seeds 2 and 3 together in each
-implementation and compares each saved PNG against the matching Linum seed. Run
-only the batched comparison with `-k 'mps and batched'` or `-k 'cuda and batched'`.
+implementation. The test crops the two tiles from FastVideo's saved grid and compares
+each tile with the matching Linum PNG. Run only the batched comparison with
+`-k 'mps and batched'` or `-k 'cuda and batched'`.
 Matching batch sizes matters because changing the batch can change kernel rounding.
 
 The MPS helper adapts the reference to share the CPU noise stream, execute FP64

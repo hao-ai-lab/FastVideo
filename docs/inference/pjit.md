@@ -48,10 +48,9 @@ fastvideo generate --config examples/inference/basic/pjit_21k_t2i.yaml \
 ```
 
 The Python example accepts the equivalent `--seed 2 --num-images 2`. Each image
-has its own noise draw. In an empty output directory the YAML command writes
-`teapot.png` for seed 2 and `teapot_1.png` for seed 3. The saved paths appear
-in seed order in `result.image_paths`. With `return_frames=True`, `result.frames`
-contains one RGB image per seed. Larger batches use more device memory. To reproduce
+has its own noise draw. The YAML example saves one PNG grid at `outputs/pjit/teapot.png`,
+with seed 2 on the left and seed 3 on the right. With `return_frames=True`,
+`result.frames` contains the grid. Larger batches use more device memory. To reproduce
 exact pixels, keep the batch size as well as the seed and backend fixed.
 
 In Python, a request mapping inherits the PJiT preset.
@@ -62,7 +61,7 @@ result = generator.generate({
     "sampling": {"seed": 2, "num_videos_per_prompt": 2},
     "output": {"output_path": "outputs/pjit/image.png", "save_video": True},
 })
-print(result.image_paths)
+print(result.video_path)
 ```
 
 If you construct `SamplingConfig` directly, set `num_frames=1` for still images

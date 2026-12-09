@@ -1679,72 +1679,34 @@ def test_image_output_directory_defaults_to_png(tmp_path):
     assert generator._prepare_output_path(str(tmp_path), "a cat") == str(tmp_path / "a cat.png")
 
 
-@pytest.mark.parametrize("count,save,return_frames", [(1, True, False), (2, True, True), (2, False, False)])
-def test_pjit_images_are_exported_in_sample_order(tmp_path, count, save, return_frames):
+def test_pjit_batch_is_saved_as_one_grid(tmp_path):
     from PIL import Image
     from fastvideo.configs.pipelines.pjit import PJiTPipelineConfig
 
-    output = torch.zeros(count, 3, 1, 3, 5, dtype=torch.uint8)
-    for i in range(count):
-        output[i, i].fill_(255)
+    output = torch.zeros(2, 3, 1, 3, 5, dtype=torch.uint8)
+    output[0, 0].fill_(255)
+    output[1, 1].fill_(255)
     args = _single_video_args()
     args.model_path = "Linum-AI/pjit-21k"
     args.prompt_txt = None
     args.pipeline_config = PJiTPipelineConfig()
     args.workload_type = WorkloadType.T2I
     generator = _single_video_generator(_single_video_output_batch(output), args)
-    target = tmp_path / "images" / "art.png"
-    if save:
-        target.parent.mkdir()
-        # An unrelated existing sibling must survive the batch write.
-        (target.parent / "art_1.png").write_bytes(b"previous output")
-        (target.parent / "art_2.png").symlink_to("missing.png")
+    target = tmp_path / "art.png"
     result = generator.generate({
-        "prompt": "paint", "sampling": {"width": 5, "height": 3, "num_videos_per_prompt": count},
-        "output": {"output_path": str(target), "return_frames": return_frames, "return_samples": True,
-                   "save_video": save},
+        "prompt": "paint",
+        "sampling": {"width": 5, "height": 3, "num_videos_per_prompt": 2},
+        "output": {"output_path": str(target), "save_video": True, "return_frames": False},
     })
     assert isinstance(result, GenerationResult)
-    torch.testing.assert_close(result.samples, output.float() / 255)
-    expected = output[:, :, 0].permute(0, 2, 3, 1).numpy()
-    if return_frames:
-        np.testing.assert_array_equal(result.frames, expected)
-    else:
-        assert result.frames is None
-    if save:
-        assert result.image_paths == [str(target), str(target.parent / "art_3.png")][:count]
-        assert result.video_path == result.image_paths[0]
-        assert result.to_legacy_dict()["image_paths"] == result.image_paths
-        for path, pixels in zip(result.image_paths, expected, strict=True):
-            with Image.open(path) as image:
-                np.testing.assert_array_equal(image, pixels)
-        assert (target.parent / "art_1.png").read_bytes() == b"previous output"
-        assert not (target.parent / "missing.png").exists()
-    else:
-        assert result.image_paths is None and result.video_path is None
-        assert not target.parent.exists()
-
-
-def test_image_batch_write_failure_removes_only_this_batch(tmp_path, monkeypatch):
-    generator = _new_video_generator()
-    generator.fastvideo_args = SimpleNamespace(workload_type=WorkloadType.T2I)
-    target = tmp_path / "art.png"
-    target.write_bytes(b"existing")
-    actual_write = video_generator_module.imageio.imwrite
-    writes = 0
-
-    def fail_second_write(*args, **kwargs):
-        nonlocal writes
-        writes += 1
-        if writes == 2:
-            raise OSError("out of disk space")
-        return actual_write(*args, **kwargs)
-
-    monkeypatch.setattr(video_generator_module.imageio, "imwrite", fail_second_write)
-    with pytest.raises(OSError, match="out of disk space"):
-        generator._save_image_batch([np.zeros((3, 5, 3), dtype=np.uint8)] * 2, str(target))
+    assert result.video_path == str(target)
     assert list(tmp_path.iterdir()) == [target]
-    assert target.read_bytes() == b"existing"
+
+    expected = np.zeros((7, 16, 3), dtype=np.uint8)
+    expected[2:5, 2:7, 0] = 255
+    expected[2:5, 9:14, 1] = 255
+    with Image.open(target) as image:
+        np.testing.assert_array_equal(image, expected)
 
 
 @pytest.mark.parametrize("extension,target_extension,workload", [

@@ -25,6 +25,7 @@ from fastvideo.tests.utils import compute_video_ssim_torchvision
 ROOT = Path(__file__).resolve().parents[3]
 REFERENCE_REVISION = "95403933f3727abe947977c75915a53292e1d841"
 PARITY_SCOPE = "pipeline"
+IMAGE_SIZE = (864, 1216)
 
 
 def _weights(env: str, repo: str, revision: str) -> str:
@@ -79,19 +80,41 @@ def test_pjit_official_pipeline(tmp_path, device, seeds):
     native_env["FASTVIDEO_ATTENTION_BACKEND"] = "TORCH_SDPA"
     subprocess.run([
         sys.executable, str(ROOT / "examples/inference/basic/basic_pjit_21k.py"), "--model-path", weights,
-        "--qwen-model-path", qwen, "--prompt", recipe["caption"], "--width", "864", "--height", "1216",
+        "--qwen-model-path", qwen, "--prompt", recipe["caption"],
+        "--width", str(IMAGE_SIZE[0]), "--height", str(IMAGE_SIZE[1]),
         "--steps", "50", "--seed", str(seeds[0]), "--num-images", str(len(seeds)), "--output", str(native_png),
     ], cwd=ROOT, env=native_env, check=True)
 
-    outputs = [native_png] + [tmp_path / f"fastvideo_{i}.png" for i in range(1, len(seeds))]
-    assert set(tmp_path.glob("*.png")) == set(outputs)
-    for seed, output in zip(seeds, outputs, strict=True):
+    assert set(tmp_path.glob("*.png")) == {native_png}
+    for seed, output in zip(seeds, _comparison_pngs(native_png, len(seeds)), strict=True):
         _assert_image_parity(ref_dir / f"seed_{seed}.png", output, device, seed)
+
+
+def _comparison_pngs(native_png: Path, batch_size: int) -> list[Path]:
+    if batch_size == 1:
+        return [native_png]
+
+    # The parity batch fits in one row with torchvision's default two-pixel padding.
+    width, height = IMAGE_SIZE
+    padding = 2
+    stride = width + padding
+    tiles_dir = native_png.parent / "fastvideo_tiles"
+    tiles_dir.mkdir()
+    tiles = []
+    with Image.open(native_png) as grid:
+        assert grid.mode == "RGB"
+        assert grid.size == (batch_size * stride + padding, height + 2 * padding)
+        for index in range(batch_size):
+            left = padding + index * stride
+            path = tiles_dir / f"tile_{index}.png"
+            grid.crop((left, padding, left + width, padding + height)).save(path)
+            tiles.append(path)
+    return tiles
 
 
 def _assert_image_parity(ref_png: Path, native_png: Path, device: str, seed: int) -> None:
     with Image.open(ref_png) as ref, Image.open(native_png) as native:
-        assert ref.size == native.size == (864, 1216)
+        assert ref.size == native.size == IMAGE_SIZE
         assert ref.mode == native.mode == "RGB"
         delta = np.abs(np.asarray(ref, dtype=np.int16) - np.asarray(native, dtype=np.int16))
     ms_ssim = float(compute_video_ssim_torchvision(str(ref_png), str(native_png))[0])

@@ -3,7 +3,7 @@
 
 import math
 from dataclasses import dataclass, field, fields
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING
 
 from fastvideo.configs.models.dits.pjit import PJiTConfig
 from fastvideo.configs.models.encoders.qwen3_5 import Qwen3_5TextConfig
@@ -17,7 +17,6 @@ if TYPE_CHECKING:
 
 @dataclass
 class PJiTPipelineConfig(PipelineConfig):
-    separate_image_outputs: ClassVar[bool] = True
     dit_config: PJiTConfig = field(default_factory=PJiTConfig)
     dit_precision: str = "fp32"
     text_encoder_configs: tuple[Qwen3_5TextConfig, ...] = field(default_factory=lambda: (Qwen3_5TextConfig(), ))
