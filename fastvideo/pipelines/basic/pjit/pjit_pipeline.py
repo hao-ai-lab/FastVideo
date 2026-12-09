@@ -22,6 +22,7 @@ from fastvideo.fastvideo_args import FastVideoArgs
 from fastvideo.logger import init_logger
 from fastvideo.models.dits.pjit import PyramidJiT
 from fastvideo.models.loader.component_loader import PipelineComponentLoader, TextEncoderLoader, TokenizerLoader
+from fastvideo.models.loader.weight_utils import resolve_safetensors_files
 from fastvideo.pipelines.basic.pjit.stages import PJiTDenoisingStage, PJiTInputValidationStage, PJiTTextEncodingStage
 from fastvideo.pipelines.composed_pipeline_base import ComposedPipelineBase
 from fastvideo.pipelines.lazy_module import LazyModule
@@ -31,12 +32,30 @@ logger = init_logger(__name__)
 
 
 def _load_transformer(path: Path, config: PJiTConfig, device: torch.device, args: FastVideoArgs) -> PyramidJiT:
+    weight_files = [str(path / "model.safetensors")]
+    if args.init_weights_from_safetensors:
+        override = Path(args.init_weights_from_safetensors).expanduser()
+        if override.is_dir():
+            weight_files = resolve_safetensors_files(str(override))
+        elif override.suffix == ".safetensors" and override.is_file():
+            weight_files = [str(override)]
+        else:
+            raise ValueError(
+                f"P-JiT transformer_weights must point to a local .safetensors file or directory: {override}")
+
     # Allocate only the checkpoint's master weights. Casting those weights to bf16 before
     # the AdaLN and RMSNorm operations changes the model even under bf16 matmul autocast.
     with PipelineComponentLoader.attention_scope("transformer", args), torch.device("meta"):
         record_resolved_attention_backend(config)
         model = PyramidJiT(config=config, hf_config={})
-    state = load_file(str(path / "model.safetensors"), device="cpu")
+    state: dict[str, torch.Tensor] = {}
+    for weight_file in weight_files:
+        shard = load_file(weight_file, device="cpu")
+        duplicate = min(state.keys() & shard.keys(), default=None)
+        if duplicate is not None:
+            raise ValueError(f"Duplicate P-JiT checkpoint parameter {duplicate!r} in {weight_file}.")
+        state.update(shard)
+        del shard
     model.load_state_dict(state, strict=True, assign=True)
     del state
     for name, param in model.named_parameters():

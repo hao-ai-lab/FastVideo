@@ -77,6 +77,10 @@ configuration, tokenizer, and weight shards.
 The YAML equivalents are `generator.model_path` and `generator.pipeline.experimental.qwen_model_path`.
 The examples use lazy loading to release Qwen after text encoding before loading the image transformer.
 
+To load replacement transformer weights, set `generator.pipeline.components.transformer_weights`
+to a local `.safetensors` file or a directory of shards. The weights must be FP32 and match
+the architecture in `generator.model_path`'s `config.json`.
+
 ## Sampling and image sizes
 
 The `pjit_21k` preset starts from noise at scale 4 and runs 50 Euler steps with

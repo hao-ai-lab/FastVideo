@@ -42,10 +42,9 @@ class PJiTPipelineConfig(PipelineConfig):
         if args.num_gpus != 1 or args.sp_size not in (-1, 1) or args.tp_size not in (-1, 1) or args.use_fsdp_inference:
             raise ValueError("P-JiT supports single-device inference with sp_size=1, tp_size=1 and FSDP disabled.")
         if args.lora_path is not None:
-            raise ValueError("P-JiT runs the released base transformer and does not support a LoRA adapter.")
-        if args.init_weights_from_safetensors or args.init_weights_from_safetensors_2:
-            raise ValueError("P-JiT loads transformer weights from the checkpoint directory. Set model_path to the "
-                             "directory containing config.json and model.safetensors.")
+            raise ValueError("P-JiT does not support a LoRA adapter.")
+        if args.init_weights_from_safetensors_2:
+            raise ValueError("P-JiT has one transformer. Set transformer_weights for replacement weights.")
         if args.override_transformer_cls_name is not None:
             raise ValueError("P-JiT uses the PyramidJiT transformer class. Leave override_transformer_cls_name unset.")
         if args.output_type == "latent":

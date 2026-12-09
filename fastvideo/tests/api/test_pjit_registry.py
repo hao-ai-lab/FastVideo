@@ -40,7 +40,7 @@ def test_pjit_requires_explicit_image_workload():
         ({"engine": {"disable_autocast": True}}, "requires BF16 autocast"),
         ({"engine": {"quantization": {"transformer_quant": "NVFP4"}}}, "transformer quantization"),
         ({"pipeline": {"components": {"lora_path": "adapter"}}}, "LoRA adapter"),
-        ({"pipeline": {"components": {"transformer_weights": "replacement.safetensors"}}}, "checkpoint directory"),
+        ({"pipeline": {"components": {"transformer_2_weights": "replacement.safetensors"}}}, "one transformer"),
         ({"pipeline": {"components": {"override_transformer_cls_name": "OtherDiT"}}}, "PyramidJiT transformer class"),
         ({"pipeline": {"experimental": {"output_type": "latent"}}}, "Latent output"),
         ({"pipeline": {"experimental": {"noise_scale": float("nan")}}}, "noise_scale must be a finite number"),
