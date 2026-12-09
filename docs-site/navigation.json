@@ -140,6 +140,10 @@
         "href": "/inference/pan2"
       },
       {
+        "label": "Pyramid-JiT 21K text to image",
+        "href": "/inference/pjit"
+      },
+      {
         "label": "Examples",
         "href": "/inference/examples/examples_inference_index"
       }
@@ -287,6 +291,10 @@
       {
         "label": "FLUX",
         "href": "/cookbook/flux"
+      },
+      {
+        "label": "Pyramid-JiT",
+        "href": "/cookbook/pjit"
       },
       {
         "label": "Qwen-Image-2.1",

@@ -46,6 +46,7 @@ from fastvideo.configs.pipelines.minimax_h3 import MiniMaxH3PipelineConfig
 from fastvideo.configs.pipelines.pika_h3_flex import PikaH3FlexPipelineConfig
 from fastvideo.configs.pipelines.open_h3_regenerate_2k import OpenH3Regenerate2KPipelineConfig
 from fastvideo.configs.pipelines.pan2 import PAN2PipelineConfig
+from fastvideo.configs.pipelines.pjit import PJiTPipelineConfig
 from fastvideo.configs.pipelines.mmaudio import (
     MMAudioLarge44kV2PipelineConfig,
     MMAudioLarge44kV2AConfig,
@@ -1247,6 +1248,17 @@ def _register_configs() -> None:
         pipeline_cls_name="PAN2ModularPipeline",
     )
 
+    # Linum ships a raw flat checkpoint without a Diffusers model index.
+    register_configs(
+        sampling_param_cls=None,
+        pipeline_config_cls=PJiTPipelineConfig,
+        workload_types=(WorkloadType.T2I, ),
+        hf_model_paths=["Linum-AI/pjit-21k"],
+        model_family="pjit",
+        default_preset="pjit_21k",
+        pipeline_cls_name="PJiTPipeline",
+    )
+
     # SD3.5
     register_configs(
         sampling_param_cls=None,
@@ -1426,6 +1438,7 @@ def _register_presets() -> None:
         ALL_PRESETS as MMAUDIO_PRESETS, )
     from fastvideo.pipelines.basic.pan2.presets import (
         ALL_PRESETS as PAN2_PRESETS, )
+    from fastvideo.pipelines.basic.pjit.presets import ALL_PRESETS as PJIT_PRESETS
     from fastvideo.pipelines.basic.sd35.presets import (
         ALL_PRESETS as SD35_PRESETS, )
     from fastvideo.pipelines.basic.stable_audio.presets import (
@@ -1461,6 +1474,7 @@ def _register_presets() -> None:
         OPEN_H3_REGENERATE_2K_PRESETS,
         MMAUDIO_PRESETS,
         PAN2_PRESETS,
+        PJIT_PRESETS,
         SD35_PRESETS,
         STABLE_AUDIO_PRESETS,
         WAN_PRESETS,

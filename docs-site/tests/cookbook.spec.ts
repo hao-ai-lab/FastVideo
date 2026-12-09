@@ -223,7 +223,7 @@ test("inherited values, explicit false, zero and null retain their meanings", as
 test("catalog discovery opens dedicated model recipes and filters by family and task", async ({ page }) => {
   await page.goto("/FastVideo/cookbook");
   const cards = page.locator(".recipe-card");
-  await expect(cards).toHaveCount(41);
+  await expect(cards).toHaveCount(42);
   await expect(cards.first()).toContainText("FastH3 Omni v1");
   await page.getByLabel("Model family", { exact: true }).selectOption("Wan");
   await page.getByLabel("Search recipes").fill("Wan2.1 I2V");
@@ -276,7 +276,7 @@ test("output tabs support keyboard navigation and precision chips use the backen
   await page.getByLabel("Search recipes").fill("does not exist");
   await expect(page.getByRole("heading", { name: "No matching recipes" })).toBeVisible();
   await page.getByRole("button", { name: "Clear filters" }).click();
-  await expect(page.locator(".recipe-card")).toHaveCount(41);
+  await expect(page.locator(".recipe-card")).toHaveCount(42);
 });
 
 test("cookbook cards and controls remain readable in dark mode and reflow at 320px", async ({ page }) => {
@@ -296,7 +296,7 @@ test("cookbook cards and controls remain readable in dark mode and reflow at 320
 test("image and audio models have logos and dedicated source recipe pages", async ({ page }) => {
   await page.goto("/FastVideo/cookbook");
   await page.getByRole("button", { name: "Image", exact: true }).click();
-  await expect(page.locator(".recipe-card")).toHaveCount(5);
+  await expect(page.locator(".recipe-card")).toHaveCount(6);
   const card = page.locator(".recipe-card").filter({ hasText: "FLUX.2 Klein" });
   await expect(card.locator("img")).toBeVisible();
   await card.click();
@@ -334,6 +334,21 @@ test("image and audio models have logos and dedicated source recipe pages", asyn
   await page.locator(".recipe-card").first().click();
   await page.getByLabel("Audio duration", { exact: true }).fill("1.5");
   await expect(page.getByRole("button", { name: "Copy example + command", exact: true })).toBeEnabled();
+});
+
+test("Pyramid-JiT offers its one-GPU inference YAML in the image cookbook", async ({ page }) => {
+  await page.goto("/FastVideo/cookbook?category=Image&runtime=cuda");
+  await page.locator(".recipe-card").filter({ hasText: "Pyramid-JiT 21K" }).click();
+  await chip(page, "Run mode", "CLI");
+  await expect(page.getByLabel("Inference command")).toHaveText(
+    "FASTVIDEO_ATTENTION_BACKEND=TORCH_SDPA fastvideo generate --config config.yaml",
+  );
+  await page.getByLabel("Seed", { exact: true }).fill("17");
+  await output(page, "config.yaml");
+  const yaml = page.getByLabel("Source example", { exact: true });
+  await expect(yaml).toContainText("model_path: Linum-AI/pjit-21k");
+  await expect(yaml).toContainText("seed: 17");
+  await expect(page.getByRole("button", { name: "Download YAML", exact: true })).toBeEnabled();
 });
 
 test("provider labels match FastVideo logos and CompactH3 is replaced by FastH3 Trim", async ({ page }) => {
@@ -827,7 +842,7 @@ test("MLX Omni discovery and its original route expose the MLX launch command", 
 
 test("category counts match visible cards and exclude retired Preview", async ({ page }) => {
   await page.goto("/FastVideo/cookbook");
-  await expect(page.locator(".recipe-card")).toHaveCount(41);
+  await expect(page.locator(".recipe-card")).toHaveCount(42);
   for (const category of ["All models", "Video", "Image", "Audio", "World"]) {
     const button = page.getByRole("button", { name: category, exact: true });
     const count = Number(await button.locator(".recipe-filter-count").innerText());
@@ -853,11 +868,11 @@ test("directory filters round-trip through the URL", async ({ page }) => {
   await page.goto("/FastVideo/cookbook?category=Image&runtime=cuda");
   await expect(page.getByRole("button", { name: "Image", exact: true })).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByLabel("Runtime", { exact: true })).toHaveValue("cuda");
-  await expect(page.locator(".recipe-card")).toHaveCount(5);
+  await expect(page.locator(".recipe-card")).toHaveCount(6);
   await page.reload();
   await expect(page.getByRole("button", { name: "Image", exact: true })).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByLabel("Runtime", { exact: true })).toHaveValue("cuda");
-  await expect(page.locator(".recipe-card")).toHaveCount(5);
+  await expect(page.locator(".recipe-card")).toHaveCount(6);
 });
 
 test("a saved target missing from the catalog stays visible and clearable", async ({ page }) => {
