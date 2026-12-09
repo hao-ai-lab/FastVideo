@@ -49,6 +49,23 @@ operations on CPU, and use BF16 autocast on Metal. The CUDA case invokes Linum's
 for exact agreement on the runner, as observed on the M5 Pro. The CUDA test uses
 a provisional MS-SSIM floor of 0.98 pending target-GPU measurements.
 
+## Check the first transformer block on CUDA
+
+Run the [block test](pjit_block_golden.py) explicitly on a BF16-capable NVIDIA GPU.
+It fetches the pinned Linum checkpoint through the Hugging Face cache and loads
+only block 0 into memory. It runs a fixed input through Torch SDPA with FP32
+weights and BF16 autocast. This check uses neither Qwen nor the Linum source checkout.
+
+```bash
+pytest -q -rs tests/local_tests/pjit/pjit_block_golden.py
+```
+
+A pass means the runtime metadata and output tensor match the reference exactly.
+If the reference is missing for this GPU, the test writes a local
+`.candidate.pt` file, prints its path, and fails. Verify the candidate in two
+separate processes on the target runner before reviewing it for publication.
+On a machine without BF16-capable CUDA, pytest reports a skip.
+
 ## Device-specific regression
 
 The separate [PNG regression test](../../../fastvideo/tests/ssim/test_pjit_similarity.py)
