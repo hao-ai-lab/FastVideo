@@ -507,9 +507,6 @@ surfaces:
       qwen_revision:
         target: generator.pipeline.experimental.qwen_revision
         sources: [fastvideo.configs.pipelines.pjit.PJiTPipelineConfig]
-      noise_sm_count:
-        target: generator.pipeline.experimental.noise_sm_count
-        sources: [fastvideo.configs.pipelines.pjit.PJiTPipelineConfig]
       noise_scale:
         target: generator.pipeline.experimental.noise_scale
         sources: [fastvideo.configs.pipelines.pjit.PJiTPipelineConfig]

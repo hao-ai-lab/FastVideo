@@ -911,6 +911,8 @@ class VideoGenerator:
         debug_str = f"""
             requested_height: {sampling_param.height}
              requested_width: {sampling_param.width}
+             fallback_height: {target_height}
+              fallback_width: {target_width}
                 video_length: {sampling_param.num_frames}
                       prompt: {sampling_param.prompt}
                       image_path: {sampling_param.image_path}

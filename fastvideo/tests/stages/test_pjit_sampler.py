@@ -9,7 +9,6 @@ import torch
 
 from fastvideo.configs.pipelines.pjit import PJiTPipelineConfig
 from fastvideo.pipelines.basic.pjit import stages
-from fastvideo.pipelines.basic.pjit.noise import pixel_noise, randn_as_on_sm_count
 from fastvideo.pipelines.pipeline_batch_info import ForwardBatch
 
 
@@ -36,7 +35,7 @@ class _Predictor:
 ])
 def test_euler_apg_matches_release_sampler(monkeypatch, seeds, source):
     monkeypatch.setattr(stages, "get_local_torch_device", lambda: torch.device("cpu"))
-    config = PJiTPipelineConfig(apg_eta=.2, apg_rescale=.4, noise_sm_count=None)
+    config = PJiTPipelineConfig(apg_eta=.2, apg_rescale=.4)
     config.dit_config.arch_config.text_len = 4
     config.dit_config.arch_config.text_dim = 2
     args = SimpleNamespace(pipeline_config=config, dit_cpu_offload=False, enable_stage_verification=True)
@@ -75,23 +74,18 @@ def test_euler_apg_matches_release_sampler(monkeypatch, seeds, source):
 def test_cpu_noise_obeys_reference_seed_modulo():
     shape = (1, 3, 1, 8, 9)
     device = torch.device("cpu")
-    assert torch.equal(pixel_noise(shape, 5, device, 132), pixel_noise(shape, (1 << 32) + 5, device, None))
-    assert not torch.equal(pixel_noise(shape, 5, device, None), pixel_noise(shape, 6, device, None))
+    expected = torch.randn(shape, generator=torch.Generator(device=device).manual_seed(5), dtype=torch.float32,
+                           device=device)
+    assert torch.equal(stages._pixel_noise(shape, 5, device), expected)
+    assert torch.equal(stages._pixel_noise(shape, (1 << 32) + 5, device), expected)
+    assert not torch.equal(stages._pixel_noise(shape, 6, device), expected)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="requires NVIDIA CUDA")
-def test_philox_noise_matches_local_cuda_launch():
-    device = torch.device("cuda")
-    props = torch.cuda.get_device_properties(device)
-    # Hopper and datacenter Blackwell allow 2048 resident threads/SM.
-    # A smaller uncapped launch also exercises the kernel on other NVIDIA SM versions.
-    shape = (3, 1, 1024, 1024) if props.major in (9, 10) else (3, 1, 32, 32)
-    ref_gen = torch.Generator(device).manual_seed(42)
-    rng = torch.Generator(device).manual_seed(42)
-    expected = torch.randn(shape, dtype=torch.float32, device=device, generator=ref_gen)
-    actual = randn_as_on_sm_count(shape, rng, props.multi_processor_count)
-    assert torch.equal(actual, expected)
-    assert rng.get_offset() == ref_gen.get_offset()
+@pytest.mark.parametrize("output", [torch.zeros(1, 3, 1, 2, 3), torch.zeros(2, 3, 1, 2, 3, dtype=torch.uint8)])
+def test_denoising_verification_requires_one_uint8_rgb_frame_per_image(output):
+    batch = ForwardBatch(data_type="image", height=2, width=3, output=output)
+    result = stages.PJiTDenoisingStage(None).verify_output(batch, SimpleNamespace())
+    assert result.get_failed_fields() == ["output"]
 
 
 @pytest.mark.parametrize(("overrides", "message"), [
@@ -135,6 +129,7 @@ def test_prompt_and_negative_caption_use_requested_token_limit(monkeypatch):
     factory = Mock(return_value=conditioner)
     monkeypatch.setattr(stages, "PJiTTextConditioner", factory)
     config = PJiTPipelineConfig()
+    config.dit_config.arch_config.text_dim = 4
     args = SimpleNamespace(pipeline_config=config, enable_stage_verification=True)
     batch = ForwardBatch(data_type="image", prompt="coast", negative_prompt="city", max_sequence_length=32)
     stages.PJiTTextEncodingStage(encoder, tokenizer)(batch, args)

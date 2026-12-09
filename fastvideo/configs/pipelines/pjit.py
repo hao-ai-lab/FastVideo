@@ -25,8 +25,6 @@ class PJiTPipelineConfig(PipelineConfig):
     qwen_revision: str = "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
     vae_tiling: bool = False
     vae_sp: bool = False
-    # Linum's published CUDA noise draw uses the H100 SXM's 132 SMs.
-    noise_sm_count: int | None = 132
     noise_scale: float = 4.0
     apg_momentum: float = -0.75
     apg_eta: float = 0.0
@@ -58,8 +56,6 @@ class PJiTPipelineConfig(PipelineConfig):
             raise ValueError("P-JiT requires fp32 master weights and does not support transformer quantization.")
         if self.dit_precision != "fp32" or tuple(self.text_encoder_precisions) != ("bf16", ):
             raise ValueError("P-JiT requires fp32 transformer weights and a bf16 Qwen text encoder.")
-        if self.noise_sm_count is not None and (type(self.noise_sm_count) is not int or self.noise_sm_count < 1):
-            raise ValueError("noise_sm_count must be a positive integer or None.")
         for name in ("noise_scale", "apg_momentum", "apg_eta", "apg_rescale"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compare single-image and batched FastVideo generation with Linum's reference.
 
-Set PJIT_RUN_CUDA_PARITY=1 for the unchanged Linum CLI, or PJIT_RUN_MPS_PARITY=1
+Set PJIT_RUN_CUDA_PARITY=1 for the Linum CLI with native noise, or PJIT_RUN_MPS_PARITY=1
 for the Metal reference helper. Set PJIT_REFERENCE_ROOT to the pinned Linum checkout.
 Set PJIT_MODEL_DIR / PJIT_QWEN_MODEL_DIR to local official weights or cache the
 pinned Hub snapshots below. Run pytest -s to see output paths and pixel metrics.
@@ -62,8 +62,7 @@ def test_pjit_official_pipeline(tmp_path, device, seeds):
         subprocess.run([
             sys.executable, "generate.py", "--weights", weights, "--qwen_model_path", qwen, "--no_upsample",
             "--aspect_ratio", "tall", "--seeds", ",".join(map(str, seeds)), "--sampling_steps", "50",
-            "--guidance_scale", "15",
-            "--attention_backend", "sdpa", "--out_dir", str(ref_dir),
+            "--guidance_scale", "15", "--native_noise", "--attention_backend", "sdpa", "--out_dir", str(ref_dir),
         ], cwd=upstream, check=True)
     else:
         subprocess.run([

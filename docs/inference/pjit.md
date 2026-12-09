@@ -101,9 +101,10 @@ tokens by default. Set `request.sampling.max_sequence_length` to use a shorter l
 | 3:2 | 1248 × 832 |
 | 16:9 | 1280 × 720 |
 
-These are the sizes used to train the released model. The NVIDIA path defaults to
-Linum's H100 SXM initial-noise convention. MPS draws initial noise from a seeded CPU
-generator, so reusing a seed across platforms can produce different images.
+These are the sizes used to train the released model. P-JiT draws initial noise
+with seeded `torch.randn` on the active CUDA device. On MPS it draws the noise on
+CPU and transfers it to the device. A seed can produce different images across
+GPU models or platforms.
 
 ## Validation
 
@@ -114,7 +115,7 @@ RGB pixel of its counterpart from the MPS-adapted Linum sampler at the same
 batch size (MS-SSIM 1.0). Both implementations drew initial noise on CPU and
 ran FP64 operations on CPU.
 
-Comparison against Linum's unchanged CUDA generator, the target-GPU SSIM
+Comparison against Linum's CUDA generator with `--native_noise`, the target-GPU SSIM
 baseline, FlashAttention parity, and minimum device memory are pending. See the
 [validation runbook](../../tests/local_tests/pjit/README.md) for pinned revisions
 and reproduction commands.

@@ -44,8 +44,9 @@ each tile with the matching Linum PNG. Run only the batched comparison with
 Matching batch sizes matters because changing the batch can change kernel rounding.
 
 The MPS helper adapts the reference to share the CPU noise stream, execute FP64
-operations on CPU, and use BF16 autocast on Metal. The CUDA case invokes Linum's unchanged
-`generate.py` with prompt rewriting disabled. Both tests report MS-SSIM, absolute
+operations on CPU, and use BF16 autocast on Metal. The CUDA case invokes Linum's
+`generate.py --native_noise` with prompt rewriting disabled, so both runs draw
+seeded noise with `torch.randn` on the same GPU. Both tests report MS-SSIM, absolute
 8-bit pixel errors, and the fraction of identical RGB pixels. The MPS test checks
 for exact agreement on the runner, as observed on the M5 Pro. The CUDA test uses
 a provisional MS-SSIM floor of 0.98 pending target-GPU measurements.

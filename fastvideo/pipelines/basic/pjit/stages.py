@@ -18,12 +18,10 @@ from fastvideo.distributed import get_local_torch_device
 from fastvideo.fastvideo_args import FastVideoArgs
 from fastvideo.forward_context import set_forward_context
 from fastvideo.models.encoders.pjit_21k import PJiTTextConditioner
-from fastvideo.pipelines.basic.pjit.noise import pixel_noise
 from fastvideo.pipelines.lazy_module import is_lazy_module
 from fastvideo.pipelines.pipeline_batch_info import ForwardBatch
 from fastvideo.pipelines.stages.base import PipelineStage
-from fastvideo.pipelines.stages.validators import StageValidators as V
-from fastvideo.pipelines.stages.validators import VerificationResult
+from fastvideo.pipelines.stages.validators import V, VerificationResult
 
 
 def _one_caption(prompt: str | list[str] | None) -> str:
@@ -51,6 +49,7 @@ class PJiTInputValidationStage(PipelineStage):
     """Validate a batch of still images sharing one caption before loading the encoder."""
 
     def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
+        # Request checks also run when stage verification is disabled.
         if batch.num_frames != 1:
             raise ValueError("P-JiT generates still images and requires num_frames=1.")
         if type(batch.num_videos_per_prompt) is not int or batch.num_videos_per_prompt < 1:
@@ -101,9 +100,14 @@ class PJiTTextEncodingStage(PipelineStage):
         self.tokenizer = tokenizer
 
     def verify_output(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> VerificationResult:
+        arch = cast(PJiTPipelineConfig, fastvideo_args.pipeline_config).dit_config.arch_config
+
+        def valid_caption(embeddings: list[torch.Tensor]) -> bool:
+            return V.is_list(embeddings) and V.is_tensor(_one_caption_embedding(embeddings, arch))
+
         result = VerificationResult()
-        result.add_check("prompt_embeds", batch.prompt_embeds, V.list_of_tensors_min_dims(2))
-        result.add_check("negative_prompt_embeds", batch.negative_prompt_embeds, V.list_of_tensors_min_dims(2))
+        result.add_check("prompt_embeds", batch.prompt_embeds, valid_caption)
+        result.add_check("negative_prompt_embeds", batch.negative_prompt_embeds, valid_caption)
         return result
 
     @torch.inference_mode()
@@ -169,6 +173,36 @@ def _apg_step(state: torch.Tensor, rounded: torch.Tensor, clean_cond: torch.Tens
     return state + (t_next - t) * ((state - clean) / t), momentum
 
 
+def _pixel_noise(shape: tuple[int, ...], seed: int, device: torch.device) -> torch.Tensor:
+    """Draw one image's initial noise with Linum's 32-bit seed convention."""
+    rng_device = torch.device("cpu") if device.type == "mps" else device
+    generator = torch.Generator(device=rng_device).manual_seed(seed % (1 << 32))
+    return torch.randn(shape, generator=generator, dtype=torch.float32, device=rng_device).to(device)
+
+
+def _initial_pixel_state(batch: ForwardBatch, config: PJiTPipelineConfig, device: torch.device) -> torch.Tensor:
+    """Prepare the FP32 pixel state at t=1, drawing noise for each image if needed."""
+    if not isinstance(batch.height, int) or not isinstance(batch.width, int):
+        raise ValueError("P-JiT requires a height and width.")
+    num_images = batch.num_videos_per_prompt
+    shape = (num_images, 3, 1, batch.height, batch.width)
+    if batch.latents is not None:
+        # A supplied x(t=1) already includes noise_scale.
+        if not isinstance(batch.latents, torch.Tensor) or batch.latents.shape != shape:
+            raise ValueError(f"P-JiT initial latents must be a floating-point tensor of shape {shape}.")
+        if not batch.latents.is_floating_point():
+            raise ValueError("P-JiT initial latents must be floating-point pixel values.")
+        return batch.latents.to(device=device, dtype=torch.float32)
+
+    if batch.seeds is None:
+        if batch.seed is None:
+            raise ValueError("P-JiT requires a seed to draw initial noise.")
+        batch.seeds = [batch.seed + index for index in range(num_images)]
+    if len(batch.seeds) != num_images:
+        raise ValueError("P-JiT requires one seed per image.")
+    return config.noise_scale * torch.stack([_pixel_noise(shape[1:], seed, device) for seed in batch.seeds])
+
+
 def _pixels(state: torch.Tensor) -> torch.Tensor:
     return ((state.clamp(-1, 1) + 1) / 2 * 255).round().to(torch.uint8)
 
@@ -186,9 +220,12 @@ class PJiTDenoisingStage(PipelineStage):
         return result
 
     def verify_output(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> VerificationResult:
-        result = VerificationResult()
-        result.add_check("output", batch.output, V.with_dims(5))
-        return result
+        shape = (batch.num_videos_per_prompt, 3, 1, batch.height, batch.width)
+
+        def rgb_pixels(value: torch.Tensor | None) -> bool:
+            return isinstance(value, torch.Tensor) and value.shape == shape and value.dtype == torch.uint8
+
+        return VerificationResult().add_check("output", batch.output, rgb_pixels)
 
     @torch.inference_mode()
     def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
@@ -199,26 +236,7 @@ class PJiTDenoisingStage(PipelineStage):
         negative_caption = _one_caption_embedding(batch.negative_prompt_embeds or [], arch)
         num_images = batch.num_videos_per_prompt
         text, lengths = _pad_captions((caption, negative_caption), arch.text_len, num_images, device)
-        if not isinstance(batch.height, int) or not isinstance(batch.width, int):
-            raise ValueError("P-JiT requires a height and width.")
-        shape = (num_images, 3, 1, batch.height, batch.width)
-        if batch.latents is None:
-            if batch.seeds is None:
-                if batch.seed is None:
-                    raise ValueError("P-JiT requires a seed to draw initial noise.")
-                batch.seeds = [batch.seed + index for index in range(num_images)]
-            if len(batch.seeds) != num_images:
-                raise ValueError("P-JiT requires one seed per image.")
-            # Linum initializes a fresh RNG stream for each image, including on CUDA.
-            state = config.noise_scale * torch.stack(
-                [pixel_noise(shape[1:], seed, device, config.noise_sm_count) for seed in batch.seeds])
-        else:
-            # A supplied x(t=1) already includes noise_scale.
-            if not isinstance(batch.latents, torch.Tensor) or batch.latents.shape != shape:
-                raise ValueError(f"P-JiT initial latents must be a floating-point tensor of shape {shape}.")
-            if not batch.latents.is_floating_point():
-                raise ValueError("P-JiT initial latents must be floating-point pixel values.")
-            state = batch.latents.to(device=device, dtype=torch.float32)
+        state = _initial_pixel_state(batch, config, device)
         momentum = torch.zeros_like(state)
         times = torch.linspace(1., 0., batch.num_inference_steps + 1, device=device, dtype=torch.float32)
         model_times = (times[:-1] * 1000).long()
@@ -233,9 +251,10 @@ class PJiTDenoisingStage(PipelineStage):
                     raise InterruptedError("P-JiT generation interrupted")
                 rounded = state.bfloat16().float()
                 # Both predictions share a forward, conditional first, even at guidance scale one.
-                with set_forward_context(current_timestep=i, attn_metadata=None,
-                                         forward_batch=batch), torch.autocast(device_type=device.type,
-                                                                              dtype=torch.bfloat16):
+                with (
+                        set_forward_context(current_timestep=i, attn_metadata=None, forward_batch=batch),
+                        torch.autocast(device_type=device.type, dtype=torch.bfloat16),
+                ):
                     cond, uncond = self.transformer(x_t=torch.cat((rounded, rounded)),
                                                     t=model_times[i].expand(2 * num_images),
                                                     text=text,
