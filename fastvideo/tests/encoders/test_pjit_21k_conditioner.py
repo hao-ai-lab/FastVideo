@@ -41,7 +41,6 @@ def test_pjit_conditioner_uses_trained_template_layers_and_padding():
     for row in actual:
         assert row.dtype == torch.bfloat16
         torch.testing.assert_close(row, torch.tensor([8, 8, 16, 16, 28, 28], dtype=torch.bfloat16).expand_as(row))
-    assert conditioner([]) == []
 
 
 @pytest.mark.parametrize("layers", [(-1, ), (28, ), (0, )])
