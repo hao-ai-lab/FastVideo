@@ -19,6 +19,7 @@ request:
     A half-filled cup sits beside it, and fine speckles catch the light on the teapot's glaze.
     Behind it, an out-of-focus garden fills the window with shades of green.
   sampling:
+    num_videos_per_prompt: 1
     height: 1024
     width: 1024
     num_inference_steps: 50

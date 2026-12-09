@@ -289,6 +289,10 @@
         "href": "/cookbook/flux"
       },
       {
+        "label": "Pyramid-JiT",
+        "href": "/cookbook/pjit"
+      },
+      {
         "label": "Qwen-Image-2.1",
         "href": "/cookbook/qwen-image21"
       },

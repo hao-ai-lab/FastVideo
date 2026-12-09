@@ -1,4 +1,4 @@
-import { modelDirectory, sitePath } from "@/lib/cookbook-pages";
+import { modelDirectory, runtimeCardLabel, sitePath } from "@/lib/cookbook-pages";
 
 /** Family runbooks link to the same model pages as the cookbook catalog. */
 export default function RecipeFamily({ family }: { family: string }) {
@@ -28,9 +28,7 @@ export default function RecipeFamily({ family }: { family: string }) {
               ))}
             </div>
             <footer>
-              <span>
-                {model.platforms.map((platform) => (platform === "Apple Silicon" ? "MLX" : platform)).join(" · ")}
-              </span>
+              <span>{model.runtimes.map(runtimeCardLabel).join(" · ")}</span>
               <span>{model.configurable ? "Configure →" : "View recipe →"}</span>
             </footer>
           </a>

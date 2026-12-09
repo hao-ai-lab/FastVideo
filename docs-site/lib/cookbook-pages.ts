@@ -109,7 +109,7 @@ export interface SourceRecipe {
   source: string;
   command: string;
   gpu_types: string[];
-  hardware?: { gpu_count?: number; platform?: string; accelerator?: string };
+  hardware?: { gpu_count?: number; platform?: string; accelerator?: string; system_memory?: string };
   serving?: { source: string; install: string; env?: string; prepare?: string };
   knobs?: {
     key: string;
@@ -121,6 +121,14 @@ export interface SourceRecipe {
   }[];
 }
 export const sourceRecipes = sourceCatalog.recipes as SourceRecipe[];
+
+export function sourceRuntime(recipe: SourceRecipe) {
+  return recipe.hardware?.platform ?? "cuda";
+}
+
+export function runtimeCardLabel(runtime: string) {
+  return runtime === "cuda" ? "NVIDIA" : runtime.toUpperCase();
+}
 const familyInfo: Record<string, { title: string; path: string; logo: string; category: string }> = {
   minimax_h3: { title: "MiniMax H3", path: "minimax-h3", logo: "minimax", category: "Video" },
   pika_h3_flex: { title: "MiniMax H3", path: "minimax-h3", logo: "pika", category: "Video" },
@@ -131,6 +139,7 @@ const familyInfo: Record<string, { title: string; path: string; logo: string; ca
   kandinsky6: { title: "Kandinsky 6", path: "kandinsky6", logo: "kandinsky", category: "Video" },
   pan2: { title: "PAN 2", path: "pan", logo: "ifm", category: "Video" },
   flux: { title: "FLUX", path: "flux", logo: "black-forest-labs", category: "Image" },
+  pjit: { title: "Pyramid-JiT", path: "pjit", logo: "linum", category: "Image" },
   qwen_image21: { title: "Qwen-Image-2.1", path: "qwen-image21", logo: "qwen", category: "Image" },
   sd35: { title: "Stable Diffusion", path: "stable-diffusion", logo: "stabilityai", category: "Image" },
   stable_audio: { title: "Stable Audio", path: "stable-audio", logo: "stabilityai", category: "Audio" },
@@ -196,6 +205,7 @@ const mappedModels = [...new Set(sourceRecipes.map((recipe) => recipe.model))].m
     kandinsky: "Kandinsky Lab",
     "black-forest-labs": "Black Forest Labs",
     qwen: "Qwen",
+    linum: "Linum",
     ifm: "IFM",
     stabilityai: "Stability AI",
     nvidia: "NVIDIA",
@@ -222,7 +232,7 @@ const mappedModels = [...new Set(sourceRecipes.map((recipe) => recipe.model))].m
     description: backend?.description ?? first.summary,
     tags: backend?.tags ?? [...new Set(recipes.map((recipe) => recipe.task))],
     task: taskLabel(backend?.tags[0] ?? first.task),
-    platforms: [...new Set(recipes.flatMap((recipe) => recipe.gpu_types))],
+    runtimes: [...new Set(recipes.map(sourceRuntime))],
     configurable: !!backend,
     hidden: hiddenBackends.has(backend?.id ?? ""),
     featured: backend?.featured ?? false,
@@ -237,7 +247,7 @@ for (const entry of mappedModels) {
     continue;
   }
   existing.recipes.push(...entry.recipes.filter((recipe) => !existing.recipes.some((seen) => seen.id === recipe.id)));
-  existing.platforms = [...new Set([...existing.platforms, ...entry.platforms])];
+  existing.runtimes = [...new Set([...existing.runtimes, ...entry.runtimes])];
 }
 
 export const modelDirectory = [...byPage.values()].sort(
