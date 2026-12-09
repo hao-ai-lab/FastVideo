@@ -35,6 +35,8 @@ be visible before readers choose an installation command.
   FastMetal also has a direct MLX setup entry.
 - Generated examples have one visible page title, with the source link below it.
   Their previous heading fragments remain available.
+- An Ecosystem entry points readers to the apps and serving engines built on
+  FastVideo, led by the DreamVerse Harness repository.
 
 ## The intended reader flow
 
