@@ -2,14 +2,7 @@ import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { MotionConfig } from "motion/react";
 import { ArrowUpRight } from "lucide-react";
 import { Tabs } from "radix-ui";
-import {
-  modelDirectory,
-  recipePages,
-  recentlyAdded,
-  runtimeCardLabel,
-  sitePath,
-  type DirectoryModel,
-} from "@/lib/cookbook-pages";
+import { modelDirectory, recipePages, recentlyAdded, sitePath, type DirectoryModel } from "@/lib/cookbook-pages";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -893,7 +886,7 @@ function deploymentLabel(deployment: DeploymentChoice, deployments: DeploymentCh
 /** Mirrors the editor: MLX and WebSocket deployments offer serving only. */
 function modelModes(index: Index | undefined, model: DirectoryModel): string[] | undefined {
   const modes = model.configurable ? configurableModes(index, model.id) : exampleModes(model);
-  const hasMlx = model.runtimes.includes("mlx");
+  const hasMlx = model.recipes.some((recipe) => recipe.gpu_types.includes("Apple Silicon"));
   if (hasMlx && modes && !modes.some((mode) => /mlx/i.test(mode))) return [...modes, "MLX"];
   return modes;
 }
@@ -967,7 +960,9 @@ function RecipeCard({
           <CardCurtain className="recipe-card-curtain" />
         </CardCurtainRevealBody>
         <CardCurtainRevealFooter className="recipe-card-footer">
-          <span>{model.runtimes.map(runtimeCardLabel).join(" · ")}</span>
+          <span>
+            {model.platforms.map((platform) => (platform === "Apple Silicon" ? "MLX" : platform)).join(" · ")}
+          </span>
           <span className="recipe-card-cta">
             {model.configurable ? "Configure" : "View recipe"} <ArrowUpRight aria-hidden="true" />
           </span>
@@ -1000,13 +995,18 @@ function RecipeDirectory({ index, error, retry }: { index?: Index; error: string
     set("task", task === "All tasks" ? undefined : task);
     window.history.replaceState(null, "", url);
   }, [category, family, query, runtime, task]);
+  const runtimeMatches = (platforms: string[]) => {
+    if (runtime === "cuda") return platforms.includes("NVIDIA");
+    if (runtime === "mlx") return platforms.includes("Apple Silicon");
+    return true;
+  };
   const visible = modelDirectory.filter(
     (model) =>
       !model.hidden &&
       (category === "All models" || model.category === category) &&
       (family === "All families" || model.family === family) &&
       (task === "All tasks" || model.task === task) &&
-      (runtime === "all" || model.runtimes.includes(runtime)) &&
+      runtimeMatches(model.platforms) &&
       `${model.title} ${model.family} ${model.tags.join(" ")} ${model.description}`
         .toLowerCase()
         .includes(query.trim().toLowerCase()),
@@ -1063,7 +1063,7 @@ function RecipeDirectory({ index, error, retry }: { index?: Index; error: string
         <div className="recipe-directory-subbar">
           <p role="status">
             {visible.length} {visible.length === 1 ? "model" : "models"}
-            {runtime !== "all" ? ` · ${runtime.toUpperCase()} only` : ""}
+            {runtime !== "all" ? ` · ${runtime === "mlx" ? "MLX" : "CUDA"} only` : ""}
             {task !== "All tasks" ? ` · ${task}` : ""}
             {filtered && visible.length ? (
               <button type="button" className="recipe-clear" onClick={clear}>
@@ -1102,7 +1102,6 @@ function RecipeDirectory({ index, error, retry }: { index?: Index; error: string
                 <option value="all">All runtimes</option>
                 <option value="cuda">CUDA</option>
                 <option value="mlx">MLX</option>
-                <option value="mps">MPS</option>
               </select>
             </label>
           </div>

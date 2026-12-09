@@ -7,11 +7,12 @@ import ModelHeader from "@/components/cookbook/ModelHeader";
 import HardwarePicker from "@/components/cookbook/HardwarePicker";
 import RecipeFacts from "@/components/cookbook/RecipeFacts";
 import { configAndLaunch, fileAndLaunch, sdkCommand, pythonSource } from "@/lib/cookbook-commands";
-import { sitePath, sourceRuntime, type DirectoryModel } from "@/lib/cookbook-pages";
+import { sitePath, type DirectoryModel } from "@/lib/cookbook-pages";
 import { api } from "@/lib/cookbook";
 import {
   gpuCountFrom,
   readHardwareSelection,
+  resolveHardware,
   useHardwareCatalog,
   writeHardwareSelection,
   type HardwareSelection,
@@ -38,7 +39,6 @@ const labels: Record<string, string> = {
   height: "Height",
   width: "Width",
   num_frames: "Frames",
-  num_videos_per_prompt: "Outputs per prompt",
   seed: "Seed",
   num_inference_steps: "Inference steps",
   guidance_scale: "Guidance scale",
@@ -146,7 +146,7 @@ export default function SourceRecipe({ model }: { model: DirectoryModel }) {
       typeof field.value === "number" &&
       (!Number.isFinite(value) ||
         ((field.integer ?? Number.isInteger(field.value)) && !Number.isInteger(value)) ||
-        (["num_gpus", "num_videos_per_prompt"].includes(field.name) && Number(value) < 1))
+        (field.name === "num_gpus" && Number(value) < 1))
     )
       failure = "Enter valid numeric settings before copying the example.";
   }
@@ -215,10 +215,8 @@ export default function SourceRecipe({ model }: { model: DirectoryModel }) {
   const environment = [...baselineCommand.matchAll(/(?:^|\s)([A-Z][A-Z0-9_]*=(?:'[^']*'|"[^"]*"|[^\s]+))/g)]
     .map((match) => match[1])
     .join("\n");
-  const runtime = sourceRuntime(recipe);
-  const variants = model.recipes.filter((entry) => sourceRuntime(entry) === runtime);
-  const setupGuide =
-    runtime === "mps" ? model.familyPath : `/getting_started/installation/${runtime === "mlx" ? "mlx" : "gpu"}`;
+  const mlx = recipe.gpu_types.includes("Apple Silicon");
+  const hardwareRecord = resolveHardware(hardware, hardwareCatalog.records);
   const gpuCount = config ? gpuCountFrom(config) : (recipe.hardware?.gpu_count ?? 1);
   const chooseHardware = (selection: HardwareSelection) => {
     setHardware(selection);
@@ -415,7 +413,7 @@ export default function SourceRecipe({ model }: { model: DirectoryModel }) {
       </section>
       <details className="recipe-install">
         <summary>
-          Installation and setup <span>{runtime.toUpperCase()}</span>
+          Installation and setup <span>{mlx ? "MLX" : "CUDA"}</span>
         </summary>
         {mode === "serving" && recipe.serving && (
           <pre>
@@ -439,58 +437,48 @@ export default function SourceRecipe({ model }: { model: DirectoryModel }) {
           <h2>Hardware</h2>
           <div className="matrix-row-content">
             <div className="hardware-backends option-chips" role="group" aria-label="Hardware backend">
-              {model.runtimes.map((platform) => (
+              {[
+                ...new Set(model.recipes.map((entry) => (entry.gpu_types.includes("Apple Silicon") ? "MLX" : "CUDA"))),
+              ].map((platform) => (
                 <button
                   type="button"
                   key={platform}
-                  aria-pressed={platform === runtime}
+                  aria-pressed={platform === (mlx ? "MLX" : "CUDA")}
                   onClick={() => {
-                    if (platform === runtime) return;
-                    const target = model.recipes.find((entry) => sourceRuntime(entry) === platform)!;
+                    if (platform === (mlx ? "MLX" : "CUDA")) return;
+                    const target = model.recipes.find((entry) =>
+                      entry.gpu_types.includes(platform === "MLX" ? "Apple Silicon" : "NVIDIA"),
+                    )!;
                     setSelected(target.id);
                     setMode("sdk");
                     setEdits({});
-                    setNotice(`Switched to the ${platform.toUpperCase()} recipe; generation edits were reset.`);
+                    setNotice(`Switched to the ${platform} recipe; generation edits were reset.`);
                   }}
                 >
-                  {platform.toUpperCase()}
+                  {platform}
                 </button>
               ))}
             </div>
             <div className="hardware-resource-grid">
-              {runtime !== "mps" && (
-                <HardwarePicker
-                  backend={runtime}
-                  catalog={hardwareCatalog.records}
-                  status={hardwareCatalog.status}
-                  error={hardwareCatalog.error}
-                  reload={hardwareCatalog.reload}
-                  value={hardware}
-                  onChange={chooseHardware}
-                  gpuCount={gpuCount}
-                />
-              )}
+              <HardwarePicker
+                backend={mlx ? "mlx" : "cuda"}
+                catalog={hardwareCatalog.records}
+                status={hardwareCatalog.status}
+                error={hardwareCatalog.error}
+                reload={hardwareCatalog.reload}
+                value={hardware}
+                onChange={chooseHardware}
+                gpuCount={gpuCount}
+              />
               <div className="matrix-resources">
-                <span className="matrix-resource-title">{runtime === "mps" ? "Example hardware" : "Resources"}</span>
-                {runtime === "mps" ? (
-                  <p>
-                    {[recipe.hardware?.accelerator ?? "Apple Silicon", recipe.hardware?.system_memory]
-                      .filter(Boolean)
-                      .join(" · ")}
-                  </p>
-                ) : (
-                  <>
-                    {example?.controls.map((field, i) => (field.name === "num_gpus" ? control(field, i) : null))}
-                    {!example?.controls.some((field) => field.name === "num_gpus") && (
-                      <p>
-                        {runtime === "mlx"
-                          ? "1 Apple Silicon host"
-                          : `${recipe.hardware?.gpu_count ?? 1} GPU in the source example`}
-                      </p>
-                    )}
-                  </>
+                <span className="matrix-resource-title">Resources</span>
+                {example?.controls.map((field, i) => (field.name === "num_gpus" ? control(field, i) : null))}
+                {!example?.controls.some((field) => field.name === "num_gpus") && (
+                  <p>{mlx ? "1 Apple Silicon host" : `${recipe.hardware?.gpu_count ?? 1} GPU in the source example`}</p>
                 )}
-                <a href={sitePath(setupGuide)}>Setup guide ↗</a>
+                <a href={sitePath(mlx ? "/getting_started/installation/mlx" : "/getting_started/installation/gpu")}>
+                  Setup guide ↗
+                </a>
               </div>
             </div>
             <RecipeFacts
@@ -501,25 +489,27 @@ export default function SourceRecipe({ model }: { model: DirectoryModel }) {
             />
           </div>
         </div>
-        {variants.length > 1 && (
+        {model.recipes.filter((entry) => entry.gpu_types.includes(mlx ? "Apple Silicon" : "NVIDIA")).length > 1 && (
           <div className="matrix-row">
             <h2>Recipe</h2>
             <div className="matrix-row-content option-chips" role="group" aria-label="Recipe variant">
-              {variants.map((entry) => (
-                <button
-                  type="button"
-                  key={entry.id}
-                  aria-pressed={selected === entry.id}
-                  onClick={() => {
-                    setNotice("");
-                    setSelected(entry.id);
-                    setMode("sdk");
-                    setEdits({});
-                  }}
-                >
-                  {entry.label}
-                </button>
-              ))}
+              {model.recipes
+                .filter((entry) => entry.gpu_types.includes(mlx ? "Apple Silicon" : "NVIDIA"))
+                .map((entry) => (
+                  <button
+                    type="button"
+                    key={entry.id}
+                    aria-pressed={selected === entry.id}
+                    onClick={() => {
+                      setNotice("");
+                      setSelected(entry.id);
+                      setMode("sdk");
+                      setEdits({});
+                    }}
+                  >
+                    {entry.label}
+                  </button>
+                ))}
             </div>
           </div>
         )}

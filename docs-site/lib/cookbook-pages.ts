@@ -109,7 +109,7 @@ export interface SourceRecipe {
   source: string;
   command: string;
   gpu_types: string[];
-  hardware?: { gpu_count?: number; platform?: string; accelerator?: string; system_memory?: string };
+  hardware?: { gpu_count?: number; platform?: string; accelerator?: string };
   serving?: { source: string; install: string; env?: string; prepare?: string };
   knobs?: {
     key: string;
@@ -121,14 +121,6 @@ export interface SourceRecipe {
   }[];
 }
 export const sourceRecipes = sourceCatalog.recipes as SourceRecipe[];
-
-export function sourceRuntime(recipe: SourceRecipe) {
-  return recipe.hardware?.platform ?? "cuda";
-}
-
-export function runtimeCardLabel(runtime: string) {
-  return runtime === "cuda" ? "NVIDIA" : runtime.toUpperCase();
-}
 const familyInfo: Record<string, { title: string; path: string; logo: string; category: string }> = {
   minimax_h3: { title: "MiniMax H3", path: "minimax-h3", logo: "minimax", category: "Video" },
   pika_h3_flex: { title: "MiniMax H3", path: "minimax-h3", logo: "pika", category: "Video" },
@@ -232,7 +224,7 @@ const mappedModels = [...new Set(sourceRecipes.map((recipe) => recipe.model))].m
     description: backend?.description ?? first.summary,
     tags: backend?.tags ?? [...new Set(recipes.map((recipe) => recipe.task))],
     task: taskLabel(backend?.tags[0] ?? first.task),
-    runtimes: [...new Set(recipes.map(sourceRuntime))],
+    platforms: [...new Set(recipes.flatMap((recipe) => recipe.gpu_types))],
     configurable: !!backend,
     hidden: hiddenBackends.has(backend?.id ?? ""),
     featured: backend?.featured ?? false,
@@ -247,7 +239,7 @@ for (const entry of mappedModels) {
     continue;
   }
   existing.recipes.push(...entry.recipes.filter((recipe) => !existing.recipes.some((seen) => seen.id === recipe.id)));
-  existing.runtimes = [...new Set([...existing.runtimes, ...entry.runtimes])];
+  existing.platforms = [...new Set([...existing.platforms, ...entry.platforms])];
 }
 
 export const modelDirectory = [...byPage.values()].sort(
