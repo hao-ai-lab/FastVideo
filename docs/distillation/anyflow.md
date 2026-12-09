@@ -23,7 +23,11 @@ FastVideo currently supports the bidirectional T2V variants for training; the FA
 
 ## ⚙️ Inference
 
-For inference, load the published checkpoint directly through diffusers; FastVideo's training-side ``WanModel`` config maps the HF AnyFlow ``delta_embedder`` weights onto its internal layout via ``param_names_mapping`` so the same checkpoint can be used as the ``init_from`` for the on-policy YAML below.
+FastVideo supports native inference for the published 1.3B bidirectional text-to-video
+checkpoint. See the [AnyFlow inference guide](../inference/anyflow.md) for the
+single-GPU example. The training-side ``WanModel`` config maps the same checkpoint's
+``delta_embedder`` weights through ``param_names_mapping``, so the checkpoint can also
+be used as ``init_from`` in the on-policy YAML below.
 
 ## 🧠 Algorithm
 

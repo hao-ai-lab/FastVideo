@@ -1,0 +1,32 @@
+title: AnyFlow Wan2.1 1.3B
+summary: Text-to-video generation with a configurable denoising step count.
+guide: docs/inference/anyflow.md
+
+deployments:
+  cuda-rest:
+    runtime: fastvideo-cuda-rest
+    workload: t2v
+    defaults: examples/serving/openai_wan_anyflow_1_3b.yaml
+    requirements:
+      - Height and width must be multiples of 16.
+    options:
+      - server.*
+      - generator.engine.offload.text_encoder
+      - default_request.sampling.height
+      - default_request.sampling.width
+      - default_request.sampling.num_inference_steps
+      - default_request.sampling.seed
+    overrides:
+      default_request.sampling.height:
+        minimum: 16
+        multipleOf: 16
+      default_request.sampling.width:
+        minimum: 16
+        multipleOf: 16
+      default_request.sampling.num_inference_steps:
+        title: Denoising steps
+        type: integer
+        minimum: 1
+        default: 4
+      default_request.sampling.seed:
+        minimum: 0

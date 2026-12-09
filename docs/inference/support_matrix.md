@@ -80,6 +80,7 @@ column links a runnable script in `examples/inference/basic/` where one exists.
 | stable_audio | `FastVideo/stable-audio-open-1.0-Diffusers` | T2V | [basic_stable_audio.py](https://github.com/hao-ai-lab/FastVideo/blob/main/examples/inference/basic/basic_stable_audio.py) |
 | stable_audio | `FastVideo/stable-audio-open-small-Diffusers` | T2V | [basic_stable_audio_small.py](https://github.com/hao-ai-lab/FastVideo/blob/main/examples/inference/basic/basic_stable_audio_small.py) |
 | wan | `Wan-AI/Wan2.1-T2V-1.3B-Diffusers` | T2V | [basic.py](https://github.com/hao-ai-lab/FastVideo/blob/main/examples/inference/basic/basic.py) |
+| wan | `nvidia/AnyFlow-Wan2.1-T2V-1.3B-Diffusers` | T2V | [basic_wan_anyflow.py](https://github.com/hao-ai-lab/FastVideo/blob/main/examples/inference/basic/basic_wan_anyflow.py) |
 | wan | `Wan-AI/Wan2.1-T2V-14B-Diffusers`<br />`FastVideo/Wan2.1-VSA-T2V-14B-720P-Diffusers` | T2V | — |
 | wan | `Wan-AI/Wan2.1-I2V-14B-480P-Diffusers` | I2V | — |
 | wan | `Wan-AI/Wan2.1-I2V-14B-720P-Diffusers` | I2V | — |
@@ -156,6 +157,7 @@ pipeline initialization and sampling.
 
 Registered models absent from this table have not been validated against these
 optimizations: absence means **untested**, not incompatible.
+A dash in an individual cell also means untested.
 
 <style>
   /* Target tables in this section */
@@ -188,6 +190,7 @@ optimizations: absence means **untested**, not incompatible.
 | Model Name | HuggingFace Model ID | Resolutions | TeaCache | Sliding Tile Attn (Legacy Branch) | Sage Attn | VSA |
 |------------|---------------------|-------------|----------|-------------------|-----------|-----|
 | FastWan2.1 T2V 1.3B | `FastVideo/FastWan2.1-T2V-1.3B-Diffusers` | 480P | ⭕ | ⭕ | ⭕ | ✅ |
+| AnyFlow Wan2.1 T2V 1.3B | `nvidia/AnyFlow-Wan2.1-T2V-1.3B-Diffusers` | 480P | ⭕ | ⭕ | — | ❌ |
 | FastWan2.2 TI2V 5B Full Attn | `FastVideo/FastWan2.2-TI2V-5B-FullAttn-Diffusers` | 720P | ⭕ | ⭕ | ⭕ | ✅ |
 | Wan2.2 TI2V 5B | `Wan-AI/Wan2.2-TI2V-5B-Diffusers` | 720P | ⭕ | ⭕ | ✅ | ⭕ |
 | Lucy Edit Dev 5B*** | `decart-ai/Lucy-Edit-Dev` | 480P | ⭕ | ⭕ | ⭕ | ⭕ |
