@@ -31,6 +31,7 @@ from fastvideo.configs.pipelines.hyworld import HYWorldConfig
 from fastvideo.configs.pipelines.kandinsky5 import Kandinsky5I2VConfig, Kandinsky5T2VConfig
 from fastvideo.configs.pipelines.kandinsky6 import Kandinsky6TI2VAConfig
 from fastvideo.configs.pipelines.kandinsky6_sr import Kandinsky6SRPipelineConfig
+from fastvideo.configs.pipelines.kandinsky_s2v import KandinskyS2VDistilledConfig
 from fastvideo.configs.pipelines.lingbot_video import LingBotVideoT2VConfig
 from fastvideo.configs.pipelines.lingbotworld import LingBotWorldI2V480PConfig
 from fastvideo.configs.pipelines.lingbotworld2 import LingBotWorld2CausalFastI2V480PConfig
@@ -1026,6 +1027,28 @@ def _register_configs() -> None:
         pipeline_cls_name="Kandinsky6TI2VAPipeline",
     )
 
+    # Kandinsky S2V 1.0 (speech-to-video): a reference frame plus a speech track.
+    # Only the pi-Flow distilled checkpoints are ported; the name must carry both
+    # the family marker and "distill" (in its last component), so a base
+    # checkpoint is not run with the distilled sampler by mistake.
+    def _is_kandinsky_s2v_distilled(path: str) -> bool:
+        name = path.lower().rstrip("/").rsplit("/", 1)[-1].replace("_", "-")
+        return "kandinsky-s2v" in name and "distill" in name
+
+    register_configs(
+        sampling_param_cls=None,
+        pipeline_config_cls=KandinskyS2VDistilledConfig,
+        workload_types=(WorkloadType.I2V, ),
+        hf_model_paths=[
+            "kandinskylab/Kandinsky-S2V-1.0-Lite-distill-Diffusers",
+            "kandinskylab/Kandinsky-S2V-1.0-Pro-distill-Diffusers",
+        ],
+        model_detectors=[_is_kandinsky_s2v_distilled],
+        model_family="kandinsky_s2v",
+        default_preset="kandinsky_s2v_distilled",
+        pipeline_cls_name="KandinskyS2VDistilledPipeline",
+    )
+
     # MatrixGame 2.0 (I2V)
     register_configs(
         sampling_param_cls=MatrixGame2SamplingParam,
@@ -1400,6 +1423,8 @@ def _register_presets() -> None:
         ALL_PRESETS as KANDINSKY6_PRESETS, )
     from fastvideo.pipelines.basic.kandinsky6_sr.presets import (
         ALL_PRESETS as KANDINSKY6_SR_PRESETS, )
+    from fastvideo.pipelines.basic.kandinsky_s2v.presets import (
+        ALL_PRESETS as KANDINSKY_S2V_PRESETS, )
     from fastvideo.pipelines.basic.lingbotworld.presets import (
         ALL_PRESETS as LINGBOTWORLD_PRESETS, )
     from fastvideo.pipelines.basic.lingbotworld2.presets import (
@@ -1448,6 +1473,7 @@ def _register_presets() -> None:
         KANDINSKY5_PRESETS,
         KANDINSKY6_PRESETS,
         KANDINSKY6_SR_PRESETS,
+        KANDINSKY_S2V_PRESETS,
         LINGBOT_VIDEO_PRESETS,
         LINGBOTWORLD_PRESETS,
         LINGBOTWORLD2_PRESETS,
