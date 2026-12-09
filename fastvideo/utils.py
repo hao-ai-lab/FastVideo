@@ -204,22 +204,15 @@ class FlexibleArgumentParser(argparse.ArgumentParser):
         if '--config' in args and not self._should_defer_config_loading(args):
             args = self._pull_args_from_config(args)
 
-        # Convert underscores to dashes and vice versa in argument names
         processed_args = []
         for arg in args:
             if arg.startswith('--'):
-                if '=' in arg:
-                    key, value = arg.split('=', 1)
-                    normalized_key = key[len('--'):]
-                    if '.' not in normalized_key:
-                        normalized_key = normalized_key.replace('_', '-')
-                    key = '--' + normalized_key
-                    processed_args.append(f'{key}={value}')
-                else:
-                    normalized_key = arg[len('--'):]
-                    if '.' not in normalized_key:
-                        normalized_key = normalized_key.replace('_', '-')
-                    processed_args.append('--' + normalized_key)
+                key, separator, value = arg.partition('=')
+                dashed = key.replace('_', '-')
+                # Typed config overrides use their original dotted paths.
+                if '.' not in key or (key not in self._option_string_actions and dashed in self._option_string_actions):
+                    key = dashed
+                processed_args.append(f'{key}{separator}{value}')
             elif arg.startswith('-O') and arg != '-O' and len(arg) == 2:
                 # allow -O flag to be used without space, e.g. -O3
                 processed_args.append('-O')
