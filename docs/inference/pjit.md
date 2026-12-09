@@ -108,8 +108,8 @@ GPU models or platforms.
 
 ## Validation
 
-The seed-2 portrait and a two-image batch with seeds 2 and 3 were checked
-at 864 × 1216 and 50 steps on an Apple M5 Pro with 48 GB of unified memory,
+During development, the seed-2 portrait and a two-image batch with seeds 2 and 3
+were checked at 864 × 1216 and 50 steps on an Apple M5 Pro with 48 GB of unified memory,
 PyTorch 2.12.0, Transformers 5.15.1, and Torch SDPA. Each image matched every
 RGB pixel of its counterpart from the MPS-adapted Linum sampler at the same
 batch size (MS-SSIM 1.0). Both implementations drew initial noise on CPU and
@@ -118,4 +118,4 @@ ran FP64 operations on CPU.
 Comparison against Linum's CUDA generator with `--native_noise`, the target-GPU SSIM
 baseline, FlashAttention parity, and minimum device memory are pending. See the
 [validation runbook](../../tests/local_tests/pjit/README.md) for pinned revisions
-and reproduction commands.
+and commands for the CUDA comparison.

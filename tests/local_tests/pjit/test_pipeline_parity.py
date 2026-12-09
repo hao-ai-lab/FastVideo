@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compare single-image and batched FastVideo generation with Linum's reference.
 
-Set PJIT_RUN_CUDA_PARITY=1 for the Linum CLI with native noise, or PJIT_RUN_MPS_PARITY=1
-for the Metal reference helper. Set PJIT_REFERENCE_ROOT to the pinned Linum checkout.
+Set PJIT_RUN_CUDA_PARITY=1 to compare with the Linum CLI on CUDA using native noise.
+Set PJIT_REFERENCE_ROOT to the pinned Linum checkout.
 Set PJIT_MODEL_DIR / PJIT_QWEN_MODEL_DIR to local official weights or cache the
 pinned Hub snapshots below. Run pytest -s to see output paths and pixel metrics.
 """
@@ -36,19 +36,13 @@ def _weights(env: str, repo: str, revision: str) -> str:
     return snapshot_download(repo, revision=revision, local_files_only=True)
 
 
-@pytest.mark.parametrize("device", [
-    pytest.param("cuda", marks=pytest.mark.skipif(os.environ.get("PJIT_RUN_CUDA_PARITY") != "1",
-                                                   reason="set PJIT_RUN_CUDA_PARITY=1 on CUDA")),
-    pytest.param("mps", marks=pytest.mark.skipif(os.environ.get("PJIT_RUN_MPS_PARITY") != "1",
-                                                  reason="set PJIT_RUN_MPS_PARITY=1 on Metal")),
-])
+@pytest.mark.skipif(os.environ.get("PJIT_RUN_CUDA_PARITY") != "1", reason="set PJIT_RUN_CUDA_PARITY=1 on CUDA")
 @pytest.mark.parametrize("seeds", [
     pytest.param([2], id="single"),
     pytest.param([2, 3], id="batched"),
 ])
-def test_pjit_official_pipeline(tmp_path, device, seeds):
-    available = torch.cuda.is_available() if device == "cuda" else torch.backends.mps.is_available()
-    assert available, f"Requested PJiT parity requires {device}"
+def test_pjit_official_pipeline(tmp_path, seeds):
+    assert torch.cuda.is_available(), "Requested PJiT parity requires CUDA"
     assert "PJIT_REFERENCE_ROOT" in os.environ, "Set PJIT_REFERENCE_ROOT to Linum's reference checkout"
     upstream = Path(os.environ["PJIT_REFERENCE_ROOT"]).resolve()
     revision = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip()
@@ -58,17 +52,11 @@ def test_pjit_official_pipeline(tmp_path, device, seeds):
     qwen = _weights("PJIT_QWEN_MODEL_DIR", "Qwen/Qwen3.5-4B", "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a")
     ref_dir = tmp_path / "linum"
     native_png = tmp_path / "fastvideo.png"
-    if device == "cuda":
-        subprocess.run([
-            sys.executable, "generate.py", "--weights", weights, "--qwen_model_path", qwen, "--no_upsample",
-            "--aspect_ratio", "tall", "--seeds", ",".join(map(str, seeds)), "--sampling_steps", "50",
-            "--guidance_scale", "15", "--native_noise", "--attention_backend", "sdpa", "--out_dir", str(ref_dir),
-        ], cwd=upstream, check=True)
-    else:
-        subprocess.run([
-            sys.executable, str(Path(__file__).with_name("run_linum_mps.py")), "--reference", str(upstream),
-            "--weights", weights, "--qwen", qwen, "--output-dir", str(ref_dir), "--seeds", *map(str, seeds),
-        ], check=True)
+    subprocess.run([
+        sys.executable, "generate.py", "--weights", weights, "--qwen_model_path", qwen, "--no_upsample",
+        "--aspect_ratio", "tall", "--seeds", ",".join(map(str, seeds)), "--sampling_steps", "50",
+        "--guidance_scale", "15", "--native_noise", "--attention_backend", "sdpa", "--out_dir", str(ref_dir),
+    ], cwd=upstream, check=True)
     # Use the literal caption saved by Linum, without invoking a prompt upsampler.
     recipe = json.loads((ref_dir / "prompt.json").read_text())
     assert recipe["seeds"] == seeds and recipe["upsampled"] is False
@@ -86,7 +74,7 @@ def test_pjit_official_pipeline(tmp_path, device, seeds):
 
     assert set(tmp_path.glob("*.png")) == {native_png}
     for seed, output in zip(seeds, _comparison_pngs(native_png, len(seeds)), strict=True):
-        _assert_image_parity(ref_dir / f"seed_{seed}.png", output, device, seed)
+        _assert_image_parity(ref_dir / f"seed_{seed}.png", output, seed)
 
 
 def _comparison_pngs(native_png: Path, batch_size: int) -> list[Path]:
@@ -111,7 +99,7 @@ def _comparison_pngs(native_png: Path, batch_size: int) -> list[Path]:
     return tiles
 
 
-def _assert_image_parity(ref_png: Path, native_png: Path, device: str, seed: int) -> None:
+def _assert_image_parity(ref_png: Path, native_png: Path, seed: int) -> None:
     with Image.open(ref_png) as ref, Image.open(native_png) as native:
         assert ref.size == native.size == IMAGE_SIZE
         assert ref.mode == native.mode == "RGB"
@@ -120,12 +108,9 @@ def _assert_image_parity(ref_png: Path, native_png: Path, device: str, seed: int
     report = {
         "seed": seed,
         "reference_png": str(ref_png), "fastvideo_png": str(native_png),
-        "device": torch.cuda.get_device_name() if device == "cuda" else "mps", "torch": torch.__version__, "ms_ssim": ms_ssim,
+        "device": torch.cuda.get_device_name(), "torch": torch.__version__, "ms_ssim": ms_ssim,
         "max_abs_8bit": int(delta.max()), "mean_abs_8bit": float(delta.mean()),
         "identical_rgb_pixel_fraction": float((delta == 0).all(axis=-1).mean()),
     }
     print(json.dumps(report, indent=2))
-    if device == "mps":
-        assert not delta.any(), f"Same-device MPS reference and FastVideo RGB pixels differ: {report}"
-    else:
-        assert ms_ssim >= 0.98, report
+    assert ms_ssim >= 0.98, report

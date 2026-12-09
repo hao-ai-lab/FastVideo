@@ -9,6 +9,7 @@ import torch
 
 from fastvideo.configs.pipelines.pjit import PJiTPipelineConfig
 from fastvideo.pipelines.basic.pjit import stages
+from fastvideo.pipelines.lazy_module import LazyModule
 from fastvideo.pipelines.pipeline_batch_info import ForwardBatch
 
 
@@ -71,6 +72,40 @@ def test_euler_apg_matches_release_sampler(monkeypatch, seeds, source):
     assert torch.equal(out.trajectory_decoded[-1], out.output.float() / 255)
 
 
+@pytest.mark.parametrize("lazy", [False, True])
+def test_denoising_releases_eager_offload_on_interrupt(monkeypatch, lazy):
+    device = torch.device("cpu")
+    monkeypatch.setattr(stages, "get_local_torch_device", lambda: device)
+    load, unload = Mock(), Mock()
+    monkeypatch.setattr(stages.pinned_offload, "load", load)
+    monkeypatch.setattr(stages.pinned_offload, "unload", unload)
+    transformer = torch.nn.Linear(1, 1)
+    materialize = Mock(return_value=transformer)
+    stage = stages.PJiTDenoisingStage(LazyModule("transformer", materialize) if lazy else transformer)
+    stage.interrupt = True
+    config = PJiTPipelineConfig()
+    config.dit_config.arch_config.text_dim = 2
+    args = SimpleNamespace(pipeline_config=config, dit_cpu_offload=True, pin_cpu_memory=False)
+    batch = ForwardBatch(data_type="image",
+                         height=2,
+                         width=3,
+                         seed=19,
+                         num_inference_steps=1,
+                         prompt_embeds=[torch.ones(1, 2)],
+                         negative_prompt_embeds=[torch.ones(1, 2)])
+
+    with pytest.raises(InterruptedError):
+        stage(batch, args)
+
+    materialize.assert_not_called()
+    if lazy:
+        load.assert_not_called()
+        unload.assert_not_called()
+    else:
+        load.assert_called_once_with(transformer, device, pin=False)
+        unload.assert_called_once_with(transformer)
+
+
 def test_cpu_noise_obeys_reference_seed_modulo():
     shape = (1, 3, 1, 8, 9)
     device = torch.device("cpu")
@@ -88,6 +123,7 @@ def test_denoising_verification_requires_one_uint8_rgb_frame_per_image(output):
     assert result.get_failed_fields() == ["output"]
 
 
+@pytest.mark.parametrize("enable_stage_verification", [False, True])
 @pytest.mark.parametrize(("overrides", "message"), [
     ({"num_frames": 2}, "num_frames=1"),
     ({"num_videos_per_prompt": 0}, "positive integer"),
@@ -107,8 +143,8 @@ def test_denoising_verification_requires_one_uint8_rgb_frame_per_image(output):
     ({"max_sequence_length": 1, "prompt_embeds": [torch.zeros(2, 7680)]}, "exceeds max_sequence_length"),
     ({"height": 32 * 1024 + 1}, "RoPE table length"),
 ])
-def test_pjit_rejects_invalid_requests_before_encoding(overrides, message):
-    args = SimpleNamespace(pipeline_config=PJiTPipelineConfig(), enable_stage_verification=False)
+def test_pjit_rejects_invalid_requests_before_encoding(overrides, message, enable_stage_verification):
+    args = SimpleNamespace(pipeline_config=PJiTPipelineConfig(), enable_stage_verification=enable_stage_verification)
     batch = ForwardBatch(**({"data_type": "image", "height": 33, "width": 65, "prompt": "coast"} | overrides))
     with pytest.raises(ValueError, match=message):
         stages.PJiTInputValidationStage()(batch, args)

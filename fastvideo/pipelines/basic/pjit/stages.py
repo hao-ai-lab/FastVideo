@@ -17,6 +17,7 @@ from fastvideo.configs.pipelines.pjit import PJiTPipelineConfig
 from fastvideo.distributed import get_local_torch_device
 from fastvideo.fastvideo_args import FastVideoArgs
 from fastvideo.forward_context import set_forward_context
+from fastvideo.models import pinned_offload
 from fastvideo.models.encoders.pjit_21k import PJiTTextConditioner
 from fastvideo.pipelines.lazy_module import is_lazy_module
 from fastvideo.pipelines.pipeline_batch_info import ForwardBatch
@@ -45,57 +46,61 @@ def _one_caption_embedding(embeddings: list[torch.Tensor], arch: PJiTArchConfig)
     return embedding
 
 
+def _validate_request(batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> None:
+    if batch.num_frames != 1:
+        raise ValueError("P-JiT generates still images and requires num_frames=1.")
+    if type(batch.num_videos_per_prompt) is not int or batch.num_videos_per_prompt < 1:
+        raise ValueError("P-JiT num_videos_per_prompt must be a positive integer.")
+    if (batch.image_path or batch.video_path or batch.references or batch.pil_image is not None
+            or batch.last_image is not None):
+        raise ValueError("P-JiT accepts text-to-image requests without image or video conditioning.")
+    height, width = batch.height, batch.width
+    if not isinstance(height, int) or not isinstance(width, int) or min(height, width) < 1:
+        raise ValueError("P-JiT requires positive integer image dimensions.")
+    if not V.positive_int(batch.num_inference_steps):
+        raise ValueError("P-JiT requires a positive integer number of Euler steps.")
+    if batch.sigmas is not None:
+        raise ValueError("P-JiT uses a uniform Euler schedule. Set num_inference_steps instead of sigmas.")
+    if not math.isfinite(batch.guidance_scale):
+        raise ValueError("P-JiT guidance_scale must be finite.")
+    if (batch.guidance_scale_2 != batch.guidance_scale or batch.true_cfg_scale != 1.0 or batch.guidance_rescale != 0.0
+            or batch.use_embedded_guidance):
+        raise ValueError("P-JiT uses guidance_scale for adaptive projected guidance. Secondary, rescaled, "
+                         "and embedded CFG are unsupported.")
+
+    arch = cast(PJiTPipelineConfig, fastvideo_args.pipeline_config).dit_config.arch_config
+    limit = batch.max_sequence_length
+    if limit is not None and (type(limit) is not int or not 1 <= limit <= arch.text_len):
+        raise ValueError(f"P-JiT max_sequence_length must be an integer from 1 to {arch.text_len}.")
+    _, patch_height, patch_width = arch.patch
+    if height > patch_height * arch.rope_max_positions or width > patch_width * arch.rope_max_positions:
+        raise ValueError("P-JiT image dimensions exceed the checkpoint's RoPE table length.")
+    captions = (
+        (batch.prompt, batch.prompt_embeds),
+        (batch.negative_prompt or "", batch.negative_prompt_embeds),
+    )
+    for caption, embeddings in captions:
+        if embeddings:
+            embedding = _one_caption_embedding(embeddings, arch)
+            if limit is not None and embedding.size(0) > limit:
+                raise ValueError("Precomputed P-JiT caption embedding exceeds max_sequence_length.")
+        else:
+            _one_caption(caption)
+
+
 class PJiTInputValidationStage(PipelineStage):
     """Validate a batch of still images sharing one caption before loading the encoder."""
 
     def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
         # Request checks also run when stage verification is disabled.
-        if batch.num_frames != 1:
-            raise ValueError("P-JiT generates still images and requires num_frames=1.")
-        if type(batch.num_videos_per_prompt) is not int or batch.num_videos_per_prompt < 1:
-            raise ValueError("P-JiT num_videos_per_prompt must be a positive integer.")
-        if (batch.image_path or batch.video_path or batch.references or batch.pil_image is not None
-                or batch.last_image is not None):
-            raise ValueError("P-JiT accepts text-to-image requests without image or video conditioning.")
-        height, width = batch.height, batch.width
-        if not isinstance(height, int) or not isinstance(width, int) or min(height, width) < 1:
-            raise ValueError("P-JiT requires positive integer image dimensions.")
-        if not V.positive_int(batch.num_inference_steps):
-            raise ValueError("P-JiT requires a positive integer number of Euler steps.")
-        if batch.sigmas is not None:
-            raise ValueError("P-JiT uses a uniform Euler schedule. Set num_inference_steps instead of sigmas.")
-        if not math.isfinite(batch.guidance_scale):
-            raise ValueError("P-JiT guidance_scale must be finite.")
-        if (batch.guidance_scale_2 != batch.guidance_scale or batch.true_cfg_scale != 1.0
-                or batch.guidance_rescale != 0.0 or batch.use_embedded_guidance):
-            raise ValueError("P-JiT uses guidance_scale for adaptive projected guidance. Secondary, rescaled, "
-                             "and embedded CFG are unsupported.")
-
-        arch = cast(PJiTPipelineConfig, fastvideo_args.pipeline_config).dit_config.arch_config
-        limit = batch.max_sequence_length
-        if limit is not None and (type(limit) is not int or not 1 <= limit <= arch.text_len):
-            raise ValueError(f"P-JiT max_sequence_length must be an integer from 1 to {arch.text_len}.")
-        _, patch_height, patch_width = arch.patch
-        if height > patch_height * arch.rope_max_positions or width > patch_width * arch.rope_max_positions:
-            raise ValueError("P-JiT image dimensions exceed the checkpoint's RoPE table length.")
-        captions = (
-            (batch.prompt, batch.prompt_embeds),
-            (batch.negative_prompt or "", batch.negative_prompt_embeds),
-        )
-        for caption, embeddings in captions:
-            if embeddings:
-                embedding = _one_caption_embedding(embeddings, arch)
-                if limit is not None and embedding.size(0) > limit:
-                    raise ValueError("Precomputed P-JiT caption embedding exceeds max_sequence_length.")
-            else:
-                _one_caption(caption)
+        _validate_request(batch, fastvideo_args)
         return batch
 
 
 class PJiTTextEncodingStage(PipelineStage):
     performance_component_metric = "text_encoder_time_s"
 
-    def __init__(self, text_encoder, tokenizer):
+    def __init__(self, text_encoder, tokenizer) -> None:
         self.text_encoder = text_encoder
         self.tokenizer = tokenizer
 
@@ -118,9 +123,9 @@ class PJiTTextEncodingStage(PipelineStage):
         device = get_local_torch_device()
         param = next(self.text_encoder.parameters(), None)
         move = param is not None and not isinstance(param, DTensor) and param.device.type != device.type
-        if move:
-            self.text_encoder.to(device)
         try:
+            if move:
+                self.text_encoder.to(device)
             encode = PJiTTextConditioner(self.text_encoder,
                                          self.tokenizer,
                                          arch.text_layers,
@@ -210,7 +215,7 @@ def _pixels(state: torch.Tensor) -> torch.Tensor:
 class PJiTDenoisingStage(PipelineStage):
     performance_component_metric = "dit_time_s"
 
-    def __init__(self, transformer):
+    def __init__(self, transformer) -> None:
         self.transformer = transformer
 
     def verify_input(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> VerificationResult:
@@ -243,9 +248,9 @@ class PJiTDenoisingStage(PipelineStage):
         trajectory = []
         decoded = []
         offload = fastvideo_args.dit_cpu_offload and not is_lazy_module(self.transformer)
-        if offload:
-            self.transformer.to(device)
         try:
+            if offload:
+                pinned_offload.load(self.transformer, device, pin=fastvideo_args.pin_cpu_memory)
             for i in range(batch.num_inference_steps):
                 if getattr(self, "interrupt", False):
                     raise InterruptedError("P-JiT generation interrupted")
@@ -267,7 +272,7 @@ class PJiTDenoisingStage(PipelineStage):
                     decoded.append(_pixels(state).cpu().float().div_(255))
         finally:
             if offload:
-                self.transformer.to("cpu")
+                pinned_offload.unload(self.transformer)
         if trajectory:
             batch.trajectory_latents = torch.stack(trajectory, dim=1)
             batch.trajectory_timesteps = model_times.cpu()

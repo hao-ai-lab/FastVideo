@@ -26,8 +26,7 @@ export PJIT_QWEN_MODEL_DIR=/path/to/qwen3.5-4b-weights
 pytest -q -rs tests/local_tests/transformers/test_pjit_dit_parity.py
 PJIT_ENCODER_DEVICE=mps PJIT_REAL_ENCODER_PARITY=1 \
   pytest -s -rs tests/local_tests/encoders/test_pjit_21k_qwen_parity.py
-PJIT_RUN_MPS_PARITY=1 pytest -s -rs tests/local_tests/pjit/test_pipeline_parity.py -k mps
-PJIT_RUN_CUDA_PARITY=1 pytest -s -rs tests/local_tests/pjit/test_pipeline_parity.py -k cuda
+PJIT_RUN_CUDA_PARITY=1 pytest -s -rs tests/local_tests/pjit/test_pipeline_parity.py
 ```
 
 The tiny DiT comparison runs on CPU and available accelerators. On a BF16-capable
@@ -35,21 +34,17 @@ NVIDIA GPU it compares FastVideo's SDPA and, when installed, FlashAttention agai
 Linum's SDPA on the same GPU using identical weights and unequal caption lengths.
 Each case checks the selected backend and compares all three transformer stacks.
 
-The pipeline comparisons run Linum and the public FastVideo Python example at
+The pipeline test runs Linum and the public FastVideo Python example on CUDA at
 864 × 1216 with 50 Euler steps, guidance scale 15, and Torch SDPA. The single-image
 case uses seed 2. The batched case generates seeds 2 and 3 together in each
 implementation. The test crops the two tiles from FastVideo's saved grid and compares
-each tile with the matching Linum PNG. Run only the batched comparison with
-`-k 'mps and batched'` or `-k 'cuda and batched'`.
+each tile with the matching Linum PNG. Use `-k batched` to run only the batched case.
 Matching batch sizes matters because changing the batch can change kernel rounding.
 
-The MPS helper adapts the reference to share the CPU noise stream, execute FP64
-operations on CPU, and use BF16 autocast on Metal. The CUDA case invokes Linum's
-`generate.py --native_noise` with prompt rewriting disabled, so both runs draw
-seeded noise with `torch.randn` on the same GPU. Both tests report MS-SSIM, absolute
-8-bit pixel errors, and the fraction of identical RGB pixels. The MPS test checks
-for exact agreement on the runner, as observed on the M5 Pro. The CUDA test uses
-a provisional MS-SSIM floor of 0.98 pending target-GPU measurements.
+The test invokes Linum's `generate.py --native_noise` with prompt rewriting
+disabled, so both runs draw seeded noise with `torch.randn` on the same GPU.
+It reports MS-SSIM, absolute 8-bit pixel errors, and the fraction of identical
+RGB pixels. The MS-SSIM floor of 0.98 is provisional pending target-GPU measurements.
 
 ## Check the first transformer block on CUDA
 
