@@ -132,7 +132,10 @@ These B200 numbers were measured when the preview's weights still returned to th
 decode peaks above include them (111 GiB); they now stay in host memory until the next request. On 4x H100 94 GB that
 difference decides whether 1080p fits: with the preview back on the GPU the Turbo VAE decode ran out of memory (77.7
 GiB allocated, 7.2 GiB more requested), with the preview in host memory the GPUs stayed at or below 69 GB through the
-decode. A complete 1080p run on H100 has not been measured yet.
+decode. The decode stage also converts the frames to uint8 and copies them to host memory itself: when the main
+process did that from the worker's GPU tensor, its own allocator kept about 7.4 GiB of GPU 0 after a 1080p request,
+and the next request's preview denoising ran out of memory on H100. A complete 1080p run on H100 has not been measured
+yet.
 
 1080p also needs host memory for the swaps: pinned copies of each GPU's share of the preview and of the refiner. On 4x
 H100, together with the text encoder on the CPU, that came to about 610 GB of shared host memory.

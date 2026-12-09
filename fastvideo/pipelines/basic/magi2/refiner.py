@@ -38,6 +38,7 @@ from fastvideo.models.dits.magi2.window_attention import video_block_order
 from fastvideo.pipelines.pipeline_batch_info import ForwardBatch
 from fastvideo.pipelines.stages.base import PipelineStage
 from fastvideo.pipelines.stages.decoding import DecodingStage
+from fastvideo.utils import pixels_to_uint8
 from fastvideo.pipelines.stages.validators import StageValidators as V
 from fastvideo.pipelines.stages.validators import VerificationResult
 
@@ -294,6 +295,8 @@ class Magi2RefinerStage(PipelineStage):
         if self._preview_swap is None or not self._preview_swap.on_host:
             return
         started = time.perf_counter()
+        # Hand the decode's cached blocks back first, so the weights land as they did for the first request.
+        torch.cuda.empty_cache()
         self._preview_swap.to_device(device)
         logger.info("MAGI-2 refiner: preview DiT back to GPU in %.1f s", time.perf_counter() - started)
 
@@ -358,6 +361,18 @@ class Magi2DecodingStage(DecodingStage):
         if fastvideo_args.vae_cpu_offload:
             self.turbo_vae = self.turbo_vae.to("cpu")
         return (image.float() / 2 + 0.5).clamp(0, 1)
+
+    def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
+        batch = super().forward(batch, fastvideo_args)
+        output = batch.output
+        if fastvideo_args.output_type != "latent" and isinstance(output, torch.Tensor) and output.is_cuda:
+            # Quantize here and hand the main process host memory, as the MiniMax-H3 decode does. Otherwise the
+            # main process quantizes the worker's CUDA tensor itself: at 1080p that leaves its own allocator holding
+            # about 7.4 GB of GPU 0 for good, and the next request's preview denoising runs out of memory on H100.
+            # Same bytes: the main process applies the same `pixels_to_uint8`.
+            batch.output = pixels_to_uint8(output).cpu()
+            del output
+        return batch
 
 
 __all__ = [

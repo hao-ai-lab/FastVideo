@@ -200,3 +200,31 @@ def test_preview_stays_on_host_through_decode_until_reload(monkeypatch):
     assert refiner.weight.device.type == "cpu"
     reload_stage.forward(batch, args)  # already on the GPU: no-op
     assert preview.weight.device.type == "cuda"
+
+
+class _TinyTurboVAE(torch.nn.Module):
+    dtype = torch.float32
+
+    def decode(self, latents: torch.Tensor) -> torch.Tensor:
+        b, _, t, h, w = latents.shape
+        return torch.linspace(-1.2, 1.2, b * 3 * t * h * w, device=latents.device).reshape(b, 3, t, h, w)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_decoding_hands_back_host_uint8_with_the_parent_quantization():
+    # The main process must not quantize a CUDA output itself: its allocator would keep the
+    # memory on GPU 0 (7.4 GB at 1080p) and the next request runs out of memory.
+    from types import SimpleNamespace
+
+    from fastvideo.pipelines.basic.magi2.refiner import Magi2DecodingStage
+    from fastvideo.utils import pixels_to_uint8
+
+    stage = Magi2DecodingStage(vae=None, turbo_vae=_TinyTurboVAE())
+    args = SimpleNamespace(model_loaded={"vae": True}, output_type="pil", vae_cpu_offload=False)
+    batch = SimpleNamespace(latents=torch.zeros(1, 4, 3, 2, 5, device="cuda"), return_trajectory_decoded=False)
+    expected = pixels_to_uint8(stage.decode(batch.latents, args).float()).cpu()
+
+    out = stage.forward(batch, args).output
+
+    assert out.device.type == "cpu" and out.dtype == torch.uint8
+    assert torch.equal(out, expected)
