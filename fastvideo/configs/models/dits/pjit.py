@@ -35,11 +35,11 @@ class PJiTArchConfig(DiTArchConfig):
     reverse_param_names_mapping: dict = field(default_factory=lambda: {r"^(.*)$": r"\1"})
 
     def __post_init__(self) -> None:
-        super().__post_init__()
         if self.num_heads <= 0 or self.dim % self.num_heads or self.head_dim < 6 or self.head_dim % 2:
             raise ValueError("PyramidJiT requires even-width attention heads with space for three RoPE axes")
         if len(self.patch) != 3 or min(self.patch) < 1 or self.freq_dim < 2 or self.freq_dim % 2:
             raise ValueError("PyramidJiT requires three positive patch dimensions and an even timestep width")
+        super().__post_init__()
         self.hidden_size = self.dim
         self.num_attention_heads = self.num_heads
         self.num_channels_latents = self.out_channels
