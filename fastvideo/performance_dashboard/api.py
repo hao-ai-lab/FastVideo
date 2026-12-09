@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from fastvideo import envs
 from fastvideo.performance import hf_store
 
 from .service import build_latest_summary, build_trends, filter_records
@@ -20,7 +21,14 @@ from .service import build_latest_summary, build_trends, filter_records
 DEFAULT_TRACKING_ROOT = "/tmp/fastvideo-perf-dashboard"
 DEFAULT_DAYS = 90
 FRONTEND_DIST = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "..", "performance_dashboard", "frontend", "dist"))
+    os.path.join(os.path.dirname(__file__), "..", "..", "apps", "performance_dashboard", "frontend", "dist"))
+
+
+def resolve_frontend_dist(frontend_dist: str | None = None) -> str:
+    configured = frontend_dist or envs.FASTVIDEO_PERFORMANCE_DASHBOARD_FRONTEND_DIST.get()
+    if configured:
+        return os.path.abspath(configured)
+    return FRONTEND_DIST
 
 
 def _matches_display_filters(record: dict[str, Any], model_id: str | None, gpu_type: str | None) -> bool:
@@ -84,7 +92,7 @@ class PerformanceDataStore:
         }
 
 
-def create_app(store: PerformanceDataStore | None = None) -> FastAPI:
+def create_app(store: PerformanceDataStore | None = None, frontend_dist: str | None = None) -> FastAPI:
     data_store = store or PerformanceDataStore()
     app = FastAPI(title="FastVideo Performance Dashboard")
     app.state.performance_store = data_store
@@ -196,8 +204,9 @@ def create_app(store: PerformanceDataStore | None = None) -> FastAPI:
             "sync": data_store.health(),
         }
 
-    assets_dir = os.path.join(FRONTEND_DIST, "assets")
-    index_file = os.path.join(FRONTEND_DIST, "index.html")
+    dist_dir = resolve_frontend_dist(frontend_dist)
+    assets_dir = os.path.join(dist_dir, "assets")
+    index_file = os.path.join(dist_dir, "index.html")
     if os.path.isdir(assets_dir) and os.path.isfile(index_file):
         app.mount("/assets", StaticFiles(directory=assets_dir), name="performance-dashboard-assets")
 

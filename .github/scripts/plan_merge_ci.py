@@ -31,13 +31,11 @@ MERGE_LANES = (
     "performance",
     "api-server",
     "train-framework",
-    "eval",
 )
 
 LANE_SCRIPT_TO_KEY = {
     "api_server.sh": "api-server",
     "distillation_dmd.sh": "distillation",
-    "eval.sh": "eval",
     "golden_gate.sh": "golden-gate",
     "inference_lora.sh": "lora-inference",
     "inference_vmoba.sh": "inference-vmoba",
@@ -52,7 +50,6 @@ LANE_SCRIPT_TO_KEY = {
 }
 
 FASTCHECK_LANE_SCRIPTS = {
-    "dreamverse.sh",
     "encoder.sh",
     "kernel_tests.sh",
     "transformer.sh",
@@ -387,8 +384,7 @@ def classify_paths(paths: list[str], removed_paths: Iterable[str] = ()) -> Merge
         if path.startswith("fastvideo/tests/performance/") or path.startswith(".buildkite/performance-benchmarks/"):
             plan.add_lanes("performance", reason=f"performance coverage: {path}")
             continue
-        if path.startswith(("fastvideo/performance/", "fastvideo/performance_dashboard/",
-                            "apps/performance_dashboard/")):
+        if path.startswith(("fastvideo/performance/", "fastvideo/performance_dashboard/")):
             plan.add_lanes("performance", reason=f"performance implementation: {path}")
             continue
         if path.startswith("fastvideo/benchmarks/"):
@@ -396,12 +392,6 @@ def classify_paths(paths: list[str], removed_paths: Iterable[str] = ()) -> Merge
                 plan.reasons.append(f"covered by the path-filtered macOS MLX workflow: {path}")
             else:
                 plan.add_lanes("performance", reason=f"benchmark implementation: {path}")
-            continue
-        if path.startswith("fastvideo/tests/eval/") or path.startswith("fastvideo/eval/"):
-            plan.add_lanes("eval", reason=f"evaluation coverage: {path}")
-            continue
-        if path.startswith("fastvideo/third_party/eval/"):
-            plan.add_lanes("eval", reason=f"vendored evaluation implementation: {path}")
             continue
         if path.startswith("fastvideo/tests/lora_extraction/") or path.startswith("scripts/lora_extraction/"):
             plan.add_lanes("lora-extraction", reason=f"LoRA extraction coverage: {path}")
@@ -513,14 +503,6 @@ def classify_paths(paths: list[str], removed_paths: Iterable[str] = ()) -> Merge
             plan.add_ssim(("test_wan_t2v_similarity.py", ), reason=f"kernel numerical smoke: {path}")
             continue
 
-        if path.startswith("apps/dreamverse/"):
-            # DreamVerse is already one of the six automatic Fastcheck lanes.
-            plan.reasons.append(f"covered by automatic DreamVerse Fastcheck: {path}")
-            continue
-        if path.startswith("apps/infinite_livestream/"):
-            # The app's CPU-only tests run in the automatic unit Fastcheck lane.
-            plan.reasons.append(f"covered by automatic unit Fastcheck: {path}")
-            continue
         if path.startswith("fastvideo/tests/"):
             # The automatic unit/component Fastcheck lanes own the remaining
             # package tests. Domain-specific expensive test roots were handled
