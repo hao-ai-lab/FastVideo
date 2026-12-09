@@ -2,6 +2,14 @@
 
 Dreamverse now lives in the standalone [`fastvideo-project/fastvideo-apps`](https://github.com/fastvideo-project/fastvideo-apps) repository under [`dreamverse/`](https://github.com/fastvideo-project/fastvideo-apps/tree/main/dreamverse), depending on `fastvideo` as a standard package. Frontend tooling lives under `dreamverse/web/` inside `fastvideo-apps`.
 
+## H3 prompt definition proposal
+
+The [H3 system prompt definitions](../design/dreamverse-h3-system-prompt-v1.md)
+describe proposed shared rules, T2VA/FL2VA/Ref2VA formats, and operation-specific
+JSON contracts. The [research notes](../design/dreamverse-h3-prompt-research.md)
+record their sources and evaluation plan. These are design documents, not active
+runtime configuration; integration and prompt-quality validation are separate work.
+
 ## Backend tests
 
 Run backend tests excluding GPU-marked cases from the `fastvideo-apps` repository root:
