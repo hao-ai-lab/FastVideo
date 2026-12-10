@@ -10,7 +10,6 @@ GPUs, even on a host that exposes them (issue #2136).
 from __future__ import annotations
 
 import argparse
-import os
 from pathlib import Path
 import socket
 import subprocess
@@ -162,6 +161,8 @@ def _run_worker(sp_size: int, output_path: Path) -> None:
 
 
 def _run_torchrun(sp_size: int, output_path: Path) -> None:
+    from fastvideo import envs
+
     cmd = [
         sys.executable,
         "-m",
@@ -179,10 +180,9 @@ def _run_torchrun(sp_size: int, output_path: Path) -> None:
         "--output",
         str(output_path),
     ]
-    env = os.environ.copy()
-    env["FASTVIDEO_ATTENTION_BACKEND"] = "TORCH_SDPA"
-    env["OMP_NUM_THREADS"] = "1"
-    process = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=TORCHRUN_TIMEOUT_SECONDS)
+    # The torchrun workers inherit the override from this process.
+    with envs.FASTVIDEO_ATTENTION_BACKEND.override("TORCH_SDPA"):
+        process = subprocess.run(cmd, capture_output=True, text=True, timeout=TORCHRUN_TIMEOUT_SECONDS)
     if process.returncode != 0:
         raise RuntimeError(f"sp_size={sp_size} worker failed with code {process.returncode}\n"
                            f"STDOUT:\n{process.stdout}\nSTDERR:\n{process.stderr}")
