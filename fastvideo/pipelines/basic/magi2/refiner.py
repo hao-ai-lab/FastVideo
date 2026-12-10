@@ -340,6 +340,21 @@ class Magi2PreviewReloadStage(PipelineStage):
         return batch
 
 
+# cuDNN before 9.20 has no fast kernels for the Turbo VAE's 3D convolutions on Hopper: on H100 the 1080p decode took
+# 630 s with 9.10.2 (pinned by torch's CUDA 12.6 wheels) and 13 s with 9.20, 9.24 or 9.29, at the same peak memory.
+_FAST_TURBO_VAE_CUDNN = 92000
+
+
+def slow_cudnn_for_turbo_vae(device: torch.device) -> int | None:
+    """The loaded cuDNN version if it is known to run the Turbo VAE decode slowly on ``device``, else None."""
+    if device.type != "cuda" or not torch.backends.cudnn.is_available():
+        return None
+    version = torch.backends.cudnn.version()
+    if version is None or version >= _FAST_TURBO_VAE_CUDNN or torch.cuda.get_device_capability(device)[0] != 9:
+        return None
+    return version
+
+
 class Magi2DecodingStage(DecodingStage):
     """Video decode with the Wan2.2 VAE or the release's Turbo VAE decoder.
 
@@ -350,12 +365,22 @@ class Magi2DecodingStage(DecodingStage):
     def __init__(self, vae, turbo_vae=None, pipeline=None) -> None:
         super().__init__(vae=vae, pipeline=pipeline)
         self.turbo_vae = turbo_vae
+        self._checked_cudnn = False
 
     @torch.no_grad()
     def decode(self, latents: torch.Tensor, fastvideo_args: FastVideoArgs) -> torch.Tensor:
         if self.turbo_vae is None:
             return super().decode(latents, fastvideo_args)
         device = get_local_torch_device()
+        if not self._checked_cudnn:
+            self._checked_cudnn = True
+            version = slow_cudnn_for_turbo_vae(device)
+            if version is not None:
+                logger.warning(
+                    "MAGI-2 Turbo VAE: cuDNN %d.%d.%d decodes about 48x slower on Hopper than 9.20 or newer (630 s "
+                    "instead of 13 s for 1080p on H100). torch's CUDA 12.6 wheels pin cuDNN 9.10; use torch's CUDA 13 "
+                    "wheels, or install nvidia-cudnn-cu12>=9.20 in this environment.", version // 10000,
+                    version // 100 % 100, version % 100)
         self.turbo_vae = self.turbo_vae.to(device)
         image = self.turbo_vae.decode(latents.to(device=device, dtype=self.turbo_vae.dtype))
         if fastvideo_args.vae_cpu_offload:

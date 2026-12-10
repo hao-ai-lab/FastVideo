@@ -228,3 +228,22 @@ def test_decoding_hands_back_host_uint8_with_the_parent_quantization():
 
     assert out.device.type == "cpu" and out.dtype == torch.uint8
     assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize(("version", "capability", "slow"), [
+    (91002, (9, 0), True),
+    (92000, (9, 0), False),
+    (92400, (9, 0), False),
+    (91002, (10, 0), False),
+    (None, (9, 0), False),
+])
+def test_slow_cudnn_for_turbo_vae_flags_old_cudnn_on_hopper(monkeypatch, version, capability, slow):
+    # On H100 the 1080p Turbo VAE decode took 630 s with cuDNN 9.10.2 and 13 s with 9.20 or newer.
+    from fastvideo.pipelines.basic.magi2.refiner import slow_cudnn_for_turbo_vae
+
+    monkeypatch.setattr(torch.backends.cudnn, "is_available", lambda: True)
+    monkeypatch.setattr(torch.backends.cudnn, "version", lambda: version)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+
+    assert slow_cudnn_for_turbo_vae(torch.device("cuda", 0)) == (version if slow else None)
+    assert slow_cudnn_for_turbo_vae(torch.device("cpu")) is None
