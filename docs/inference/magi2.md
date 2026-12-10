@@ -75,9 +75,9 @@ Measured for the default 540p, 10 s, 100-step request (video and audio, CFG for 
 |---|---|---|
 | DiT weights | 119 GB | 65 GB |
 | Peak allocated by PyTorch | 139.7 GiB | 75.3 GiB |
-| Peak in use on the device (`nvidia-smi`) | 148.7 GiB | not recorded |
-| Denoising | 10.2 s per step, 17 min for 100 steps | 5.0 s per step, 8.3 min for 100 steps |
-| Loading | 3.4 min | 6.5-16 min (shared network filesystem) |
+| Peak in use on the device (`nvidia-smi`) | 148.7 GiB | 89.0 GiB |
+| Denoising | 10.2 s per step, 17 min for 100 steps | 5.0-5.2 s per step, 8.3-8.6 min for 100 steps |
+| Loading | 3.4 min | 6.5-30 min (shared network filesystem, depending on what it has cached) |
 
 GPUs with 80 GB have not been tested. At 4 GPUs the peak allocation alone leaves them almost no headroom; 6 GPUs
 (47 GB of weights each) is the next size that divides 12.
