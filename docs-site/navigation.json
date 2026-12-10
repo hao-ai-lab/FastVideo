@@ -136,6 +136,10 @@
         "href": "/inference/fastkandinsky6"
       },
       {
+        "label": "MAGI-2 Preview text to video",
+        "href": "/inference/magi2"
+      },
+      {
         "label": "PAN 2 text/image to video",
         "href": "/inference/pan2"
       },
