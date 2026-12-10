@@ -106,9 +106,9 @@ Measured for the default 540p, 10 s, 100-step request (video and audio, CFG for 
 |---|---|---|
 | DiT weights | 119 GB | 65 GB |
 | Peak allocated by PyTorch | 139.7 GiB | 75.3 GiB |
-| Peak in use on the device (`nvidia-smi`) | 148.7 GiB | not recorded |
-| Denoising | 10.2 s per step, 17 min for 100 steps | 5.0 s per step, 8.3 min for 100 steps |
-| Loading | 3.4 min | 6.5-16 min (shared network filesystem) |
+| Peak in use on the device (`nvidia-smi`) | 148.7 GiB | 89.0 GiB |
+| Denoising | 10.2 s per step, 17 min for 100 steps | 5.0-5.2 s per step, 8.3-8.6 min for 100 steps |
+| Loading | 3.4 min | 6.5-30 min (shared network filesystem, depending on what it has cached) |
 
 GPUs with 80 GB have not been tested. At 4 GPUs the peak allocation alone leaves them almost no headroom; 6 GPUs
 (47 GB of weights each) is the next size that divides 12.
@@ -125,8 +125,8 @@ first request after loading:
 | Weight swap | 55 s to move the preview to host and the refiner to the GPU, 2.5 s back | 115 s the first time (the host copies are allocated), 1.7 s later; 1.6 s back at the next request |
 | Refiner | 21.8 s per step (two passes), 120 s for 5 steps including the first step's compilation | 19-21 s per step, 99 s for 5 steps on the second request |
 | Turbo VAE decode | 10.2 s for 249 frames at 1920x1088 | 13 s with cuDNN 9.20 or newer, about 9.5 min with cuDNN 9.10 (see below) |
-| Whole request | 20.5 min | 24.1 min (first), 20.9 min (second), both with cuDNN 9.10 and the parity harness's dumps |
-| Loading | 5.2 min | 26 min (shared network filesystem) |
+| Whole request | 20.5 min | 12.9 min (first), 10.7 min (second) with cuDNN 9.20; 24.1 and 20.9 min with cuDNN 9.10; all with the parity harness's dumps |
+| Loading | 5.2 min | 8-26 min (shared network filesystem, depending on what it has cached) |
 
 These B200 numbers were measured when the preview's weights still returned to the GPU right after the refiner, so the
 decode peaks above include them (111 GiB); they now stay in host memory until the next request. On 4x H100 94 GB that
@@ -142,7 +142,8 @@ kernels for the decoder's 3D convolutions on H100: the same 1080p decode took 63
 9.24 or 9.29 in the same environment, at the same peak memory (32 GiB allocated); cuDNN autotuning
 (`torch.backends.cudnn.benchmark`) does not help. torch's CUDA 13 wheels pin cuDNN 9.20. In a CUDA 12 environment,
 install `nvidia-cudnn-cu12>=9.20` over torch's pin (the H100 measurements loaded each version with `LD_PRELOAD`). The
-decode stage logs a warning when it finds an older cuDNN on a Hopper GPU.
+decode stage logs a warning when it finds an older cuDNN on a Hopper GPU. The 540p request decodes with the Wan2.2 VAE
+and takes the same time with either cuDNN (6 s for the decode).
 
 1080p also needs host memory for the swaps: pinned copies of each GPU's share of the preview and of the refiner. On 4x
 H100, together with the text encoder on the CPU, that came to about 610 GB of shared host memory.
