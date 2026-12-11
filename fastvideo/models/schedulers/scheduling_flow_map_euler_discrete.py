@@ -17,6 +17,7 @@ Standalone — does not depend on diffusers' ConfigMixin/SchedulerMixin.
 from __future__ import annotations
 
 from typing import Literal
+import math
 
 import torch
 
@@ -128,15 +129,20 @@ class FlowMapEulerDiscreteScheduler(BaseScheduler):
         num_inference_steps: int,
         device: torch.device | str = "cpu",
         custom_timesteps: list[float] | torch.Tensor | None = None,
+        final_step_scale: float = 1.0,
     ) -> None:
         """Build a descending timestep schedule ending at 0.
 
         With ``num_inference_steps=N`` the schedule has ``N + 1`` entries
         ``[T_max, ..., 0]`` so a rollout consumes ``N`` Euler steps.
 
-        ``custom_timesteps`` overrides the linspace+shift schedule with
-        a pinned list (in absolute train-timestep units), useful for the
-        AnyFlow paper's hand-tuned ``[999, 937, 833, 624, 0]`` schedule.
+        ``custom_timesteps`` overrides the linspace+shift schedule (and takes
+        precedence over ``final_step_scale``) with a pinned list (in absolute
+        train-timestep units), useful for the AnyFlow paper's hand-tuned
+        ``[999, 937, 833, 624, 0]`` schedule.
+
+        ``final_step_scale`` (default ``1.0``) scales the final denoising step
+        size in raw time before applying shift (AnyFlow 2.0 uses ``0.3``).
         """
         if num_inference_steps <= 0:
             raise ValueError("num_inference_steps must be positive, "
@@ -150,9 +156,22 @@ class FlowMapEulerDiscreteScheduler(BaseScheduler):
                                  f"{tuple(ts.shape)}")
             if not torch.all(ts[:-1] >= ts[1:]):
                 raise ValueError("custom_timesteps must be descending (largest first)")
-        else:
+        elif final_step_scale == 1.0:
+            # Preserve exact legacy AnyFlow 1.0 linspace/dtype behavior (and MPS compatibility).
             ts_norm = torch.linspace(1.0, 0.0, num_inference_steps + 1, device=device)
             ts_norm = self.apply_shift(ts_norm)
+            ts = ts_norm * self.num_train_timesteps
+        else:
+            scale = float(final_step_scale)
+            if not math.isfinite(scale) or scale <= 0.0:
+                raise ValueError(
+                    f"final_step_scale must be finite and positive, got {final_step_scale}"
+                )
+            ts_norm = torch.linspace(1.0, 0.0, num_inference_steps + 1, dtype=torch.float64, device=device)
+            ts_norm[:-1] = 1.0 - torch.arange(
+                num_inference_steps, dtype=torch.float64, device=device
+            ) / (num_inference_steps - 1.0 + scale)
+            ts_norm = self.apply_shift(ts_norm.float())
             ts = ts_norm * self.num_train_timesteps
 
         self.timesteps = ts

@@ -114,3 +114,13 @@ noise_pred ← (noise_pred - (1 - g) · noise_pred_uncond) / g
 with ``g = fuse_guidance_scale``. The negative prompt embedding comes from ``WanModel``'s ``ensure_negative_conditioning()`` — i.e. the dataset's configured ``sampling_param.negative_prompt``. Setting ``fuse_guidance_scale: 1.0`` skips the extra unconditional forward entirely.
 
 The on-policy stage's ``real_score_guidance_scale`` (inherited from DMD2) follows the same parameterization conventions documented in [``dmd.md``](dmd.md#note-on-real_score_guidance_scale).
+
+## ⚡ AnyFlow 2.0 Inference Support
+
+**AnyFlow 2.0** replaces the dual-timestep ``r_embedder`` inside the DiT blocks with a continuous-horizon curvature output head (``AnyFlow2CurvatureHead``) that projects onto ``num_horizon_basis`` (e.g. ``128``) global raw-time triangular bases analytically integrated over model-time intervals ``[t, r]``.
+
+To enable native AnyFlow 2.0 inference in FastVideo's ``WanTransformer3DModel``:
+
+- Set ``arch_config.num_horizon_basis = 128`` and ``arch_config.horizon_basis_shift = 10.0`` (default ``num_horizon_basis = 0`` preserves existing Wan / AnyFlow 1.0 behavior unchanged).
+- Configure ``FlowMapEulerDiscreteScheduler(num_train_timesteps=1000, shift=10.0)`` and pass ``final_step_scale=0.3`` to ``set_timesteps(num_inference_steps=N, final_step_scale=0.3)``.
+- See ``scripts/demo_anyflow2_14b.py`` for a standalone end-to-end 14B inference example merging the official ``AnyFlow2-Wan2.1-T2V-14B-4step.pt`` EMA LoRA directly into FastVideo's native ``WanTransformer3DModel``.
