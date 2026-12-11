@@ -138,6 +138,31 @@ def test_removed_golden_and_ssim_tests_are_not_selected():
     assert plan.encoded_ssim_tests() == "none"
 
 
+@pytest.mark.parametrize("source, golden, ssim, remaining_golden, remaining_ssim", [
+    (
+        "fastvideo/models/wan/transformer.py",
+        "test_wan_t2v.py",
+        "test_wan_t2v_similarity.py",
+        "test_wan_denoising.py",
+        "test_causal_similarity.py,test_wan_i2v_similarity.py,test_wan_ti2v_similarity.py",
+    ),
+    (
+        "fastvideo/pipelines/basic/ltx2/ltx2_pipeline.py",
+        "test_ltx2.py",
+        "test_ltx2_similarity.py",
+        "all",
+        "all",
+    ),
+])
+def test_family_coverage_does_not_reintroduce_removed_tests(source, golden, ssim, remaining_golden, remaining_ssim):
+    removed = [f"fastvideo/tests/golden_gate/{golden}", f"fastvideo/tests/ssim/{ssim}"]
+
+    plan = PLAN_MERGE_CI.classify_paths([source, *removed], removed_paths=removed)
+
+    assert plan.encoded_lanes() == ",golden-gate,ssim,"
+    assert (plan.encoded_golden_tests(), plan.encoded_ssim_tests()) == (remaining_golden, remaining_ssim)
+
+
 def test_renamed_golden_test_selects_only_the_new_name():
     plan = PLAN_MERGE_CI.classify_paths(
         ["fastvideo/tests/golden_gate/test_old_name.py", "fastvideo/tests/golden_gate/test_new_name.py"],
