@@ -10,6 +10,7 @@ import torch.nn as nn
 from fastvideo.attention import (DistributedAttention, DistributedAttention_VSA, LocalAttention)
 from fastvideo.attention.selector import effective_attention_backend
 from fastvideo.models.wan.config import WanVideoConfig
+from fastvideo.models.wan.anyflow2_head import AnyFlow2CurvatureHead
 from fastvideo.distributed.communication_op import (sequence_model_parallel_all_gather_with_unpad,
                                                     sequence_model_parallel_shard)
 from fastvideo.layers.layernorm import (FP32LayerNorm, LayerNormScaleShift, RMSNorm, ScaleResidual,
@@ -819,6 +820,13 @@ class WanTransformer3DModel(BaseDiT):
                                             dtype=torch.float32,
                                             compute_dtype=torch.float32)
         self.proj_out = nn.Linear(inner_dim, config.out_channels * math.prod(config.patch_size))
+        if getattr(config, 'num_horizon_basis', 0) > 0:
+            self.proj_out = AnyFlow2CurvatureHead(
+                self.proj_out,
+                num_horizon_basis=config.num_horizon_basis,
+                shift=config.horizon_basis_shift,
+                num_train_timesteps=config.horizon_num_train_timesteps,
+            )
         self.scale_shift_table = nn.Parameter(torch.randn(1, 2, inner_dim) / inner_dim**0.5)
 
         self.gradient_checkpointing = False
@@ -867,6 +875,8 @@ class WanTransformer3DModel(BaseDiT):
         sp_world_size = get_sp_world_size()
         padded_seq_len = current_seq_len * sp_world_size
 
+        orig_timestep = timestep
+        orig_r_timestep = r_timestep
         # timestep shape: batch_size, or batch_size, seq_len (wan 2.2 ti2v)
         if timestep.dim() == 2:
             ts_seq_len = timestep.shape[1]
@@ -886,6 +896,16 @@ class WanTransformer3DModel(BaseDiT):
             timestep_seq_len=ts_seq_len,
             r_timestep=r_timestep)
         if ts_seq_len is not None:
+            if ts_seq_len != original_seq_len:
+                if original_seq_len % ts_seq_len != 0:
+                    raise ValueError(
+                        f"Cannot expand {ts_seq_len} timestep embeddings to {original_seq_len} hidden tokens."
+                    )
+                repeat = original_seq_len // ts_seq_len
+                temb = temb.repeat_interleave(repeat, dim=1)
+                timestep_proj = timestep_proj.repeat_interleave(repeat, dim=1)
+                temb, _ = sequence_model_parallel_shard(temb, dim=1)
+                timestep_proj, _ = sequence_model_parallel_shard(timestep_proj, dim=1)
             # batch_size, seq_len, 6, inner_dim
             timestep_proj = timestep_proj.unflatten(2, (6, -1))
         else:
@@ -927,12 +947,28 @@ class WanTransformer3DModel(BaseDiT):
 
         # Gather and unpad in one operation
         hidden_states = sequence_model_parallel_all_gather_with_unpad(hidden_states, original_seq_len, dim=1)
-        hidden_states = self.proj_out(hidden_states)
+        if isinstance(self.proj_out, AnyFlow2CurvatureHead):
+            hidden_states = self.proj_out(
+                hidden_states,
+                timestep=orig_timestep,
+                r_timestep=orig_r_timestep,
+                query_timesteps=kwargs.get('query_timesteps'),
+                query_r_timesteps=kwargs.get('query_r_timesteps'),
+            )
+        else:
+            hidden_states = self.proj_out(hidden_states)
 
-        hidden_states = hidden_states.reshape(batch_size, post_patch_num_frames, post_patch_height, post_patch_width,
-                                              p_t, p_h, p_w, -1)
-        hidden_states = hidden_states.permute(0, 7, 1, 4, 2, 5, 3, 6)
-        output = hidden_states.flatten(6, 7).flatten(4, 5).flatten(2, 3)
+        if hidden_states.ndim == 4:
+            hidden_states = hidden_states.reshape(
+                batch_size, hidden_states.shape[1], post_patch_num_frames, post_patch_height,
+                post_patch_width, p_t, p_h, p_w, -1)
+            hidden_states = hidden_states.permute(0, 1, 8, 2, 5, 3, 6, 4, 7)
+            output = hidden_states.flatten(7, 8).flatten(5, 6).flatten(3, 4)
+        else:
+            hidden_states = hidden_states.reshape(batch_size, post_patch_num_frames, post_patch_height, post_patch_width,
+                                                  p_t, p_h, p_w, -1)
+            hidden_states = hidden_states.permute(0, 7, 1, 4, 2, 5, 3, 6)
+            output = hidden_states.flatten(6, 7).flatten(4, 5).flatten(2, 3)
 
         return output
 
