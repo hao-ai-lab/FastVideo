@@ -31,7 +31,7 @@ PR opened or updated
               fail -> fix, push, and re-run
 
   |-- /test full
-        `-- Explicit all-20-lane diagnostic run
+        `-- Explicit all-19-lane diagnostic run
 
   `-- weekly schedule on main
         `-- Complete Full Suite, including the four-GPU SSIM matrix
@@ -117,7 +117,7 @@ Every step keeps `queue: "ci-runner"` and adds a `backend` agent tag.
 
 | Lanes | `backend` tag |
 |---|---|
-| unit, dreamverse, encoder, vae, transformer, kernel-tests, lora-inference, lora-extraction, inference-vmoba, api-server, eval, train-framework, golden-gate | `"${FV_SPARK_BACKEND:-slurm}"` (Spark-capable) |
+| unit, dreamverse, encoder, vae, transformer, kernel-tests, lora-inference, lora-extraction, inference-vmoba, api-server, train-framework, golden-gate | `"${FV_SPARK_BACKEND:-slurm}"` (Spark-capable) |
 | ssim, training, distillation, self-forcing, lora-training, training-vsa, performance | `"slurm"` (multi-GPU or GB200 baselines) |
 
 With `FV_SPARK_BACKEND` unset every lane routes to Slurm exactly as before.
@@ -195,7 +195,7 @@ with routing changes and verify the resolved agent queries on a canary build.
 
 Fastcheck is the universal six-lane baseline. The merge gate does not repeat
 those jobs: it classifies every changed path and adds only the relevant lanes
-from the fourteen-lane integration set below. Selected jobs are hard gates;
+from the thirteen-lane integration set below. Selected jobs are hard gates;
 there are no soft-fail hardware lanes. A documentation-only PR can therefore
 finish its merge build after the trusted uploader, while model-family changes
 typically add focused golden-gate and SSIM files and a training-only change
@@ -205,7 +205,7 @@ adds only its owning training lane.
 the immutable base SHA under `pull_request_target`; PR code is never executed
 on the GitHub runner. The changed-file list includes both sides of renames. An
 API failure, truncated response, empty list, unknown build input, or unknown
-source path fails closed to all fourteen integration lanes.
+source path fails closed to all thirteen integration lanes.
 
 A `ready`-labeled PR does not hit Buildkite immediately:
 `ci-trigger-full-suite.yml` first runs `.github/scripts/gate_full_suite.sh`,
@@ -219,7 +219,7 @@ selection never deletes or dynamically invents a Buildkite step.
 
 Integration steps depend on `golden-gate`. A failed selected golden prevents
 the expensive downstream jobs from starting; `/test full` still selects all
-twenty lanes. A condition-skipped golden satisfies the dependency, so direct
+nineteen lanes. A condition-skipped golden satisfies the dependency, so direct
 lane reruns, the scheduled Full Suite, and training-only merge plans keep their existing
 meaning. This follows Buildkite's
 [conditional dependency rules](https://buildkite.com/docs/pipelines/configure/depends-on).
@@ -242,7 +242,6 @@ switch and VAE gates do not depend on an unused attention backend.
 | Transformer | `transformer` | 1 | Universal Fastcheck |
 | Kernel | `kernel_tests` | 1 | Universal Fastcheck |
 | Unit | `unit_test` | 1 | Universal Fastcheck |
-| DreamVerse | `dreamverse_app` | 1 | Universal Fastcheck |
 | Golden gate | `golden_gate` | 1 | Model, pipeline, attention, layer, or output changes |
 | SSIM | `ssim` | 4 | Matching model/SSIM paths; focused files when possible |
 | LoRA inference | `inference_lora` | 1 | LoRA inference/shared LoRA paths |
@@ -256,7 +255,6 @@ switch and VAE gates do not depend on an unused attention backend.
 | Performance | `performance` | 2 | Performance tests or benchmark policy |
 | API server | `api_server` | 1 | API, worker, or server entrypoint paths |
 | Modular train framework | `train_framework` | 1 | `fastvideo/train/` and its tests |
-| Eval metrics | `eval` | 1 | `fastvideo/eval/` and its tests |
 
 Golden-gate and SSIM selections are basenames, not arbitrary pytest arguments.
 The private host checks the comma-separated allowlist before staging, and the
@@ -384,7 +382,7 @@ The Buildkite agent and Slurm have deliberately separate responsibilities:
   -> sends the PR SHA to pipeline `ci` with TEST_SCOPE=merge and FULL_SUITE=true
   -> trusted `pipeline-upload` job on queue `ci-runner`
        fetch exact-SHA .buildkite/pipeline.yml
-       normalize + validate the complete static 20-lane policy and conditions
+       normalize + validate the complete static 19-lane policy and conditions
        upload static Buildkite steps
   -> each accepted step reaches the host policy hook
        validate org/repo/SHA/ref/step key/command/scope/timeout
@@ -438,7 +436,6 @@ Valid direct test names:
 | `/test transformer` | `transformer` |
 | `/test kernel` | `kernel_tests` |
 | `/test unit` | `unit_test` |
-| `/test dreamverse` | `dreamverse_app` |
 | `/test ssim` | `ssim` |
 | `/test golden-gate` | `golden_gate` |
 | `/test training` | `training` |
@@ -452,7 +449,6 @@ Valid direct test names:
 | `/test performance` | `performance` |
 | `/test api` | `api_server` |
 | `/test train-framework` | `train_framework` |
-| `/test eval` | `eval` |
 
 The temporary `<name>-ci` spellings remain accepted as compatibility aliases;
 they select the same test lane and do not identify a second backend.
@@ -518,7 +514,6 @@ Scope labels are inferred from changed files.
 | `scope: infra` | `.github/`, `.buildkite/`, `fastvideo/tests/`, `docker/` |
 | `scope: distributed` | `fastvideo/distributed/` |
 | `scope: docs` | `docs/` |
-| `scope: studio` | `apps/fastvideo_studio/` |
 | `scope: model` | `fastvideo/models/`, `fastvideo/layers/`, `fastvideo/configs/models/` |
 
 Process labels:
@@ -644,7 +639,7 @@ through checks, commit statuses, or labels instead of PR/issue comments.
 | `.github/workflows/ci-scheduled-performance.yml` | Weekly performance trigger with an immutable source SHA |
 | `.github/scripts/plan_merge_ci.py` | Trusted changed-path to integration-lane planner |
 | `.github/workflows/ci-aggregate-status.yml` | Aggregate Fastcheck and explicit Full Suite direct-rerun statuses |
-| `.buildkite/pipeline.yml` | Static 20-lane Slurm Buildkite graph |
+| `.buildkite/pipeline.yml` | Static 19-lane Slurm Buildkite graph |
 | `.buildkite/scripts/unit_test.sh`, `.buildkite/scripts/lanes/*.sh` | Active Slurm lane payloads |
 | `.buildkite/scripts/spark_kernel_sync.sh`, `fastvideo/tests/modal/kernel_build_cache.py` | Spark lane kernel sync; image kernel keys |
 | `fastvideo/tests/ssim/ci_runner.py` | Four-GPU Slurm SSIM scheduler |
