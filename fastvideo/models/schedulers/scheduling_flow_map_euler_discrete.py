@@ -50,6 +50,7 @@ class FlowMapEulerDiscreteScheduler(BaseScheduler):
         self.shift = float(shift)
         self.timesteps: torch.Tensor = torch.empty(0)
         self.sigmas: torch.Tensor = torch.empty(0)
+        self._train_weight_cache: dict[tuple[str, float, int], tuple[torch.Tensor, torch.Tensor]] = {}
         super().__init__()
 
     # ------------------------------------------------------------------
@@ -93,9 +94,15 @@ class FlowMapEulerDiscreteScheduler(BaseScheduler):
         *,
         weight_type: WeightType = "beta08",
     ) -> torch.Tensor:
-        """Per-timestep training weight, renormalized so the total weight
-        mass equals ``num_train_timesteps`` (matching AnyFlow reference's
+        """Per-timestep training weight (matching AnyFlow reference's
         ``scheduling_flowmap_euler_discrete.py``).
+
+        The weight curve is evaluated on the full shifted training grid of
+        ``num_train_timesteps`` points and renormalized there so the weights
+        sum to ``num_train_timesteps`` over the grid (mean ~1). Each entry of
+        ``t`` then gets the weight of its nearest grid timestep. The weight of
+        a sample therefore depends only on its own timestep, not on the other
+        timesteps drawn in the same batch.
 
         ``beta08``: ``w(t) = t * sqrt(1 - t)`` (in normalized t-space).
         """
@@ -108,17 +115,36 @@ class FlowMapEulerDiscreteScheduler(BaseScheduler):
             t_norm = t_f
         t_norm = t_norm.clamp(min=0.0, max=1.0)
 
+        grid, table = self._train_weight_table(weight_type)
+        grid = grid.to(t_norm.device)
+        table = table.to(t_norm.device)
+        flat = t_norm.reshape(-1)
+        idx = torch.argmin((flat[:, None] - grid[None, :]).abs(), dim=1)
+        return table[idx].reshape(t_norm.shape)
+
+    def _train_weight_table(self, weight_type: WeightType) -> tuple[torch.Tensor, torch.Tensor]:
+        """Normalized shifted training grid and its renormalized weights."""
+        key = (weight_type, self.shift, self.num_train_timesteps)
+        cache = self._train_weight_cache
+        if key in cache:
+            return cache[key]
+
+        n = self.num_train_timesteps
+        grid = torch.linspace(1.0, 0.0, n + 1, dtype=torch.float64)[:-1]
+        grid = self.apply_shift(grid)
+
         if weight_type == "uniform":
-            w = torch.ones_like(t_norm)
+            w = torch.ones_like(grid)
         elif weight_type == "gaussian":
-            w = torch.exp(-0.5 * ((t_norm - 0.5) / 0.2)**2)
+            w = torch.exp(-0.5 * ((grid - 0.5) / 0.2)**2)
         elif weight_type == "beta08":
-            w = t_norm.pow(1.0) * (1.0 - t_norm).clamp_min(0.0).pow(0.5)
+            w = grid.pow(1.0) * (1.0 - grid).clamp_min(0.0).pow(0.5)
         else:
             raise ValueError(f"Unknown weight_type: {weight_type!r}")
 
-        denom = w.sum().clamp_min(1e-8)
-        return w * (float(self.num_train_timesteps) / denom)
+        w = w * (float(n) / w.sum().clamp_min(1e-8))
+        cache[key] = (grid.float(), w.float())
+        return cache[key]
 
     # ------------------------------------------------------------------
 
