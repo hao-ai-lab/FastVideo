@@ -427,9 +427,13 @@ class MatrixGame2WanModel(BaseDiT):
         post_patch_height = height // p_h
         post_patch_width = width // p_w
 
-        # Get rotary embeddings. Every SP rank holds the full token sequence
-        # (DistributedAttention only redistributes heads), so each rank needs
-        # the full, unsharded RoPE table.
+        # Get rotary embeddings. forward never shards the token sequence, so
+        # every SP rank holds all of it and needs the full, unsharded RoPE
+        # table. DistributedAttention's all-to-all then gathers sp_size copies
+        # of the sequence; attending over identical copies gives the SP=1
+        # result at sp_size times the attention cost. Sharding the sequence
+        # like Wan would remove that, but ActionModule attends over all
+        # frames per spatial position and would need a gather (see #2136).
         d = self.hidden_size // self.num_attention_heads
         rope_dim_list = [d - 4 * (d // 6), 2 * (d // 6), 2 * (d // 6)]
         freqs_cos, freqs_sin = get_rotary_pos_embed(

@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """SP=2 must match SP=1 for the non-causal MatrixGame2 transformer.
 
-Every rank holds the full video token sequence; DistributedAttention only
-redistributes heads. RoPE therefore has to cover the full sequence on every
-rank. The workers pin the CPU platform so the check runs on gloo without
-GPUs, even on a host that exposes them (issue #2136).
+The model does not shard the token sequence, so every rank holds all of it
+and DistributedAttention's all-to-all gathers sp_size copies. RoPE therefore
+has to cover the full sequence on every rank. The workers pin the CPU platform
+so the check runs on gloo without GPUs, even on a host that exposes them
+(issue #2136).
 """
 
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
-import socket
 import subprocess
 import sys
 
@@ -23,12 +23,6 @@ SEED = 2136
 NUM_LATENT_FRAMES = 3
 VAE_TIME_COMPRESSION_RATIO = 4
 TORCHRUN_TIMEOUT_SECONDS = 600
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def _pin_cpu_platform() -> None:
@@ -163,16 +157,15 @@ def _run_worker(sp_size: int, output_path: Path) -> None:
 def _run_torchrun(sp_size: int, output_path: Path) -> None:
     from fastvideo import envs
 
+    # --standalone binds the rendezvous port atomically, avoiding the
+    # free-port-probe race a hand-picked --master_port would have.
     cmd = [
         sys.executable,
         "-m",
         "torch.distributed.run",
-        "--nnodes",
-        "1",
+        "--standalone",
         "--nproc_per_node",
         str(sp_size),
-        "--master_port",
-        str(_free_port()),
         str(Path(__file__).resolve()),
         "--sp-worker",
         "--sp-size",
@@ -198,6 +191,14 @@ def test_matrixgame2_sp_matches_single_rank(tmp_path: Path) -> None:
 
     failures = []
     for case in ("no_actions", "with_actions"):
+        for run_name, run in (("SP=1", single), (f"SP={SP_WORLD_SIZE}", sp)):
+            tensors = {"output": run[case]["output"], **{f"grad[{k}]": v for k, v in run[case]["grads"].items()}}
+            non_finite = [name for name, tensor in tensors.items() if not torch.isfinite(tensor).all()]
+            assert not non_finite, f"{case}: {run_name} has non-finite values in {non_finite}"
+        # A zero output or zero gradients would make the comparison vacuous.
+        assert single[case]["output"].abs().max() > 0, f"{case}: SP=1 output is all zero"
+        assert any(grad.abs().max() > 0 for grad in single[case]["grads"].values()), f"{case}: SP=1 grads are all zero"
+
         output_diff = (single[case]["output"] - sp[case]["output"]).abs().max().item()
         if output_diff > 1e-5:
             failures.append(f"{case}: output max abs diff {output_diff:.3e}")
