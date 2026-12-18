@@ -195,7 +195,6 @@ def test_matrixgame2_sp_matches_single_rank(tmp_path: Path) -> None:
             tensors = {"output": run[case]["output"], **{f"grad[{k}]": v for k, v in run[case]["grads"].items()}}
             non_finite = [name for name, tensor in tensors.items() if not torch.isfinite(tensor).all()]
             assert not non_finite, f"{case}: {run_name} has non-finite values in {non_finite}"
-        # A zero output or zero gradients would make the comparison vacuous.
         assert single[case]["output"].abs().max() > 0, f"{case}: SP=1 output is all zero"
         assert any(grad.abs().max() > 0 for grad in single[case]["grads"].values()), f"{case}: SP=1 grads are all zero"
 
