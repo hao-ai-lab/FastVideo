@@ -832,6 +832,21 @@ class WanTransformer3DModel(BaseDiT):
         self.gradient_checkpointing = False
         self.__post_init__()
 
+    def prepare_loaded_state_dict(
+        self,
+        custom_param_sd: dict[str, torch.Tensor],
+        reverse_param_names_mapping: dict | None = None,
+        skip_param_names: set[str] | None = None,
+    ) -> None:
+        """Adapt base Wan ``proj_out.{weight,bias}`` keys when AnyFlow 2.0 head is active."""
+        if isinstance(self.proj_out, AnyFlow2CurvatureHead):
+            self.proj_out.expand_base_state_dict(
+                custom_param_sd,
+                prefix="proj_out.",
+                reverse_param_names_mapping=reverse_param_names_mapping,
+                skip_param_names=skip_param_names,
+            )
+
     def forward(self,
                 hidden_states: torch.Tensor,
                 encoder_hidden_states: torch.Tensor | list[torch.Tensor],

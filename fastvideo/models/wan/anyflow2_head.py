@@ -49,13 +49,51 @@ class AnyFlow2CurvatureHead(nn.Module):
             device=base_proj.weight.device,
         )
         with torch.no_grad():
-            self.basis_proj.weight.copy_(
-                base_proj.weight.detach().repeat(self.num_horizon_basis, 1)
-            )
-            if base_proj.bias is not None:
+            if not base_proj.weight.is_meta:
+                self.basis_proj.weight.copy_(
+                    base_proj.weight.detach().repeat(self.num_horizon_basis, 1)
+                )
+            if base_proj.bias is not None and not base_proj.bias.is_meta:
                 self.basis_proj.bias.copy_(
                     base_proj.bias.detach().repeat(self.num_horizon_basis)
                 )
+
+    def expand_base_state_dict(
+        self,
+        state_dict: dict[str, torch.Tensor],
+        prefix: str = "",
+        reverse_param_names_mapping: dict | None = None,
+        skip_param_names: set[str] | None = None,
+    ) -> None:
+        """In-place adapt base Wan ``proj_out.{weight,bias}`` keys to ``basis_proj.*``.
+
+        Native ``basis_proj.{weight,bias}`` tensors always take precedence when both
+        forms are present; redundant base keys are popped so strict loading succeeds.
+        Weight and bias are handled independently.
+        """
+        specs = (
+            (prefix + "weight", prefix + "basis_proj.weight", (self.num_horizon_basis, 1), True),
+            (prefix + "bias", prefix + "basis_proj.bias", (self.num_horizon_basis,), self.basis_proj.bias is not None),
+        )
+        for base_key, basis_key, repeat_dims, enabled in specs:
+            if not enabled or base_key not in state_dict:
+                continue
+            base_tensor = state_dict.pop(base_key)
+            base_reverse = (
+                reverse_param_names_mapping.pop(base_key, None)
+                if reverse_param_names_mapping is not None
+                else None
+            )
+            if basis_key in state_dict:
+                continue
+            if skip_param_names and basis_key in skip_param_names:
+                continue
+            state_dict[basis_key] = base_tensor.detach().repeat(*repeat_dims)
+            if reverse_param_names_mapping is not None and base_reverse is not None:
+                # Expanded weights must export under their native basis_proj.* key;
+                # keeping the base proj_out.* reverse entry would save expanded
+                # shapes as base keys and double-expand on subsequent reload.
+                reverse_param_names_mapping[basis_key] = (basis_key, None, None)
 
     def _load_from_state_dict(
         self,
@@ -67,25 +105,8 @@ class AnyFlow2CurvatureHead(nn.Module):
         unexpected_keys,
         error_msgs,
     ):
-        """Allow loading both native ``basis_proj.*`` and base Wan ``proj_out.{weight,bias}``.
-
-        Note: This hook applies to direct ``load_state_dict()`` calls. Standard FSDP
-        loaders that validate checkpoint keys before calling ``load_state_dict()``
-        expect pre-expanded ``proj_out.basis_proj.{weight,bias}`` keys.
-        """
-        missing_basis = (prefix + "basis_proj.weight") not in state_dict
-        if missing_basis and (prefix + "weight") in state_dict:
-            state_dict[prefix + "basis_proj.weight"] = (
-                state_dict[prefix + "weight"]
-                .detach()
-                .repeat(self.num_horizon_basis, 1)
-            )
-            if self.basis_proj.bias is not None and (prefix + "bias") in state_dict:
-                state_dict[prefix + "basis_proj.bias"] = (
-                    state_dict[prefix + "bias"]
-                    .detach()
-                    .repeat(self.num_horizon_basis)
-                )
+        """Allow loading both native ``basis_proj.*`` and base Wan ``proj_out.{weight,bias}``."""
+        self.expand_base_state_dict(state_dict, prefix=prefix)
         super()._load_from_state_dict(
             state_dict,
             prefix,
@@ -212,20 +233,24 @@ class AnyFlow2CurvatureHead(nn.Module):
                 f"Expected 1-D or 2-D timestep/r_timestep, got {timestep.ndim}-D and {r_timestep.ndim}-D."
             )
 
+        if (query_timesteps is None) != (query_r_timesteps is None):
+            raise ValueError(
+                "query_timesteps and query_r_timesteps must either both be provided or both be None."
+            )
+
         has_explicit_query = query_timesteps is not None
-        timestep = timestep[:, :, None]
-        r_timestep = r_timestep[:, :, None]
-        if query_timesteps is None:
-            query_timesteps = timestep
-            query_r_timesteps = r_timestep
+        if not has_explicit_query:
+            query_timesteps = timestep[:, :, None]
+            query_r_timesteps = r_timestep[:, :, None]
         else:
-            if query_timesteps.ndim != 3 or query_r_timesteps is None or query_r_timesteps.ndim != 3:
+            assert query_timesteps is not None and query_r_timesteps is not None
+            if query_timesteps.ndim != 3 or query_r_timesteps.ndim != 3:
                 raise ValueError(
                     "query_timesteps and query_r_timesteps must both be 3-D [B, F, Q]."
                 )
 
-        _, _, query_timesteps, query_r_timesteps = torch.broadcast_tensors(
-            timestep, r_timestep, query_timesteps, query_r_timesteps
+        query_timesteps, query_r_timesteps = torch.broadcast_tensors(
+            query_timesteps, query_r_timesteps
         )
         coeffs = self._coefficients(query_timesteps, query_r_timesteps)
         basis_outputs = self.basis_proj(hidden_states)
