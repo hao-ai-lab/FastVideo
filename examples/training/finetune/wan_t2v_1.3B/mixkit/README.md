@@ -54,7 +54,7 @@ DATA_ROOT/
 ```
 
 For the full parameter reference, see the
-[data preprocessing guide](https://hao-ai-lab.github.io/FastVideo/training/data_preprocess).
+[data preprocessing guide](https://haoailab.com/FastVideo/training/data_preprocess/).
 
 ## Train (QAT finetune)
 

@@ -78,7 +78,7 @@ but prints a deprecation banner.
 Full finetuning updates all model weights. This provides the best quality but requires more GPU memory.
 
 ```bash
-# Example: Wan2.1 T2V 1.3B full finetune (4 GPUs)
+# Example: Wan2.1 T2V 1.3B full finetune (4 GPUs, legacy preprocessing)
 bash examples/training/finetune/wan_t2v_1.3B/crush_smol/finetune_t2v.sh
 ```
 
@@ -123,7 +123,7 @@ LoRA (Low-Rank Adaptation) trains lightweight adapters while keeping the base mo
 ### Example LoRA Training
 
 ```bash
-# Example: Wan2.1 T2V 1.3B LoRA finetune (1 GPU)
+# Example: Wan2.1 T2V 1.3B LoRA finetune (1 GPU, legacy preprocessing)
 bash examples/training/finetune/wan_t2v_1.3B/crush_smol/finetune_t2v_lora.sh
 ```
 
