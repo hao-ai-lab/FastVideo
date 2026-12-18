@@ -1082,6 +1082,10 @@ def load_model_from_full_model_state_dict(
             custom_param_sd[transformed_name] = custom_param_sd.pop(original_name)
             reverse_param_names_mapping[transformed_name] = reverse_param_names_mapping.pop(original_name)
 
+    prepare_state_dict = getattr(model, "prepare_loaded_state_dict", None)
+    if callable(prepare_state_dict):
+        prepare_state_dict(custom_param_sd, reverse_param_names_mapping, skip_param_names)
+
     # Drain rather than iterate. Production safetensors values may retain
     # memory-mapped shard storage, while mapped or merged parameters can own
     # ordinary allocations. Keeping the dict retains all of that source
