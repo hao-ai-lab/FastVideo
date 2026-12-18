@@ -21,6 +21,8 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from fastvideo import envs
+
 SEED = 2026
 SP_WORLD_SIZE = 2
 
@@ -32,12 +34,18 @@ def _free_port() -> int:
 
 
 def _run_worker(output_path: Path, height: int, width: int) -> None:
+    from fastvideo import platforms
     from fastvideo.distributed import (cleanup_dist_env_and_memory,
                                        maybe_init_distributed_environment_and_model_parallel)
     from fastvideo.forward_context import set_forward_context
     from fastvideo.models.wan.config import WanVideoArchConfig, WanVideoConfig
     from fastvideo.models.wan.transformer import WanTransformer3DModel
     from fastvideo.pipelines.pipeline_batch_info import ForwardBatch
+    from fastvideo.platforms.cpu import CpuPlatform
+
+    # Keep the workers on CPU/gloo even when the host exposes GPUs: platform
+    # detection uses NVML, so hiding CUDA devices alone would still pick NCCL.
+    platforms._current_platform = CpuPlatform()
 
     sp_size = int(os.environ.get("WORLD_SIZE", "1"))
     try:
@@ -106,11 +114,8 @@ def _torchrun(nproc: int, output_path: Path, height: int, width: int) -> None:
         str(height), "--width",
         str(width)
     ]
-    env = os.environ.copy()
-    env["FASTVIDEO_ATTENTION_BACKEND"] = "TORCH_SDPA"
-    # Keep the workers on CPU/gloo so the check runs without GPUs.
-    env["CUDA_VISIBLE_DEVICES"] = ""
-    process = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=600)
+    with envs.FASTVIDEO_ATTENTION_BACKEND.override("TORCH_SDPA"), envs.override_external("CUDA_VISIBLE_DEVICES", ""):
+        process = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     if process.returncode != 0:
         raise RuntimeError(f"torchrun with {nproc} rank(s) failed with code {process.returncode}\n"
                            f"STDOUT:\n{process.stdout[-4000:]}\nSTDERR:\n{process.stderr[-8000:]}")
