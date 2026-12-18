@@ -343,7 +343,6 @@ def test_flow_map_scheduler_get_train_weight_is_independent_of_batch(weight_type
     alone = sched.get_train_weight(t_a, weight_type=weight_type)
     in_batch = sched.get_train_weight(torch.tensor([500.0, 950.0, 120.0, 800.0]), weight_type=weight_type)
     torch.testing.assert_close(in_batch[:1], alone)
-    # Batch size 1 must still apply the t-dependent curve, not a constant.
     low = sched.get_train_weight(torch.tensor([30.0]), weight_type=weight_type)
     assert not torch.allclose(low, alone)
 
@@ -361,7 +360,6 @@ def test_flow_map_scheduler_get_train_weight_matches_reference_table() -> None:
     expected = table[[0, 100, 400, 999]].float()
     w = sched.get_train_weight(t, weight_type="beta08")
     torch.testing.assert_close(w, expected, rtol=1e-5, atol=1e-6)
-    # The grid mean is ~1, so a typical weight is O(1), not O(num_train_timesteps / batch).
     assert float(w.max()) < 5.0
 
 

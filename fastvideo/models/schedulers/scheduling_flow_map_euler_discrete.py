@@ -50,7 +50,7 @@ class FlowMapEulerDiscreteScheduler(BaseScheduler):
         self.shift = float(shift)
         self.timesteps: torch.Tensor = torch.empty(0)
         self.sigmas: torch.Tensor = torch.empty(0)
-        self._train_weight_cache: dict[tuple[str, float, int], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._train_weight_cache: dict[tuple[str, float, int, torch.device], tuple[torch.Tensor, torch.Tensor]] = {}
         super().__init__()
 
     # ------------------------------------------------------------------
@@ -115,16 +115,18 @@ class FlowMapEulerDiscreteScheduler(BaseScheduler):
             t_norm = t_f
         t_norm = t_norm.clamp(min=0.0, max=1.0)
 
-        grid, table = self._train_weight_table(weight_type)
-        grid = grid.to(t_norm.device)
-        table = table.to(t_norm.device)
+        grid, table = self._train_weight_table(weight_type, t_norm.device)
         flat = t_norm.reshape(-1)
         idx = torch.argmin((flat[:, None] - grid[None, :]).abs(), dim=1)
         return table[idx].reshape(t_norm.shape)
 
-    def _train_weight_table(self, weight_type: WeightType) -> tuple[torch.Tensor, torch.Tensor]:
+    def _train_weight_table(
+        self,
+        weight_type: WeightType,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Normalized shifted training grid and its renormalized weights."""
-        key = (weight_type, self.shift, self.num_train_timesteps)
+        key = (weight_type, self.shift, self.num_train_timesteps, device)
         cache = self._train_weight_cache
         if key in cache:
             return cache[key]
@@ -143,7 +145,7 @@ class FlowMapEulerDiscreteScheduler(BaseScheduler):
             raise ValueError(f"Unknown weight_type: {weight_type!r}")
 
         w = w * (float(n) / w.sum().clamp_min(1e-8))
-        cache[key] = (grid.float(), w.float())
+        cache[key] = (grid.float().to(device), w.float().to(device))
         return cache[key]
 
     # ------------------------------------------------------------------
