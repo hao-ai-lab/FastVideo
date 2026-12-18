@@ -35,19 +35,26 @@ published preprocessed dataset, or to substitute your own captions), run:
 
 ```bash
 # from the repo root
-bash examples/training/finetune/wan_t2v_1.3B/mixkit/preprocess_mixkit_data.sh \
-    [DATA_ROOT] [NUM_GPUS]
+bash examples/training/finetune/wan_t2v_1.3B/mixkit/preprocess_mixkit_data.sh
 ```
 
-Defaults to `DATA_ROOT=data/HD-Mixkit-Finetune-Wan` and `NUM_GPUS=2`. The
-script pulls [`FastVideo/Mixkit-Src`](https://huggingface.co/datasets/FastVideo/Mixkit-Src)
+The optional positional arguments are `DATA_ROOT` (default `data/HD-Mixkit-Finetune-Wan`) and `NUM_GPUS` (default `2`).
+The script pulls [`FastVideo/Mixkit-Src`](https://huggingface.co/datasets/FastVideo/Mixkit-Src)
 (~25 GB of full-HD clips + caption JSON), stages the layout the preprocess
 workflow expects, and runs FastVideo's standard VAE + text-embed pipeline —
-resized to 480×832, resampled to 16 fps, 77 frames per clip — into the same
-`combined_parquet_dataset/` / `validation_parquet_dataset/` layout that Option
-A's download produces. See
-[`docs/training/data_preprocess.md`](https://hao-ai-lab.github.io/FastVideo/training/data_preprocess)
-for the full parameter reference.
+resized to 480×832, resampled to 16 fps, 77 frames per clip. The raw build
+writes Parquet shards under `DATA_ROOT`.
+
+```
+DATA_ROOT/
+├── training_dataset/      # pass this directory to the training scripts
+│   └── worker_<rank>/
+└── validation_dataset/    # contains shards if a validation split is available
+    └── worker_<rank>/
+```
+
+For the full parameter reference, see the
+[data preprocessing guide](https://haoailab.com/FastVideo/training/data_preprocess/).
 
 ## Train (QAT finetune)
 
@@ -55,10 +62,16 @@ With the data in place, run the quantization-aware finetune. The 4-bit attention
 path is **config-driven** and selected by an environment variable:
 
 ```bash
+# With the downloaded dataset
 bash examples/training/finetune/wan_t2v_1.3B/mixkit/finetune_qat.sh
-# or point at your own parquet dir / GPU count:
-NUM_GPUS=4 bash .../mixkit/finetune_qat.sh data/HD-Mixkit-Finetune-Wan/combined_parquet_dataset/
+
+# With a raw build at the default DATA_ROOT
+NUM_GPUS=4 bash examples/training/finetune/wan_t2v_1.3B/mixkit/finetune_qat.sh \
+    data/HD-Mixkit-Finetune-Wan/training_dataset/
 ```
+
+For a raw build at a custom `DATA_ROOT`, pass that directory's
+`training_dataset/` subdirectory.
 
 `FASTVIDEO_ATTENTION_BACKEND=ATTN_QAT_TRAIN` keeps the fake-quantized Triton
 forward and backward (straight-through estimator). Both kernels ship in
@@ -89,6 +102,8 @@ bash examples/training/finetune/wan_t2v_1.3B/mixkit/distill_dmd_qat.sh \
     data/HD-Mixkit-Finetune-Wan/combined_parquet_dataset/ \
     checkpoints/wan_t2v_qat_finetune/checkpoint-2000/transformer/diffusion_pytorch_model.safetensors
 ```
+
+For a raw build, pass the same `training_dataset/` path you used for stage 1.
 
 DMD runs a double loop (critic every step, generator every
 `generator_update_interval`), and validation samples the distilled student at
