@@ -110,7 +110,6 @@ def _worker(rank: int, world_size: int, port: int, mode: str, root: str) -> None
                 method._ema_update_count += 1
 
             ema = callbacks._callbacks["ema"].student_ema
-            # Per-rank torch.save callers keep getting plain local shards.
             assert all(type(t) is torch.Tensor for t in ema.state_dict().values())
             assert all(isinstance(t, DTensor) for t in ema.dcp_state_dict().values())
 
