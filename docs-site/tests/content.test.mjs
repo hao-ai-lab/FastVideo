@@ -29,7 +29,7 @@ test("converted guides render admonitions, preserve content, and publish local i
   assert.ok(quickStart.includes("Need more control?"));
   assert.ok(!quickStart.includes("!!! tip"));
   const home = await readFile(new URL("dist/index.html", site), "utf8");
-  assert.ok(home.includes("Fast video generation on hardware you own"));
+  assert.ok(home.includes("The unified engine for video models"));
   const overview = await readFile(new URL("dist/overview/index.html", site), "utf8");
   assert.ok(overview.includes("FastVideo is an inference and post-training framework for video diffusion models."));
   await readFile(new URL("dist/assets/logos/logo.svg", site));

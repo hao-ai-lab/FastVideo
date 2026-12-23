@@ -1,0 +1,218 @@
+---
+/**
+ * The hero picture: FastPAN2 clips drawn as dots. Inside the logo they are orange and yellow, around it a faint grey.
+ * Each clip appears out of noise in eight steps, as in the model. With reduced motion the first one stands still.
+ */
+import cableCar from "./media/cable-car.mp4?url";
+import pommel from "./media/pommel.mp4?url";
+import swimmer from "./media/swimmer.mp4?url";
+---
+
+<hero-picture data-clips={[swimmer, pommel, cableCar].join(" ")}>
+  <canvas aria-hidden="true"></canvas>
+  <button type="button">Pause</button>
+</hero-picture>
+
+<script>
+  import { palette, shade, threshold } from "../../lib/dots.ts";
+
+  const cell = 3; // CSS pixels per dot
+  const steps = 8;
+  // The logo in its own units: 90 tall, with its strokes carried on to the left as they thin out.
+  const tall = 89.8;
+  const slant = 28.78;
+  const strokes = [
+    [115, 0.7],
+    [131, 1.5],
+    [145, 3.8],
+    [158.7, 9.2],
+  ];
+  const letter = new Path2D("M201.6 0L172 91.7H201L210.2 58.3H255.1L261.6 38.7H216.7L221.6 23.7H283.9L290.4 0Z");
+
+  class HeroPicture extends HTMLElement {
+    video = document.createElement("video");
+    canvas!: HTMLCanvasElement;
+    button!: HTMLButtonElement;
+    small = document.createElement("canvas");
+    noise = new Float32Array();
+    clips: string[] = [];
+    clip = 0;
+    step = 0;
+    /** The clip's average light, followed slowly so that dark scenes stay orange too. */
+    level = 0.5;
+    held = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    seen = true;
+    timer = 0;
+    stops = new AbortController();
+
+    connectedCallback() {
+      this.canvas = this.querySelector("canvas")!;
+      this.button = this.querySelector("button")!;
+      this.clips = this.dataset.clips!.split(" ");
+      const { signal } = this.stops;
+      Object.assign(this.video, { muted: true, playsInline: true, preload: "auto" });
+      this.video.addEventListener("loadeddata", () => this.start(), { signal });
+      this.video.addEventListener("seeked", () => this.draw(), { signal });
+      this.video.addEventListener("ended", () => this.load(this.clip + 1), { signal });
+      this.button.addEventListener("click", () => this.hold(!this.held), { signal });
+      const resize = new ResizeObserver(() => this.resize());
+      resize.observe(this);
+      const sight = new IntersectionObserver(([entry]) => {
+        this.seen = entry.isIntersecting;
+        this.run();
+      });
+      sight.observe(this);
+      const theme = new MutationObserver(() => this.draw());
+      theme.observe(document.documentElement, { attributeFilter: ["data-theme"] });
+      signal.addEventListener("abort", () => [resize, sight, theme].forEach((observer) => observer.disconnect()));
+      this.button.textContent = this.held ? "Play" : "Pause";
+      this.load(0);
+    }
+
+    disconnectedCallback() {
+      this.stops.abort();
+      clearTimeout(this.timer);
+      this.video.pause();
+    }
+
+    load(clip: number) {
+      this.clip = clip % this.clips.length;
+      this.step = 0;
+      this.video.src = this.clips[this.clip];
+    }
+
+    start() {
+      if (this.held) {
+        this.step = steps;
+        this.video.currentTime = 1.4;
+      } else this.run();
+    }
+
+    hold(held: boolean) {
+      this.held = held;
+      this.button.textContent = held ? "Play" : "Pause";
+      this.run();
+    }
+
+    /** Moves on one frame, then again until something stops it. */
+    run() {
+      clearTimeout(this.timer);
+      if (this.held || !this.seen) return this.video.pause();
+      if (this.video.readyState < 2) return;
+      this.draw();
+      if (this.step < steps) this.step++;
+      else if (this.video.paused && !this.video.ended) void this.video.play().catch(() => {});
+      this.timer = window.setTimeout(() => this.run(), this.step < steps ? 110 : 1000 / 16);
+    }
+
+    resize() {
+      const { width, height } = this.getBoundingClientRect();
+      this.canvas.width = Math.round(width * devicePixelRatio);
+      this.canvas.height = Math.round(height * devicePixelRatio);
+      this.small.width = Math.ceil(width / cell);
+      this.small.height = Math.ceil(height / cell);
+      this.noise = Float32Array.from({ length: this.small.width * this.small.height }, Math.random);
+      this.draw();
+    }
+
+    draw() {
+      const { small, video, noise, canvas } = this;
+      const { width, height } = small;
+      if (!noise.length || video.readyState < 2) return;
+      const beside = width * cell > 850;
+      const dots = small.getContext("2d", { willReadFrequently: true })!;
+      // The clip fills the picture from the right edge.
+      const scale = Math.max((width * (beside ? 0.72 : 1)) / video.videoWidth, height / video.videoHeight);
+      const [wide, high] = [video.videoWidth * scale, video.videoHeight * scale];
+      dots.clearRect(0, 0, width, height);
+      dots.drawImage(video, width - wide, (height - high) / 2, wide, high);
+      const around = dots.getImageData(0, 0, width, height);
+      const inside = dots.createImageData(width, height);
+      let sum = 0;
+      let lit = 0;
+      for (let at = 0; at < around.data.length; at += 64)
+        if (around.data[at + 3]) {
+          sum += around.data[at] / 255;
+          lit++;
+        }
+      const mean = lit ? sum / lit : 0.5;
+      this.level = this.step < steps || this.held ? mean : this.level + (mean - this.level) * 0.15;
+      const clear = Math.min(1, this.step / steps) ** 1.5;
+      const edge = beside ? width * 0.36 : 0;
+      for (let index = 0; index < noise.length; index++) {
+        const [x, y] = [index % width, Math.floor(index / width)];
+        const seen = around.data[index * 4 + 3] ? Math.min(1, Math.max(0, 0.4 + (around.data[index * 4] / 255 - this.level) * 1.9)) : 0;
+        const light = seen * clear + noise[index] * (1 - clear);
+        inside.data.set(palette[shade(light, x, y)], index * 4);
+        inside.data[index * 4 + 3] = 255;
+        const ramp = Math.min(1, Math.max(0, (x - edge) / (width * 0.4)));
+        around.data[index * 4 + 3] = light * ramp * 0.8 > threshold(x, y) ? 255 : 0;
+      }
+
+      const context = canvas.getContext("2d")!;
+      const dot = cell * devicePixelRatio;
+      const paint = (image: ImageData, ink?: string) => {
+        dots.putImageData(image, 0, 0);
+        if (ink) {
+          dots.globalCompositeOperation = "source-in";
+          dots.fillStyle = ink;
+          dots.fillRect(0, 0, width, height);
+          dots.globalCompositeOperation = "source-over";
+        }
+        context.drawImage(small, 0, 0, width * dot, height * dot);
+      };
+      context.reset();
+      context.imageSmoothingEnabled = false;
+      context.globalAlpha = 0.28;
+      paint(around, getComputedStyle(this).color);
+      context.globalAlpha = 1;
+      // The logo sits at the right on a wide page and in the middle on a phone.
+      const size = beside ? Math.min(canvas.height * 0.6, canvas.width * 0.285) : canvas.height * 0.72;
+      const unit = size / tall;
+      const left = beside ? canvas.width - 290.4 * unit - canvas.width * 0.035 : canvas.width / 2 - 215 * unit;
+      context.translate(left, (canvas.height - size) / 2);
+      context.scale(unit, unit);
+      const mark = new Path2D(letter);
+      for (const [x, wideness] of strokes) {
+        mark.moveTo(x, 91.7);
+        mark.lineTo(x + slant + 0.8, 0);
+        mark.lineTo(x + slant + 0.8 + wideness, 0);
+        mark.lineTo(x + wideness, 91.7);
+        mark.closePath();
+      }
+      context.clip(mark);
+      context.resetTransform();
+      paint(inside);
+    }
+  }
+  if (!customElements.get("hero-picture")) customElements.define("hero-picture", HeroPicture);
+</script>
+
+<style>
+  hero-picture {
+    position: relative;
+    display: block;
+    color: var(--blume-foreground);
+  }
+  canvas {
+    display: block;
+    inline-size: 100%;
+    block-size: 100%;
+  }
+  button {
+    position: absolute;
+    inset-block-end: 0.75rem;
+    inset-inline-end: 0.75rem;
+    min-block-size: 1.75rem;
+    padding-inline: 0.75rem;
+    border: 1px solid var(--fv-line);
+    border-radius: 999px;
+    background: var(--blume-background);
+    color: var(--blume-muted-foreground);
+    font-size: 0.75rem;
+    cursor: pointer;
+  }
+  button:hover {
+    color: var(--blume-foreground);
+  }
+</style>

@@ -1,115 +1,231 @@
-export const families = [
+/** Every fast model we have released, by the family it was made from. Used by the home page and the model catalog. */
+export interface FastModel {
+  name: string;
+  what: string;
+  /** Hugging Face ids by format. The first is the main one. */
+  weights: Record<string, string>;
+}
+
+export interface Family {
+  name: string;
+  /** A file in components/home/logos/. */
+  logo: string;
+  summary: string;
+  collection: string;
+  guide: string;
+  models: FastModel[];
+}
+
+export const huggingFace = (id: string) => `https://huggingface.co/${id}`;
+export const mainWeights = (model: FastModel) => Object.values(model.weights)[0];
+
+export const families: Family[] = [
   {
-    name: "FastH3",
-    mark: "H3",
-    summary: "Distilled MiniMax-H3 video with synchronized audio, from text or ordered references.",
+    name: "MiniMax H3",
+    logo: "minimax",
+    summary: "Video with synchronized sound, from text, images, clips or a voice.",
     collection: "https://huggingface.co/collections/FastVideo/fasth3-v2",
     guide: "/cookbook/minimax-h3",
-    detail: "OmniRef \u00b7 8-step V2 \u00b7 QAD v2 \u00b7 FP8 and NVFP4 exports \u00b7 NVFP4 VAE decoder",
     models: [
       {
-        id: "FastH3-OmniRef-NVFP4-QAD",
-        url: "https://huggingface.co/FastVideo/FastH3-OmniRef-NVFP4-QAD",
+        name: "FastH3 V2",
+        what: "Text to video with sound, in 8 steps.",
+        weights: {
+          BF16: "FastVideo/FastVideo-FastH3-8-Step-V2",
+          FP8: "FastVideo/FastVideo-FastH3-8-Step-V2-FP8",
+          NVFP4: "FastVideo/FastVideo-FastH3-8-Step-V2-NVFP4",
+          "NVFP4 for consumer GPUs": "FastVideo/FastVideo-FastH3-8-Step-V2-NVFP4-Consumer",
+          ComfyUI: "FastVideo/FastVideo-FastH3-Comfy",
+          "NVFP4 for ComfyUI": "FastVideo/FastVideo-FastH3-8-Step-V2-NVFP4-Comfy",
+        },
       },
       {
-        id: "FastH3-QAD-v2",
-        url: "https://huggingface.co/FastVideo/FastH3-QAD-v2",
+        name: "FastH3 QAD v2",
+        what: "FastH3 V2 trained in 4-bit, for one GPU.",
+        weights: {
+          NVFP4: "FastVideo/FastH3-QAD-v2",
+        },
       },
       {
-        id: "FastH3-NVFP4-VAE-Decoder",
-        url: "https://huggingface.co/FastVideo/FastH3-NVFP4-VAE-Decoder",
+        name: "FastH3 Omni",
+        what: "Prompt plus images, clips and a voice, in 8 steps.",
+        weights: {
+          BF16: "FastVideo/FastVideo-FastH3-Omni-8-Step-V1",
+          FP8: "FastVideo/FastH3-Omni-FP8",
+          NVFP4: "FastVideo/FastH3-Omni-NVFP4-QAD",
+          ComfyUI: "FastVideo/FastH3-Omni-Comfy",
+          "FP8 for ComfyUI": "FastVideo/FastH3-Omni-FP8-Comfy",
+          "NVFP4 for ComfyUI": "FastVideo/FastH3-Omni-NVFP4-QAD-Comfy",
+          MLX: "FastVideo/FastH3-Omni-MLX",
+        },
       },
       {
-        id: "FastVideo-FastH3-8-Step-V2",
-        url: "https://huggingface.co/FastVideo/FastVideo-FastH3-8-Step-V2",
+        name: "FastH3 Trim",
+        what: "An experimental smaller model, 42 of 50 blocks.",
+        weights: {
+          BF16: "FastVideo/FastVideo-FastH3-Trim-8-Step",
+          FP8: "FastVideo/FastVideo-FastH3-Trim-8-Step-FP8",
+          NVFP4: "FastVideo/FastVideo-FastH3-Trim-8-Step-NVFP4",
+          ComfyUI: "FastVideo/FastVideo-FastH3-Trim-Comfy",
+          "MLX INT6": "FastVideo/FastVideo-FastH3-Trim-8-Step-MLX-INT6",
+        },
       },
       {
-        id: "FastVideo-FastH3-8-Step-V2-NVFP4",
-        url: "https://huggingface.co/FastVideo/FastVideo-FastH3-8-Step-V2-NVFP4",
+        name: "FastH3 V1",
+        what: "The first release, in 4 steps.",
+        weights: {
+          Sparse: "FastVideo/FastVideo-FastH3-4-step-Preview-v1-VSA-DataFree",
+          "Sparse NVFP4": "FastVideo/FastVideo-FastH3-4-step-Preview-v1-VSA-DataFree-NVFP4",
+          Dense: "FastVideo/FastVideo-FastH3-4-step-Preview-v1-Dense-DataFree",
+          LoRA: "FastVideo/FastVideo-FastH3-4-step-Preview-v1-LoRA",
+          "MLX INT8": "FastVideo/FastVideo-FastH3-4-step-Preview-v1-Dense-DataFree-MLX-INT8",
+          "MLX INT6": "FastVideo/FastVideo-FastH3-4-step-Preview-v1-Dense-DataFree-MLX-INT6",
+          "MLX INT4": "FastVideo/FastVideo-FastH3-4-step-Preview-v1-Dense-DataFree-MLX-INT4",
+        },
       },
       {
-        id: "FastVideo-FastH3-8-Step-V2-FP8",
-        url: "https://huggingface.co/FastVideo/FastVideo-FastH3-8-Step-V2-FP8",
-      },
-      {
-        id: "FastVideo-FastH3-8-Step-V2-NVFP4-Consumer",
-        url: "https://huggingface.co/FastVideo/FastVideo-FastH3-8-Step-V2-NVFP4-Consumer",
-      },
-      {
-        id: "FastVideo-FastH3-Trim-8-Step",
-        url: "https://huggingface.co/FastVideo/FastVideo-FastH3-Trim-8-Step",
-      },
-      {
-        id: "FastVideo-FastH3-Trim-8-Step-NVFP4",
-        url: "https://huggingface.co/FastVideo/FastVideo-FastH3-Trim-8-Step-NVFP4",
-      },
-      {
-        id: "FastVideo-FastH3-Trim-8-Step-FP8",
-        url: "https://huggingface.co/FastVideo/FastVideo-FastH3-Trim-8-Step-FP8",
-      },
-      {
-        id: "FastVideo-FastH3-8-Step-V2-NVFP4-Comfy",
-        url: "https://huggingface.co/FastVideo/FastVideo-FastH3-8-Step-V2-NVFP4-Comfy",
-      },
-      {
-        id: "FastVideo-FastH3-Trim-Comfy",
-        url: "https://huggingface.co/FastVideo/FastVideo-FastH3-Trim-Comfy",
-      },
-      {
-        id: "FastVideo-FastH3-4-step-Preview-v1-VSA-DataFree",
-        url: "https://huggingface.co/FastVideo/FastVideo-FastH3-4-step-Preview-v1-VSA-DataFree",
+        name: "FastH3 VAE decoder",
+        what: "A 4-bit video decoder for H3 and FastH3.",
+        weights: {
+          NVFP4: "FastVideo/FastH3-NVFP4-VAE-Decoder",
+        },
       },
     ],
   },
   {
-    name: "FastWan",
-    mark: "Wan",
-    summary: "Distilled Wan models for text-to-video and image-to-video.",
+    name: "Wan",
+    logo: "wan",
+    summary: "From 1.3B for a laptop to 14B, on NVIDIA GPUs and Macs.",
     collection: "https://huggingface.co/collections/FastVideo/fastwan",
     guide: "/cookbook/wan",
-    detail: "1.3B, 5B, and 14B releases",
     models: [
       {
-        id: "FastWan2.1-T2V-1.3B-Diffusers",
-        url: "https://huggingface.co/FastVideo/FastWan2.1-T2V-1.3B-Diffusers",
+        name: "FastWan 2.2 5B",
+        what: "Text and image to video at 720p, in 3 steps.",
+        weights: {
+          BF16: "FastVideo/FastWan2.2-TI2V-5B-FullAttn-Diffusers",
+        },
       },
       {
-        id: "FastWan2.1-T2V-14B-Diffusers",
-        url: "https://huggingface.co/FastVideo/FastWan2.1-T2V-14B-Diffusers",
+        name: "FastWan 2.1 14B",
+        what: "Text to video, in 3 sparse steps.",
+        weights: {
+          BF16: "FastVideo/FastWan2.1-T2V-14B-Diffusers",
+        },
       },
       {
-        id: "FastWan2.2-TI2V-5B-FullAttn-Diffusers",
-        url: "https://huggingface.co/FastVideo/FastWan2.2-TI2V-5B-FullAttn-Diffusers",
+        name: "FastWan 2.1 1.3B",
+        what: "The small one, in 3 sparse steps.",
+        weights: {
+          FP32: "FastVideo/FastWan2.1-T2V-1.3B-Diffusers",
+        },
       },
       {
-        id: "FastWan-QAD-FP8-1.3B",
-        url: "https://huggingface.co/FastVideo/FastWan-QAD-FP8-1.3B",
+        name: "FastWan QAD 1.3B",
+        what: "Trained in low precision, in 3 steps.",
+        weights: {
+          NVFP4: "FastVideo/FastWan-QAD-1.3B",
+          "NVFP4 with SageAttention2": "FastVideo/FastWan-QAD-1.3B-SA2",
+          FP8: "FastVideo/FastWan-QAD-FP8-1.3B",
+        },
       },
       {
-        id: "CausalWan2.2-I2V-A14B-Preview-Diffusers",
-        url: "https://huggingface.co/FastVideo/CausalWan2.2-I2V-A14B-Preview-Diffusers",
+        name: "FastMetal",
+        what: "For Apple silicon, INT8, in 3 steps.",
+        weights: {
+          "1.3B": "FastVideo/FastMetal-1.3B-QAD",
+          "5B": "FastVideo/FastMetal-5B-QAD",
+          "14B": "FastVideo/FastMetal-14B-QAD",
+        },
+      },
+      {
+        name: "CausalWan 2.2 14B",
+        what: "Image to video, chunk by chunk. A preview.",
+        weights: {
+          Preview: "FastVideo/CausalWan2.2-I2V-A14B-Preview-Diffusers",
+        },
       },
     ],
   },
   {
-    name: "FastMetal",
-    mark: "Metal",
-    summary: "Quantized Wan checkpoints for Apple Silicon and MLX.",
-    collection: "https://huggingface.co/collections/FastVideo/fastmetal",
-    guide: "/getting_started/installation/mlx",
-    detail: "INT8 QAD \u00b7 1.3B, 5B, and 14B",
+    name: "Pika H3 Flex",
+    logo: "pika",
+    summary: "Pika's build of MiniMax H3, in 4-bit.",
+    collection: "https://huggingface.co/FastVideo/Pika-H3-Flex-NVFP4-QAD",
+    guide: "/inference/pika_h3_flex",
     models: [
       {
-        id: "FastMetal-1.3B-QAD",
-        url: "https://huggingface.co/FastVideo/FastMetal-1.3B-QAD",
+        name: "Pika H3 Flex QAD",
+        what: "4-bit, in 6 steps.",
+        weights: {
+          NVFP4: "FastVideo/Pika-H3-Flex-NVFP4-QAD",
+          "NVFP4 with 4-bit attention": "FastVideo/Pika-H3-Flex-NVFP4-FP4Attn-QAD",
+        },
       },
+    ],
+  },
+  {
+    name: "PAN 2",
+    logo: "ifm",
+    summary: "IFM's world model, from text or a first frame.",
+    collection: "https://huggingface.co/IFM/FastPAN2",
+    guide: "/cookbook/pan/fastpan2",
+    models: [
       {
-        id: "FastMetal-5B-QAD",
-        url: "https://huggingface.co/FastVideo/FastMetal-5B-QAD",
+        name: "FastPAN2",
+        what: "5 to 20 second clips, in 8 steps.",
+        weights: {
+          BF16: "IFM/FastPAN2",
+        },
       },
+    ],
+  },
+  {
+    name: "Kandinsky 6",
+    logo: "kandinsky",
+    summary: "Five-second clips with sound, from text or an image.",
+    collection: "https://huggingface.co/collections/FastVideo/fastkandinsky-60-pro",
+    guide: "/inference/fastkandinsky6",
+    models: [
       {
-        id: "FastMetal-14B-QAD",
-        url: "https://huggingface.co/FastVideo/FastMetal-14B-QAD",
+        name: "FastKandinsky 6.0 Pro",
+        what: "4-bit, in 8 steps.",
+        weights: {
+          NVFP4: "kandinskylab/FastKandinsky-6.0-Pro-NVPF4-QAD",
+        },
+      },
+    ],
+  },
+  {
+    name: "HunyuanVideo",
+    logo: "hunyuan",
+    summary: "Tencent's text to video model.",
+    collection: "https://huggingface.co/FastVideo/FastHunyuan",
+    guide: "/cookbook/hunyuan",
+    models: [
+      {
+        name: "FastHunyuan",
+        what: "6 steps, down from 50.",
+        weights: {
+          Diffusers: "FastVideo/FastHunyuan-diffusers",
+          "Original format": "FastVideo/FastHunyuan",
+        },
+      },
+    ],
+  },
+  {
+    name: "Mochi",
+    logo: "mochi",
+    summary: "Genmo's text to video model.",
+    collection: "https://huggingface.co/FastVideo/FastMochi-diffusers",
+    guide: "https://huggingface.co/FastVideo/FastMochi-diffusers",
+    models: [
+      {
+        name: "FastMochi",
+        what: "8 steps, down from 64.",
+        weights: {
+          Diffusers: "FastVideo/FastMochi-diffusers",
+        },
       },
     ],
   },

@@ -205,19 +205,14 @@
   text-decoration: none;
 }
 .model-family-visual > span {
-  font-size: 3.5rem;
-  font-weight: 600;
-  letter-spacing: -0.05em;
+  inline-size: 60%;
+  block-size: 4rem;
+  background: currentColor;
+  mask: center / contain no-repeat;
 }
-.model-family-visual img {
-  position: absolute;
-  inset-block-start: 1rem;
-  inset-inline-start: 1rem;
-}
-.model-family-visual:hover > span {
-  text-decoration: underline;
-  text-underline-offset: 0.15em;
-  text-decoration-thickness: 1px;
+.model-family-visual:hover {
+  background: var(--fv-run);
+  color: var(--fv-on-signal);
 }
 .model-family-body {
   padding: 1.25rem;

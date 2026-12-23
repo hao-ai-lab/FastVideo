@@ -31,7 +31,8 @@ cite: true
 ```
 
 `authors`, `cover` and `cite` are optional. Author names come from
-`docs/blog/authors.yml`; without any, the post is by the FastVideo Team. `cite: true`
+`docs/blog/authors.yml`; without any, the post is by the FastVideo Team. The title sits on
+the lower half of the cover, so keep words out of it. Without a cover, the site draws one. `cite: true`
 ends the post with a BibTeX entry.
 
 The build stops with a list of what to fix if a post has no title, description or date,

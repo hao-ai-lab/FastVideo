@@ -1,123 +1,121 @@
-const blog = "https://haoailab.com/blogs";
+/** Drawn by components/ProjectMark.astro. */
+export type Mark = "fastvideo" | "uniserve" | "dreamverse" | "apps" | "eval";
 
-/** Times are end to end and come from the linked post. Update the time, setup and source together. */
-export const models = [
-  {
-    name: "FastH3 V2",
-    what: "Text to video with synchronized sound, in eight steps.",
-    time: "14.8 s",
-    setup: "5 s at 832×480, one RTX 5090",
-    source: `${blog}/fasth3-rtx/`,
-    guide: "/cookbook/minimax-h3/fasth3-8step",
-  },
-  {
-    name: "FastH3 Omni",
-    what: "Video with sound from a prompt plus images, clips and a voice.",
-    time: "62 s",
-    setup: "5 s at 480p from one photo, one RTX 5090",
-    source: `${blog}/fasth3-omni-local/`,
-    guide: "/cookbook/minimax-h3/fasth3-omniref",
-  },
-  {
-    name: "FastPAN2",
-    what: "A 29B world model that continues from text or a first frame.",
-    time: "4.71 s",
-    setup: "10 s at 1248×704, eight B300s",
-    source: `${blog}/fastpan2/`,
-    guide: "/cookbook/pan/fastpan2",
-  },
-  {
-    name: "FastKandinsky 6",
-    what: "Text to video with sound, in 4-bit.",
-    time: "61.3 s",
-    setup: "121 frames at 768×512, one RTX 5090",
-    source: `${blog}/fastkandinsky-6-qad/`,
-    guide: "/inference/fastkandinsky6",
-  },
-  {
-    name: "FastWan-QAD 1.3B",
-    what: "Text to video, small enough for one consumer GPU.",
-    time: "1.8 s",
-    setup: "5 s at 480p, one RTX 5090",
-    source: `${blog}/fastwan-qad/`,
-    guide: "/fast-models",
-  },
-  {
-    name: "FastMetal 5B",
-    what: "Text to video, built for Apple Silicon.",
-    time: "151 s",
-    setup: "5 s at 720p, M4 Max with 36 GB",
-    source: `${blog}/fastmetal/`,
-    guide: "/getting_started/installation/mlx",
-  },
-];
+interface Project {
+  name: string;
+  mark: Mark;
+  href: string;
+  what: string;
+  detail: string;
+}
 
 /** Our own repositories. The first is shown largest. */
-export const repositories = [
+export const repositories: Project[] = [
   {
     name: "FastVideo",
+    mark: "fastvideo",
     href: "https://github.com/hao-ai-lab/FastVideo",
-    what: "The main repository: inference, fine-tuning, distillation and quantization for open video models.",
+    what: "The engine. Run, fine-tune, distill and quantize open video models from one codebase.",
     detail: "Python, Apache 2.0",
   },
   {
     name: "UniServe",
+    mark: "uniserve",
     href: "https://github.com/hao-ai-lab/uniserve",
     what: "A serving engine built for FastH3 in production. Preview release.",
     detail: "Python, Apache 2.0",
   },
   {
     name: "Dreamverse Harness",
+    mark: "dreamverse",
     href: "https://github.com/fastvideo-project/dreamverse-harness",
     what: "An agent, a canvas and a timeline for making whole films on your own GPUs.",
     detail: "TypeScript, MIT",
   },
   {
     name: "FastVideo Apps",
+    mark: "apps",
     href: "https://github.com/fastvideo-project/fastvideo-apps",
     what: "Realtime Dreamverse, FastVideo Studio and the endless livestream.",
     detail: "Python, Apache 2.0",
   },
   {
     name: "FastVideo Eval",
+    mark: "eval",
     href: "https://github.com/fastvideo-project/fastvideo-eval",
     what: "VBench, FVD, SSIM, audio metrics and video judges behind one Python API.",
     detail: "Python, Apache 2.0",
   },
 ];
 
-/** Shown in the thank-you section, in this order. */
-export const sponsors = [
-  { name: "NVIDIA", href: "https://www.nvidia.com/" },
-  { name: "MBZUAI", href: "https://mbzuai.ac.ae/" },
+/** What the engine does, each with the guide that explains it. */
+export const jobs = [
+  {
+    name: "Generate",
+    what: "Text, images, clips or a voice in, video with sound out. From Python, the command line, a server or ComfyUI.",
+    href: "/inference/inference_quick_start",
+  },
+  {
+    name: "Distill",
+    what: "Cut a model from 50 steps to 8 or fewer, with sparse attention trained in.",
+    href: "/distillation/dmd",
+  },
+  {
+    name: "Quantize",
+    what: "Train the 4-bit model instead of only converting it, so it fits a consumer GPU and still looks right.",
+    href: "/training/attn_qat",
+  },
+  {
+    name: "Fine-tune",
+    what: "Full or LoRA training on your own videos, from one GPU to a cluster.",
+    href: "/training/finetune",
+  },
 ];
 
-/** Other teams' projects that build on FastVideo. */
-export const projects = [
+/** Shown in the thank-you section. Each is thanked for its support in README.md or in our posts. */
+export const sponsors = [
+  { name: "NVIDIA", logo: "nvidia", href: "https://www.nvidia.com/" },
+  { name: "MBZUAI", logo: "mbzuai", href: "https://mbzuai.ac.ae/" },
+  { name: "vLLM", logo: "vllm", href: "https://vllm.ai/" },
+  { name: "Anyscale", logo: "anyscale", href: "https://www.anyscale.com/" },
+  { name: "GMI Cloud", logo: "gmi-cloud", href: "https://www.gmicloud.ai/" },
+];
+
+/** Other teams' projects that build on FastVideo. Each says so in its own README. */
+export const builtWith = [
   {
     name: "SGLang Diffusion",
+    by: "SGLang",
+    logo: "sglang",
     href: "https://github.com/sgl-project/sglang/tree/main/python/sglang/multimodal_gen",
-    what: "Diffusion serving in SGLang, started from a fork of FastVideo.",
-  },
-  {
-    name: "DanceGRPO",
-    href: "https://github.com/XueZeyue/DanceGRPO",
-    what: "Reinforcement learning for visual generation.",
-  },
-  {
-    name: "SRPO",
-    href: "https://github.com/Tencent-Hunyuan/SRPO",
-    what: "Tencent Hunyuan's method for aligning diffusion with human preference.",
+    what: "Image and video serving in SGLang. Its major components started as a fork of FastVideo.",
   },
   {
     name: "HY-WorldPlay",
+    by: "Tencent Hunyuan",
+    logo: "hunyuan",
     href: "https://github.com/Tencent-Hunyuan/HY-WorldPlay",
-    what: "An action-conditioned world model trained with FastVideo.",
+    what: "A world model you can walk through in real time, trained with FastVideo.",
+  },
+  {
+    name: "DanceGRPO",
+    by: "Zeyue Xue and others",
+    href: "https://github.com/XueZeyue/DanceGRPO",
+    what: "Reinforcement learning for image and video generation, developed on FastVideo.",
+  },
+  {
+    name: "SRPO",
+    by: "Tencent Hunyuan",
+    logo: "hunyuan",
+    href: "https://github.com/Tencent-Hunyuan/SRPO",
+    what: "Aligns the whole diffusion trajectory with what people prefer.",
   },
   {
     name: "DCM",
+    by: "Vchitect",
+    logo: "vchitect",
     href: "https://github.com/Vchitect/DCM",
-    what: "A dual-expert consistency model for video generation.",
+    what: "Two expert models, one for layout and one for detail, for few-step video.",
   },
 ];
 

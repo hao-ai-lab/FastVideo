@@ -1,41 +1,42 @@
 ---
 import { Image } from "astro:assets";
+import Logo from "../components/Logo.astro";
 import Page from "../components/Page.astro";
-import CodeTabs from "../components/home/CodeTabs.astro";
-import Dive from "../components/home/Dive.astro";
-import MachinePicker from "../components/home/MachinePicker.astro";
-import ModelGrid from "../components/home/ModelGrid.astro";
-import labDark from "../components/home/media/hao-ai-lab-dark.webp";
-import lab from "../components/home/media/hao-ai-lab.webp";
+import ProjectMark from "../components/ProjectMark.astro";
 import PostCard from "../components/blog/PostCard.astro";
 import { allPosts } from "../components/blog/posts.ts";
+import CodeTabs from "../components/home/CodeTabs.astro";
+import Families from "../components/home/Families.astro";
+import Hero from "../components/home/Hero.astro";
+import labDark from "../components/home/media/hao-ai-lab-dark.webp";
+import lab from "../components/home/media/hao-ai-lab.webp";
 import GitHubStars from "../islands/GitHubStars.tsx";
 import { sitePath } from "../lib/cookbook-pages.ts";
-import { install, projects, repositories, sponsors, usage } from "../lib/home.ts";
+import { builtWith, install, jobs, repositories, sponsors, usage } from "../lib/home.ts";
 
 const posts = (await allPosts()).slice(0, 3);
 const [latest] = posts;
 const description =
-  "FastVideo runs open video models on NVIDIA GPUs, DGX Spark and Macs. The same codebase trains, distills and quantizes them.";
+  "Run, distill, quantize and fine-tune open video models in one codebase, from a laptop to a GPU cluster.";
 const slack = "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOkgpvJRoceuZjNP7pXxJA";
 ---
 
-<Page title="FastVideo: fast video generation on hardware you own" description={description}>
+<Page title="FastVideo: the unified engine for video models" description={description}>
   <header id="welcome-to-fastvideo" class="hero">
     <div class="cell">
-      <a class="lab" href="https://haoailab.com/">
-        <span>An open-source project from</span>
-        <Image class="light" src={lab} alt="Hao AI Lab, UC San Diego" height={36} densities={[1, 2]} loading="eager" />
-        <Image class="dark" src={labDark} alt="" height={36} densities={[1, 2]} loading="eager" />
-      </a>
-      <h1>Fast video generation on hardware you own</h1>
+      <h1>The unified engine for video models</h1>
       <p>{description}</p>
       <div class="actions">
         <a class="primary" href={sitePath("/getting_started/quick_start")}>Get started</a>
         <GitHubStars client:load />
       </div>
+      <a class="lab" href="https://haoailab.com/">
+        <span>Started at</span>
+        <Image class="light" src={lab} alt="Hao AI Lab, UC San Diego" height={32} densities={[1, 2]} loading="eager" />
+        <Image class="dark" src={labDark} alt="" height={32} densities={[1, 2]} loading="eager" />
+      </a>
     </div>
-    <div class="dive"><Dive /></div>
+    <div class="picture"><Hero /></div>
   </header>
 
   <a class="cell latest" href={latest.href}>
@@ -43,19 +44,47 @@ const slack = "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOk
     {latest.title}
   </a>
 
-  <MachinePicker />
-
-  <section id="key-features" class="cell intro" aria-labelledby="start">
-    <h2 id="start">Install it, then make a video</h2>
+  <section class="cell intro" aria-labelledby="projects">
+    <h2 id="projects">One project, five repositories</h2>
     <p>
-      Use it from Python, the <a class="link" href={sitePath("/inference/cli")}>command line</a>, an{" "}
-      <a class="link" href={sitePath("/cookbook/openai-api")}>OpenAI-compatible server</a>{" "}
-      or <a class="link" href={sitePath("/inference/comfyui")}>ComfyUI</a>. The same install can{" "}
-      <a class="link" href={sitePath("/training/finetune")}>fine-tune</a>,{" "}
-      <a class="link" href={sitePath("/distillation/dmd")}>distill</a>{" "}
-      and <a class="link" href={sitePath("/training/attn_qat")}>quantize</a> a model.
+      FastVideo started at Hao AI Lab as a way to make video models faster. It has grown into the engine, the server,
+      the tools and the apps around it, all of them open source.
     </p>
   </section>
+  <ul class="grid repos">
+    {
+      repositories.map((repo) => (
+        <li class="cell dotted">
+          <ProjectMark mark={repo.mark} />
+          <h3>
+            <a href={repo.href}>{repo.name}</a>
+          </h3>
+          <p>{repo.what}</p>
+          <span class="small">{repo.detail}</span>
+        </li>
+      ))
+    }
+  </ul>
+
+  <section id="key-features" class="cell intro" aria-labelledby="start">
+    <h2 id="start">What the engine does</h2>
+    <p>
+      The same install takes a model from its first download to a fast version of your own. See the{" "}
+      <a class="link" href={sitePath("/inference/support_matrix")}>support matrix</a> for every model it runs.
+    </p>
+  </section>
+  <ul class="grid jobs">
+    {
+      jobs.map((job) => (
+        <li class="cell">
+          <h3>
+            <a href={sitePath(job.href)}>{job.name}</a>
+          </h3>
+          <p>{job.what}</p>
+        </li>
+      ))
+    }
+  </ul>
   <div class="grid pair">
     <div class="cell code">
       <CodeTabs label="Your hardware" tabs={[...install]} />
@@ -74,44 +103,38 @@ const slack = "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOk
   </div>
 
   <section class="cell intro" aria-labelledby="models">
-    <h2 id="models">Models we have made fast</h2>
+    <h2 id="models">The fast models</h2>
     <p>
-      Open weights, with the time we measured for each. Settings differ, so follow the link before comparing two. See the{" "}
-      <a class="link" href={sitePath("/inference/support_matrix")}>support matrix</a> for everything else FastVideo runs.
+      We take open video models and train versions that need a fraction of the steps, the memory or both. All of the
+      weights are public. <a class="link" href={sitePath("/fast-models")}>Search every download</a>.
     </p>
   </section>
-  <ModelGrid />
+  <Families />
 
-  <section class="cell intro" aria-labelledby="projects">
-    <h2 id="projects">Projects</h2>
-    <p>Everything we maintain, all of it on GitHub.</p>
+  <section class="cell intro" aria-labelledby="built">
+    <h2 id="built">Built on FastVideo</h2>
+    <p>Other teams have used our code to serve, train and align their own models.</p>
   </section>
-  <ul class="grid repos">
+  <ul class="grid built">
     {
-      repositories.map((repo) => (
-        <li class="cell">
-          <h3>
-            <a href={repo.href}>{repo.name}</a>
+      builtWith.map((project) => (
+        <li class="cell dotted">
+          {project.logo && <Logo name={project.logo} />}
+          <h3 class:list={{ wordmark: !project.logo }}>
+            <a href={project.href}>{project.name}</a>
           </h3>
-          <p>{repo.what}</p>
-          <span class="small">{repo.detail}</span>
+          <span class="small">{project.by}</span>
+          <p>{project.what}</p>
         </li>
       ))
     }
+    <li class="cell yours">
+      <h3>
+        <a href="https://github.com/hao-ai-lab/FastVideo/discussions">Built something?</a>
+      </h3>
+      <p>Tell us on GitHub and we will add it here.</p>
+    </li>
   </ul>
-  <p class="cell others small">
-    Other teams have built on FastVideo too:{" "}
-    {
-      projects.map((project, index) => (
-        <>
-          {index > 0 && (index === projects.length - 1 ? " and " : ", ")}
-          <a class="link" href={project.href} title={project.what}>
-            {project.name}
-          </a>
-        </>
-      ))
-    }.
-  </p>
 
   <section class="cell intro" aria-labelledby="blog">
     <h2 id="blog">From the blog</h2>
@@ -119,27 +142,29 @@ const slack = "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOk
   </section>
   <div class="grid posts">{posts.map((post) => <PostCard post={post} />)}</div>
 
-  <section class="grid sponsors" aria-labelledby="sponsors">
-    <div class="cell">
-      <h2 id="sponsors">Thank you to our sponsors</h2>
-      <p>For their continued sponsorship and support of FastVideo.</p>
-    </div>
+  <section class="cell intro" aria-labelledby="sponsors">
+    <h2 id="sponsors">Thank you to our sponsors</h2>
+    <p>For their support of FastVideo and the models we release.</p>
+  </section>
+  <ul class="grid sponsors">
     {
       sponsors.map((sponsor) => (
-        <a class="cell sponsor" href={sponsor.href}>
-          {sponsor.name}
-        </a>
+        <li>
+          <a class="cell dotted" href={sponsor.href}>
+            <Logo name={sponsor.logo} label={sponsor.name} />
+          </a>
+        </li>
       ))
     }
-  </section>
+  </ul>
 
   <section id="documentation" class="grid pair" aria-labelledby="about">
     <div class="cell about">
       <h2 id="about">About</h2>
       <p>
-        FastVideo is built at <a class="link" href="https://haoailab.com/">Hao AI Lab</a>, UC San Diego, by students,
-        researchers and contributors from outside the lab. We publish the code, the weights and the training recipes, so
-        anyone can check a result or build on it. The code is Apache 2.0.
+        FastVideo started at <a class="link" href="https://haoailab.com/">Hao AI Lab</a>, UC San Diego, and is built by
+        students, researchers and contributors from outside the lab. We publish the code, the weights and the training
+        recipes, so anyone can check a result or build on it. The code is Apache 2.0.
       </p>
     </div>
     <div class="cell about">
@@ -147,7 +172,8 @@ const slack = "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOk
       <p>
         Start with the <a class="link" href={sitePath("/contributing/overview")}>contributing guide</a>. Ask questions in{" "}
         <a class="link" href={slack}>Slack</a>, or join the{" "}
-        <a class="link" href="https://github.com/hao-ai-lab/FastVideo/discussions/982">weekly developer meeting</a>.
+        <a class="link" href="https://github.com/hao-ai-lab/FastVideo/discussions/982">weekly developer meeting</a>. Writing
+        about us? The <a class="link" href={sitePath("/brand")}>brand guide</a> has the logos.
       </p>
     </div>
   </section>
@@ -163,31 +189,31 @@ const slack = "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOk
   .hero .cell {
     padding-block: 3.5rem;
   }
-  .dive {
-    block-size: 15rem;
+  .picture :global(hero-picture) {
+    block-size: 18rem;
   }
   .lab {
     display: inline-flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 0.5rem 0.875rem;
-    margin-block-end: 2.5rem;
+    margin-block-start: 3rem;
     color: var(--blume-muted-foreground);
     font-size: 0.875rem;
   }
   .lab :global(img) {
     inline-size: auto;
-    block-size: 2.25rem;
+    block-size: 2rem;
   }
   :global([data-theme="dark"]) .lab :global(.light),
   :global(html:not([data-theme="dark"])) .lab :global(.dark) {
     display: none;
   }
   h1 {
-    max-inline-size: 13ch;
+    max-inline-size: 11ch;
   }
   .hero p {
-    max-inline-size: 30rem;
+    max-inline-size: 27rem;
     margin-block: 1.25rem 2rem;
     font-size: 1.125rem;
   }
@@ -250,65 +276,95 @@ const slack = "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOk
     flex-direction: column;
     gap: 1rem;
   }
-  .repos li {
+  .repos li,
+  .jobs li,
+  .built li {
     position: relative;
     display: flex;
     flex-direction: column;
+    align-items: start;
     gap: 0.375rem;
-    min-block-size: 11rem;
   }
-  .repos .small {
+  .repos li {
+    min-block-size: 17rem;
+  }
+  .repos h3,
+  .built h3:not(.wordmark) {
     margin-block-start: auto;
-    padding-block-start: 1.5rem;
+    padding-block-start: 2rem;
   }
-  .repos a::after {
-    content: "";
-    position: absolute;
-    inset: 0;
-  }
-  .repos li:hover {
-    background: var(--fv-surface);
-  }
-  .repos li:hover a {
-    color: var(--blume-accent);
+  .repos li:first-child {
+    --mark-height: clamp(6rem, 14vw, 11rem);
   }
   .repos li:first-child h3 {
     font-size: 1.75rem;
     letter-spacing: -0.035em;
   }
-  .others {
-    padding-block: 1.25rem !important;
+  .repos .small {
+    margin-block-start: 0.5rem;
   }
-  .sponsors h2 + p,
-  .about h2 + p {
-    margin-block-start: 0.75rem;
+  .jobs li {
+    min-block-size: 11rem;
   }
-  .sponsors .cell,
+  .built li {
+    --logo-height: 3.5rem;
+    min-block-size: 15rem;
+  }
+  .wordmark {
+    margin-block-end: auto !important;
+    font-size: 2rem !important;
+    line-height: 3.5rem !important;
+    letter-spacing: -0.045em;
+  }
+  .yours h3 {
+    margin-block-start: auto;
+  }
+  :is(.repos, .jobs, .built) a::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+  }
+  :is(.repos, .jobs, .built) li:hover a {
+    color: var(--blume-accent);
+  }
+  .jobs li:hover {
+    background: var(--fv-surface);
+  }
+  .sponsors {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .sponsors li:first-child {
+    grid-column: span 2;
+  }
+  .sponsors a {
+    --logo-place: center;
+    --logo-width: min(100%, 14rem);
+    --logo-height: 4rem;
+    display: grid;
+    place-items: center;
+    block-size: 100%;
+    min-block-size: 10rem;
+  }
+  @media (max-width: 39.99rem) {
+    .repos li,
+    .jobs li,
+    .built li {
+      min-block-size: 0;
+    }
+  }
   .about {
     padding-block: 3.5rem;
   }
-  .sponsor {
-    display: grid;
-    place-items: center;
-    font-size: 2.25rem;
-    font-weight: 500;
-    letter-spacing: -0.045em;
-  }
-  .sponsor:hover {
-    background: var(--fv-run) !important;
-    color: var(--fv-on-signal);
+  .about h2 + p {
+    margin-block-start: 0.75rem;
   }
   @media (min-width: 40rem) {
-    .repos {
+    .repos,
+    .jobs,
+    .built {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
     .repos li:first-child {
-      grid-column: span 2;
-    }
-    .sponsors {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-    .sponsors .cell:first-child {
       grid-column: span 2;
     }
   }
@@ -321,23 +377,34 @@ const slack = "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOk
       z-index: 1;
       max-inline-size: 34rem;
     }
-    .dive {
+    .picture,
+    .picture :global(hero-picture) {
       position: absolute;
-      inset: 0 0 0 40%;
+      inset: 0;
       block-size: auto;
     }
     .pair {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
     .posts,
-    .repos {
+    .built {
       grid-template-columns: repeat(3, minmax(0, 1fr));
     }
-    .sponsors {
-      grid-template-columns: 2fr 1fr 1fr;
+    .repos,
+    .jobs {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
     }
-    .sponsors .cell:first-child {
-      grid-column: auto;
+    .repos li:first-child {
+      grid-area: span 2 / span 2;
+    }
+    .sponsors {
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+    }
+    .sponsors li {
+      grid-column: span 2;
+    }
+    .sponsors li:nth-child(-n + 2) {
+      grid-column: span 3;
     }
   }
 </style>

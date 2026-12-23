@@ -2,6 +2,7 @@
 /** Header, theme and footer around a framed page. Design rules are in docs-site/README.md. */
 import PageLayout from "blume/components/layout/PageLayout.astro";
 import data from "blume:data";
+import { fade } from "../lib/dot-images.ts";
 
 interface Props {
   title: string;
@@ -26,16 +27,10 @@ const { config } = data;
   structuredDataEnabled={config.structuredData}
   page={{ title, description }}
 >
-  <div class="frame"><slot /></div>
+  <div class="frame" style={`--fv-dots: url("${fade()}")`}><slot /></div>
 </PageLayout>
 
 <style is:global>
-  @font-face {
-    font-family: "Geist Pixel Numerals";
-    src: url("./fonts/geist-pixel-numerals.woff2") format("woff2");
-    font-display: swap;
-  }
-
   .frame {
     max-inline-size: 75rem;
     margin-inline: auto;
@@ -103,11 +98,30 @@ const { config } = data;
     outline: 2px solid var(--blume-accent);
     outline-offset: 2px;
   }
-  .frame .time {
-    font-family: "Geist Pixel Numerals", var(--blume-font-mono);
-    line-height: 1;
-    letter-spacing: -0.04em;
-    white-space: nowrap;
+  /* Dots in our colours that rise from the bottom of a tile, behind what is in it. */
+  .frame .dotted {
+    position: relative;
+    isolation: isolate;
+    overflow: hidden;
+    padding-block-end: 5rem;
+  }
+  .frame .dotted::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    inset: auto 0 0;
+    block-size: 6rem;
+    background: var(--fv-run);
+    mask: var(--fv-dots) left bottom / 12px 6rem repeat-x;
+    opacity: 0.45;
+    transform: translateY(45%);
+    transition:
+      transform 0.3s cubic-bezier(0.16, 1, 0.3, 1),
+      opacity 0.3s;
+  }
+  .frame .dotted:hover::before {
+    opacity: 1;
+    transform: translateY(20%);
   }
   .frame ul {
     margin: 0;

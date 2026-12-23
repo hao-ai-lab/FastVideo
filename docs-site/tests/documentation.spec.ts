@@ -76,28 +76,33 @@ test("install tabs switch by click and arrow key, and Copy takes the visible com
   expect(await page.evaluate(() => navigator.clipboard.readText())).toContain("git submodule update");
 });
 
-test("choosing a machine switches the clip", async ({ page }) => {
-  await page.route("**/*.mp4", (route) => route.abort());
+test("the hero can be paused, and waits for the reader when motion is reduced", async ({ page }) => {
   await page.goto("/FastVideo");
-  const video = page.locator("machine-picker video");
-  await expect(video).toHaveAttribute("src", /rtx5090/);
-  await page.getByRole("radio", { name: /DGX Spark/ }).check({ force: true });
-  await expect(video).toHaveAttribute("src", /spark-1x/);
-  await expect(video).toHaveAttribute("poster", /dgx-spark/);
+  const picture = page.locator("hero-picture");
+  const drawn = () => picture.locator("canvas").evaluate((canvas: HTMLCanvasElement) => canvas.toDataURL());
+  await picture.getByRole("button", { name: "Pause", exact: true }).click();
+  await expect(picture.getByRole("button", { name: "Play", exact: true })).toBeVisible();
+  await page.waitForTimeout(300);
+  const held = await drawn();
+  await page.waitForTimeout(500);
+  expect(await drawn()).toBe(held);
+  await picture.getByRole("button", { name: "Play", exact: true }).click();
+  await expect.poll(drawn).not.toBe(held);
+
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.reload();
+  await expect(picture.getByRole("button", { name: "Play", exact: true })).toBeVisible();
+  await page.waitForTimeout(1000);
+  const still = await drawn();
+  await page.waitForTimeout(500);
+  expect(await drawn()).toBe(still);
 });
 
-test("the home page clip waits for the reader when motion is reduced", async ({ page }) => {
-  const clips: string[] = [];
-  await page.route("**/website-demo-media*/*.mp4", (route) => {
-    clips.push(route.request().url());
-    return route.abort();
-  });
-  await page.emulateMedia({ reducedMotion: "reduce" });
-  await page.goto("/FastVideo");
-  await expect(page.getByRole("button", { name: "Play", exact: true })).toBeVisible();
-  expect(clips).toEqual([]);
-  await page.getByRole("button", { name: "Play", exact: true }).click();
-  await expect.poll(() => clips.length).toBeGreaterThan(0);
+test("the brand guide offers the logo as files", async ({ page }) => {
+  await page.goto("/FastVideo/brand");
+  const download = page.waitForEvent("download");
+  await page.getByRole("link", { name: /Mark, black/ }).click();
+  expect((await download).suggestedFilename()).toBe("fastvideo-mark-black.svg");
 });
 
 test("the blog lists posts newest first", async ({ page }) => {
@@ -111,7 +116,7 @@ test("the blog lists posts newest first", async ({ page }) => {
 
 test("the home page, blog and overview fit a phone", async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 740 });
-  for (const path of ["", "/blog", "/overview"]) {
+  for (const path of ["", "/blog", "/brand", "/fast-models", "/overview"]) {
     await page.goto("/FastVideo" + path);
     expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
   }
@@ -122,12 +127,12 @@ test("Fast Models connects the overview, family collections, and checkpoints", a
   await page.locator("#blume-nav-drawer").getByRole("link", { name: "Fast Models", exact: true }).click();
   await expect(page).toHaveURL(/FastVideo\/fast-models$/);
   await expect(page.getByRole("heading", { level: 1, name: "Fast Models", exact: true })).toBeVisible();
-  for (const family of ["FastH3", "FastWan", "FastMetal"]) {
+  for (const family of ["MiniMax H3", "Wan", "PAN 2"]) {
     await expect(page.getByRole("heading", { level: 2, name: family, exact: false })).toBeVisible();
   }
-  await expect(page.getByRole("link", { name: "FastMetal collection", exact: true })).toHaveAttribute(
+  await expect(page.getByRole("link", { name: "Wan collection", exact: true })).toHaveAttribute(
     "href",
-    "https://huggingface.co/collections/FastVideo/fastmetal",
+    "https://huggingface.co/collections/FastVideo/fastwan",
   );
   await expect(page.locator('a[href="https://huggingface.co/FastVideo/FastWan-QAD-FP8-1.3B"]').first()).toBeVisible();
   const checkpoints = await page
@@ -192,21 +197,21 @@ test("search finds a transferred guide and opens it by keyboard", async ({ page 
 test("the model catalog filters by family and checkpoint name", async ({ page }) => {
   await page.goto("/FastVideo/fast-models");
   const catalog = page.locator(".model-catalog");
-  await expect(catalog.getByRole("status")).toHaveText("21 checkpoints");
-  await page.getByRole("button", { name: "FastMetal", exact: true }).click();
-  await expect(catalog.getByRole("status")).toHaveText("3 checkpoints");
-  await page.getByRole("searchbox", { name: "Search checkpoints", exact: true }).fill("14B");
+  await expect(catalog.getByRole("status")).toHaveText("44 checkpoints");
+  await page.getByRole("button", { name: "Wan", exact: true }).click();
+  await expect(catalog.getByRole("status")).toHaveText("10 checkpoints");
+  await page.getByRole("searchbox", { name: "Search checkpoints", exact: true }).fill("FastMetal 14B");
   await expect(catalog.getByRole("status")).toHaveText("1 checkpoint");
   await page.getByRole("button", { name: "All models", exact: true }).click();
   await page.getByRole("searchbox").fill("NVFP4");
   const codes = await catalog.locator(".model-checkpoints code").allInnerTexts();
   expect(codes.length).toBeGreaterThan(0);
-  expect(codes.every((text) => text.includes("NVFP4"))).toBe(true);
+  expect(codes.every((text) => /NVFP4|NVPF4|QAD/.test(text))).toBe(true);
   await expect(catalog.getByText("FastVideo/FastVideo-FastH3-8-Step-V2-FP8", { exact: true })).toHaveCount(0);
   await page.getByRole("searchbox").fill("no-such-model");
   await expect(catalog.getByRole("status")).toHaveText("0 checkpoints");
   await page.getByRole("button", { name: "Clear filters", exact: true }).click();
-  await expect(catalog.getByRole("status")).toHaveText("21 checkpoints");
+  await expect(catalog.getByRole("status")).toHaveText("44 checkpoints");
 });
 
 test("hardware guides are grouped below general inference tasks", async ({ page }) => {

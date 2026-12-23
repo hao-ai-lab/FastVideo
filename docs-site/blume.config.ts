@@ -38,6 +38,7 @@ export default defineConfig({
       { label: "Docs", href: "/overview" },
       { label: "Blog", href: "/blog" },
       { label: "Contributing", href: "/contributing/overview" },
+      { label: "Brand", href: "/brand" },
       { label: "Hao AI Lab", href: "https://haoailab.com/" },
     ],
     socials: {
