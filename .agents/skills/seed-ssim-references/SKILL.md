@@ -15,7 +15,7 @@ access.
 ## A person decides
 
 - Whether to spend the GPU run.
-- That every new video looks right, or for a `.pt` latent that the shape,
+- That every new video or image looks right, or for a `.pt` latent that the shape,
   NaN/Inf, mean, standard deviation, and recorded prompt are right. Upload only
   after their explicit yes.
 

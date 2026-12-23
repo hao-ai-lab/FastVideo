@@ -1,8 +1,7 @@
 # Modular trainer
 
 YAML `_target_` paths pick methods, models, and callbacks; there is no name
-registry to update. Declare new knobs with explicit defaults in
-`utils/training_config.py`.
+registry to update.
 
 - A model plugin wraps the inference DiT in `fastvideo/models/`; do not
   reimplement it.

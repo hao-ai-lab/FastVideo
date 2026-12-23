@@ -27,8 +27,10 @@ resolved. Guide: `docs/contributing/attention_backend.md`.
   names at the end.
 - **Importable is not capable.** Gate on what the installed kernel's signature
   accepts (`utils/flash_attn_cute.py`), not on a successful import.
-- **FP4 kernels are built only for sm_120a and sm_121a.** A test gated on
-  "sm_100 or newer" runs where the extension does not exist.
+- **FP4 routes differ by architecture.** The `fp4attn` extension in
+  `fastvideo-kernel` is built only for sm_120a and sm_121a; sm_100a and sm_103a
+  go through the FP4 FA4 fork. Gate a test on the route it needs, not on
+  "sm_100 or newer".
 - **Masks and scale must match SDPA:** an integer mask means 0/1 validity, and
   `softmax_scale` applies on every path, including the unpadded one.
 - **Buffers cached on metadata or a builder outlive the step.** Writing into one

@@ -7,8 +7,7 @@ sequence. Variants: `base`, `distill`, `sr_540p`, `sr_1080p`, each T2V or TI2V.
 `register_configs(...)` block, so `VideoGenerator.from_pretrained` does not
 resolve these models, and there are no examples or SSIM test.
 
-The audio VAE (`models/vaes/sa_audio.py`, `oobleck.py`) is shared with
-`pipelines/basic/stable_audio/`.
+`models/vaes/oobleck.py` is shared with `pipelines/basic/stable_audio/`.
 
 ## Parity invariants
 

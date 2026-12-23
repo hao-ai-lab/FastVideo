@@ -7,11 +7,11 @@
 - Compare parity with the official implementation, not with FastVideo's own
   helpers: two sides sharing one packer passed while the model produced noise.
 - Do not overwrite a golden or reference file with new output to clear a failure.
-- GPU tests call `pytest.skip(...)` without the hardware, never `xfail`.
+- Missing hardware is a `pytest.skip(...)`, not an `xfail`.
 - Use the `distributed_setup` fixture for `fastvideo.distributed` tests. Without
   it, call `cleanup_dist_env_and_memory()` or the next test in the worker breaks.
-- Guard `nightly/` and `performance/` tests (for example on
-  `FASTVIDEO_TEST_NIGHTLY=1`).
+- Gate new `nightly/` tests on `FASTVIDEO_TEST_NIGHTLY=1` so a plain
+  `pytest fastvideo/tests/` stays fast.
 - CPU-only tests can import GPU backends transitively: `vmoba.py` and `sla.py`
   import `fastvideo_kernel`, which fails without a GPU
   (`RuntimeError: 0 active drivers`). Stub it or run in the CI container.

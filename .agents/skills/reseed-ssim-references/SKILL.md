@@ -23,7 +23,7 @@ time, and only the device folder whose output changed (CI compares
 hf download --repo-type dataset FastVideo/ssim-reference-videos \
   --include "reference_videos/default/<GPU>_reference_videos/<model_id>/**" \
   --local-dir <backup_dir>
-find <backup_dir> -name '*.mp4' -o -name '*.pt' | wc -l
+find <backup_dir> -name '*.mp4' -o -name '*.pt' -o -name '*.png' | wc -l
 ```
 
 A count of zero means a wrong id or folder, or nothing to re-seed. Stop. Keep the

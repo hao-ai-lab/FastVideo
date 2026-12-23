@@ -13,7 +13,6 @@
 - A new test file is not necessarily run by CI; see `fastvideo/tests/AGENTS.md`.
 - New pipelines and attention backends need a regression test, plus SSIM
   coverage when output quality must be preserved.
-- Docs pages live in `docs/`; `docs-site/` only renders them.
 
 ## Two training stacks
 - New training work goes in `fastvideo/train/`. `fastvideo/training/` is in

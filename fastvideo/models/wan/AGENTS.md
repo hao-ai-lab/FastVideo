@@ -1,8 +1,8 @@
 # Wan model family
 
 This package owns the Wan transformers, VAE, configs, and variant definitions.
-The old `models/dits/`, `models/vaes/`, `configs/models/`, and
-`configs/pipelines/wan.py` paths are compatibility aliases.
+The Wan files left under `models/dits/`, `models/vaes/`, `configs/models/`, and
+`configs/pipelines/` are compatibility aliases.
 
 ## Invariants
 
