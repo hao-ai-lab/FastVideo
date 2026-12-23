@@ -20,7 +20,7 @@
 :root {
   --fv-surface: #ffffff;
   --fv-line: #e3e4e8;
-  --fv-pad: clamp(1.25rem, 3vw, 2.5rem);
+  --fv-pad: clamp(1rem, 3vw, 2.5rem);
   --fv-radius: 6px;
   /* The one colour, orange running into yellow. Everything else is neutral.
      Large fills take the whole run, small marks the flat middle. */
@@ -34,33 +34,9 @@
   --fv-surface: #15171a;
   --fv-line: #282a2f;
 }
-/* The line under a blog post's title. */
-.post-byline {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.25rem 1.25rem;
-  margin-block: 0 2.5rem;
-  padding-block-end: 1.25rem;
-  border-block-end: 1px solid var(--fv-line);
-  color: var(--blume-muted-foreground);
-  font-size: 0.875rem;
-}
-/* A post has the page to itself: the tabs in the header lead back to the blog. */
-@media (min-width: 64rem) {
-  [data-blume-doc-grid]:has(.post-byline) #blume-nav-drawer {
-    visibility: hidden;
-  }
-}
-.post-byline a {
-  color: var(--blume-foreground);
-  font-weight: 500;
-}
-.post-byline strong {
-  padding-inline: 0.5rem;
-  border-radius: 999px;
-  background: var(--fv-signal);
-  color: var(--fv-on-signal);
-  font-weight: 500;
+/* Comments in code, dark enough to read on our background. */
+[style*="--shiki-light:#6E7781"] {
+  --shiki-light: #59636e !important;
 }
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 @theme inline {
@@ -1142,8 +1118,37 @@
   .recipe-directory-tools input {
     max-inline-size: none;
   }
+  /* On a phone the catalog is a list: logo, name, task. The model's page has the rest. */
   .recipe-card-grid {
     grid-template-columns: minmax(0, 1fr);
+    gap: 0.5rem;
+  }
+  .recipe-card {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    column-gap: 0.875rem;
+    align-items: center;
+    padding: 0.875rem 1rem;
+  }
+  .recipe-card-top {
+    display: contents;
+  }
+  .recipe-card-top img {
+    grid-row: 1 / span 2;
+  }
+  .recipe-badge {
+    grid-area: 1 / 3;
+  }
+  .recipe-card-title {
+    grid-area: 1 / 2;
+    margin: 0;
+    font-size: 1rem;
+  }
+  .recipe-card-footer {
+    grid-area: 2 / 2 / auto / -1;
+  }
+  :is(.recipe-card-description, .recipe-card-kicker) {
+    display: none;
   }
   .recipe-model-header {
     gap: 0.75rem;

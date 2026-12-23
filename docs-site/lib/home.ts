@@ -78,7 +78,6 @@ export const sponsors = [
   { name: "MBZUAI", logo: "mbzuai", href: "https://mbzuai.ac.ae/" },
   { name: "vLLM", logo: "vllm", href: "https://vllm.ai/" },
   { name: "Anyscale", logo: "anyscale", href: "https://www.anyscale.com/" },
-  { name: "GMI Cloud", logo: "gmi-cloud", href: "https://www.gmicloud.ai/" },
 ];
 
 /** The projects shown on the home page. Every project is in lib/used-by.ts. */
@@ -96,6 +95,13 @@ export const builtWith = [
     logo: "sglang",
     href: "https://github.com/sgl-project/sglang/tree/main/python/sglang/multimodal_gen",
     what: "Image and video serving in SGLang, with major components forked from FastVideo.",
+  },
+  {
+    name: "vLLM-Omni",
+    by: "vLLM",
+    logo: "vllm",
+    href: "https://github.com/vllm-project/vllm-omni/tree/main/recipes/FastVideo",
+    what: "Serves FastH3 and FastPAN2, with FastVideo's sparse attention built in.",
   },
   {
     name: "HY-WorldPlay",

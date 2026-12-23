@@ -1,0 +1,308 @@
+---
+/** A blog post: contents on the left, text in the middle, captions and notes in the right margin. */
+import { sitePath } from "../../lib/cookbook-pages.ts";
+import { avatar } from "../../lib/dot-images.ts";
+import Contents from "./Contents.astro";
+import PostCard from "./PostCard.astro";
+import { allPosts } from "./posts.ts";
+
+interface Props {
+  entry: { data: Record<string, any> };
+  slug: string;
+  headings: { depth: number; slug: string; text: string }[];
+}
+const { entry, slug, headings } = Astro.props;
+const { title, description, date, kind, minutes, draft } = entry.data;
+const authors = [entry.data.authors ?? []].flat() as { name: string; url?: string; image?: string }[];
+const day = new Date(date);
+const shown = new Intl.DateTimeFormat("en", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
+const others = (await allPosts()).filter((post) => post.slug !== slug).slice(0, 3);
+---
+
+<div class="post">
+  <Contents headings={headings.filter(({ depth }) => depth === 2 || depth === 3)} />
+  <div class="body">
+    <header class="not-prose">
+      <p class="label">
+        {draft && <strong>Draft</strong>}
+        {kind && <span>{kind}</span>}
+        <time datetime={day.toISOString().slice(0, 10)}>{shown.format(day)}</time>
+        <span>{minutes} min read</span>
+      </p>
+      <h1>{title}</h1>
+      <p class="summary">{description}</p>
+      <ul>
+        {
+          authors.map(({ name, url, image }) => (
+            <li>
+              <img src={image ?? avatar(name)} alt="" width="28" height="28" data-no-zoom />
+              {url ? <a href={url}>{name}</a> : name}
+            </li>
+          ))
+        }
+      </ul>
+    </header>
+    <slot />
+  </div>
+</div>
+<aside class="more-posts not-prose" aria-labelledby="more-posts">
+  <h2 id="more-posts">More posts</h2>
+  <p><a href={sitePath("/blog")}>All posts</a><a href={sitePath("/blog/rss.xml")}>RSS</a></p>
+  <div>{others.map((post) => <PostCard post={post} />)}</div>
+</aside>
+
+<style is:global>
+  .post {
+    --note: 13rem;
+    max-inline-size: 42rem;
+    margin-inline: auto;
+    padding-block: 3rem 5rem;
+    counter-reset: section figure table;
+  }
+  .post .body {
+    min-inline-size: 0;
+    font-size: 1rem;
+    line-height: 1.7;
+  }
+  .post :is(header, post-contents) a,
+  .more-posts article a {
+    font-weight: inherit;
+    text-decoration: none !important;
+  }
+  .post header .label {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 1.25rem;
+    margin: 0;
+    color: var(--blume-muted-foreground);
+    font: 0.8125rem/1.5 var(--blume-font-mono, monospace);
+    text-transform: uppercase;
+  }
+  .post header .label strong {
+    padding-inline: 0.375rem;
+    background: var(--fv-signal);
+    color: var(--fv-on-signal);
+    font-weight: 500;
+  }
+  .post header {
+    margin-block-end: 3.5rem;
+    padding-block-end: 2.5rem;
+    border-block-end: 1px dashed var(--fv-line);
+  }
+  .post h1 {
+    margin: 1.25rem 0 0;
+    color: var(--blume-foreground);
+    font-size: clamp(1.75rem, 4vw, 2.25rem);
+    font-weight: 500;
+    line-height: 1.15;
+    letter-spacing: -0.035em;
+    text-wrap: balance;
+  }
+  .post .summary {
+    margin: 1rem 0 0;
+    color: var(--blume-muted-foreground);
+    font-size: 1.1875rem;
+    line-height: 1.45;
+    letter-spacing: -0.01em;
+    text-wrap: pretty;
+  }
+  .post header ul {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr));
+    gap: 0.625rem 1.5rem;
+    margin: 2rem 0 0;
+    padding: 0;
+    list-style: none;
+  }
+  .post header li {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    font-size: 0.9375rem;
+  }
+  .post header img {
+    inline-size: 1.75rem;
+    block-size: 1.75rem;
+    object-fit: cover;
+    image-rendering: pixelated;
+  }
+  .post header a:hover {
+    color: var(--blume-accent);
+  }
+
+  /* Sections are numbered, apart from the ones that close a post. */
+  .post .body h2 {
+    display: flex;
+    align-items: baseline;
+    margin: 4rem 0 1rem;
+    font-size: 1.375rem;
+    font-weight: 500;
+    line-height: 1.3;
+    letter-spacing: -0.025em;
+  }
+  .post .body h2:not(#references, #citation, #appendix, #acknowledgements)::before {
+    counter-increment: section;
+    content: counter(section);
+    flex: none;
+    min-inline-size: 1.375rem;
+    margin-inline-end: 0.875rem;
+    padding-inline: 0.25rem;
+    background: var(--fv-signal);
+    color: var(--fv-on-signal);
+    font: 0.8125rem/1.375rem var(--blume-font-mono, monospace);
+    text-align: center;
+    transform: translateY(-0.125rem);
+  }
+  .post .body h3 {
+    margin: 2.25rem 0 0.75rem;
+    font-size: 1.0625rem;
+    font-weight: 500;
+    line-height: 1.4;
+    letter-spacing: -0.01em;
+  }
+  .post .body :is(h2, h3) {
+    scroll-margin-block-start: 6rem;
+  }
+  .post .body > :is(p, ul, ol) {
+    text-wrap: pretty;
+  }
+
+  /* Figures, tables and their captions. */
+  .post figure {
+    margin-block: 2.5rem;
+  }
+  .post figcaption,
+  .post .side-note {
+    margin-block-start: 0.875rem;
+    color: var(--blume-muted-foreground);
+    font-size: 0.875rem;
+    line-height: 1.55;
+    text-wrap: pretty;
+  }
+  .post figure:has(> figcaption) {
+    counter-increment: figure;
+  }
+  .post figure[data-table]:has(> figcaption) {
+    counter-increment: table;
+  }
+  .post figcaption::before {
+    content: "Figure " counter(figure);
+    display: block;
+    color: var(--blume-foreground);
+    font: 500 0.8125rem/1.5 var(--blume-font-mono, monospace);
+  }
+  .post figure[data-table] > figcaption::before {
+    content: "Table " counter(table);
+  }
+  .post .body table {
+    display: table;
+    inline-size: 100%;
+    margin: 0;
+    font-size: 0.9375rem;
+    font-variant-numeric: tabular-nums;
+  }
+  .post .body :is(th, td) {
+    padding: 0.625rem 0.875rem;
+    border: 0;
+    border-block-end: 1px solid var(--fv-line);
+    background: var(--fv-surface);
+    text-align: start;
+  }
+  .post .body th {
+    font-weight: 500;
+  }
+  /* Diagrams in our colours instead of mermaid's. */
+  .post .body svg[id^="blume-mermaid"] {
+    min-inline-size: 34rem;
+    font-family: inherit !important;
+  }
+  .post .body svg[id^="blume-mermaid"] :is(rect, polygon, circle, path.basic) {
+    fill: var(--fv-surface) !important;
+    stroke: var(--blume-muted-foreground) !important;
+  }
+  .post .body svg[id^="blume-mermaid"] :is(.nodeLabel, .edgeLabel, .label) {
+    color: var(--blume-foreground) !important;
+    font-family: inherit !important;
+  }
+  .references {
+    padding-inline-start: 1.5rem;
+    list-style: decimal;
+    font-size: 0.9375rem;
+  }
+  .references li {
+    padding-block: 0.25rem;
+  }
+  .references a {
+    text-decoration: underline;
+    text-underline-offset: 4px;
+  }
+  .references li:target {
+    background: color-mix(in srgb, var(--fv-signal) 25%, transparent);
+  }
+
+  .more-posts {
+    max-inline-size: 75rem;
+    margin: 0 auto 4rem;
+  }
+  .more-posts h2 {
+    float: inline-start;
+    margin: 0;
+    color: var(--blume-foreground);
+    line-height: 2rem;
+    font-size: 1.375rem;
+    font-weight: 500;
+    letter-spacing: -0.025em;
+  }
+  .more-posts p {
+    display: flex;
+    justify-content: end;
+    gap: 1.25rem;
+    margin: 0 0 1.25rem;
+    font-size: 0.9375rem;
+    line-height: 2rem;
+  }
+  .more-posts p a {
+    text-decoration: underline;
+    text-underline-offset: 4px;
+  }
+  .more-posts > div {
+    clear: both;
+    display: grid;
+    gap: 1px;
+  }
+  @media (min-width: 48rem) {
+    .more-posts > div {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+  }
+  @media (min-width: 64rem) {
+    .post {
+      display: grid;
+      grid-template-columns: 14rem minmax(0, 42rem);
+      justify-content: center;
+      gap: 4rem;
+      max-inline-size: none;
+    }
+  }
+  /* Room for a margin: captions and notes sit beside the text. */
+  @media (min-width: 82rem) {
+    .post {
+      grid-template-columns: 14rem minmax(0, 42rem) var(--note);
+    }
+    .post figure,
+    .post .side-note {
+      position: relative;
+    }
+    .post figcaption,
+    .post .side-note > span {
+      position: absolute;
+      inset-block-start: 0;
+      inset-inline-start: calc(100% + 2.5rem);
+      inline-size: var(--note);
+      margin: 0;
+    }
+    .post .side-note {
+      margin: 0;
+    }
+  }
+</style>

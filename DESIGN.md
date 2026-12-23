@@ -115,8 +115,12 @@ has a pause button.
   Do not straighten, outline or recolour it.
 - **Project marks:** a letter with the same slant and strokes as the F.
 - **Dots:** square, 3 pixels, six colours, placed by a 4 by 4 Bayer grid. They
-  appear in three places only: in the picture at the top of the home page, along
-  the bottom of a tile that holds a logo, and on the cover of a post without one.
+  appear in four places only: in the picture at the top of the home page, along
+  the bottom of a tile that holds a logo, on the cover of a post without one, and
+  beside an author without a portrait.
+- **Blog posts:** one column of text, 42rem wide, with the contents on its left
+  and captions and notes on its right. Sections are numbered on signal. The
+  [writing guide](docs/contributing/blog.md) lists the tools a post can use.
 - **Other people's logos:** one colour, black or white with the page. Never
   redraw one.
 - **Pictures:** full-colour frames our models made, naming the model and the

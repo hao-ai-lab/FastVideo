@@ -5,7 +5,7 @@ const post = (slug: string) => `https://haoailab.com/blogs/${slug}/`;
 /** The four that open the page. */
 export const figures = [
   {
-    value: "6.7M",
+    value: "6.7M+",
     what: "downloads of our models",
     detail: `91 models on Hugging Face, counted ${counted}`,
     href: "https://huggingface.co/FastVideo",

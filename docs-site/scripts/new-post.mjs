@@ -4,7 +4,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { stringify } from "yaml";
 
-import { blog, slugOf } from "./blog.mjs";
+import { blog, kinds, slugOf } from "./blog.mjs";
 
 const title = process.argv.slice(2).join(" ").trim();
 const slug = slugOf(title);
@@ -26,10 +26,24 @@ await writeFile(
   join(folder, "index.mdx"),
   `---
 ${stringify({ title, description: "One or two sentences on what is new and why it matters." })}date: ${date}
+kind: Release # or ${kinds.filter((kind) => kind !== "Release").join(", ")}
+authors: [] # keys from docs/blog/authors.yml, or full names
 draft: true
 ---
 
-Start with the result.
+Start with the result: what is faster, better or newly possible, on which hardware.
+
+## What is new
+
+## How it works
+
+## Results
+
+Give every time its GPU, resolution, step count and FastVideo version.
+
+## Try it
+
+The shortest command that works, and links to the weights and the recipe.
 `,
 );
 console.log(`Write in docs/blog/${slug}/index.mdx and keep its images beside it.

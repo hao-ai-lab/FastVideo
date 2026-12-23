@@ -1,0 +1,174 @@
+---
+/**
+ * A line chart, the first line ours:
+ * <Lines x="Steps" y="Seconds" values={{ FastVideo: [[4, 1.1], [8, 2]], Baseline: [[4, 3], [8, 6.1]] }} caption="..." />
+ * `log` spaces the vertical axis by powers of ten.
+ */
+import Figure from "./Figure.astro";
+
+type Point = [number, number];
+interface Props {
+  x: string;
+  y: string;
+  values: Record<string, Point[]>;
+  log?: boolean;
+  caption?: string;
+  id?: string;
+}
+const { x, y, values, log = false, ...rest } = Astro.props;
+const lines = Object.entries(values);
+const points = lines.flatMap(([, line]) => line);
+
+/** Round numbers that cover the values, about five of them. */
+function ticks(numbers: number[]) {
+  const [low, high] = [Math.min(...numbers), Math.max(...numbers)];
+  const rough = (high - low || Math.abs(high) || 1) / 4;
+  const power = 10 ** Math.floor(Math.log10(rough));
+  const step = [1, 2, 5, 10].find((size) => size * power >= rough)! * power;
+  const first = Math.floor(low / step);
+  return Array.from({ length: Math.ceil(high / step) - first + 1 }, (_, index) => Number(((first + index) * step).toPrecision(6)));
+}
+function powers(numbers: number[]) {
+  const first = Math.floor(Math.log10(Math.min(...numbers)));
+  const last = Math.ceil(Math.log10(Math.max(...numbers)));
+  return Array.from({ length: Math.max(1, last - first) + 1 }, (_, index) => 10 ** (first + index));
+}
+const across = ticks(points.map(([value]) => value));
+const up = (log ? powers : ticks)(points.map(([, value]) => value));
+const place = (value: number, marks: number[], scale = (number: number) => number) => {
+  const [low, high] = [scale(marks[0]), scale(marks.at(-1)!)];
+  return Number((((scale(value) - low) / (high - low)) * 100).toFixed(2));
+};
+const left = (value: number) => place(value, across);
+const bottom = (value: number) => place(value, up, log ? Math.log10 : undefined);
+const format = new Intl.NumberFormat("en", { maximumSignificantDigits: 6 });
+---
+
+<Figure {...rest}>
+  <div class="panel">
+    <ul>{lines.map(([name]) => <li>{name}</li>)}</ul>
+    <p>{y}</p>
+    <div class="plot">
+      {up.map((value) => <span class="up" style={`bottom: ${bottom(value)}%`}>{format.format(value)}</span>)}
+      {across.map((value) => <span class="across" style={`left: ${left(value)}%`}>{format.format(value)}</span>)}
+      <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+        {lines.map(([, line]) => (
+          <polyline points={line.map(([a, b]) => `${left(a)},${100 - bottom(b)}`).join(" ")} />
+        ))}
+      </svg>
+      {
+        lines.map(([name, line], index) =>
+          line.map(([a, b]) => (
+            <i
+              class={`line-${index}`}
+              style={`left: ${left(a)}%; bottom: ${bottom(b)}%`}
+              title={`${name}: ${format.format(b)} at ${format.format(a)}`}
+            />
+          )),
+        )
+      }
+    </div>
+    <p>{x}</p>
+    <div class="sr-only"><table>
+      <thead><tr><th>Line</th><th>{x}</th><th>{y}</th></tr></thead>
+      <tbody>
+        {lines.flatMap(([name, line]) => line.map(([a, b]) => <tr><td>{name}</td><td>{a}</td><td>{b}</td></tr>))}
+      </tbody>
+    </table></div>
+  </div>
+</Figure>
+
+<style>
+  .panel {
+    position: relative;
+    padding: 1.5rem;
+    border: 1px solid var(--fv-line);
+    background: var(--fv-surface);
+    font-size: 0.8125rem;
+    line-height: 1.4;
+  }
+  p {
+    margin: 0;
+    color: var(--blume-muted-foreground);
+  }
+  p:last-of-type {
+    text-align: center;
+  }
+  ul {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 1.25rem;
+    margin: 0 0 1rem;
+    padding: 0;
+    list-style: none;
+    font-weight: 500;
+  }
+  li::before {
+    content: "";
+    display: inline-block;
+    inline-size: 0.625rem;
+    block-size: 0.625rem;
+    margin-inline-end: 0.5rem;
+    background: var(--line);
+  }
+  .plot {
+    position: relative;
+    block-size: 18rem;
+    margin: 1rem 0.5rem 2rem 3rem;
+    border: solid var(--blume-muted-foreground);
+    border-width: 0 0 1px 1px;
+    font-variant-numeric: tabular-nums;
+  }
+  .up {
+    position: absolute;
+    inset-inline: 0;
+    border-block-end: 1px dashed var(--fv-line);
+    line-height: 0;
+    text-indent: -2.75rem;
+  }
+  .across {
+    position: absolute;
+    inset-block-start: calc(100% + 0.5rem);
+    transform: translateX(-50%);
+  }
+  svg {
+    position: absolute;
+    inset: 0;
+    inline-size: 100%;
+    block-size: 100%;
+    overflow: visible;
+  }
+  polyline {
+    fill: none;
+    stroke: var(--line);
+    stroke-width: 2;
+    vector-effect: non-scaling-stroke;
+  }
+  i {
+    position: absolute;
+    inline-size: 0.5rem;
+    block-size: 0.5rem;
+    margin: -0.25rem;
+    background: var(--line);
+  }
+  /* Ours in orange, the others in greys that differ in lightness and shape. */
+  :is(li, polyline):nth-child(1),
+  .line-0 {
+    --line: var(--fv-orange);
+  }
+  :is(li, polyline):nth-child(2),
+  .line-1 {
+    --line: var(--blume-foreground);
+  }
+  :is(li, polyline):nth-child(3),
+  .line-2 {
+    --line: color-mix(in srgb, var(--blume-foreground) 55%, var(--blume-background));
+  }
+  :is(li, polyline):nth-child(n + 4),
+  i:not(.line-0, .line-1, .line-2) {
+    --line: color-mix(in srgb, var(--blume-foreground) 30%, var(--blume-background));
+  }
+  polyline:nth-child(n + 3) {
+    stroke-dasharray: 5 4;
+  }
+</style>

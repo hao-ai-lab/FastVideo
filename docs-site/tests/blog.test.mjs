@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { preparePost, problems, slugOf } from "../scripts/blog.mjs";
+import { blog, preparePost, problems, slugOf } from "../scripts/blog.mjs";
 
 const post = { title: "A post", description: "What is new.", date: "2026-12-22", slug: "blog/a-post" };
 
@@ -18,14 +18,36 @@ test("a post with nothing missing passes, and an incomplete one lists every prob
     assert.match(found, new RegExp(word));
 });
 
-test("a post gets its type, authors, byline and citation", async () => {
+test("the check catches hype, a second title and an unknown kind, but leaves code alone", () => {
+  const found = (data, body) => problems({ ...post, ...data }, body, blog).join("\n");
+  assert.match(found({}, "A blazing fast, seamless model."), /blazing, seamless/);
+  assert.match(found({}, "# Results"), /##/);
+  assert.match(found({ kind: "News" }, "Text."), /kind/);
+  assert.equal(found({ kind: "Release" }, "```bash\n# seamless\necho [@nobody]\n```"), "");
+});
+
+test("a citation links to its reference, and every reference is complete and cited", async () => {
+  const dmd2 = { authors: "Yin et al.", title: "DMD2", year: 2024, url: "https://arxiv.org/abs/2405.14867" };
+  const body = await preparePost(
+    { ...post, references: { dmd2 } },
+    "Distilled [@dmd2], not `[@dmd2]`.",
+    "blog/a-post.mdx",
+  );
+  assert.ok(body.startsWith("Distilled ([Yin et al., 2024](#ref-dmd2)), not `[@dmd2]`."));
+  assert.match(body, /## References[\s\S]*id="ref-dmd2"[\s\S]*arxiv\.org/);
+
+  const found = problems({ ...post, references: { dmd2: { title: "DMD2" } } }, "See [@sta].", blog).join("\n");
+  for (const problem of [/add sta to references/, /cite the reference dmd2/, /give the reference dmd2/])
+    assert.match(found, problem);
+});
+
+test("a post gets its type, authors, reading time and citation", async () => {
   const data = { ...post, authors: ["aryan", "Someone <b>Else</b>"], cite: true };
   const body = await preparePost(data, "Text.", "blog/a-post.mdx");
   assert.equal(data.type, "blog");
   assert.equal(data.authors[0].name, "Aryan Kumar");
   assert.ok(!("cite" in data));
-  assert.match(body, /<time datetime="2026-12-22">Dec 22, 2026<\/time>/);
-  assert.ok(!body.split("</div>")[0].includes("<b>"));
+  assert.equal(data.minutes, 1);
   assert.match(body, /@misc\{a_post2026,/);
 });
 

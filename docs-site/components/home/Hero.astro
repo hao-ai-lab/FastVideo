@@ -2,6 +2,7 @@
 /**
  * The hero picture: a video being generated. Slanted frames, thin to wide like the strokes of our logo, show one
  * moving landscape. The first is noise and each one after it is further along, so the last is a clear picture.
+ * Moving over the picture stirs it back into noise, and clicking it generates another place in the same 8 steps.
  */
 ---
 
@@ -38,6 +39,10 @@
     canvas!: HTMLCanvasElement;
     button!: HTMLButtonElement;
     noise = new Float32Array();
+    /** How far the pointer has stirred each cell back into noise, from 0 to 1. It fades by itself. */
+    stirred = new Float32Array();
+    /** What makes this place different from the next one: where the sun stands and where the hills start. */
+    place = { sun: 0.68, height: 0.4, shift: 0 };
     held = matchMedia("(prefers-reduced-motion: reduce)").matches;
     step = this.held ? steps : 0;
     /** Seconds of movement so far. It does not count time spent paused or out of sight. */
@@ -49,7 +54,10 @@
     connectedCallback() {
       this.canvas = this.querySelector("canvas")!;
       this.button = this.querySelector("button")!;
-      this.button.addEventListener("click", () => this.hold(!this.held), { signal: this.stops.signal });
+      const { signal } = this.stops;
+      this.button.addEventListener("click", () => this.hold(!this.held), { signal });
+      this.canvas.addEventListener("pointermove", (event) => this.stir(event), { signal, passive: true });
+      this.canvas.addEventListener("click", () => this.another(), { signal });
       const resize = new ResizeObserver(() => this.resize());
       resize.observe(this);
       const sight = new IntersectionObserver(([entry]) => {
@@ -57,7 +65,7 @@
         this.run();
       });
       sight.observe(this);
-      this.stops.signal.addEventListener("abort", () => [resize, sight].forEach((observer) => observer.disconnect()));
+      signal.addEventListener("abort", () => [resize, sight].forEach((observer) => observer.disconnect()));
       this.hold(this.held);
     }
 
@@ -69,6 +77,24 @@
     hold(held: boolean) {
       this.held = held;
       this.button.textContent = held ? "Play" : "Pause";
+      this.run();
+    }
+
+    stir({ offsetX, offsetY }: PointerEvent) {
+      if (this.held) return;
+      const { width, height } = this.canvas;
+      const [left, top, reach] = [offsetX / cell, offsetY / cell, 11];
+      for (let y = Math.max(0, Math.ceil(top - reach)); y < Math.min(height, top + reach); y++)
+        for (let x = Math.max(0, Math.ceil(left - reach)); x < Math.min(width, left + reach); x++) {
+          const near = 1 - Math.hypot(x - left, y - top) / reach;
+          if (near > this.stirred[y * width + x]) this.stirred[y * width + x] = near;
+        }
+    }
+
+    another() {
+      this.place = { sun: 0.35 + Math.random() * 0.45, height: 0.22 + Math.random() * 0.26, shift: Math.random() * 40 };
+      this.step = this.held ? steps : 0;
+      this.draw();
       this.run();
     }
 
@@ -88,11 +114,12 @@
       this.canvas.width = Math.ceil(width / cell);
       this.canvas.height = Math.ceil(height / cell);
       this.noise = Float32Array.from({ length: this.canvas.width * this.canvas.height }, Math.random);
+      this.stirred = new Float32Array(this.noise.length);
       this.draw();
     }
 
     draw() {
-      const { canvas, noise, time } = this;
+      const { canvas, noise, stirred, place, time } = this;
       const { width, height } = canvas;
       if (!noise.length) return;
       const context = canvas.getContext("2d")!;
@@ -105,11 +132,11 @@
 
       const lines = hills.map(([line, size, speed], hill) =>
         Float32Array.from({ length: width }, (_, x) => {
-          const along = ((x - start) / span) * (3 + hill) + time * speed + hill * 2.1;
+          const along = ((x - start) / span) * (3 + hill) + time * speed + hill * 2.1 + place.shift;
           return (line + size * (Math.sin(along * 2.1) * 0.6 + Math.sin(along * 4.7 + 1.3) * 0.4)) * height;
         }),
       );
-      const sun = [start + span * 0.68, height * (0.4 + 0.015 * Math.sin(time * 0.3))];
+      const sun = [start + span * place.sun, height * (place.height + 0.015 * Math.sin(time * 0.3))];
       const radius = Math.min(height * 0.19, span * 0.2);
 
       for (let y = 0; y < height; y++) {
@@ -124,7 +151,8 @@
               const below = (y - lines[hill][x]) / height;
               if (below > 0) light = hills[hill][3] + 0.16 * Math.exp(-below * 26);
             }
-            const known = clear * done;
+            const known = clear * done * (1 - stirred[index]);
+            stirred[index] *= 0.93;
             const grain = 0.5 + 0.5 * Math.sin(noise[index] * 6.283 + time * 2.4);
             pixels[index] = inks[shade(light * known + grain * (1 - known), x, y)];
           }
@@ -132,7 +160,32 @@
           if (left >= width) break;
         }
       }
+      this.birds(pixels, start, span);
       context.putImageData(image, 0, 0);
+    }
+
+    /** Three birds that cross the clear part of the picture now and then. */
+    birds(pixels: Uint32Array, start: number, span: number) {
+      const { width, height } = this.canvas;
+      const across = ((this.time + 8) % 26) / 16;
+      if (across > 1 || this.step < steps) return;
+      for (const [behind, lower] of [
+        [0, 0],
+        [9, 5],
+        [16, -2],
+      ]) {
+        const x = Math.round(start + span * (0.5 + across * 0.55)) - behind;
+        const y = Math.round(height * (0.3 - across * 0.12) + lower + Math.sin(this.time + behind) * 1.5);
+        const wing = Math.sin(this.time * 7 + behind) > 0 ? -1 : 1;
+        for (const [dx, dy] of [
+          [0, 0],
+          [-1, wing],
+          [1, wing],
+          [-2, wing],
+          [2, wing],
+        ])
+          if (x + dx < width && y + dy > 0) pixels[(y + dy) * width + x + dx] = inks[0];
+      }
     }
   }
   if (!customElements.get("hero-picture")) customElements.define("hero-picture", HeroPicture);
@@ -148,6 +201,7 @@
     inline-size: 100%;
     block-size: 100%;
     image-rendering: pixelated;
+    cursor: pointer;
   }
   button {
     position: absolute;

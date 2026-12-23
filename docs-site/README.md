@@ -55,8 +55,9 @@ if `README.md` or a post thanks it, and a project only if its own README or docs
 
 Posts live in `docs/blog/`; [Write a blog post](../docs/contributing/blog.md) is the guide.
 `npm run post` starts one and `npm run write` previews it as you save. `scripts/blog.mjs`
-checks each post and adds its byline, cover and citation. `components.ts` lists the extra
-tags a post can use. `lib/posts.ts` lists the posts published on the Hao AI Lab blog, whose
+checks each post and adds its references, cover and citation. `components/blog/PageShell.astro`
+wraps every documentation page and gives posts the layout in `Post.astro`. `components.ts` lists the
+extra tags a post can use, and the draft in `docs/blog/example/` shows them all. `lib/posts.ts` lists the posts published on the Hao AI Lab blog, whose
 covers are in `components/blog/covers/`. A post without a cover gets one drawn from its slug.
 
 The star button fetches GitHub's public repository count on load and every five
@@ -80,7 +81,7 @@ The rules are in [DESIGN.md](../DESIGN.md), which the site also serves at `/desi
 
 ## Extend the cookbook
 
-`islands/Cookbook.tsx` owns the React UI and its loading/edit state. Shared
+`islands/CookbookDirectory.tsx` is the catalog, and `islands/Cookbook.tsx` owns a recipe page's React UI and its loading/edit state. Shared
 configuration behavior stays in `docs/js/cookbook-config.mjs`. The typed adapter
 in `lib/cookbook.ts` describes the part of that existing contract used by this UI.
 Read [the API contract](../docs/cookbook/design.md) and

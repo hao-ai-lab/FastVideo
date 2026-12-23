@@ -7,6 +7,7 @@
     "predev": "npm run prepare:content",
     "dev": "blume dev",
     "post": "node scripts/new-post.mjs",
+    "post:check": "node scripts/check-posts.mjs",
     "prewrite": "npm run prepare:content",
     "write": "node scripts/write.mjs",
     "prebuild": "npm run prepare:content",

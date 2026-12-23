@@ -8,18 +8,25 @@ import { allPosts } from "../components/blog/posts.ts";
 import Channels from "../components/home/Channels.astro";
 import CodeTabs from "../components/home/CodeTabs.astro";
 import Families from "../components/home/Families.astro";
+import GitHubStars from "../components/home/GitHubStars.astro";
 import Hero from "../components/home/Hero.astro";
 import labDark from "../components/home/media/hao-ai-lab-dark.webp";
 import lab from "../components/home/media/hao-ai-lab.webp";
-import GitHubStars from "../islands/GitHubStars.tsx";
 import { sitePath } from "../lib/cookbook-pages.ts";
 import { figures } from "../lib/figures.ts";
 import { builtWith, install, jobs, repositories, sponsors, usage } from "../lib/home.ts";
 import { huggingFaceOrg, showAndTell } from "../lib/community.ts";
+import { familyCount, modelCount } from "../lib/support.ts";
 import { works } from "../lib/used-by.ts";
 
 const posts = (await allPosts()).slice(0, 3);
 const [latest] = posts;
+const counts = [
+  { value: modelCount, what: "models supported", href: "/inference/support_matrix" },
+  { value: familyCount, what: "model families", href: "/inference/support_matrix" },
+  { value: figures[0].value, what: figures[0].what, href: "/impact" },
+  { value: works.length, what: "projects and papers built on FastVideo", href: "/used-by" },
+];
 const description =
   "Open-source inference, distillation, quantization and fine-tuning for leading video models, from a single GPU to a multi-node cluster.";
 ---
@@ -31,7 +38,7 @@ const description =
       <p>{description}</p>
       <div class="actions">
         <a class="primary" href={sitePath("/getting_started/quick_start")}>Get started</a>
-        <GitHubStars client:load />
+        <GitHubStars />
         <a href={huggingFaceOrg}>Hugging Face</a>
       </div>
       <a class="lab" href="https://haoailab.com/">
@@ -119,7 +126,7 @@ const description =
   <section class="cell intro" aria-labelledby="built">
     <h2 id="built">Built on FastVideo</h2>
     <p>
-      NVIDIA, Tencent Hunyuan and SGLang are among the teams that build on FastVideo.
+      NVIDIA, vLLM, SGLang and Tencent Hunyuan are among the teams that build on FastVideo.
     </p>
   </section>
   <ul class="grid built">
@@ -143,17 +150,17 @@ const description =
     </li>
   </ul>
 
-  <ul class="grid pair more">
-    <li class="cell">
-      <strong>{works.length}</strong>
-      <h3><a href={sitePath("/used-by")}>projects and papers built on FastVideo</a></h3>
-      <span class="small">See them all <span aria-hidden="true">→</span></span>
-    </li>
-    <li class="cell">
-      <strong>{figures[0].value}</strong>
-      <h3><a href={sitePath("/impact")}>{figures[0].what}</a></h3>
-      <span class="small">See our impact <span aria-hidden="true">→</span></span>
-    </li>
+  <ul class="grid more">
+    {
+      counts.map((count) => (
+        <li class="cell">
+          <strong>{count.value}</strong>
+          <h3>
+            <a href={sitePath(count.href)}>{count.what}</a>
+          </h3>
+        </li>
+      ))
+    }
   </ul>
 
   <section class="cell intro" aria-labelledby="community">
@@ -297,13 +304,13 @@ const description =
   }
   .more strong {
     display: block;
-    font-size: clamp(3rem, 6vw, 4.5rem);
+    font-size: clamp(2.5rem, 6vw, 4.25rem);
     font-weight: 500;
     line-height: 1;
     letter-spacing: -0.05em;
   }
   .more h3 {
-    margin-block: 0.75rem 0.25rem;
+    margin-block-start: 0.75rem;
   }
   .more li:hover {
     background: var(--fv-surface);
@@ -346,8 +353,16 @@ const description =
     line-height: 3.5rem !important;
     letter-spacing: -0.045em;
   }
-  .yours h3 {
-    margin-block-start: auto;
+  .built .yours {
+    grid-column: 1 / -1;
+    min-block-size: 0;
+  }
+  .built .yours h3 {
+    margin: 0;
+    padding: 0;
+  }
+  .more {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   :is(.repos, .jobs, .built, .more) a::after {
     content: "";
@@ -363,9 +378,6 @@ const description =
   .sponsors {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .sponsors li:first-child {
-    grid-column: span 2;
-  }
   .sponsors a {
     --logo-place: center;
     --logo-width: min(100%, 14rem);
@@ -376,10 +388,43 @@ const description =
     min-block-size: 10rem;
   }
   @media (max-width: 39.99rem) {
+    .hero .cell {
+      padding-block: 2.5rem;
+    }
+    .lab {
+      margin-block-start: 2rem;
+    }
+    .intro {
+      padding-block: 3.5rem 1.5rem !important;
+    }
+    .repos,
+    .built {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .repos li:first-child {
+      grid-column: span 2;
+    }
     .repos li,
     .jobs li,
     .built li {
       min-block-size: 0;
+    }
+    .jobs li {
+      padding-block: 1rem;
+    }
+    .built li {
+      --logo-height: 2.5rem;
+    }
+    :is(.repos, .built) p {
+      font-size: 0.9375rem;
+      line-height: 1.5;
+    }
+    .wordmark {
+      font-size: 1.5rem !important;
+      line-height: 2.5rem !important;
+    }
+    .sponsors a {
+      min-block-size: 8rem;
     }
   }
   .about {
@@ -426,20 +471,13 @@ const description =
       grid-template-columns: repeat(3, minmax(0, 1fr));
     }
     .repos,
-    .jobs {
+    .jobs,
+    .more,
+    .sponsors {
       grid-template-columns: repeat(4, minmax(0, 1fr));
     }
     .repos li:first-child {
       grid-area: span 2 / span 2;
-    }
-    .sponsors {
-      grid-template-columns: repeat(6, minmax(0, 1fr));
-    }
-    .sponsors li {
-      grid-column: span 2;
-    }
-    .sponsors li:nth-child(-n + 2) {
-      grid-column: span 3;
     }
   }
 </style>

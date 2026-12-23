@@ -26,6 +26,11 @@ export const usedBy: { id: string; name: string; what: string; works: Work[] }[]
         href: "https://github.com/sgl-project/sglang/tree/main/python/sglang/multimodal_gen",
       },
       {
+        name: "vLLM-Omni",
+        what: "Serves FastH3 and FastPAN2, with FastVideo's sparse attention built in as a backend.",
+        href: "https://github.com/vllm-project/vllm-omni/tree/main/recipes/FastVideo",
+      },
+      {
         name: "Infinite Livestream",
         what: "A continuous FastH3 livestream by Reactor.",
         href: github("reactor-team/infinite-livestream"),

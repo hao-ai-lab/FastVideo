@@ -75,13 +75,18 @@ test("the deployment artifact contains no retired site scripts or styles", async
 test("every post in docs/blog is on the blog index and in the RSS feed", async () => {
   const folder = new URL("../docs/blog/", site);
   const posts = [];
+  const drafts = [];
   for (const file of await readdir(folder, { recursive: true })) {
-    if (!/\.mdx?$/.test(file) || /^draft: true$/m.test(await readFile(new URL(file, folder), "utf8"))) continue;
-    posts.push(`/blog/${file.replace(/(\/index)?\.mdx?$/, "")}`);
+    if (!/\.mdx?$/.test(file)) continue;
+    const draft = /^draft: true$/m.test(await readFile(new URL(file, folder), "utf8"));
+    (draft ? drafts : posts).push(`/blog/${file.replace(/(\/index)?\.mdx?$/, "")}`);
   }
-  if (!posts.length) return;
   const index = await readFile(new URL("dist/blog/index.html", site), "utf8");
-  const feed = await readFile(new URL("dist/blog/rss.xml", site), "utf8");
+  const feed = await readFile(new URL("dist/blog/rss.xml", site), "utf8").catch(() => "");
+  for (const draft of drafts) {
+    assert.ok(!index.includes(`"/FastVideo${draft}"`) && !feed.includes(`${draft}<`), `${draft} is a draft`);
+    await assert.rejects(readFile(new URL(`dist${draft}/index.html`, site)), `${draft} was published`);
+  }
   for (const post of posts) {
     assert.ok(index.includes(`href="/FastVideo${post}"`), `${post} is missing from the index`);
     assert.ok(feed.includes(`/FastVideo${post}</link>`), `${post} is missing from the feed`);

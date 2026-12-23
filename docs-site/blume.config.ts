@@ -1,10 +1,15 @@
 import { defineConfig } from "blume";
 import { readFileSync } from "node:fs";
 
+/** scripts/blog.mjs checks these two before Blume sees them. */
+const checked = {
+  "~standard": { version: 1 as const, vendor: "fastvideo", validate: (value: unknown) => ({ value }) },
+};
+
 export default defineConfig({
   title: "FastVideo",
   description: "A unified inference and post-training framework for accelerated video generation.",
-  content: { root: ".generated/content" },
+  content: { root: ".generated/content", types: { blog: { frontmatter: { kind: checked, minutes: checked } } } },
   logo: { image: "/mark.svg", text: "FastVideo" },
   theme: {
     accent: { light: "#a84a00", dark: "#ffb23e" },
@@ -52,6 +57,8 @@ export default defineConfig({
       slack: "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOkgpvJRoceuZjNP7pXxJA",
     },
   },
+  // Blume's own pair has an orange and a grey that are too pale to read. theme.css darkens one more grey.
+  markdown: { code: { theme: { light: "github-light-default", dark: "github-dark-default" } } },
   // Keep the production prefix in local builds so asset-path regressions are visible.
   deployment: { site: "https://haoailab.com", base: "/FastVideo" },
   seo: { robots: true, sitemap: true, og: { enabled: false } },
