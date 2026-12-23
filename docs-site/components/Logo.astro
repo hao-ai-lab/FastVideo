@@ -1,0 +1,23 @@
+---
+/** A logo from components/home/logos/ in the colour of the text around it. Without a label it is decoration. */
+interface Props {
+  name: string;
+  label?: string;
+}
+const { name, label } = Astro.props;
+const files = import.meta.glob<string>("./home/logos/*.{svg,webp}", { eager: true, query: "?url", import: "default" });
+const file = files[`./home/logos/${name}.svg`] ?? files[`./home/logos/${name}.webp`];
+if (!file) throw new Error(`No logo called ${name} in components/home/logos/.`);
+---
+
+<span style={`--logo: url("${file}")`} {...(label ? { role: "img", "aria-label": label } : { "aria-hidden": "true" })}></span>
+
+<style>
+  span {
+    display: block;
+    inline-size: var(--logo-width, 100%);
+    block-size: var(--logo-height, 2rem);
+    background: currentColor;
+    mask: var(--logo) var(--logo-place, left center) / contain no-repeat;
+  }
+</style>
