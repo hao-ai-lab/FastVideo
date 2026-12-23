@@ -1,0 +1,283 @@
+---
+import Page from "../components/Page.astro";
+import { figures, results, speeds } from "../lib/figures.ts";
+import { sitePath } from "../lib/cookbook-pages.ts";
+
+const description = "FastVideo's performance and adoption, with a source for every number.";
+// The chart's vertical scale is logarithmic, from 0.25 to 250 seconds of work per second of video.
+const [low, high] = [0.25, 250];
+const months = 24;
+const up = (rate: number) => (Math.log(rate / low) / Math.log(high / low)) * 100;
+const across = (month: number) => (month / months) * 100;
+const seconds = (value: number) => (value >= 10 ? `${Math.round(value)} s` : `${Number(value.toFixed(2))} s`);
+const times = (before: number, after: number) => {
+  const ratio = before / after;
+  return `${ratio >= 20 ? Math.round(ratio) : Number(ratio.toFixed(1))}×`;
+};
+---
+
+<Page title="FastVideo impact" description={description}>
+  <header class="cell">
+    <h1>Impact</h1>
+    <p>{description}</p>
+  </header>
+  <ul class="grid figures">
+    {
+      figures.map((figure) => (
+        <li class="cell">
+          <strong>{figure.value}</strong>
+          <h2>{figure.what}</h2>
+          <a class="small link" href={figure.href}>
+            {figure.detail}
+          </a>
+        </li>
+      ))
+    }
+  </ul>
+
+  <section class="cell intro" aria-labelledby="realtime">
+    <h2 id="realtime">Faster than real time</h2>
+    <p>
+      End-to-end generation time for each second of video. Results below the line are faster than real time. Models,
+      resolutions and GPUs vary between points.
+    </p>
+  </section>
+  <figure class="cell">
+    <div class="chart" aria-hidden="true">
+      {[100, 10, 1].map((rate) => (
+        <span class:list={["rule", { now: rate === 1 }]} style={`bottom: ${up(rate)}%`}>
+          {rate === 1 ? "Real time" : `${rate} s`}
+        </span>
+      ))}
+      {
+        speeds.map((speed) => (
+          <span
+            class:list={["point", { theirs: !speed.ours, flip: speed.month > 16 }]}
+            style={`left: ${across(speed.month)}%; bottom: ${up(speed.rate)}%`}
+          >
+            <span>
+              {speed.name}
+              <small>{speed.gpu}</small>
+            </span>
+          </span>
+        ))
+      }
+    </div>
+    <div class="years" aria-hidden="true"><span>2025</span><span>2026</span></div>
+    <figcaption class="small">
+      <span class="key"></span> FastVideo <span class="key theirs"></span> the original model. Data in the table below and in{" "}
+      <a class="link" href="https://haoailab.com/blogs/">our posts</a>.
+    </figcaption>
+    <table class="hidden">
+      <caption>Generation time for each second of video</caption>
+      <thead><tr><th>Model</th><th>GPU</th><th>Seconds</th></tr></thead>
+      <tbody>
+        {speeds.map((speed) => <tr><td>{speed.name}</td><td>{speed.gpu}</td><td>{seconds(speed.rate)}</td></tr>)}
+      </tbody>
+    </table>
+  </figure>
+
+  <section class="cell intro" aria-labelledby="same">
+    <h2 id="same">Speedups on the same GPU</h2>
+    <p>Each row compares the same clip length and resolution on the same GPU.</p>
+  </section>
+  <div class="scroll" tabindex="0" role="region" aria-labelledby="same">
+    <table>
+      <thead>
+        <tr><th>When</th><th>Model and clip</th><th>GPU</th><th>Before</th><th>Now</th><th>Faster</th><th>Measured against</th></tr>
+      </thead>
+      <tbody>
+        {
+          results.map((result) => (
+            <tr>
+              <td>{result.date}</td>
+              <td>
+                <a class="link" href={result.href}>
+                  {result.model}
+                </a>
+                <small>{result.clip}</small>
+              </td>
+              <td>{result.gpu}</td>
+              <td>{seconds(result.before)}</td>
+              <td>{seconds(result.after)}</td>
+              <td class="ratio">{times(result.before, result.after)}</td>
+              <td>{result.against}</td>
+            </tr>
+          ))
+        }
+      </tbody>
+    </table>
+  </div>
+  <a class="cell next" href={sitePath("/used-by")}>See the projects and papers built on FastVideo</a>
+</Page>
+
+<style>
+  header.cell {
+    padding-block: 3rem 2.5rem;
+  }
+  header p {
+    margin-block-start: 1rem;
+    font-size: 1.125rem;
+  }
+  .figures li {
+    display: flex;
+    flex-direction: column;
+    gap: 0.375rem;
+  }
+  .figures strong {
+    font-size: clamp(2.5rem, 4.5vw, 3.5rem);
+    font-weight: 500;
+    line-height: 1.1;
+    letter-spacing: -0.05em;
+  }
+  .figures h2 {
+    font-size: 1rem;
+    letter-spacing: -0.01em;
+  }
+  .intro {
+    padding-block: 5rem 2rem !important;
+  }
+  .intro p {
+    max-inline-size: 42rem;
+    margin-block-start: 0.75rem;
+  }
+  figure {
+    margin: 0;
+    padding-block-start: 2.5rem !important;
+  }
+  .chart {
+    position: relative;
+    block-size: 28rem;
+    margin-inline-start: 4.5rem;
+    border-block-end: 1px solid var(--fv-line);
+  }
+  .rule {
+    position: absolute;
+    inset-inline: 0;
+    border-block-end: 1px solid var(--fv-line);
+  }
+  .rule {
+    color: var(--blume-muted-foreground);
+    font-size: 0.8125rem;
+    line-height: 0;
+    text-indent: -4.5rem;
+  }
+  .rule.now {
+    border-color: var(--fv-signal);
+    color: var(--blume-foreground);
+  }
+  .point {
+    position: absolute;
+    inline-size: 0.75rem;
+    block-size: 0.75rem;
+    margin: -0.375rem;
+    border-radius: 50%;
+    background: var(--fv-orange);
+  }
+  .point.theirs,
+  .key.theirs {
+    background: var(--blume-background);
+    box-shadow: inset 0 0 0 2px var(--blume-muted-foreground);
+  }
+  .point > span {
+    position: absolute;
+    inset-block-start: 50%;
+    inset-inline-start: 1rem;
+    transform: translateY(-50%);
+    padding: 0.125rem 0.25rem;
+    background: var(--blume-background);
+    font-size: 0.8125rem;
+    line-height: 1.3;
+    white-space: nowrap;
+  }
+  .point.flip > span {
+    inset-inline: auto 1rem;
+    text-align: end;
+  }
+  small {
+    display: block;
+    color: var(--blume-muted-foreground);
+    font-size: 0.8125rem;
+  }
+  .years {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    margin-inline-start: 4.5rem;
+    padding-block: 0.5rem 1.5rem;
+    color: var(--blume-muted-foreground);
+    font-size: 0.8125rem;
+  }
+  .key {
+    display: inline-block;
+    inline-size: 0.625rem;
+    block-size: 0.625rem;
+    margin-inline-end: 0.125rem;
+    border-radius: 50%;
+    background: var(--fv-orange);
+  }
+  .key.theirs {
+    margin-inline-start: 0.75rem;
+  }
+  .hidden {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .scroll {
+    overflow-x: auto;
+  }
+  .scroll table {
+    inline-size: 100%;
+    border-collapse: collapse;
+    font-size: 0.9375rem;
+    font-variant-numeric: tabular-nums;
+  }
+  .scroll :is(th, td) {
+    padding: 0.875rem 1rem;
+    text-align: start;
+    vertical-align: top;
+    white-space: nowrap;
+  }
+  .scroll :is(th, td):first-child {
+    padding-inline-start: var(--fv-pad);
+  }
+  .scroll tr + tr,
+  .scroll tbody {
+    border-block-start: 1px solid var(--fv-line);
+  }
+  .scroll th {
+    color: var(--blume-muted-foreground);
+    font-size: 0.8125rem;
+    font-weight: 400;
+  }
+  .ratio {
+    font-weight: 500;
+  }
+  .next {
+    display: block;
+    font-weight: 500;
+  }
+  .next:hover {
+    background: var(--fv-surface);
+  }
+  @media (max-width: 47.99rem) {
+    .chart {
+      block-size: 24rem;
+    }
+    .point > span {
+      display: none;
+    }
+  }
+  @media (min-width: 40rem) {
+    .figures {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+  @media (min-width: 60rem) {
+    .figures {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+  }
+</style>

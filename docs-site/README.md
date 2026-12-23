@@ -46,10 +46,12 @@ readers a single starting point for CUDA, MLX and ROCm.
 ## Home page, blog and catalog
 
 `pages/index.astro` is the home page, `pages/blog/index.astro` the blog index and
-`pages/brand.astro` the brand guide. The home page's repositories, install commands,
-sponsors and projects by others are in `lib/home.ts`, and its models in
-`lib/fast-models.ts`, which also feeds Fast Models. Name a sponsor only if `README.md` or a
-post thanks it, and a project only if its own README credits FastVideo. `content/overview.mdx` opens the docs, with key features from `docs/index.md`.
+`pages/design.astro` the brand guide. The home page's repositories, install commands and
+sponsors are in `lib/home.ts`, and its models in `lib/fast-models.ts`, which also feeds Fast
+Models. `pages/impact.astro` reads `lib/figures.ts`, where every number links to its source;
+update the download count and its date together. `pages/used-by.astro` reads `lib/used-by.ts`
+and `pages/about.astro` reads `lib/community.ts`, whose maintainers follow `MAINTAINERS.md`. Name a sponsor only
+if `README.md` or a post thanks it, and a project only if its own README or docs credit FastVideo. `content/overview.mdx` opens the docs, with key features from `docs/index.md`.
 
 Posts live in `docs/blog/`; [Write a blog post](../docs/contributing/blog.md) is the guide.
 `npm run post` starts one and `npm run write` previews it as you save. `scripts/blog.mjs`
@@ -68,20 +70,13 @@ compatibility. Check the support matrix and matching setup guide.
 
 ## Design
 
-- **Type:** Geist for text, Geist Mono for code. Two weights, 400 and 500.
-- **Colour:** black, white and grey, plus one orange that runs into yellow. Large fills take
-  the whole run (`--fv-run`); small marks take the flat middle (`--fv-signal`). Text on either
-  is black. Links use a darker orange on hover, so they stay readable.
-- **Dots:** `lib/dots.ts` holds the palette and the grid. They appear in three places only:
-  the clips inside the F (`components/home/Hero.astro`), the bottom of a tile that holds a
-  logo (class `dotted`), and covers drawn for posts without one (`lib/dot-images.ts`).
-- **Logos:** `components/Logo.astro` shows a file from `components/home/logos/` in the text
-  colour; that folder's `SOURCES.md` says where each came from. `components/ProjectMark.astro`
-  draws our own.
-- **Covers:** the title sits on the lower half of the picture, so keep words out of it.
-- **Layout:** one framed column divided by single hairlines, no shadows. Corners are
-  6px on media and code, and fully round on buttons.
-- **Tokens:** `theme.css` has the `--fv-*` values, and `components/Page.astro` the shared rules.
+The rules are in [DESIGN.md](../DESIGN.md), which the site also serves at `/design.md`. In this folder:
+
+- `theme.css` has the `--fv-*` values, and `components/Page.astro` the frame and type rules shared by our own pages.
+- `lib/dots.ts` holds the dot palette and grid. The hero (`components/home/Hero.astro`), logo tiles (class `dotted`)
+  and drawn covers (`lib/dot-images.ts`) use it.
+- `components/Logo.astro` shows a file from `components/home/logos/` in the text colour; that folder's `SOURCES.md`
+  says where each came from. `components/ProjectMark.astro` draws our own.
 
 ## Extend the cookbook
 

@@ -152,6 +152,7 @@ function extractPageTitle(body, data, deduplicate = false) {
         .replace(embedded, "")
         .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
         .replace(/[`*_]/g, "")
+        .replace(/^\p{Extended_Pictographic}\uFE0F?\s*/u, "")
         .trim();
       if (data.title && normalize(data.title) !== normalize(title)) return line;
       if (heading[1].length === 1) {
@@ -287,6 +288,7 @@ export async function transferDocs() {
     filter: (path) => !path.endsWith(".md"),
   });
 
+  await cp(join(repo, "DESIGN.md"), join(publicDir, "design.md"));
   for (const path of attachments) {
     await mkdir(dirname(join(publicDir, path)), { recursive: true });
     await cp(join(source, path), join(publicDir, path));

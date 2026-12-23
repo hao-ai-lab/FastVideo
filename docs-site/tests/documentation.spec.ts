@@ -99,10 +99,23 @@ test("the hero can be paused, and waits for the reader when motion is reduced", 
 });
 
 test("the brand guide offers the logo as files", async ({ page }) => {
-  await page.goto("/FastVideo/brand");
+  await page.goto("/FastVideo/design");
   const download = page.waitForEvent("download");
   await page.getByRole("link", { name: /Mark, black/ }).click();
   expect((await download).suggestedFilename()).toBe("fastvideo-mark-black.svg");
+});
+
+test("the brand guide is also published as Markdown", async ({ request }) => {
+  const response = await request.get("/FastVideo/design.md");
+  expect(response.ok()).toBe(true);
+  expect(await response.text()).toContain("# FastVideo design");
+});
+
+test("the about page names the maintainers, the channels and the contacts", async ({ page }) => {
+  await page.goto("/FastVideo/about");
+  await expect(page.locator(".people h3")).toHaveText(["William Lin", "Aryan Kumar"]);
+  for (const name of ["Slack", "WeChat", "Open an issue", "Read the policy", "Email us"])
+    await expect(page.locator("main").getByRole("link", { name, exact: true })).toBeVisible();
 });
 
 test("the blog lists posts newest first", async ({ page }) => {
@@ -114,9 +127,19 @@ test("the blog lists posts newest first", async ({ page }) => {
   expect(dates).toEqual([...dates].sort().reverse());
 });
 
-test("the home page, blog and overview fit a phone", async ({ page }) => {
+test("the main pages fit a phone", async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 740 });
-  for (const path of ["", "/blog", "/brand", "/fast-models", "/overview"]) {
+  for (const path of [
+    "",
+    "/blog",
+    "/design",
+    "/impact",
+    "/used-by",
+    "/about",
+    "/cookbook",
+    "/fast-models",
+    "/overview",
+  ]) {
     await page.goto("/FastVideo" + path);
     expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
   }
@@ -146,9 +169,9 @@ test("Fast Models connects the overview, family collections, and checkpoints", a
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
-test("V1 API renders Python signatures within the Blume shell", async ({ page }) => {
+test("Python API basics renders Python signatures within the Blume shell", async ({ page }) => {
   await page.goto("/FastVideo/getting_started/v1_api");
-  await expect(page.getByRole("heading", { name: "V1 API", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Python API basics", exact: true })).toBeVisible();
   await expect(page.locator('[id="fastvideo.entrypoints.video_generator.VideoGenerator"]')).toBeVisible();
   await expect(page.locator(".python-reference")).toContainText("from_pretrained");
   for (const description of [
@@ -172,9 +195,9 @@ test("the API overview resolves Python references and guide links", async ({ pag
   await reference.getByRole("link", { name: "fastvideo.VideoGenerator", exact: true }).click();
   await expect(page.locator('[id="fastvideo.VideoGenerator"]')).toBeVisible();
   await page.goto("/FastVideo/api");
-  await page.locator(".python-reference").getByRole("link", { name: "V1 API", exact: true }).click();
+  await page.locator(".python-reference").getByRole("link", { name: "Python API basics", exact: true }).click();
   await expect(page).toHaveURL(/\/FastVideo\/getting_started\/v1_api$/);
-  await expect(page.getByRole("heading", { name: "V1 API", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Python API basics", exact: true })).toBeVisible();
 });
 
 test("generated module links stay inside the transferred Python reference", async ({ page }) => {
@@ -189,7 +212,7 @@ test("search finds a transferred guide and opens it by keyboard", async ({ page 
   await page.getByRole("button", { name: "Search", exact: true }).click();
   const query = page.getByRole("combobox", { name: "Search docs", exact: true });
   await query.fill("offloading");
-  await expect(page.getByRole("option", { name: /^Offloading/ }).first()).toBeVisible({ timeout: 120000 });
+  await expect(page.getByRole("option", { name: /offloading/i }).first()).toBeVisible({ timeout: 120000 });
   await query.press("Enter");
   await expect(page).toHaveURL(/FastVideo\/inference\/offloading/, { timeout: 30000 });
 });
@@ -248,6 +271,6 @@ test("hardware overview distinguishes runtime support and AMD documentation limi
     await expect(table).toContainText(platform);
   }
   await page.getByRole("link", { name: "ROCm support and current limits", exact: true }).click();
-  await expect(page.getByRole("heading", { level: 1 })).toHaveText("AMD and ROCm");
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("AMD ROCm");
   await expect(page.locator("article")).toContainText("not currently documented");
 });

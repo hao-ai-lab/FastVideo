@@ -1,4 +1,4 @@
-# FastVideo + ComfyUI
+# ComfyUI
 
 FastVideo provides a custom node suite for ComfyUI.
 

@@ -23,7 +23,8 @@ export default defineConfig({
   },
   navigation: {
     actions: [
-      { label: "About", href: "/#about" },
+      { label: "About", href: "/about" },
+      { label: "Hugging Face", href: "https://huggingface.co/FastVideo" },
       { label: "GitHub", href: "https://github.com/hao-ai-lab/FastVideo" },
     ],
     tabs: [
@@ -38,10 +39,15 @@ export default defineConfig({
       { label: "Docs", href: "/overview" },
       { label: "Blog", href: "/blog" },
       { label: "Contributing", href: "/contributing/overview" },
-      { label: "Brand", href: "/brand" },
+      { label: "Built on FastVideo", href: "/used-by" },
+      { label: "Impact", href: "/impact" },
+      { label: "About", href: "/about" },
+      { label: "Brand guide", href: "/design" },
+      { label: "Hugging Face", href: "https://huggingface.co/FastVideo" },
       { label: "Hao AI Lab", href: "https://haoailab.com/" },
     ],
     socials: {
+      x: "https://x.com/haoailab",
       github: "https://github.com/hao-ai-lab/FastVideo",
       slack: "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOkgpvJRoceuZjNP7pXxJA",
     },

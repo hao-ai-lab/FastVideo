@@ -15,35 +15,35 @@ export const repositories: Project[] = [
     name: "FastVideo",
     mark: "fastvideo",
     href: "https://github.com/hao-ai-lab/FastVideo",
-    what: "The engine. Run, fine-tune, distill and quantize open video models from one codebase.",
+    what: "The core engine. Inference, distillation, quantization and fine-tuning for leading open video models.",
     detail: "Python, Apache 2.0",
   },
   {
     name: "UniServe",
     mark: "uniserve",
     href: "https://github.com/hao-ai-lab/uniserve",
-    what: "A serving engine built for FastH3 in production. Preview release.",
+    what: "High-throughput serving for FastH3. Runs production API traffic at Reactor and Nuva Lab.",
     detail: "Python, Apache 2.0",
   },
   {
     name: "Dreamverse Harness",
     mark: "dreamverse",
     href: "https://github.com/fastvideo-project/dreamverse-harness",
-    what: "An agent, a canvas and a timeline for making whole films on your own GPUs.",
+    what: "AI filmmaking on your own GPUs, with an agent, a canvas and a timeline.",
     detail: "TypeScript, MIT",
   },
   {
     name: "FastVideo Apps",
     mark: "apps",
     href: "https://github.com/fastvideo-project/fastvideo-apps",
-    what: "Realtime Dreamverse, FastVideo Studio and the endless livestream.",
+    what: "Interactive applications on FastVideo: Dreamverse, FastVideo Studio and Infinite Livestream.",
     detail: "Python, Apache 2.0",
   },
   {
     name: "FastVideo Eval",
     mark: "eval",
     href: "https://github.com/fastvideo-project/fastvideo-eval",
-    what: "VBench, FVD, SSIM, audio metrics and video judges behind one Python API.",
+    what: "Evaluation for video models. VBench, FVD, SSIM, audio metrics and video judges in one Python API.",
     detail: "Python, Apache 2.0",
   },
 ];
@@ -52,22 +52,22 @@ export const repositories: Project[] = [
 export const jobs = [
   {
     name: "Generate",
-    what: "Text, images, clips or a voice in, video with sound out. From Python, the command line, a server or ComfyUI.",
+    what: "Text, image, video and audio to video with synchronized sound. Run it from Python, the command line, an OpenAI-compatible server or ComfyUI.",
     href: "/inference/inference_quick_start",
   },
   {
     name: "Distill",
-    what: "Cut a model from 50 steps to 8 or fewer, with sparse attention trained in.",
+    what: "Reduce 50-step models to 8 steps or fewer with DMD2, AnyFlow and Self-Forcing, combined with Video Sparse Attention.",
     href: "/distillation/dmd",
   },
   {
     name: "Quantize",
-    what: "Train the 4-bit model instead of only converting it, so it fits a consumer GPU and still looks right.",
+    what: "Quantization-aware training and distillation for NVFP4 and FP8, bringing large models to consumer GPUs.",
     href: "/training/attn_qat",
   },
   {
     name: "Fine-tune",
-    what: "Full or LoRA training on your own videos, from one GPU to a cluster.",
+    what: "Full and LoRA fine-tuning on your own data, scaling to multi-node clusters with FSDP2 and sequence parallelism.",
     href: "/training/finetune",
   },
 ];
@@ -81,41 +81,41 @@ export const sponsors = [
   { name: "GMI Cloud", logo: "gmi-cloud", href: "https://www.gmicloud.ai/" },
 ];
 
-/** Other teams' projects that build on FastVideo. Each says so in its own README. */
+/** The projects shown on the home page. Every project is in lib/used-by.ts. */
 export const builtWith = [
+  {
+    name: "NVIDIA Dynamo",
+    by: "NVIDIA",
+    logo: "nvidia",
+    href: "https://docs.nvidia.com/dynamo/v1.3.0/user-guides/diffusion/fastvideo",
+    what: "Integrates FastVideo as a video generation backend for datacenter-scale serving.",
+  },
   {
     name: "SGLang Diffusion",
     by: "SGLang",
     logo: "sglang",
     href: "https://github.com/sgl-project/sglang/tree/main/python/sglang/multimodal_gen",
-    what: "Image and video serving in SGLang. Its major components started as a fork of FastVideo.",
+    what: "Image and video serving in SGLang, with major components forked from FastVideo.",
   },
   {
     name: "HY-WorldPlay",
     by: "Tencent Hunyuan",
     logo: "hunyuan",
     href: "https://github.com/Tencent-Hunyuan/HY-WorldPlay",
-    what: "A world model you can walk through in real time, trained with FastVideo.",
+    what: "A real-time interactive world model, trained with FastVideo.",
+  },
+  {
+    name: "MixGRPO",
+    by: "Tencent Hunyuan",
+    logo: "hunyuan",
+    href: "https://github.com/Tencent-Hunyuan/MixGRPO",
+    what: "Efficient reinforcement learning for flow-matching models. ECCV 2026.",
   },
   {
     name: "DanceGRPO",
     by: "Zeyue Xue and others",
     href: "https://github.com/XueZeyue/DanceGRPO",
     what: "Reinforcement learning for image and video generation, developed on FastVideo.",
-  },
-  {
-    name: "SRPO",
-    by: "Tencent Hunyuan",
-    logo: "hunyuan",
-    href: "https://github.com/Tencent-Hunyuan/SRPO",
-    what: "Aligns the whole diffusion trajectory with what people prefer.",
-  },
-  {
-    name: "DCM",
-    by: "Vchitect",
-    logo: "vchitect",
-    href: "https://github.com/Vchitect/DCM",
-    what: "Two expert models, one for layout and one for detail, for few-step video.",
   },
 ];
 

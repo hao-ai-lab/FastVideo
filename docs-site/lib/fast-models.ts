@@ -23,7 +23,7 @@ export const families: Family[] = [
   {
     name: "MiniMax H3",
     logo: "minimax",
-    summary: "Video with synchronized sound, from text, images, clips or a voice.",
+    summary: "Video with synchronized sound, from text, image, video and audio inputs.",
     collection: "https://huggingface.co/collections/FastVideo/fasth3-v2",
     guide: "/cookbook/minimax-h3",
     models: [
@@ -41,14 +41,14 @@ export const families: Family[] = [
       },
       {
         name: "FastH3 QAD v2",
-        what: "FastH3 V2 trained in 4-bit, for one GPU.",
+        what: "Quantization-aware FastH3 V2 for a single GPU.",
         weights: {
           NVFP4: "FastVideo/FastH3-QAD-v2",
         },
       },
       {
         name: "FastH3 Omni",
-        what: "Prompt plus images, clips and a voice, in 8 steps.",
+        what: "Image, video and audio references to video, in 8 steps.",
         weights: {
           BF16: "FastVideo/FastVideo-FastH3-Omni-8-Step-V1",
           FP8: "FastVideo/FastH3-Omni-FP8",
@@ -61,7 +61,7 @@ export const families: Family[] = [
       },
       {
         name: "FastH3 Trim",
-        what: "An experimental smaller model, 42 of 50 blocks.",
+        what: "4.2× smaller than MiniMax H3, for GPUs from 8 GB.",
         weights: {
           BF16: "FastVideo/FastVideo-FastH3-Trim-8-Step",
           FP8: "FastVideo/FastVideo-FastH3-Trim-8-Step-FP8",
@@ -72,7 +72,7 @@ export const families: Family[] = [
       },
       {
         name: "FastH3 V1",
-        what: "The first release, in 4 steps.",
+        what: "Text to video with sound, in 4 steps.",
         weights: {
           Sparse: "FastVideo/FastVideo-FastH3-4-step-Preview-v1-VSA-DataFree",
           "Sparse NVFP4": "FastVideo/FastVideo-FastH3-4-step-Preview-v1-VSA-DataFree-NVFP4",
@@ -85,7 +85,7 @@ export const families: Family[] = [
       },
       {
         name: "FastH3 VAE decoder",
-        what: "A 4-bit video decoder for H3 and FastH3.",
+        what: "NVFP4 video decoders, up to 15× faster.",
         weights: {
           NVFP4: "FastVideo/FastH3-NVFP4-VAE-Decoder",
         },
@@ -95,7 +95,7 @@ export const families: Family[] = [
   {
     name: "Wan",
     logo: "wan",
-    summary: "From 1.3B for a laptop to 14B, on NVIDIA GPUs and Macs.",
+    summary: "Text and image to video from 1.3B to 14B, on NVIDIA GPUs and Apple silicon.",
     collection: "https://huggingface.co/collections/FastVideo/fastwan",
     guide: "/cookbook/wan",
     models: [
@@ -108,21 +108,21 @@ export const families: Family[] = [
       },
       {
         name: "FastWan 2.1 14B",
-        what: "Text to video, in 3 sparse steps.",
+        what: "Text to video in 3 steps, with sparse attention.",
         weights: {
           BF16: "FastVideo/FastWan2.1-T2V-14B-Diffusers",
         },
       },
       {
         name: "FastWan 2.1 1.3B",
-        what: "The small one, in 3 sparse steps.",
+        what: "Compact text to video in 3 steps, with sparse attention.",
         weights: {
           FP32: "FastVideo/FastWan2.1-T2V-1.3B-Diffusers",
         },
       },
       {
         name: "FastWan QAD 1.3B",
-        what: "Trained in low precision, in 3 steps.",
+        what: "Real-time 480p on one RTX 5090, in 3 steps.",
         weights: {
           NVFP4: "FastVideo/FastWan-QAD-1.3B",
           "NVFP4 with SageAttention2": "FastVideo/FastWan-QAD-1.3B-SA2",
@@ -131,7 +131,7 @@ export const families: Family[] = [
       },
       {
         name: "FastMetal",
-        what: "For Apple silicon, INT8, in 3 steps.",
+        what: "Quantized for Apple silicon, in 3 steps.",
         weights: {
           "1.3B": "FastVideo/FastMetal-1.3B-QAD",
           "5B": "FastVideo/FastMetal-5B-QAD",
@@ -140,7 +140,7 @@ export const families: Family[] = [
       },
       {
         name: "CausalWan 2.2 14B",
-        what: "Image to video, chunk by chunk. A preview.",
+        what: "Autoregressive image to video. Preview release.",
         weights: {
           Preview: "FastVideo/CausalWan2.2-I2V-A14B-Preview-Diffusers",
         },
@@ -150,13 +150,13 @@ export const families: Family[] = [
   {
     name: "Pika H3 Flex",
     logo: "pika",
-    summary: "Pika's build of MiniMax H3, in 4-bit.",
+    summary: "Pika's post-trained MiniMax H3, quantized to NVFP4.",
     collection: "https://huggingface.co/FastVideo/Pika-H3-Flex-NVFP4-QAD",
     guide: "/inference/pika_h3_flex",
     models: [
       {
         name: "Pika H3 Flex QAD",
-        what: "4-bit, in 6 steps.",
+        what: "Text and keyframes to video, NVFP4, in 6 steps.",
         weights: {
           NVFP4: "FastVideo/Pika-H3-Flex-NVFP4-QAD",
           "NVFP4 with 4-bit attention": "FastVideo/Pika-H3-Flex-NVFP4-FP4Attn-QAD",
@@ -173,7 +173,7 @@ export const families: Family[] = [
     models: [
       {
         name: "FastPAN2",
-        what: "5 to 20 second clips, in 8 steps.",
+        what: "World model with 5 to 20 second clips, in 8 steps.",
         weights: {
           BF16: "IFM/FastPAN2",
         },
@@ -189,7 +189,7 @@ export const families: Family[] = [
     models: [
       {
         name: "FastKandinsky 6.0 Pro",
-        what: "4-bit, in 8 steps.",
+        what: "Video with sound, NVFP4, in 8 steps.",
         weights: {
           NVFP4: "kandinskylab/FastKandinsky-6.0-Pro-NVPF4-QAD",
         },
@@ -205,7 +205,7 @@ export const families: Family[] = [
     models: [
       {
         name: "FastHunyuan",
-        what: "6 steps, down from 50.",
+        what: "Text to video in 6 steps, down from 50.",
         weights: {
           Diffusers: "FastVideo/FastHunyuan-diffusers",
           "Original format": "FastVideo/FastHunyuan",
@@ -222,7 +222,7 @@ export const families: Family[] = [
     models: [
       {
         name: "FastMochi",
-        what: "8 steps, down from 64.",
+        what: "Text to video in 8 steps, down from 64.",
         weights: {
           Diffusers: "FastVideo/FastMochi-diffusers",
         },

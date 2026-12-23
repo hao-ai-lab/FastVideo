@@ -5,6 +5,7 @@ import Page from "../components/Page.astro";
 import ProjectMark from "../components/ProjectMark.astro";
 import PostCard from "../components/blog/PostCard.astro";
 import { allPosts } from "../components/blog/posts.ts";
+import Channels from "../components/home/Channels.astro";
 import CodeTabs from "../components/home/CodeTabs.astro";
 import Families from "../components/home/Families.astro";
 import Hero from "../components/home/Hero.astro";
@@ -13,12 +14,13 @@ import lab from "../components/home/media/hao-ai-lab.webp";
 import GitHubStars from "../islands/GitHubStars.tsx";
 import { sitePath } from "../lib/cookbook-pages.ts";
 import { builtWith, install, jobs, repositories, sponsors, usage } from "../lib/home.ts";
+import { huggingFaceOrg, showAndTell } from "../lib/community.ts";
+import { works } from "../lib/used-by.ts";
 
 const posts = (await allPosts()).slice(0, 3);
 const [latest] = posts;
 const description =
-  "Run, distill, quantize and fine-tune open video models in one codebase, from a laptop to a GPU cluster.";
-const slack = "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOkgpvJRoceuZjNP7pXxJA";
+  "Open-source inference, distillation, quantization and fine-tuning for leading video models, from a single GPU to a multi-node cluster.";
 ---
 
 <Page title="FastVideo: the unified engine for video models" description={description}>
@@ -29,6 +31,7 @@ const slack = "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOk
       <div class="actions">
         <a class="primary" href={sitePath("/getting_started/quick_start")}>Get started</a>
         <GitHubStars client:load />
+        <a href={huggingFaceOrg}>Hugging Face</a>
       </div>
       <a class="lab" href="https://haoailab.com/">
         <span>Started at</span>
@@ -45,11 +48,8 @@ const slack = "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOk
   </a>
 
   <section class="cell intro" aria-labelledby="projects">
-    <h2 id="projects">One project, five repositories</h2>
-    <p>
-      FastVideo started at Hao AI Lab as a way to make video models faster. It has grown into the engine, the server,
-      the tools and the apps around it, all of them open source.
-    </p>
+    <h2 id="projects">The FastVideo project</h2>
+    <p>A complete open-source stack for video generation: the core engine, production serving, applications and evaluation.</p>
   </section>
   <ul class="grid repos">
     {
@@ -67,10 +67,10 @@ const slack = "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOk
   </ul>
 
   <section id="key-features" class="cell intro" aria-labelledby="start">
-    <h2 id="start">What the engine does</h2>
+    <h2 id="start">What you can do with FastVideo</h2>
     <p>
-      The same install takes a model from its first download to a fast version of your own. See the{" "}
-      <a class="link" href={sitePath("/inference/support_matrix")}>support matrix</a> for every model it runs.
+      One codebase takes a model from first inference to a faster version of your own. See{" "}
+      <a class="link" href={sitePath("/inference/support_matrix")}>all supported models</a>.
     </p>
   </section>
   <ul class="grid jobs">
@@ -85,6 +85,10 @@ const slack = "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOk
       ))
     }
   </ul>
+  <section class="cell intro" aria-labelledby="install">
+    <h2 id="install">Get started</h2>
+    <p>Install FastVideo and generate your first video from Python.</p>
+  </section>
   <div class="grid pair">
     <div class="cell code">
       <CodeTabs label="Your hardware" tabs={[...install]} />
@@ -103,17 +107,21 @@ const slack = "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOk
   </div>
 
   <section class="cell intro" aria-labelledby="models">
-    <h2 id="models">The fast models</h2>
+    <h2 id="models">Fast models</h2>
     <p>
-      We take open video models and train versions that need a fraction of the steps, the memory or both. All of the
-      weights are public. <a class="link" href={sitePath("/fast-models")}>Search every download</a>.
+      Leading open video models, distilled to a fraction of the steps and quantized for more hardware. Weights are open on{" "}
+      <a class="link" href={huggingFaceOrg}>Hugging Face</a>. <a class="link" href={sitePath("/fast-models")}>Browse every model</a>.
     </p>
   </section>
   <Families />
 
   <section class="cell intro" aria-labelledby="built">
     <h2 id="built">Built on FastVideo</h2>
-    <p>Other teams have used our code to serve, train and align their own models.</p>
+    <p>
+      NVIDIA, Tencent Hunyuan and SGLang are among the teams that build on FastVideo. See{" "}
+      <a class="link" href={sitePath("/used-by")}>all {works.length} projects and papers</a> and{" "}
+      <a class="link" href={sitePath("/impact")}>our impact in numbers</a>.
+    </p>
   </section>
   <ul class="grid built">
     {
@@ -130,11 +138,20 @@ const slack = "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOk
     }
     <li class="cell yours">
       <h3>
-        <a href="https://github.com/hao-ai-lab/FastVideo/discussions">Built something?</a>
+        <a href={showAndTell}>Building with FastVideo?</a>
       </h3>
-      <p>Tell us on GitHub and we will add it here.</p>
+      <p>Let us know and we will feature your project.</p>
     </li>
   </ul>
+
+  <section class="cell intro" aria-labelledby="community">
+    <h2 id="community">Join the community</h2>
+    <p>
+      FastVideo is developed in the open with more than 120 contributors. New here? Start with the{" "}
+      <a class="link" href={sitePath("/contributing/overview")}>contributing guide</a>.
+    </p>
+  </section>
+  <Channels />
 
   <section class="cell intro" aria-labelledby="blog">
     <h2 id="blog">From the blog</h2>
@@ -143,8 +160,8 @@ const slack = "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOk
   <div class="grid posts">{posts.map((post) => <PostCard post={post} />)}</div>
 
   <section class="cell intro" aria-labelledby="sponsors">
-    <h2 id="sponsors">Thank you to our sponsors</h2>
-    <p>For their support of FastVideo and the models we release.</p>
+    <h2 id="sponsors">Sponsors</h2>
+    <p>Thank you to the organizations that support FastVideo and our model releases.</p>
   </section>
   <ul class="grid sponsors">
     {
@@ -158,25 +175,10 @@ const slack = "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOk
     }
   </ul>
 
-  <section id="documentation" class="grid pair" aria-labelledby="about">
-    <div class="cell about">
-      <h2 id="about">About</h2>
-      <p>
-        FastVideo started at <a class="link" href="https://haoailab.com/">Hao AI Lab</a>, UC San Diego, and is built by
-        students, researchers and contributors from outside the lab. We publish the code, the weights and the training
-        recipes, so anyone can check a result or build on it. The code is Apache 2.0.
-      </p>
-    </div>
-    <div class="cell about">
-      <h2>Work on it with us</h2>
-      <p>
-        Start with the <a class="link" href={sitePath("/contributing/overview")}>contributing guide</a>. Ask questions in{" "}
-        <a class="link" href={slack}>Slack</a>, or join the{" "}
-        <a class="link" href="https://github.com/hao-ai-lab/FastVideo/discussions/982">weekly developer meeting</a>. Writing
-        about us? The <a class="link" href={sitePath("/brand")}>brand guide</a> has the logos.
-      </p>
-    </div>
-  </section>
+  <a id="documentation" class="cell about" href={sitePath("/about")}>
+    <h2>About FastVideo</h2>
+    <span class="small">Our story, the team and how to reach us</span>
+  </a>
 </Page>
 
 <style>
@@ -353,10 +355,15 @@ const slack = "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOk
     }
   }
   .about {
-    padding-block: 3.5rem;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.5rem 1.5rem;
+    padding-block: 3rem;
   }
-  .about h2 + p {
-    margin-block-start: 0.75rem;
+  .about:hover {
+    background: var(--fv-surface);
   }
   @media (min-width: 40rem) {
     .repos,

@@ -4,6 +4,7 @@ import Page from "../components/Page.astro";
 import ProjectMark from "../components/ProjectMark.astro";
 import icon from "../../assets/logos/icon_simple.svg?raw";
 import wordmark from "../../assets/logos/logo.svg?raw";
+import { sitePath } from "../lib/cookbook-pages.ts";
 import { cover } from "../lib/dot-images.ts";
 import { palette } from "../lib/dots.ts";
 import { repositories, sponsors } from "../lib/home.ts";
@@ -42,7 +43,9 @@ const colours = [
 <Page title="FastVideo brand guide" description={description}>
   <header class="cell">
     <h1>Brand guide</h1>
-    <p>{description}</p>
+    <p>
+      {description} The same rules are in <a class="link" href={sitePath("/design.md")}>design.md</a>, which a coding agent can read.
+    </p>
     <nav aria-label="On this page">
       {sections.map(([id, name]) => <a href={`#${id}`}>{name}</a>)}
     </nav>
@@ -51,7 +54,7 @@ const colours = [
   <section class="cell intro" aria-labelledby="logo">
     <h2 id="logo">Logo</h2>
     <p>
-      A slanted F with three strokes behind it that thin out as they go. Use it in black or white. The original blue is
+      A slanted F with four strokes behind it that thin out as they go. Use it in black or white. The original blue is
       for places that already have it, such as our Hugging Face page.
     </p>
   </section>
@@ -161,7 +164,7 @@ const colours = [
     <div class="cell">
       <h3>Where they go</h3>
       <ul class="list">
-        <li>Inside the F at the top of the home page, over a clip one of our models made.</li>
+        <li>Inside the F at the top of the home page, where slices peel off and light runs through them.</li>
         <li>Rising from the bottom of a tile that holds a logo.</li>
         <li>As the cover of a blog post that has none. The picture is drawn from the post's name.</li>
       </ul>
@@ -197,8 +200,8 @@ const colours = [
   <section class="cell intro last" aria-labelledby="writing">
     <h2 id="writing">Writing</h2>
     <p>
-      Say what it does and on what machine. Give the number, the settings and a link to the test. Skip words such as
-      blazing, seamless and revolutionary.
+      Professional, direct and specific. Lead with the strongest result we can prove, name the hardware and link to the
+      source. Use the field's terms, keep sentences short, and avoid words such as blazing, seamless and revolutionary.
     </p>
   </section>
 </Page>
