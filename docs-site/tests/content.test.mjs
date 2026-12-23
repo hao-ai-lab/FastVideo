@@ -78,7 +78,7 @@ test("every post in docs/blog is on the blog index and in the RSS feed", async (
   const index = await readFile(new URL("dist/blog/index.html", site), "utf8");
   const feed = await readFile(new URL("dist/blog/rss.xml", site), "utf8");
   for (const post of posts) {
-    assert.ok(index.includes(\`href="/FastVideo\${post}"\`), \`\${post} is missing from the index\`);
-    assert.ok(feed.includes(\`/FastVideo\${post}</link>\`), \`\${post} is missing from the feed\`);
+    assert.ok(index.includes(`href="/FastVideo${post}"`), `${post} is missing from the index`);
+    assert.ok(feed.includes(`/FastVideo${post}</link>`), `${post} is missing from the feed`);
   }
 });
