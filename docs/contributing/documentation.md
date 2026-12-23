@@ -6,8 +6,8 @@ FastVideo documentation is built with Blume and published at
 ## Source ownership
 
 - Edit guides under `docs/`. Keep runnable examples under `examples/` and `scripts/`.
-- Edit the home page and blog index under `docs-site/pages/`. Write a blog post as
-  `docs/blog/<slug>.md`; `docs-site/README.md` lists its frontmatter.
+- Edit the home page and blog index under `docs-site/pages/`. Blog posts
+  live in `docs/blog/`: see [Write a blog post](blog.md).
 - Edit the docs overview, Fast Models catalog, and cookbook model pages under
   `docs-site/content/`, `docs-site/islands/`, and `docs-site/lib/`.
 - Edit sidebar labels and grouping in `docs-site/navigation.json`. Group by reader

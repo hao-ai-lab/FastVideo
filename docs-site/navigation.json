@@ -511,6 +511,10 @@
       {
         "label": "Documenting FastVideo",
         "href": "/contributing/documentation"
+      },
+      {
+        "label": "Write a blog post",
+        "href": "/contributing/blog"
       }
     ]
   },

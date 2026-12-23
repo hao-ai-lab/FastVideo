@@ -1,5 +1,5 @@
 import { modelDirectory } from "../lib/cookbook-pages.ts";
-import { formatDay } from "../lib/posts.ts";
+import { preparePost } from "./blog.mjs";
 /** Rebuild the Blume view from canonical Markdown and the existing Python reference renderer. */
 import { execFileSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
@@ -51,6 +51,9 @@ function localTarget(target, from, pretty = false) {
     url = new URL(url.pathname.replace(/^\/FastVideo/, "") + url.search + url.hash, "https://transfer.invalid");
   }
   const path = decodeURIComponent(url.pathname).replace(/^\//, "");
+  // Files beside a post stay beside it, so Blume can optimize its images.
+  if (from.startsWith("blog/") && !target.startsWith("/") && !/\.mdx?$/.test(path) && existsSync(join(source, path)))
+    return target;
   // Links leaving docs/ name repository files, not files served by the docs host.
   if (!pretty && !target.startsWith("/") && !/^[a-z]+:/i.test(target)) {
     const actual = resolve(source, dirname(from), decodeURIComponent(target.split(/[?#]/)[0]));
@@ -161,6 +164,49 @@ function extractPageTitle(body, data, deduplicate = false) {
     .join("\n");
 }
 
+/** Turn one Markdown file into the page Blume reads. */
+async function convertPage(path, oldHeadings = {}, from = path) {
+  const rel = relative(content, path).replaceAll(sep, "/");
+  const route = routeFor(rel);
+  const { data, body } = splitPage(await readFile(from, "utf8"));
+  delete data.noindex;
+  data.slug = route.replace(/^\//, "") || "/";
+  const pinned = extractPageTitle(
+    pinHeadings(body, oldHeadings[route.slice(1) || "."], path.endsWith(".mdx")),
+    data,
+    rel.includes("/examples/") || rel.startsWith("examples/"),
+  );
+  // GitHub's buttons remain ordinary links; no third-party script is needed in the new shell.
+  let converted = rewriteLinks(pinned, rel).replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, "");
+  converted = converted.replace(/^(\s*`{3,})slurm\b/gm, "$1bash");
+  if (rel.startsWith("blog/")) converted = await preparePost(data, converted, rel);
+  if (path.endsWith(".mdx"))
+    converted = converted.replace(/<style>([\s\S]*?)<\/style>/g, (_, css) => `<style>{${JSON.stringify(css)}}</style>`);
+  {
+    const aliases = (oldHeadings[route.slice(1)] ?? []).filter(
+      (heading) =>
+        !converted.includes(`id="${heading.id}"`) &&
+        !converted.includes(`[#${heading.id}]`) &&
+        !converted.includes(`{#${heading.id}}`),
+    );
+    converted += "\n" + aliases.map((heading) => `<a id="${heading.id}"></a>`).join("\n");
+  }
+  await writeFile(path, `---\n${stringify(data)}---\n${converted}`);
+}
+
+/** Copy docs/blog, with the images and clips kept beside each post. Also runs on every save in `npm run write`. */
+export async function transferBlog() {
+  const from = join(source, "blog");
+  if (!existsSync(from)) return;
+  for (const file of await files(from)) {
+    const target = join(content, "blog", relative(from, file)).replace(/\.md$/, ".mdx");
+    if (/\.ya?ml$/.test(file)) continue;
+    await mkdir(dirname(target), { recursive: true });
+    if (target.endsWith(".mdx")) await convertPage(target, {}, file);
+    else await cp(file, target);
+  }
+}
+
 export async function transferDocs() {
   const localPython = join(site, ".venv/bin/python");
   const python = process.env.DOCS_PYTHON || (existsSync(localPython) ? localPython : "python3");
@@ -168,7 +214,7 @@ export async function transferDocs() {
   await rm(content, { recursive: true, force: true });
   await rm(publicDir, { recursive: true, force: true });
   await mkdir(content, { recursive: true });
-  const ignored = new Set(["js", "tests", "node_modules", "__pycache__"]);
+  const ignored = new Set(["js", "tests", "node_modules", "__pycache__", "blog"]);
   await cp(source, content, {
     recursive: true,
     filter: async (path) => {
@@ -187,40 +233,9 @@ export async function transferDocs() {
   }
   const oldHeadings = JSON.parse(await readFile(join(generated, "old-headings.json"), "utf8"));
   for (const path of await files(content)) {
-    if (!/\.mdx?$/.test(path)) continue;
-    const rel = relative(content, path).replaceAll(sep, "/");
-    const route = routeFor(rel);
-    const { data, body } = splitPage(await readFile(path, "utf8"));
-    delete data.noindex;
-    data.slug = route.replace(/^\//, "") || "/";
-    const pinned = extractPageTitle(
-      pinHeadings(body, oldHeadings[route.slice(1) || "."], path.endsWith(".mdx")),
-      data,
-      rel.includes("/examples/") || rel.startsWith("examples/"),
-    );
-    // GitHub's buttons remain ordinary links; no third-party script is needed in the new shell.
-    let converted = rewriteLinks(pinned, rel).replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, "");
-    converted = converted.replace(/^(\s*`{3,})slurm\b/gm, "$1bash");
-    if (data.type === "blog") {
-      const authors = [data.authors ?? "FastVideo Team"].flat().map((author) => author.name ?? author);
-      converted = `${formatDay(data.date)} · ${authors.join(", ")}\n\n${converted}`;
-    }
-    if (path.endsWith(".mdx"))
-      converted = converted.replace(
-        /<style>([\s\S]*?)<\/style>/g,
-        (_, css) => `<style>{${JSON.stringify(css)}}</style>`,
-      );
-    {
-      const aliases = (oldHeadings[route.slice(1)] ?? []).filter(
-        (heading) =>
-          !converted.includes(`id="${heading.id}"`) &&
-          !converted.includes(`[#${heading.id}]`) &&
-          !converted.includes(`{#${heading.id}}`),
-      );
-      converted += "\n" + aliases.map((heading) => `<a id="${heading.id}"></a>`).join("\n");
-    }
-    await writeFile(path, `---\n${stringify(data)}---\n${converted}`);
+    if (/\.mdx?$/.test(path)) await convertPage(path, oldHeadings);
   }
+  await transferBlog();
   // API HTML is extracted directly from Python source with Griffe.
   await rm(join(content, "getting_started/v1_api.md"), { force: true });
   await rm(join(content, "getting_started/v1_api.mdx"), { force: true });

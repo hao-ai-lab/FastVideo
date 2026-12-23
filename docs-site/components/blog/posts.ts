@@ -21,7 +21,17 @@ export async function allPosts(): Promise<Post[]> {
   return [...local, ...labPosts].sort((a, b) => b.date.localeCompare(a.date));
 }
 
-const covers = import.meta.glob<{ default: ImageMetadata }>("./covers/*.webp", { eager: true });
+const covers = import.meta.glob<{ default: ImageMetadata }>(
+  ["./covers/*.webp", "../../.generated/covers/*.{avif,gif,jpeg,jpg,png,webp}"],
+  { eager: true, exhaustive: true },
+);
 
-/** A post gets a cover by adding covers/<slug>.webp. Covers are decorative. */
-export const coverFor = (slug: string) => covers[`./covers/${slug}.webp`]?.default;
+/** The `cover` of a post in docs/blog/, or covers/<slug>.webp for one on the lab blog. Covers are decorative. */
+export const coverFor = (slug: string) =>
+  Object.entries(covers).find(
+    ([path]) =>
+      path
+        .split("/")
+        .at(-1)!
+        .replace(/\.\w+$/, "") === slug,
+  )?.[1].default;

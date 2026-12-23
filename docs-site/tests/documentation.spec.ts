@@ -64,6 +64,18 @@ test("the home page leads to the docs, the cookbook and the blog", async ({ page
   }
 });
 
+test("install tabs switch by click and arrow key, and Copy takes the visible command", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto("/FastVideo");
+  const install = page.locator("code-tabs").first();
+  await install.getByRole("tab", { name: "CUDA 13" }).click();
+  await expect(install.getByRole("tabpanel")).toContainText("cu130");
+  await page.keyboard.press("ArrowRight");
+  await expect(install.getByRole("tab", { name: "DGX Spark" })).toBeFocused();
+  await install.getByRole("button", { name: "Copy" }).click();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toContain("git submodule update");
+});
+
 test("choosing a machine switches the clip", async ({ page }) => {
   await page.route("**/*.mp4", (route) => route.abort());
   await page.goto("/FastVideo");

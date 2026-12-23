@@ -6,6 +6,9 @@
     "prepare:content": "node scripts/prepare-content.mjs",
     "predev": "npm run prepare:content",
     "dev": "blume dev",
+    "post": "node scripts/new-post.mjs",
+    "prewrite": "npm run prepare:content",
+    "write": "node scripts/write.mjs",
     "prebuild": "npm run prepare:content",
     "build": "blume build",
     "preview": "blume preview",
@@ -15,7 +18,7 @@
     "test": "playwright test",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "test:content": "node --test tests/content.test.mjs tests/commands.test.mjs tests/memory-assessment.test.mjs"
+    "test:content": "node --test tests/blog.test.mjs tests/content.test.mjs tests/commands.test.mjs tests/memory-assessment.test.mjs"
   },
   "dependencies": {
     "blume": "2.2.3",

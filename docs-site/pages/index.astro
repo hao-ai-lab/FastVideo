@@ -1,76 +1,77 @@
 ---
-import { Code } from "astro:components";
+import { Image } from "astro:assets";
 import Page from "../components/Page.astro";
+import CodeTabs from "../components/home/CodeTabs.astro";
 import MachinePicker from "../components/home/MachinePicker.astro";
+import Mark from "../components/home/Mark.astro";
 import ModelGrid from "../components/home/ModelGrid.astro";
+import labDark from "../components/home/media/hao-ai-lab-dark.webp";
+import lab from "../components/home/media/hao-ai-lab.webp";
 import PostCard from "../components/blog/PostCard.astro";
 import { allPosts } from "../components/blog/posts.ts";
 import GitHubStars from "../islands/GitHubStars.tsx";
 import { sitePath } from "../lib/cookbook-pages.ts";
-import { projects } from "../lib/home.ts";
+import { install, projects, repositories, sponsors, usage } from "../lib/home.ts";
 
 const posts = (await allPosts()).slice(0, 3);
+const [latest] = posts;
 const description =
   "FastVideo runs open video models on NVIDIA GPUs, DGX Spark and Macs. The same codebase trains, distills and quantizes them.";
-
-const run = `from fastvideo import VideoGenerator
-
-generator = VideoGenerator.from_pretrained(
-    "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
-    num_gpus=1,
-)
-generator.generate_video(
-    "A raccoon peers through a field of sunflowers.",
-    output_path="videos/",
-    save_video=True,
-)`;
-const train = `# Distill Wan2.1 with DMD2
-CONFIGS=examples/train/configs
-NUM_GPUS=4 bash examples/train/run.sh \\
-    $CONFIGS/distribution_matching/wan/dmd2_t2v.yaml
-
-# Or fine-tune it on your own videos
-NUM_GPUS=8 bash examples/train/run.sh \\
-    $CONFIGS/fine_tuning/wan/t2v.yaml`;
-const themes = { light: "github-light", dark: "github-dark" } as const;
+const slack = "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOkgpvJRoceuZjNP7pXxJA";
 ---
 
 <Page title="FastVideo: fast video generation on hardware you own" description={description}>
-  <header id="welcome-to-fastvideo" class="cell">
-    <h1>Fast video generation on hardware you own</h1>
-    <p>{description}</p>
-    <div class="actions">
-      <a class="primary" href={sitePath("/getting_started/quick_start")}>Get started</a>
-      <GitHubStars client:load />
+  <header id="welcome-to-fastvideo" class="hero">
+    <div class="cell">
+      <a class="lab" href="https://haoailab.com/">
+        <span>An open-source project from</span>
+        <Image class="light" src={lab} alt="Hao AI Lab, UC San Diego" height={36} densities={[1, 2]} loading="eager" />
+        <Image class="dark" src={labDark} alt="" height={36} densities={[1, 2]} loading="eager" />
+      </a>
+      <h1>Fast video generation on hardware you own</h1>
+      <p>{description}</p>
+      <div class="actions">
+        <a class="primary" href={sitePath("/getting_started/quick_start")}>Get started</a>
+        <GitHubStars client:load />
+      </div>
     </div>
+    <div class="mark"><Mark /></div>
   </header>
+
+  <a class="cell latest" href={latest.href}>
+    <span>New</span>
+    {latest.title}
+  </a>
 
   <MachinePicker />
 
-  <section id="key-features" class="grid pair" aria-label="Run and train">
-    <div class="cell">
-      <h2>Run a model</h2>
-      <p>
-        One Python API across model families, with sparse attention, 4-bit and 8-bit weights, offloading and multi-GPU
-        parallelism. Serve it from the <a class="link" href={sitePath("/inference/cli")}>CLI</a>, an{" "}
-        <a class="link" href={sitePath("/cookbook/openai-api")}>OpenAI-compatible API</a>{" "}
-        or <a class="link" href={sitePath("/inference/comfyui")}>ComfyUI</a>.
-      </p>
-      <Code code={run} lang="python" themes={themes} defaultColor={false} />
-      <a class="link" href={sitePath("/cookbook")}>Browse recipes</a>
-    </div>
-    <div class="cell">
-      <h2>Make it faster</h2>
-      <p>
-        The same codebase covers <a class="link" href={sitePath("/training/finetune")}>fine-tuning and LoRA</a>,{" "}
-        <a class="link" href={sitePath("/distillation/dmd")}>step distillation</a>{" "}
-        and <a class="link" href={sitePath("/training/attn_qat")}>quantization-aware training</a>. In the modular trainer,
-        a run is one YAML file.
-      </p>
-      <Code code={train} lang="bash" themes={themes} defaultColor={false} />
-      <a class="link" href={sitePath("/training/overview")}>Training guide</a>
-    </div>
+  <section id="key-features" class="cell intro" aria-labelledby="start">
+    <h2 id="start">Install it, then make a video</h2>
+    <p>
+      Use it from Python, the <a class="link" href={sitePath("/inference/cli")}>command line</a>, an{" "}
+      <a class="link" href={sitePath("/cookbook/openai-api")}>OpenAI-compatible server</a>{" "}
+      or <a class="link" href={sitePath("/inference/comfyui")}>ComfyUI</a>. The same install can{" "}
+      <a class="link" href={sitePath("/training/finetune")}>fine-tune</a>,{" "}
+      <a class="link" href={sitePath("/distillation/dmd")}>distill</a>{" "}
+      and <a class="link" href={sitePath("/training/attn_qat")}>quantize</a> a model.
+    </p>
   </section>
+  <div class="grid pair">
+    <div class="cell code">
+      <CodeTabs label="Your hardware" tabs={[...install]} />
+      <p class="small">
+        <a class="link" href={sitePath("/getting_started/installation")}>Full install guide</a>, including{" "}
+        <a class="link" href={sitePath("/getting_started/installation/amd")}>AMD ROCm</a>
+      </p>
+    </div>
+    <div class="cell code">
+      <CodeTabs label="What to do" tabs={[...usage]} />
+      <p class="small">
+        <a class="link" href={sitePath("/cookbook")}>Browse recipes</a> or read the{" "}
+        <a class="link" href={sitePath("/training/overview")}>training guide</a>
+      </p>
+    </div>
+  </div>
 
   <section class="cell intro" aria-labelledby="models">
     <h2 id="models">Models we have made fast</h2>
@@ -81,38 +82,71 @@ const themes = { light: "github-light", dark: "github-dark" } as const;
   </section>
   <ModelGrid />
 
+  <section class="cell intro" aria-labelledby="projects">
+    <h2 id="projects">Projects</h2>
+    <p>Everything we maintain, all of it on GitHub.</p>
+  </section>
+  <ul class="grid repos">
+    {
+      repositories.map((repo) => (
+        <li class="cell">
+          <h3>
+            <a href={repo.href}>{repo.name}</a>
+          </h3>
+          <p>{repo.what}</p>
+          <span class="small">{repo.detail}</span>
+        </li>
+      ))
+    }
+  </ul>
+  <p class="cell others small">
+    Other teams have built on FastVideo too:{" "}
+    {
+      projects.map((project, index) => (
+        <>
+          {index > 0 && (index === projects.length - 1 ? " and " : ", ")}
+          <a class="link" href={project.href} title={project.what}>
+            {project.name}
+          </a>
+        </>
+      ))
+    }.
+  </p>
+
   <section class="cell intro" aria-labelledby="blog">
     <h2 id="blog">From the blog</h2>
     <p><a class="link" href={sitePath("/blog")}>All posts</a></p>
   </section>
   <div class="grid posts">{posts.map((post) => <PostCard post={post} />)}</div>
 
-  <section id="documentation" class="grid pair" aria-labelledby="projects">
+  <section class="grid sponsors" aria-labelledby="sponsors">
     <div class="cell">
-      <h2 id="projects">Built on FastVideo</h2>
-      <ul class="projects">
-        {
-          projects.map((project) => (
-            <li>
-              <a class="link" href={project.href}>
-                {project.name}
-              </a>
-              <p class="small">{project.what}</p>
-            </li>
-          ))
-        }
-      </ul>
+      <h2 id="sponsors">Thank you to our sponsors</h2>
+      <p>For their continued sponsorship and support of FastVideo.</p>
     </div>
-    <div class="cell">
+    {
+      sponsors.map((sponsor) => (
+        <a class="cell sponsor" href={sponsor.href}>
+          {sponsor.name}
+        </a>
+      ))
+    }
+  </section>
+
+  <section id="documentation" class="grid pair" aria-labelledby="about">
+    <div class="cell about">
+      <h2 id="about">About</h2>
+      <p>
+        FastVideo is built at <a class="link" href="https://haoailab.com/">Hao AI Lab</a>, UC San Diego, by students,
+        researchers and contributors from outside the lab. We publish the code, the weights and the training recipes, so
+        anyone can check a result or build on it. The code is Apache 2.0.
+      </p>
+    </div>
+    <div class="cell about">
       <h2>Work on it with us</h2>
       <p>
-        FastVideo is Apache 2.0. It started at <a class="link" href="https://haoailab.com/">Hao AI Lab</a>, UC San Diego,
-        and is developed in the open. Read the{" "}
-        <a class="link" href={sitePath("/contributing/overview")}>contributing guide</a>, ask in{" "}
-        <a
-          class="link"
-          href="https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOkgpvJRoceuZjNP7pXxJA">Slack</a
-        >, or join the{" "}
+        Start with the <a class="link" href={sitePath("/contributing/overview")}>contributing guide</a>. Ask questions in{" "}
+        <a class="link" href={slack}>Slack</a>, or join the{" "}
         <a class="link" href="https://github.com/hao-ai-lab/FastVideo/discussions/982">weekly developer meeting</a>.
       </p>
     </div>
@@ -120,14 +154,40 @@ const themes = { light: "github-light", dark: "github-dark" } as const;
 </Page>
 
 <style>
-  header {
-    padding-block: 5rem 4rem !important;
+  .hero {
+    position: relative;
+    display: grid;
+    align-items: center;
+    overflow: hidden;
+  }
+  .hero .cell {
+    padding-block: 3.5rem;
+  }
+  .mark {
+    padding: 0 var(--fv-pad) 3rem;
+  }
+  .lab {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 0.875rem;
+    margin-block-end: 2.5rem;
+    color: var(--blume-muted-foreground);
+    font-size: 0.875rem;
+  }
+  .lab :global(img) {
+    inline-size: auto;
+    block-size: 2.25rem;
+  }
+  :global([data-theme="dark"]) .lab :global(.light),
+  :global(html:not([data-theme="dark"])) .lab :global(.dark) {
+    display: none;
   }
   h1 {
-    max-inline-size: 16ch;
+    max-inline-size: 13ch;
   }
-  header p {
-    max-inline-size: 36rem;
+  .hero p {
+    max-inline-size: 30rem;
     margin-block: 1.25rem 2rem;
     font-size: 1.125rem;
   }
@@ -156,32 +216,27 @@ const themes = { light: "github-light", dark: "github-dark" } as const;
     color: var(--blume-background);
   }
   .actions a.primary:hover {
-    opacity: 0.85;
+    border-color: var(--fv-signal);
+    background: var(--fv-signal);
+    color: var(--fv-on-signal);
   }
-  .pair .cell {
+  .latest {
     display: flex;
-    flex-direction: column;
-    align-items: flex-start;
+    align-items: baseline;
     gap: 0.75rem;
-    padding-block: 3rem;
+    padding-block: 0.875rem !important;
+    font-size: 0.875rem;
   }
-  .pair :global(pre) {
-    flex: 1;
-    inline-size: 100%;
-    margin-block: 0.75rem;
-    padding: 1.25rem;
-    overflow-x: auto;
-    border: 1px solid var(--fv-line);
-    border-radius: var(--fv-radius);
-    background: var(--fv-surface) !important;
-    font-size: 0.8125rem;
-    line-height: 1.7;
+  .latest span {
+    padding: 0.125rem 0.5rem;
+    border-radius: 999px;
+    background: var(--fv-signal);
+    color: var(--fv-on-signal);
+    font-size: 0.75rem;
+    font-weight: 500;
   }
-  .pair :global(pre span) {
-    color: var(--shiki-light);
-  }
-  :global([data-theme="dark"]) .pair :global(pre span) {
-    color: var(--shiki-dark);
+  .latest:hover {
+    background: var(--fv-surface);
   }
   .intro {
     padding-block: 5rem 2rem !important;
@@ -190,22 +245,93 @@ const themes = { light: "github-light", dark: "github-dark" } as const;
     max-inline-size: 42rem;
     margin-block-start: 0.75rem;
   }
-  .projects {
-    display: grid;
-    gap: 1.25rem 2rem;
+  .code {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+  .repos li {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 0.375rem;
+    min-block-size: 11rem;
+  }
+  .repos .small {
+    margin-block-start: auto;
+    padding-block-start: 1.5rem;
+  }
+  .repos a::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+  }
+  .repos li:hover {
+    background: var(--fv-surface);
+  }
+  .repos li:hover a {
+    color: var(--blume-accent);
+  }
+  .repos li:first-child h3 {
+    font-size: 1.75rem;
+    letter-spacing: -0.035em;
+  }
+  .others {
+    padding-block: 1.25rem !important;
+  }
+  .sponsors h2 + p,
+  .about h2 + p {
     margin-block-start: 0.75rem;
   }
+  .sponsors .cell,
+  .about {
+    padding-block: 3.5rem;
+  }
+  .sponsor {
+    display: grid;
+    place-items: center;
+    font-size: 2.25rem;
+    font-weight: 500;
+    letter-spacing: -0.045em;
+  }
+  .sponsor:hover {
+    background: var(--fv-run) !important;
+    color: var(--fv-on-signal);
+  }
   @media (min-width: 40rem) {
-    .projects {
+    .repos {
       grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .repos li:first-child {
+      grid-column: span 2;
+    }
+    .sponsors {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .sponsors .cell:first-child {
+      grid-column: span 2;
     }
   }
   @media (min-width: 60rem) {
+    .hero {
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      min-block-size: 34rem;
+    }
+    .mark {
+      padding: 0 var(--fv-pad) 0 0;
+    }
     .pair {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
-    .posts {
+    .posts,
+    .repos {
       grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+    .sponsors {
+      grid-template-columns: 2fr 1fr 1fr;
+    }
+    .sponsors .cell:first-child {
+      grid-column: auto;
     }
   }
 </style>

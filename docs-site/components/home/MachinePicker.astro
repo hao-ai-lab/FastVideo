@@ -46,7 +46,8 @@ const initial = machines[1];
     }
     <p class="note">
       Prompt to finished MP4 on a warm server, for 5 seconds at 832×480 with sound. Measured in October 2026.{" "}
-      <a class="link" href="https://haoailab.com/blogs/fasth3-rtx/">How we measured</a>
+      <a class="link" href="https://haoailab.com/blogs/fasth3-rtx/">How we measured</a>. Newer weights bring the DGX Spark to{" "}
+      <a class="link" href="https://haoailab.com/blogs/fasth3-omni-local/">52.6 s</a>.
     </p>
   </fieldset>
 </machine-picker>
@@ -174,8 +175,8 @@ const initial = machines[1];
     background: var(--blume-muted);
   }
   label:has(:checked) {
-    background: var(--fv-surface);
-    box-shadow: inset 3px 0 var(--blume-accent);
+    background: var(--fv-run);
+    color: var(--fv-on-signal);
   }
   label:has(:focus-visible) {
     outline: 2px solid var(--blume-accent);
@@ -199,8 +200,8 @@ const initial = machines[1];
     grid-column: 2;
     font-size: 1.625rem;
   }
-  label:has(:checked) .time {
-    color: var(--blume-accent);
+  label:has(:checked) .detail {
+    color: inherit;
   }
   abbr {
     text-decoration: none;

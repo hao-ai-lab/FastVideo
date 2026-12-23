@@ -46,15 +46,15 @@ readers a single starting point for CUDA, MLX and ROCm.
 ## Home page, blog and catalog
 
 `pages/index.astro` is the home page and `pages/blog/index.astro` the blog index. The
-home page's model times and projects are in `lib/home.ts`, and the clips in
-`components/home/machines.ts`. Every time shown must match the post it links to.
-`content/overview.mdx` opens the docs, with key features from `docs/index.md`.
+home page's model times, install commands, repositories and sponsors are in `lib/home.ts`,
+and the clips in `components/home/machines.ts`. Every time shown must match the post it
+links to. `content/overview.mdx` opens the docs, with key features from `docs/index.md`.
 
-A new blog post is a page at `docs/blog/<slug>.md` with `title`, `description`, `date`
-and `type: blog` in its frontmatter, plus `authors` if it is not from the whole team. It then appears on the blog index, the home page
-and the RSS feed at `/blog/rss.xml`. To give it a cover, add
-`components/blog/covers/<slug>.webp`. `lib/posts.ts` lists the posts published on the
-Hao AI Lab blog.
+Posts live in `docs/blog/`; [Write a blog post](../docs/contributing/blog.md) is the guide.
+`npm run post` starts one and `npm run write` previews it as you save. `scripts/blog.mjs`
+checks each post and adds its byline, cover and citation. `components.ts` lists the extra
+tags a post can use. `lib/posts.ts` lists the posts published on the Hao AI Lab blog, whose
+covers are in `components/blog/covers/`.
 
 The star button fetches GitHub's public repository count on load and every five
 minutes while visible. Failed initial requests show "Star"; failed refreshes
@@ -70,7 +70,10 @@ compatibility. Check the support matrix and matching setup guide.
 - **Type:** Geist for text, Geist Mono for code. Two weights, 400 and 500.
 - **Times:** measured times are set in Geist Pixel. Use it for nothing else. The font
   file holds only digits, the point and "s".
-- **Colour:** neutral, with the logo blue for the selected item, hover and focus.
+- **Colour:** black, white and grey, plus one orange that runs into yellow. The mark, the
+  selected machine and our bar in a chart take the whole run (`--fv-run`); small marks take
+  the flat middle (`--fv-signal`). Text on either is black. Links use a darker orange on
+  hover, so they stay readable.
 - **Layout:** one framed column divided by single hairlines, no shadows. Corners are
   6px on media and code, and fully round on buttons.
 - **Tokens:** `theme.css` has the `--fv-*` values, and `components/Page.astro` the shared rules.

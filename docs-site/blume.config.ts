@@ -5,9 +5,9 @@ export default defineConfig({
   title: "FastVideo",
   description: "A unified inference and post-training framework for accelerated video generation.",
   content: { root: ".generated/content" },
-  logo: { image: "/icon.svg", text: "FastVideo" },
+  logo: { image: "/mark.svg", text: "FastVideo" },
   theme: {
-    accent: { light: "#2a5fef", dark: "#7da2ff" },
+    accent: { light: "#a84a00", dark: "#ffb23e" },
     background: { light: "#fafafa", dark: "#0c0d0f" },
     fonts: { display: "geist", body: "geist", mono: "geist-mono" },
     mode: "system",
@@ -22,7 +22,10 @@ export default defineConfig({
     ],
   },
   navigation: {
-    actions: [{ label: "GitHub", href: "https://github.com/hao-ai-lab/FastVideo" }],
+    actions: [
+      { label: "About", href: "/#about" },
+      { label: "GitHub", href: "https://github.com/hao-ai-lab/FastVideo" },
+    ],
     tabs: [
       { label: "Docs", path: "/", href: "/overview" },
       { label: "Cookbook", path: "/cookbook" },

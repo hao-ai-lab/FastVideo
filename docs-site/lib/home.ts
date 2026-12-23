@@ -52,12 +52,48 @@ export const models = [
   },
 ];
 
-export const projects = [
+/** Our own repositories. The first is shown largest. */
+export const repositories = [
+  {
+    name: "FastVideo",
+    href: "https://github.com/hao-ai-lab/FastVideo",
+    what: "The main repository: inference, fine-tuning, distillation and quantization for open video models.",
+    detail: "Python, Apache 2.0",
+  },
+  {
+    name: "UniServe",
+    href: "https://github.com/hao-ai-lab/uniserve",
+    what: "A serving engine built for FastH3 in production. Preview release.",
+    detail: "Python, Apache 2.0",
+  },
   {
     name: "Dreamverse Harness",
     href: "https://github.com/fastvideo-project/dreamverse-harness",
-    what: "An agent, a canvas and a timeline for making whole films locally.",
+    what: "An agent, a canvas and a timeline for making whole films on your own GPUs.",
+    detail: "TypeScript, MIT",
   },
+  {
+    name: "FastVideo Apps",
+    href: "https://github.com/fastvideo-project/fastvideo-apps",
+    what: "Realtime Dreamverse, FastVideo Studio and the endless livestream.",
+    detail: "Python, Apache 2.0",
+  },
+  {
+    name: "FastVideo Eval",
+    href: "https://github.com/fastvideo-project/fastvideo-eval",
+    what: "VBench, FVD, SSIM, audio metrics and video judges behind one Python API.",
+    detail: "Python, Apache 2.0",
+  },
+];
+
+/** Shown in the thank-you section, in this order. */
+export const sponsors = [
+  { name: "NVIDIA", href: "https://www.nvidia.com/" },
+  { name: "MBZUAI", href: "https://mbzuai.ac.ae/" },
+];
+
+/** Other teams' projects that build on FastVideo. */
+export const projects = [
   {
     name: "SGLang Diffusion",
     href: "https://github.com/sgl-project/sglang/tree/main/python/sglang/multimodal_gen",
@@ -84,3 +120,67 @@ export const projects = [
     what: "A dual-expert consistency model for video generation.",
   },
 ];
+
+const venv = `uv venv --python 3.12 --seed
+source .venv/bin/activate
+`;
+const clone = `git clone https://github.com/hao-ai-lab/FastVideo.git
+cd FastVideo
+`;
+
+/** Shortened from docs/getting_started/installation/. */
+export const install = [
+  { name: "CUDA 12", lang: "bash", code: `${venv}\nUV_TORCH_BACKEND=cu126 uv pip install fastvideo` },
+  { name: "CUDA 13", lang: "bash", code: `${venv}\nUV_TORCH_BACKEND=cu130 uv pip install fastvideo` },
+  {
+    name: "DGX Spark",
+    lang: "bash",
+    code: `${clone}
+uv venv --python 3.12 --python-preference only-managed --seed
+source .venv/bin/activate
+git submodule update --init --recursive \\
+    fastvideo-kernel/include/cutlass fastvideo-kernel/include/tk
+
+UV_TORCH_BACKEND=cu130 uv pip install -e .`,
+  },
+  {
+    name: "Apple silicon",
+    lang: "bash",
+    code: `${clone}
+brew install ffmpeg
+${venv}
+uv pip install -e ".[mlx]"`,
+  },
+] as const;
+
+export const usage = [
+  {
+    name: "Generate",
+    lang: "python",
+    code: `from fastvideo import VideoGenerator
+
+generator = VideoGenerator.from_pretrained(
+    "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+    num_gpus=1,
+)
+generator.generate_video(
+    "A raccoon peers through a field of sunflowers.",
+    output_path="videos/",
+    save_video=True,
+)`,
+  },
+  {
+    name: "Distill",
+    lang: "bash",
+    code: `# Fewer steps for Wan2.1, with DMD2
+NUM_GPUS=4 bash examples/train/run.sh \\
+    examples/train/configs/distribution_matching/wan/dmd2_t2v.yaml`,
+  },
+  {
+    name: "Fine-tune",
+    lang: "bash",
+    code: `# Wan2.1 on your own videos
+NUM_GPUS=8 bash examples/train/run.sh \\
+    examples/train/configs/fine_tuning/wan/t2v.yaml`,
+  },
+] as const;
