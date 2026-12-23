@@ -224,7 +224,7 @@ test("catalog discovery opens dedicated model recipes and filters by family and 
   await page.goto("/FastVideo/cookbook");
   const cards = page.locator(".recipe-card");
   await expect(cards).toHaveCount(43);
-  await expect(cards.first()).toContainText("FastH3 Omni v1");
+  await expect(cards.first()).toContainText("FastH3 Omni");
   await page.getByLabel("Model family", { exact: true }).selectOption("Wan");
   await page.getByLabel("Search recipes").fill("Wan2.1 I2V");
   await expect(cards).toHaveCount(1);

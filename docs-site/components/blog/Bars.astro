@@ -1,0 +1,67 @@
+---
+/** Horizontal bars, the first one ours: <Bars unit="s" values={{ FastVideo: 3.1, Baseline: 5.2 }} /> */
+interface Props {
+  values: Record<string, number>;
+  unit?: string;
+  caption?: string;
+}
+const { values, unit = "", caption } = Astro.props;
+const rows = Object.entries(values);
+const most = Math.max(...rows.map(([, value]) => value));
+---
+
+<figure class="not-prose">
+  <dl>
+    {
+      rows.map(([name, value]) => (
+        <div>
+          <dt>{name}</dt>
+          <dd>
+            <span style={`inline-size: ${(value / most) * 100}%`} />
+            {value} {unit}
+          </dd>
+        </div>
+      ))
+    }
+  </dl>
+  {caption && <figcaption>{caption}</figcaption>}
+</figure>
+
+<style>
+  figure {
+    margin: 2rem 0;
+  }
+  dl {
+    display: grid;
+    gap: 0.625rem;
+    margin: 0;
+    font-size: 0.875rem;
+  }
+  dl div {
+    display: grid;
+    grid-template-columns: minmax(6rem, 10rem) minmax(0, 1fr);
+    align-items: center;
+    gap: 1rem;
+  }
+  dd {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0.75rem;
+    margin: 0;
+    font-variant-numeric: tabular-nums;
+  }
+  span {
+    block-size: 1.5rem;
+    border-radius: 2px;
+    background: color-mix(in srgb, var(--blume-foreground) 18%, transparent);
+  }
+  div:first-child > dd > span {
+    background: var(--fv-run);
+  }
+  figcaption {
+    margin-block-start: 0.75rem;
+    color: var(--blume-muted-foreground);
+    font-size: 0.8125rem;
+  }
+</style>

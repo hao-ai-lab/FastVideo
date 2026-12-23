@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, access } from "node:fs/promises";
+import { readdir, readFile, access } from "node:fs/promises";
 import { test } from "node:test";
 
 const site = new URL("../", import.meta.url);
@@ -29,10 +29,9 @@ test("converted guides render admonitions, preserve content, and publish local i
   assert.ok(quickStart.includes("Need more control?"));
   assert.ok(!quickStart.includes("!!! tip"));
   const home = await readFile(new URL("dist/index.html", site), "utf8");
-  assert.ok(home.includes("Welcome to FastVideo"));
-  assert.ok(home.includes("/FastVideo/assets/logos/logo.svg"));
-  assert.ok(home.includes("FastVideo is an inference and post-training framework for video diffusion models."));
-  assert.ok(!home.includes("About FastVideo and performance overview"));
+  assert.ok(home.includes("The unified engine for video models"));
+  const overview = await readFile(new URL("dist/overview/index.html", site), "utf8");
+  assert.ok(overview.includes("FastVideo is an inference and post-training framework for video diffusion models."));
   await readFile(new URL("dist/assets/logos/logo.svg", site));
 });
 
@@ -68,9 +67,23 @@ test("the deployment artifact contains no retired site scripts or styles", async
   for (const name of ["custom.js", "custom.css", "copy-page.js", "cookbook.js", "cookbook-runbooks.css"]) {
     await assert.rejects(access(new URL(`dist/assets/${name}`, site)));
   }
-  const home = await readFile(new URL("dist/index.html", site), "utf8");
-  assert.ok(home.includes("home-featured-model"));
   const family = await readFile(new URL("dist/cookbook/wan/index.html", site), "utf8");
   assert.ok(!family.includes("legacy-cookbook"));
   assert.ok(family.includes("recipe-card"));
+});
+
+test("every post in docs/blog is on the blog index and in the RSS feed", async () => {
+  const folder = new URL("../docs/blog/", site);
+  const posts = [];
+  for (const file of await readdir(folder, { recursive: true })) {
+    if (!/\.mdx?$/.test(file) || /^draft: true$/m.test(await readFile(new URL(file, folder), "utf8"))) continue;
+    posts.push(`/blog/${file.replace(/(\/index)?\.mdx?$/, "")}`);
+  }
+  if (!posts.length) return;
+  const index = await readFile(new URL("dist/blog/index.html", site), "utf8");
+  const feed = await readFile(new URL("dist/blog/rss.xml", site), "utf8");
+  for (const post of posts) {
+    assert.ok(index.includes(`href="/FastVideo${post}"`), `${post} is missing from the index`);
+    assert.ok(feed.includes(`/FastVideo${post}</link>`), `${post} is missing from the feed`);
+  }
 });

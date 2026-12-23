@@ -1,4 +1,4 @@
-# Kandinsky 6 Text/Image to Video with Audio (T2IVA)
+# Kandinsky 6 generation
 
 `Kandinsky6TI2VAPipeline` generates a video and a synchronized audio track from a text prompt, optionally conditioned
 on an image: one pipeline serves both, so pass `image_path` to condition on an image and leave it out for text only.
