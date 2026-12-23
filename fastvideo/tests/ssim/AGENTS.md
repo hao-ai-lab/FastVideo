@@ -1,16 +1,9 @@
 # SSIM Directory Guidelines
 
-**Generated:** 2026-05-02
-
-## Scope
-These instructions apply to everything under `fastvideo/tests/ssim/`.
-
-## Purpose
-SSIM tests are GPU-backed end-to-end quality regression checks. They generate
-videos and compare them against device-specific reference videos.
+GPU end-to-end quality regression tests: generate videos and compare them
+against device-specific reference videos.
 
 ## Key Files
-- `test_*.py`: SSIM regression tests by model/task.
 - `conftest.py`: optional filtering via `FASTVIDEO_SSIM_MODEL_ID`.
 - `reference_videos/<quality-tier>/<GPU>_reference_videos/`: local cache of
   references split by quality tier and GPU type.
@@ -18,6 +11,9 @@ videos and compare them against device-specific reference videos.
   `*_ssim.json` artifacts (git-ignored).
 - `reference_videos_cli.py`: copy/download/upload/ensure reference videos
   (including HF sync).
+
+Adding a reference for a new test: `.agents/skills/seed-ssim-references/`.
+Replacing one: `.agents/skills/reseed-ssim-references/`.
 
 ## Run Commands
 - Full SSIM suite: `pytest fastvideo/tests/ssim/ -vs`

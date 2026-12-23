@@ -2,71 +2,39 @@
 
 YAML-driven trainer composed from interchangeable **methods × models × callbacks**. Preferred location for new training code. (See sibling `fastvideo/training/AGENTS.md` for the legacy stack.)
 
-## Layout
-
-```
-train/
-├── trainer.py              # Core training loop coordinator
-├── README.md               # User-facing overview (legacy → new diff)
-├── attn_qat/               # Attn-QAT integration notes (see docs/training/attn_qat.md)
-├── entrypoint/             # train.py + dcp_to_diffusers.py CLI entrypoints
-├── methods/
-│   ├── base.py                  #   TrainingMethod ABC
-│   ├── fine_tuning/             #   FineTuneMethod, DiffusionForcingSFTMethod
-│   ├── distribution_matching/   #   DMD2Method, SelfForcingMethod
-│   ├── knowledge_distillation/  #   KDMethod, KDCausalMethod
-│   ├── consistency_model/       #   Consistency-model training methods
-│   └── rl/                      #   RL methods, sampling helpers, rewards
-├── models/
-│   ├── base.py             #   ModelBase / CausalModelBase wrappers
-│   ├── wan/, hunyuan/, cosmos/, kandinsky5/, ltx2/, matrixgame2/, minimax_h3/  # Per-family wrappers
-├── callbacks/              # callback.py base + ema, grad_clip, validation
-└── utils/
-    ├── training_config.py  #   Hierarchical YAML config dataclasses
-    ├── config.py           #   _target_-based run config
-    ├── builder.py          #   Build trainer from config
-    ├── instantiate.py      #   _target_-based instantiation utilities
-    ├── checkpoint.py       #   DCP save/load
-    ├── activation_checkpoint.py  # Activation checkpointing policies
-    ├── optimizer.py        #   AdamW / fused optimizer factory
-    ├── tracking.py         #   build_tracker (W&B / TensorBoard)
-    ├── dataloader.py       #   StatefulDataLoader wiring
-    ├── lora.py             #   Training-side LoRA utilities
-    ├── module_state.py     #   Train/eval + requires_grad role helpers
-    ├── moduleloader.py     #   Module loading helpers
-    ├── negative_prompt.py  #   Per-rank negative-prompt encoding
-    └── validation_media.py #   Validation frame/audio encoding
-```
-
 ## Composition Model
 
 ```
 Trainer = Method × Model × [Callback...] × Config
 ```
 
-- A **Method** owns the loss + optimizer step (`compute_loss`, `step_post_grad`).
-- A **Model** owns the forward + parameter-grouping (`forward`, `trainable_parameters`).
+- A **Method** owns the losses and optimizers (`single_train_step`,
+  `get_optimizers`, `get_lr_schedulers`, `backward`).
+- A **Model** owns the family-specific forward (`prepare_batch`, `add_noise`,
+  `predict_noise`, `backward`; `CausalModelBase` adds streaming and caches).
 - **Callbacks** subscribe to lifecycle hooks (`on_train_start`,
   `on_training_step_end`, `on_before_optimizer_step`, `on_validation_begin`,
   `on_validation_end`, `on_train_end`) and compose freely.
-- **Config** is a Pydantic-style hierarchical YAML resolved by
-  `utils/training_config.py`. Dotted-key CLI overrides go through
-  `parse_overrides`.
+- **Config** is YAML. `utils/config.py:load_run_config` loads it and applies
+  dotted-key CLI overrides (`--training.distributed.num_gpus 4`); the
+  dataclasses are in `utils/training_config.py`. Classes are chosen by
+  `_target_` paths, so there is no name registry to update.
 
 ## Adding a New Model Plugin
 
 1. Subclass `ModelBase` (or `CausalModelBase`) in `models/<family>/`.
-2. Wrap the existing inference DiT from `fastvideo/models/dits/`. Do not
+2. Wrap the existing inference DiT from `fastvideo/models/`. Do not
    reimplement.
-3. Expose `trainable_parameters()` so the optimizer factory can group them.
-4. Register in `utils/builder.py` if the trainer dispatches by name.
+3. Point `models.<role>._target_` at the class.
 
 ## Adding a New Method
 
 1. Subclass `TrainingMethod` in `methods/<family>/`.
-2. Implement `compute_loss(batch, model_outputs) -> dict`.
-3. If the method needs a teacher / second model, expose a `build_extras(cfg)`
-   classmethod — never instantiate inside `__init__`.
+2. Implement `single_train_step(batch, iteration)` returning
+   `(loss_map, outputs, metrics)`, plus `get_optimizers` and
+   `get_lr_schedulers`.
+3. Extra models (teacher, critic) are roles under `models:` and arrive in
+   `role_models`. Never instantiate them inside the method.
 
 ## RL/RLHF Boundaries
 
@@ -117,13 +85,14 @@ Trainer = Method × Model × [Callback...] × Config
 
 ## Configs
 
-YAML lives under `examples/train/`. Schemas in `utils/training_config.py`. Add
-new fields with explicit defaults; agents and humans both rely on the dataclass
-to discover knobs.
+Example YAML lives under `examples/train/`. Add new fields to
+`utils/training_config.py` with explicit defaults; the dataclass is how knobs
+are discovered.
 
 ## Anti-Patterns
 
-- Importing from `fastvideo.training.*` (legacy stack). Forbidden cross-import.
+- Adding imports from `fastvideo.training.*` (legacy stack). The existing
+  helper imports are debt (root `AGENTS.md`).
 - Adding a new training method as a fork of an existing pipeline file. Compose
   via `Method` instead.
 - Logging via stdlib `logging` — use `init_logger(__name__)`.

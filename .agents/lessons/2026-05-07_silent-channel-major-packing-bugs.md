@@ -56,8 +56,8 @@ because both sides of the parity check are now correct.
 
 2. **Add an E2E hash check** alongside latent-parity. The mp4 SHA was the
    first signal that something was wrong; if it had been part of the standard
-   parity battery, the bug would have surfaced in Wave 1, not Wave 14. See
-   `fastvideo/tests/ssim/test_magi_human_similarity.py` for the CI version.
+   parity battery, the bug would have surfaced in Wave 1, not Wave 14. The
+   CI version of that check, an SSIM test, is not on `main` yet.
 
 3. **For any new model port that involves explicit tensor reshaping into
    tokens**, document the expected packing order (`(C pT pH pW)` vs

@@ -1,36 +1,8 @@
 # `fastvideo/attention/` — Attention Backends
 
-**Generated:** 2026-09-14
-
-Backend registry + selector wrapping FlashAttn / SageAttn / SageAttn3 / SDPA / VSA / VMoBA / SLA / BSA.
-
-## Layout
-
-```
-attention/
-├── __init__.py            # Exports DistributedAttention, LocalAttention, get_attn_backend
-├── layer.py               # DistributedAttention, DistributedAttention_VSA, LocalAttention
-├── selector.py            # get_attn_backend (cached) + _component_attention_backend_scope
-├── backends/
-│   ├── abstract.py        #   AttentionBackend / AttentionMetadata / AttentionMetadataBuilder
-│   ├── flash_attn.py      #   FA2/FA3
-│   ├── sage_attn.py       #   SageAttention v1
-│   ├── sage_attn3.py      #   SageAttention v3
-│   ├── sdpa.py            #   torch SDPA fallback
-│   ├── video_sparse_attn.py  # VSA (paper: Video Sparse Attention)
-│   ├── video_sparse_attn_h3.py  # VSA for MiniMax H3 packed mixed-modality attention
-│   ├── video_sparse_attn_h3_probe.py  # Attention-mass probe for VSA-H3 selection
-│   ├── vmoba.py           #   Video-MoBA
-│   ├── sla.py             #   Sliding-window (STA)
-│   ├── bsa_attn.py        #   Block-sparse
-│   ├── nabla.py           #   NABLA block-sparse flex attention (Kandinsky5)
-│   ├── attn_qat_train.py  #   QAT training attention path
-│   └── attn_qat_infer.py  #   QAT inference attention path
-└── utils/
-    ├── flash_attn_cute.py
-    ├── flash_attn_default.py
-    └── flash_attn_no_pad.py
-```
+`selector.py` resolves a backend class, `layer.py` wraps it as
+`DistributedAttention` (sequence parallel) or `LocalAttention` (single rank),
+and `backends/` holds one module per backend.
 
 ## Where the Decision Is Made
 
@@ -81,8 +53,8 @@ precedence order:
 
 1. An explicit `requested=` argument — the component's own recorded decision.
 2. The per-component request carried by the construction scope.
-3. Env-var `FASTVIDEO_ATTENTION_BACKEND` (see `STR_BACKEND_ENV_VAR` in
-   `fastvideo/utils.py`), consulted only when the caller supplied no request
+3. Env-var `FASTVIDEO_ATTENTION_BACKEND` (declared in `fastvideo/envs.py`),
+   consulted only when the caller supplied no request
    and no scope is active — layers built outside a loader, and direct model
    construction in tests.
 4. The layer-declared `default_backend`.
@@ -112,19 +84,22 @@ scope goes away when the last family lands. Do not build on it.
 
 ## Adding a Backend
 
-1. Subclass `AttentionBackend` in `backends/<name>.py`.
-2. Implement `AttentionMetadata` + `AttentionMetadataBuilder` for the new path.
-3. Register the enum value in `fastvideo/platforms/interface.py` (`AttentionBackendEnum`).
-4. Wire string → class resolution in `selector.py`.
-5. Verify the new backend works with `DistributedAttention` (sequence parallel)
-   and `LocalAttention` (single-rank). If it cannot support SP, document the
-   gap in the backend file's module docstring.
+Use `.agents/skills/add-attention-backend/SKILL.md`. The design guide is
+`docs/contributing/attention_backend.md`. The two facts most often missed:
+
+- Enum names map to classes in `Platform.get_attn_backend_cls`
+  (`fastvideo/platforms/cuda.py` and siblings), not in `selector.py`.
+- A layer only uses a backend listed in its `supported_attention_backends`,
+  usually taken from the DiT config's `_supported_attention_backends` (Wan also
+  intersects it with a tuple on the attention class). Otherwise it logs a
+  warning and runs a different kernel.
 
 ## Anti-Patterns
 
 - Calling `torch.nn.functional.scaled_dot_product_attention` directly inside a
-  model's forward — go through `DistributedAttention` / `LocalAttention`.
-- Reading `os.environ[STR_BACKEND_ENV_VAR]` from arbitrary call sites. Use
+  model's forward. Go through `DistributedAttention` / `LocalAttention`; the
+  one exception is in `fastvideo/layers/AGENTS.md`.
+- Reading the backend environment variable from arbitrary call sites. Use
   `get_env_variable_attn_backend()`.
 - Caching backend instances per-module. The selector cache is process-wide; do
   not duplicate it.

@@ -1,32 +1,9 @@
 # `scripts/checkpoint_conversion/` — Official → FastVideo Converters
 
-**Generated:** 2026-05-02
-
 > **Pre-commit excludes `scripts/`.** Format / lint by hand against neighboring
 > converters before opening a PR.
 
-## What Lives Here
-
-```
-checkpoint_conversion/
-├── convert_gen3c_to_fastvideo.py
-├── convert_ltx2_weights.py
-├── convert_minimax_h3_adaln_rank.py     # Rank-reduces AdaLN in place; same family
-├── quantize_minimax_h3_text_encoder_fp8.py  # Block-FP8 H3 text encoder (Hopper residency)
-├── stable_audio_to_diffusers.py
-├── wan_to_diffusers.py
-├── pt_to_safetensors.py                 # Generic format flip
-└── create_hf_repo.py                    # Push to HF after conversion
-```
-
-## Naming Convention
-
-| Pattern | Use |
-|---------|-----|
-| `convert_<model>_*.py` / `<model>_to_<format>.py` | One-shot converter for a model family |
-| `extract_<role>_*.py` | Pull a sub-component out of a multimodal repo |
-| `validate_<model>_*.py` | Post-conversion shape / norm sanity checks |
-| `<format>_to_<format>.py` | Generic format conversion (no model knowledge) |
+Name a converter `convert_<model>_*.py` or `<model>_to_<format>.py`.
 
 ## Authoring a New Converter
 
@@ -42,9 +19,14 @@ checkpoint_conversion/
 4. Record intentionally skipped keys (training-only EMA, optimizer state,
    logvar, dynamic buffers) in a constant near the top of the converter — with
    a one-line reason each.
-5. Add a smoke test under `tests/local_tests/<model>/` or
+5. If the converter casts precision, keep an explicit fp32 allowlist and run
+   parity for every variant
+   (`.agents/lessons/2026-05-07_conversion-cast-bf16-suffix-allowlist.md`).
+6. Add a smoke test under `tests/local_tests/<model>/` or
    `fastvideo/tests/<role>/` that loads the converted weights and runs a
    parity assertion against the official reference (1 forward pass).
+   `tests/local_tests/` never runs in CI and a weight-dependent test elsewhere
+   runs only if a lane names it, so run it yourself and report the result.
 
 ## Cross-Reference
 

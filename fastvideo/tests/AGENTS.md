@@ -1,50 +1,9 @@
 # `fastvideo/tests/` — Package-Level Test Suite
 
-**Generated:** 2026-09-14
-
 > **Pre-commit excludes `fastvideo/tests/`.** Lint/format hooks do not run on
 > files here. Match style of neighboring tests manually.
 
-## Layout
-
-```
-tests/
-├── conftest.py            # distributed_setup fixture (1×1 SP/TP init+cleanup)
-├── utils.py               # Shared test helpers
-├── test_partial_hf_download.py  # Partial HF snapshot download behavior
-├── api/                   # api/ schema + presets
-├── attention/             # Backend selector + layer parity
-├── audio/                 # Audio encoder/decoder tests (LTX-2 BWE)
-├── contract/              # CI planner + cross-module shape contracts
-├── dataset/               # Dataloader smoke tests
-├── distributed/           # SP / TP collectives
-├── encoders/              # Per-encoder parity (t5, clip, llama, qwen, ...)
-├── entrypoints/           # CLI + streaming + OpenAI-compatible server
-│   └── streaming/         #   Streaming-specific tests
-├── golden_gate/           # Model-family golden tests
-├── hooks/                 # Runtime hook system
-├── inference/             # End-to-end inference smoke
-├── layers/                # Tensor-parallel layer unit tests
-├── loader/                # Component loader / FSDP / LoRA patch tests
-├── lora_extraction/       # LoRA merge/extract round-trip
-├── mlx/                   # Apple MLX runtime tests
-├── modal/                 # Dormant manual Modal rollback helpers + their unit tests
-├── nightly/               # Long-running suites (gated)
-├── ops/                   # Custom kernel / op tests
-├── performance/           # Throughput / memory benchmarks (informational)
-├── pipelines/             # Pipeline composition tests
-├── platforms/             # Platform capability / unified-memory tests
-├── ssim/                  # GPU SSIM regressions — see ssim/AGENTS.md
-├── stages/                # Per-stage unit tests
-├── train/                 # New modular trainer tests
-├── training/              # Legacy training pipeline tests
-├── transformers/          # transformers-shim tests
-├── vaes/                  # Per-VAE encode/decode parity
-├── worker/                # Worker / executor tests
-└── workflow/              # Preprocessing workflow tests
-```
-
-## Run Commands (model-domain order)
+## Run Commands
 
 ```bash
 pytest fastvideo/tests/ -v                        # All package tests
@@ -55,8 +14,8 @@ pytest tests/ -v                                  # Top-level repo tests (differ
 python fastvideo/tests/ssim/ci_runner.py          # Four-GPU Slurm-style SSIM scheduler
 ```
 
-`tests/local_tests/` (top-level) holds component and behavior checks that need a local
-working tree but are not part of the package suite.
+`tests/local_tests/` (top level) holds parity and behavior checks that need
+local weights or reference clones. CI never runs them.
 
 ## Conventions
 
@@ -66,17 +25,27 @@ working tree but are not part of the package suite.
   `fastvideo.distributed.*`. It seeds torch + numpy and tears down the PG.
 - GPU tests must `pytest.skip(...)` when hardware is missing — never `xfail`.
   Document `REQUIRED_GPUS` near the top for SSIM tests (see ssim/AGENTS.md).
-- `nightly/` and `performance/` tests should be guarded by an environment marker
-  so the default `pytest fastvideo/tests/` stays fast.
+- Guard `nightly/` and `performance/` tests (for example skip unless
+  `FASTVIDEO_TEST_NIGHTLY=1`) so the default `pytest fastvideo/tests/` stays
+  fast.
 
 ## CI Wiring
 
-Adding a test file does not add it to CI. `.buildkite/scripts/unit_test.sh` is
-an explicit file list, and each domain lane script (for example
-`.buildkite/scripts/lanes/distillation_dmd.sh`) names its files. A new test
-under an existing directory will not run in Fastcheck or the merge gate until
-it is added to a lane script or a new lane is registered; see the
-[testing guide](../../docs/contributing/testing.md).
+A new test file is not automatically run by CI. Check where your directory
+goes:
+
+- `.buildkite/scripts/unit_test.sh` runs some directories whole (for example
+  `api/`, `contract/`, `loader/`, `pipelines/`, `stages/`, `attention/`, and
+  `train/` except `train/models/` and `train/methods/`), with `-m "not gpu"`. For `distributed/`, `training/`, `inference/`, `layers/`,
+  and `modal/` it names individual files: add yours.
+- GPU lanes are in `.buildkite/scripts/lanes/*.sh`; some name their files.
+- `mlx/` tests are listed one by one in
+  `.github/workflows/ci-macos-mlx.yml`, in both MLX jobs.
+- `contract/test_ci_test_collection.py` fails when a test **directory** is
+  neither collected nor allowlisted. It does not notice a new file in a
+  directory that is listed file by file.
+
+See the [testing guide](../../docs/contributing/testing.md).
 
 CPU-only tests still import GPU backends transitively
 (`attention/backends/vmoba.py` and `sla.py` import `fastvideo_kernel`), which
@@ -87,16 +56,12 @@ inside the CI container.
 
 ## Slurm CI
 
-`tests/ssim/ci_runner.py` orchestrates the SSIM lane. It auto-discovers
-`test_*.py` files under `ssim/` and schedules one subprocess per `*_MODEL_TO_PARAMS`
-key across the four GPUs granted by the Slinky Slurm lane. The change-aware
-merge planner may pass repeated `--test-file` basenames for focused model-family
-coverage; direct and scheduled full runs omit the filter. New SSIM tests need no
-pipeline wiring — just declare `REQUIRED_GPUS = N`.
+`ssim/ci_runner.py` discovers `test_*.py` files under `ssim/` and runs one
+subprocess per `*_MODEL_TO_PARAMS` key on four GPUs. New SSIM tests need no
+pipeline wiring; declare `REQUIRED_GPUS = N`.
 
-The rollback helper modules in `tests/modal/` are retained for dormant manual
-rollback and must not be invoked by active Buildkite or slash-command routes;
-their unit tests are still collected by `unit_test.sh`.
+The helpers in `tests/modal/` are dormant manual rollback code. Do not add a
+Buildkite or slash-command route to them.
 
 ## Anti-Patterns
 

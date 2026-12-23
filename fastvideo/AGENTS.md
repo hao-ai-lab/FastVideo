@@ -1,86 +1,37 @@
 # `fastvideo/` — Core Package
 
-**Generated:** 2026-09-14
-
-Inference + training framework for video DiTs. Public API entry: `from fastvideo import VideoGenerator, PipelineConfig, SamplingParam`.
-
-## Public Surface (`__init__.py`)
-
-```python
-VideoGenerator   # entrypoints/video_generator.py — high-level inference handle
-PipelineConfig   # configs/pipelines/base.py — pipeline wiring dataclass
-SamplingParam    # api/sampling_param.py — runtime sampling knobs
-```
-
-CLI entry: `fastvideo` script → `entrypoints/cli/main.py` (subcommands: `generate`, `serve`, `bench`).
-
-## Layout
-
-```
-fastvideo/
-├── api/             # Schema + presets for the OpenAI-compatible serving layer
-├── attention/       # Backends + selector (FlashAttn / SageAttn / SDPA / VSA / VMoBA / SLA)
-├── benchmarks/      # Benchmark suites (MLX FastWan, MetalFX RIFE)
-├── configs/         # Per-model arch configs + per-pipeline configs (registry-driven)
-├── dataset/         # Dataloaders (pre-commit excluded — minimal lint surface)
-├── distributed/     # SP/TP groups, device communicators, init helpers
-├── entrypoints/     # cli/, openai/, streaming/, video_generator.py
-├── hooks/           # Runtime hook system for pipelines
-├── layers/          # Tensor-parallel linears + attention wrappers (port targets)
-├── logging_utils/   # Log formatters shared by the CLI and serving paths
-├── mlx_runtime/     # Apple MLX runtime (FastWan, checkpoint compat, upsampling)
-├── models/          # Components + Wan family-local package (mostly pre-commit excluded)
-├── performance/     # Performance metric policy + HF artifact store
-├── performance_dashboard/  # Metrics service and dashboard API
-├── pipelines/       # basic/<model>/, preprocess/, stages/, training/
-├── platforms/       # CUDA/ROCm capability + AttentionBackendEnum
-├── tests/           # Package-level tests (see tests/AGENTS.md)
-├── third_party/     # Vendored externals (lint excluded; do not reformat)
-├── train/           # NEW modular trainer — methods × models × callbacks
-├── training/        # LEGACY monolithic *_training/distillation_pipeline.py
-├── worker/          # Multi-process / Ray executors
-├── workflow/        # Preprocessing workflow base class
-├── registry.py      # Pipeline-config + model-class lookup (canonical)
-├── envs.py          # Env-var declarations
-├── fastvideo_args.py# Runtime arg dataclass passed through pipelines
-├── forward_context.py  # Forward-time context (timestep, attention metadata)
-├── image_processor.py  # Image preprocessing for conditioning
-├── logger.py        # init_logger / logging setup
-├── profiler.py      # Profiler regions and trace helpers
-├── utils.py         # FlexibleArgumentParser, qualname resolver, etc.
-└── version.py       # Package version
-```
+Inference + training framework for video DiTs. Public API entry:
+`from fastvideo import VideoGenerator, PipelineConfig, SamplingParam`.
 
 ## Where to Look
 
 | Task | Location |
 |------|----------|
-| Add a new pipeline class | `pipelines/basic/<model>/` + `configs/pipelines/<model>.py` + register in `registry.py` |
+| Add a new pipeline class | `pipelines/basic/<model>/` + `configs/pipelines/<model>.py` + `register_configs(...)` in `registry.py` |
 | Add a new model component | `models/<role>/<model>.py` + `configs/models/<role>/<model>.py` |
-| Edit Wan's dense transformer or arch config | `models/wan/transformer.py` + `models/wan/config.py`; old paths are compatibility shims |
-| Edit Wan's VAE or its config | `models/wan/vae.py` + `models/wan/vae_config.py`; old paths are compatibility shims |
-| Edit a Wan variant or pipeline defaults | `models/wan/definition.py` + `models/wan/pipeline_config.py`; sampling presets remain pipeline-local |
+| Edit Wan's transformer, VAE, configs, or variants | `models/wan/` (see its `AGENTS.md`); the old paths are compatibility shims |
 | Wire an existing model into a new pipeline | `pipelines/basic/<model>/presets.py` + reuse stages from `pipelines/stages/` |
-| Add a converter | `scripts/checkpoint_conversion/<model>_to_*.py` (separate dir, separate AGENTS.md) |
-| Add an attention backend | `attention/backends/<name>.py` + register in selector |
-| Add a runtime CLI flag | `fastvideo_args.py` (avoid `argparse` ad-hoc inside stages) |
+| Add a converter | `scripts/checkpoint_conversion/` (separate `AGENTS.md`) |
+| Add an attention backend | `.agents/skills/add-attention-backend/SKILL.md` |
+| Add a runtime CLI flag | `fastvideo_args.py` (no ad-hoc `argparse` inside stages) |
 
 ## Conventions Specific Here
 
-- `PipelineStage` subclasses (`pipelines/stages/`) own one verb each (encode, schedule, denoise, decode). Compose, don't fork.
-- Every pipeline reads from a `PipelineConfig` subclass and a `SamplingParam`. Never read raw env vars inside a stage — go through `fastvideo.envs`.
-- Logger setup: `from fastvideo.logger import init_logger; logger = init_logger(__name__)`. Do not call `logging.getLogger` directly.
-- Imports between `train/` and `training/` are **forbidden** — they are independent stacks.
+- `PipelineStage` subclasses (`pipelines/stages/`) own one verb each (encode,
+  schedule, denoise, decode). Compose, don't fork.
+- Every pipeline reads from a `PipelineConfig` subclass and a `SamplingParam`.
+- Environment variables are declared in `envs.py` and read with
+  `envs.NAME.get()`. Raw `os.environ` access to a FastVideo variable fails
+  `tests/contract/test_env_policy.py` (`docs/contributing/env_vars.md`).
+- Logger setup: `from fastvideo.logger import init_logger; logger =
+  init_logger(__name__)`. Do not call `logging.getLogger` directly.
+- Do not add imports between `train/` and `training/` (root `AGENTS.md`).
 
 ## Pre-Commit Exclusions (do not assume linted)
 
-These dirs are listed in `.pre-commit-config.yaml` `exclude`:
+`.pre-commit-config.yaml` excludes `third_party/` (vendored; do not reformat),
+`dataset/`, `tests/`, and `models/`. Hooks will not run there; follow the
+style of sibling files and do not introduce new violations.
 
-- `fastvideo/third_party/`, `fastvideo/dataset/`, `fastvideo/models/`
-
-Editing files there will NOT trigger yapf/ruff/mypy/codespell. Format manually if a sibling file shows clear style; do not introduce new violations.
-
-Exception: `models/wan/config.py`, `models/wan/vae_config.py`,
-`models/wan/pipeline_config.py`, `models/wan/definition.py`, and
-`models/wan/__init__.py` are checked, so family-local configs retain lint
-coverage.
+Exception: `models/wan/config.py`, `vae_config.py`, `pipeline_config.py`,
+`definition.py`, and `__init__.py` are checked.
