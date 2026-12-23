@@ -39,15 +39,14 @@ const initial = machines[1];
             {machine.memory} · {machine.model}
           </span>
           <span class="time">
-            {machine.seconds}
-            <abbr title="seconds">s</abbr>
+            {machine.seconds} <abbr title="seconds">s</abbr>
           </span>
         </label>
       ))
     }
-    <p>
+    <p class="note">
       Prompt to finished MP4 on a warm server, for 5 seconds at 832×480 with sound. Measured in October 2026.{" "}
-      <a href="https://haoailab.com/blogs/fasth3-rtx/">How we measured</a>
+      <a class="link" href="https://haoailab.com/blogs/fasth3-rtx/">How we measured</a>
     </p>
   </fieldset>
 </machine-picker>
@@ -107,30 +106,30 @@ const initial = machines[1];
 <style>
   .picker {
     display: grid;
-    gap: 1.5rem 2.5rem;
   }
   .screen {
     position: relative;
     align-self: start;
+    padding: var(--fv-pad);
   }
   video {
     display: block;
     inline-size: 100%;
     block-size: auto;
     aspect-ratio: 832 / 480;
-    border-radius: 0.5rem;
+    border-radius: var(--fv-radius);
     background: #000;
   }
   .buttons:not([hidden]) {
     position: absolute;
-    inset: auto 0.75rem 0.75rem auto;
+    inset: auto calc(var(--fv-pad) + 0.75rem) calc(var(--fv-pad) + 0.75rem) auto;
     display: flex;
     gap: 0.5rem;
   }
   button {
     min-inline-size: 4.25rem;
-    padding: 0.5rem 0.875rem;
-    border-radius: 0.375rem;
+    padding: 0.375rem 0.75rem;
+    border-radius: 999px;
     background: rgb(0 0 0 / 0.72);
     color: #fff;
     font-size: 0.8125rem;
@@ -145,36 +144,42 @@ const initial = machines[1];
     color: #000;
   }
   fieldset {
+    display: flex;
+    flex-direction: column;
     min-inline-size: 0;
     margin: 0;
     padding: 0;
     border: 0;
+    border-block-start: 1px solid var(--fv-line);
   }
   legend {
-    padding: 0 0 0.75rem;
-    font-size: 1.25rem;
-    font-weight: 600;
-    letter-spacing: -0.02em;
+    float: inline-start;
+    padding: 1rem var(--fv-pad);
+    font-size: 0.875rem;
+    font-weight: 500;
   }
   label {
+    position: relative;
+    flex: 1;
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
+    align-content: center;
     align-items: center;
     column-gap: 1rem;
-    padding: 0.75rem 0.875rem;
-    border-radius: 0.5rem;
+    padding: 0.75rem var(--fv-pad);
+    border-block-start: 1px solid var(--fv-line);
     cursor: pointer;
   }
   label:hover {
     background: var(--blume-muted);
   }
   label:has(:checked) {
-    background: #2a5fef;
-    color: #fff;
+    background: var(--fv-surface);
+    box-shadow: inset 3px 0 var(--blume-accent);
   }
   label:has(:focus-visible) {
     outline: 2px solid var(--blume-accent);
-    outline-offset: 2px;
+    outline-offset: -2px;
   }
   input {
     position: absolute;
@@ -182,44 +187,36 @@ const initial = machines[1];
     pointer-events: none;
   }
   .name {
-    font-weight: 600;
+    font-weight: 500;
   }
   .detail {
     grid-row: 2;
     color: var(--blume-muted-foreground);
     font-size: 0.8125rem;
   }
-  label:has(:checked) .detail {
-    color: #fff;
-  }
   .time {
     grid-row: 1 / 3;
     grid-column: 2;
-    font-size: 1.5rem;
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
-    letter-spacing: -0.03em;
+    font-size: 1.625rem;
+  }
+  label:has(:checked) .time {
+    color: var(--blume-accent);
   }
   abbr {
-    margin-inline-start: 0.1em;
-    font-size: 1rem;
-    font-weight: 500;
     text-decoration: none;
   }
-  p {
-    margin: 0.75rem 0 0;
-    color: var(--blume-muted-foreground);
+  .note {
+    padding: 1rem var(--fv-pad);
+    border-block-start: 1px solid var(--fv-line);
     font-size: 0.8125rem;
-    line-height: 1.5;
-  }
-  p a {
-    color: var(--blume-foreground);
-    text-decoration: underline;
-    text-underline-offset: 0.2em;
   }
   @media (min-width: 60rem) {
     .picker {
-      grid-template-columns: minmax(0, 1.75fr) minmax(19rem, 1fr);
+      grid-template-columns: minmax(0, 1.75fr) minmax(20rem, 1fr);
+    }
+    fieldset {
+      border-block-start: 0;
+      border-inline-start: 1px solid var(--fv-line);
     }
   }
 </style>

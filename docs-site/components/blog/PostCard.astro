@@ -5,15 +5,17 @@ import { coverFor } from "./posts.ts";
 
 interface Props {
   post: Post;
-  heading?: "h2" | "h3";
+  /** The large post at the top of the blog. */
+  lead?: boolean;
 }
-const { post, heading: Heading = "h3" } = Astro.props;
+const { post, lead = false } = Astro.props;
 const cover = coverFor(post.slug);
+const Heading = lead ? "h2" : "h3";
 ---
 
-<article>
+<article class:list={["cell", { lead }]}>
   {cover && <img src={cover.src} width={cover.width} height={cover.height} alt="" loading="lazy" />}
-  <time datetime={post.date}>{formatDay(post.date)}</time>
+  <time class="small" datetime={post.date}>{formatDay(post.date)}</time>
   <Heading><a href={post.href}>{post.title}</a></Heading>
   <p>{post.summary}</p>
 </article>
@@ -26,22 +28,22 @@ const cover = coverFor(post.slug);
     display: block;
     inline-size: 100%;
     aspect-ratio: 16 / 9;
-    margin-block-end: 1rem;
-    border-radius: 0.5rem;
+    margin-block-end: 1.25rem;
+    border-radius: var(--fv-radius);
     object-fit: cover;
   }
-  time {
-    color: var(--blume-muted-foreground);
-    font-size: 0.8125rem;
+  /* The lead cover fills the height of the two posts beside it. */
+  .lead {
+    display: flex;
+    flex-direction: column;
+  }
+  .lead img {
+    flex: 1;
+    min-block-size: 0;
   }
   h2,
   h3 {
-    margin: 0.375rem 0 0.5rem;
-    font-size: 1.125rem;
-    font-weight: 600;
-    line-height: 1.35;
-    letter-spacing: -0.02em;
-    text-wrap: balance;
+    margin-block: 0.375rem 0.5rem !important;
   }
   a::after {
     content: "";
@@ -49,13 +51,9 @@ const cover = coverFor(post.slug);
     inset: 0;
   }
   article:hover a {
-    text-decoration: underline;
-    text-underline-offset: 0.2em;
+    color: var(--blume-accent);
   }
   p {
-    margin: 0;
-    color: var(--blume-muted-foreground);
     font-size: 0.9375rem;
-    line-height: 1.55;
   }
 </style>

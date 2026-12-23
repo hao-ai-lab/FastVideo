@@ -1,5 +1,5 @@
 ---
-/** Blume's header, theme and footer around a full-width custom page. */
+/** Header, theme and footer around a framed page. Design rules are in docs-site/README.md. */
 import PageLayout from "blume/components/layout/PageLayout.astro";
 import data from "blume:data";
 
@@ -26,5 +26,92 @@ const { config } = data;
   structuredDataEnabled={config.structuredData}
   page={{ title, description }}
 >
-  <slot />
+  <div class="frame"><slot /></div>
 </PageLayout>
+
+<style is:global>
+  @font-face {
+    font-family: "Geist Pixel Numerals";
+    src: url("./fonts/geist-pixel-numerals.woff2") format("woff2");
+    font-display: swap;
+  }
+
+  .frame {
+    max-inline-size: 75rem;
+    margin-inline: auto;
+    border-inline: 1px solid var(--fv-line);
+  }
+  .frame > * + * {
+    border-block-start: 1px solid var(--fv-line);
+  }
+  .frame .cell {
+    min-inline-size: 0;
+    padding: var(--fv-pad);
+  }
+  /* Cells share their edges, so each line is drawn once. */
+  .frame .grid {
+    display: grid;
+    gap: 1px;
+    background: var(--fv-line);
+  }
+  .frame .grid > :not(.grid) {
+    background: var(--blume-background);
+  }
+
+  .frame :is(h1, h2, h3) {
+    margin: 0;
+    font-weight: 500;
+    text-wrap: balance;
+  }
+  .frame h1 {
+    font-size: clamp(2.25rem, 5vw, 3.5rem);
+    line-height: 1.05;
+    letter-spacing: -0.045em;
+  }
+  .frame h2 {
+    font-size: 1.75rem;
+    line-height: 1.2;
+    letter-spacing: -0.035em;
+  }
+  .frame h3 {
+    font-size: 1.125rem;
+    line-height: 1.4;
+    letter-spacing: -0.015em;
+  }
+  .frame p {
+    margin: 0;
+    color: var(--blume-muted-foreground);
+    line-height: 1.6;
+    text-wrap: pretty;
+  }
+  .frame .small {
+    color: var(--blume-muted-foreground);
+    font-size: 0.875rem;
+    line-height: 1.5;
+  }
+  .frame .link {
+    color: var(--blume-foreground);
+    text-decoration: underline;
+    text-decoration-color: color-mix(in srgb, currentColor 30%, transparent);
+    text-underline-offset: 0.25em;
+  }
+  .frame .link:hover {
+    color: var(--blume-accent);
+    text-decoration-color: currentColor;
+  }
+  .frame :is(a, button):focus-visible {
+    outline: 2px solid var(--blume-accent);
+    outline-offset: 2px;
+  }
+  .frame .time {
+    font-family: "Geist Pixel Numerals", var(--blume-font-mono);
+    line-height: 1;
+    letter-spacing: -0.04em;
+    white-space: nowrap;
+  }
+  .frame ul {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+</style>

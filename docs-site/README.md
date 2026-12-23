@@ -65,6 +65,16 @@ checkpoint rows. The curated links were checked against the public Hugging Face
 API on October 16, 2026. Published weights do not establish runtime or hardware
 compatibility. Check the support matrix and matching setup guide.
 
+## Design
+
+- **Type:** Geist for text, Geist Mono for code. Two weights, 400 and 500.
+- **Times:** measured times are set in Geist Pixel. Use it for nothing else. The font
+  file holds only digits, the point and "s".
+- **Colour:** neutral, with the logo blue for the selected item, hover and focus.
+- **Layout:** one framed column divided by single hairlines, no shadows. Corners are
+  6px on media and code, and fully round on buttons.
+- **Tokens:** `theme.css` has the `--fv-*` values, and `components/Page.astro` the shared rules.
+
 ## Extend the cookbook
 
 `islands/Cookbook.tsx` owns the React UI and its loading/edit state. Shared

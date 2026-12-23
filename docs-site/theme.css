@@ -16,6 +16,17 @@
   --radius: 0.5rem;
   --destructive: #b91c1c;
 }
+/* FastVideo tokens for the home page and blog. */
+:root {
+  --fv-surface: #ffffff;
+  --fv-line: #e3e4e8;
+  --fv-pad: clamp(1.25rem, 3vw, 2.5rem);
+  --fv-radius: 6px;
+}
+:root[data-theme="dark"] {
+  --fv-surface: #15171a;
+  --fv-line: #282a2f;
+}
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 @theme inline {
   --color-background: var(--background);

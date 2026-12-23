@@ -6,7 +6,12 @@ export default defineConfig({
   description: "A unified inference and post-training framework for accelerated video generation.",
   content: { root: ".generated/content" },
   logo: { image: "/icon.svg", text: "FastVideo" },
-  theme: { accent: "blue", background: { light: "#ffffff", dark: "#1c1d20" }, mode: "system" },
+  theme: {
+    accent: { light: "#2a5fef", dark: "#7da2ff" },
+    background: { light: "#fafafa", dark: "#0c0d0f" },
+    fonts: { display: "geist", body: "geist", mono: "geist-mono" },
+    mode: "system",
+  },
   search: {
     popular: [
       { label: "Quick start", href: "/getting_started/quick_start", icon: "rocket" },

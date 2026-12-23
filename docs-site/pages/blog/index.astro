@@ -1,114 +1,39 @@
 ---
 import Page from "../../components/Page.astro";
 import PostCard from "../../components/blog/PostCard.astro";
+import PostList from "../../components/blog/PostList.astro";
 import { allPosts } from "../../components/blog/posts.ts";
-import { formatDay } from "../../lib/posts.ts";
 
-const [latest, ...rest] = await allPosts();
-const years = Object.entries(Object.groupBy(rest, (post) => post.date.slice(0, 4))).reverse();
+const [lead, second, third, ...rest] = await allPosts();
+const description = "Releases, benchmarks and research from the FastVideo team.";
 ---
 
-<Page title="FastVideo blog" description="Releases, benchmarks and research from the FastVideo team.">
-  <div class="blog">
-    <header>
-      <h1>Blog</h1>
-      <p>Releases, benchmarks and research from the FastVideo team.</p>
-    </header>
-    <div class="latest"><PostCard post={latest} heading="h2" /></div>
-    {
-      years.map(([year, posts]) => (
-        <section aria-labelledby={`year-${year}`}>
-          <h2 id={`year-${year}`}>{year}</h2>
-          <ul>
-            {posts!.map((post) => (
-              <li>
-                <time datetime={post.date}>{formatDay(post.date)}</time>
-                <div>
-                  <h3>
-                    <a href={post.href}>{post.title}</a>
-                  </h3>
-                  <p>{post.summary}</p>
-                </div>
-              </li>
-            ))}
-          </ul>
-        </section>
-      ))
-    }
+<Page title="FastVideo blog" description={description}>
+  <header class="cell">
+    <h1>Blog</h1>
+    <p>{description}</p>
+  </header>
+  <div class="grid top">
+    <PostCard post={lead} lead />
+    <div class="grid">
+      <PostCard post={second} />
+      <PostCard post={third} />
+    </div>
   </div>
+  <PostList posts={rest} />
 </Page>
 
 <style>
-  .blog {
-    --line: color-mix(in srgb, var(--blume-foreground) 16%, transparent);
-    max-inline-size: 56rem;
-    margin-inline: auto;
-    padding: 4rem 1.5rem 6rem;
-  }
-  h1 {
-    margin: 0 0 0.5rem;
-    font-size: 2.5rem;
-    font-weight: 600;
-    line-height: 1.1;
+  header {
+    padding-block: 3rem 2.5rem !important;
   }
   header p {
-    margin: 0;
-    color: var(--blume-muted-foreground);
-    font-size: 1.0625rem;
+    margin-block-start: 1rem;
+    font-size: 1.125rem;
   }
-  .latest {
-    margin-block: 2.5rem 4rem;
-  }
-  .latest :global(h2) {
-    font-size: 1.625rem;
-  }
-  section {
-    margin-block-start: 3rem;
-  }
-  section > h2 {
-    margin: 0;
-    padding-block-end: 0.75rem;
-    border-block-end: 1px solid var(--line);
-    font-size: 1rem;
-    font-weight: 600;
-    letter-spacing: 0;
-  }
-  ul {
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-  li {
-    display: grid;
-    gap: 0.25rem 1.5rem;
-    padding-block: 1.25rem;
-    border-block-end: 1px solid var(--line);
-  }
-  time {
-    color: var(--blume-muted-foreground);
-    font-size: 0.8125rem;
-    line-height: 1.5rem;
-  }
-  h3 {
-    margin: 0 0 0.25rem;
-    font-size: 1.0625rem;
-    font-weight: 600;
-    line-height: 1.5rem;
-    letter-spacing: -0.015em;
-  }
-  h3 a:hover {
-    text-decoration: underline;
-    text-underline-offset: 0.2em;
-  }
-  li p {
-    margin: 0;
-    color: var(--blume-muted-foreground);
-    font-size: 0.9375rem;
-    line-height: 1.55;
-  }
-  @media (min-width: 40rem) {
-    li {
-      grid-template-columns: 7rem minmax(0, 1fr);
+  @media (min-width: 60rem) {
+    .top {
+      grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
     }
   }
 </style>

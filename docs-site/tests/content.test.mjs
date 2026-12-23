@@ -71,3 +71,14 @@ test("the deployment artifact contains no retired site scripts or styles", async
   assert.ok(!family.includes("legacy-cookbook"));
   assert.ok(family.includes("recipe-card"));
 });
+
+test("every post in docs/blog is on the blog index and in the RSS feed", async () => {
+  const posts = routes.filter((route) => route.startsWith("/blog/"));
+  if (!posts.length) return;
+  const index = await readFile(new URL("dist/blog/index.html", site), "utf8");
+  const feed = await readFile(new URL("dist/blog/rss.xml", site), "utf8");
+  for (const post of posts) {
+    assert.ok(index.includes(\`href="/FastVideo\${post}"\`), \`\${post} is missing from the index\`);
+    assert.ok(feed.includes(\`/FastVideo\${post}</link>\`), \`\${post} is missing from the feed\`);
+  }
+});
