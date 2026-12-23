@@ -62,7 +62,7 @@ const Heading = lead ? "h2" : "h3";
   }
   /* The shade keeps white text readable on any cover. */
   div {
-    position: relative;
+    z-index: 1; /* over the picture; not `position`, so the link below fills the whole card */
     padding: 4rem 1.5rem 1.375rem;
     background: linear-gradient(to top, rgb(0 0 0 / 0.92), rgb(0 0 0 / 0.78) 55%, transparent);
   }

@@ -198,6 +198,9 @@ async function convertPage(path, oldHeadings = {}, from = path) {
 /** Copy docs/blog, with the images and clips kept beside each post. Also runs on every save in `npm run write`. */
 export async function transferBlog() {
   const from = join(source, "blog");
+  // Start empty, so a deleted post or a removed cover does not stay on the site.
+  for (const old of [join(content, "blog"), join(generated, "covers"), join(publicDir, "assets/blog")])
+    await rm(old, { recursive: true, force: true });
   if (!existsSync(from)) return;
   for (const file of await files(from)) {
     const target = join(content, "blog", relative(from, file)).replace(/\.md$/, ".mdx");

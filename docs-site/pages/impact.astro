@@ -89,7 +89,7 @@ const times = (before: number, after: number) => {
       <span class="key"></span> FastVideo <span class="key theirs"></span> the original model. Data in the table below and in{" "}
       <a class="link" href="https://haoailab.com/blogs/">our posts</a>.
     </figcaption>
-    <table class="hidden">
+    <table>
       <caption>Generation time for each second of video</caption>
       <thead><tr><th>Model</th><th>GPU</th><th>Seconds</th></tr></thead>
       <tbody>
@@ -238,12 +238,33 @@ const times = (before: number, after: number) => {
   .key.theirs {
     margin-inline-start: 0.75rem;
   }
-  .hidden {
-    position: absolute;
-    inline-size: 1px;
-    block-size: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
+  figure table {
+    inline-size: 100%;
+    margin-block-start: 1.5rem;
+    border-collapse: collapse;
+    font-size: 0.875rem;
+    font-variant-numeric: tabular-nums;
+    text-align: start;
+  }
+  figure :is(th, td) {
+    padding-block: 0.5rem;
+    border-block-end: 1px solid var(--fv-line);
+    font-weight: 400;
+    text-align: start;
+  }
+  figure :is(th, caption) {
+    color: var(--blume-muted-foreground);
+    text-align: start;
+  }
+  /* The chart has its labels on wider screens, so there the table is for screen readers only. */
+  @media (min-width: 48rem) {
+    figure table {
+      position: absolute;
+      inline-size: 1px;
+      block-size: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
   }
   .scroll {
     overflow-x: auto;

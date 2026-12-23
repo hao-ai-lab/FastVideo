@@ -117,6 +117,20 @@ test("the about page lists the channels and the contacts", async ({ page }) => {
     await expect(page.locator("main").getByRole("link", { name, exact: true })).toBeVisible();
 });
 
+test("clicking a post's cover opens the post", async ({ page }) => {
+  await page.goto("/FastVideo/blog");
+  const card = page.locator("article").first();
+  const onTop = await card.evaluate((element) => {
+    element.scrollIntoView();
+    const { left, top } = element.getBoundingClientRect();
+    return document
+      .elementFromPoint(left + 20, top + 80)
+      ?.closest("a")
+      ?.getAttribute("href");
+  });
+  expect(onTop).toBe(await card.locator("a").getAttribute("href"));
+});
+
 test("home and Impact lead to the projects built on FastVideo", async ({ page }) => {
   for (const [from, name] of [
     ["", "projects and papers built on FastVideo"],
