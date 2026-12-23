@@ -10,8 +10,8 @@ permissions:
 
 jobs:
   trigger:
-    # Immutable ID of the canonical repository; forks have a different ID.
-    if: github.repository_id == '877649153'
+    # Skip forks; the canonical repository is never a fork.
+    if: github.event.repository.fork == false
     runs-on: ubuntu-latest
     steps:
       - name: Trigger weekly full suite on Slinky Slurm

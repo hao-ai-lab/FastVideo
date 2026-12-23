@@ -61,7 +61,7 @@ jobs:
     # on an in-scope main push (inputs are null on push). The repository guard
     # keeps forks from building or publishing images; manual dispatch works in
     # the canonical repository.
-    if: ${{ github.repository_id == '877649153' && (github.event_name == 'push' || github.event.inputs.build_cuda_matrix == 'true') }}
+    if: ${{ github.event.repository.fork == false && (github.event_name == 'push' || github.event.inputs.build_cuda_matrix == 'true') }}
     strategy:
       fail-fast: false
       matrix:
@@ -221,7 +221,7 @@ jobs:
   # Publish a single-architecture variant so the self-hosted CI runner can reuse
   # the exact prebuilt kernel instead of compiling it in every job.
   build-ci-runner-image:
-    if: ${{ github.repository_id == '877649153' && (github.event_name == 'push' || github.event.inputs.build_ci_runner_image == 'true') }}
+    if: ${{ github.event.repository.fork == false && (github.event_name == 'push' || github.event.inputs.build_ci_runner_image == 'true') }}
     uses: ./.github/workflows/_template-build-image.yml
     with:
       python_version: '3.12'
