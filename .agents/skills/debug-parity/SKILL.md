@@ -17,9 +17,10 @@ description: Find where a FastVideo model, VAE, encoder, or pipeline diverges fr
    `FASTVIDEO_ATTENTION_BACKEND=TORCH_SDPA` while locating the difference.
 3. **Find the first divergent layer** with activation tracing
    (`docs/contributing/activation_trace.md`). The environment variables alone
-   attach hooks only to a pipeline's `transformer`. In a standalone script,
-   call `attach_activation_trace(model)` from
-   `fastvideo/hooks/activation_trace.py` yourself.
+   attach hooks only to a pipeline's `transformer`. In a standalone script, set
+   them and also call `attach_activation_trace(model)` from
+   `fastvideo/hooks/activation_trace.py`, then `detach_activation_trace` on the
+   result.
 4. For a component that already has a golden gate
    (`fastvideo/tests/golden_gate/`), run it; for Wan,
    `bash scripts/validate_wan.sh all`. See `docs/contributing/testing.md`.

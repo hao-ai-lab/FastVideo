@@ -49,9 +49,9 @@ Each of these broke here. The number is the upstream pull request.
 - **Kernel builds disagree on keywords.** Pass optional arguments only when the
   installed signature declares them; see `_accepted` in
   `attention/utils/flash_attn_cute.py` (2043).
-- **Gate GPU tests on the architectures the kernel is built for.**
-  `attn_qat_infer` builds only for sm_120a and sm_121a, so a `>= 10` capability
-  check ran on sm_100 and failed (2112).
+- **Gate GPU tests on the architectures the kernel is built for.** The
+  `fp4attn` extension is built only for sm_120a and sm_121a, so tests behind a
+  `>= 10` capability check ran on sm_100 and failed (2112).
 - **Masks and scale must match SDPA.** An integer mask means 0/1 validity, and
   `softmax_scale` must reach every path, including the one without padding
   (2080).
