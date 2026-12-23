@@ -97,6 +97,14 @@ const Heading = lead ? "h2" : "h3";
     margin-block-start: 0.75rem;
     color: rgb(255 255 255 / 0.85);
   }
+  @media (max-width: 39.99rem) {
+    article:not(.lead) {
+      aspect-ratio: 16 / 9;
+    }
+    .lead {
+      aspect-ratio: 4 / 5;
+    }
+  }
   @media (min-width: 60rem) {
     .lead {
       aspect-ratio: 2 / 1;

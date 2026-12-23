@@ -17,6 +17,9 @@ import { channels } from "../../lib/community.ts";
 </ul>
 
 <style>
+  .channels {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
   li {
     position: relative;
   }
@@ -33,11 +36,6 @@ import { channels } from "../../lib/community.ts";
   }
   li:hover a {
     color: var(--blume-accent);
-  }
-  @media (min-width: 40rem) {
-    .channels {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
   }
   @media (min-width: 60rem) {
     .channels {

@@ -1,17 +1,20 @@
 ---
-/** Horizontal bars, the first one ours: <Bars unit="s" values={{ FastVideo: 3.1, Baseline: 5.2 }} /> */
+/** Horizontal bars, the first one ours: <Bars unit="s" values={{ FastVideo: 3.1, Baseline: 5.2 }} caption="Lower is better." /> */
+import Figure from "./Figure.astro";
+
 interface Props {
   values: Record<string, number>;
   unit?: string;
   caption?: string;
+  id?: string;
 }
-const { values, unit = "", caption } = Astro.props;
+const { values, unit = "", ...rest } = Astro.props;
 const rows = Object.entries(values);
 const most = Math.max(...rows.map(([, value]) => value));
 ---
 
-<figure class="not-prose">
-  <dl>
+<Figure {...rest}>
+  <dl class="chart-panel">
     {
       rows.map(([name, value]) => (
         <div>
@@ -24,24 +27,18 @@ const most = Math.max(...rows.map(([, value]) => value));
       ))
     }
   </dl>
-  {caption && <figcaption>{caption}</figcaption>}
-</figure>
+</Figure>
 
 <style>
-  figure {
-    margin: 2rem 0;
-  }
   dl {
     display: grid;
-    gap: 0.625rem;
+    gap: 0.75rem;
     margin: 0;
+    padding: 1.5rem;
+    border: 1px solid var(--fv-line);
+    background: var(--fv-surface);
     font-size: 0.875rem;
-  }
-  dl div {
-    display: grid;
-    grid-template-columns: minmax(6rem, 10rem) minmax(0, 1fr);
-    align-items: center;
-    gap: 1rem;
+    line-height: 1.4;
   }
   dd {
     display: grid;
@@ -53,15 +50,17 @@ const most = Math.max(...rows.map(([, value]) => value));
   }
   span {
     block-size: 1.5rem;
-    border-radius: 2px;
     background: color-mix(in srgb, var(--blume-foreground) 18%, transparent);
   }
   div:first-child > dd > span {
     background: var(--fv-run);
   }
-  figcaption {
-    margin-block-start: 0.75rem;
-    color: var(--blume-muted-foreground);
-    font-size: 0.8125rem;
+  @media (min-width: 40rem) {
+    dl div {
+      display: grid;
+      grid-template-columns: 9rem minmax(0, 1fr);
+      align-items: center;
+      gap: 1rem;
+    }
   }
 </style>
