@@ -1,7 +1,7 @@
 [
   {
-    "label": "Welcome",
-    "href": "/"
+    "label": "Overview",
+    "href": "/overview"
   },
   {
     "label": "Fast Models",

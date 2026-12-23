@@ -44,50 +44,70 @@ test("GitHub rate limits leave a usable Star link without a fabricated count", a
 });
 
 test("documentation navigation opens transferred guides", async ({ page }) => {
-  await page.goto("/FastVideo");
-  await expect(page.getByRole("heading", { name: "Welcome to FastVideo", exact: true })).toBeVisible();
+  await page.goto("/FastVideo/overview");
+  await expect(page.getByRole("heading", { level: 1, name: "Overview", exact: true })).toBeVisible();
   await page.locator("#blume-nav-drawer").getByRole("link", { name: "Installation", exact: true }).click();
   await expect(page).toHaveURL(/getting_started\/installation/, { timeout: 30000 });
   await expect(page.getByRole("heading", { level: 1 })).toBeVisible({ timeout: 30000 });
 });
 
-test("the welcome page introduces the project and opens the cookbook", async ({ page }) => {
-  await page.goto("/FastVideo");
-  const logo = page.getByRole("heading", { level: 1, name: "Welcome to FastVideo" }).getByRole("img");
-  await expect(logo).toBeVisible();
-  expect(await logo.evaluate((image: HTMLImageElement) => image.complete && image.naturalWidth > 0)).toBe(true);
-  const column = await page.locator(".home-page").boundingBox();
-  const image = await logo.boundingBox();
-  expect(Math.abs(image!.x + image!.width / 2 - (column!.x + column!.width / 2))).toBeLessThan(2);
-  await expect(page.getByRole("link", { name: "Hao AI Lab", exact: true })).toHaveAttribute(
-    "href",
-    "https://haoailab.com/",
-  );
-  const lab = page.locator(".home-lab-link img");
-  expect(await lab.evaluate((image: HTMLImageElement) => image.complete && image.naturalWidth > 0)).toBe(true);
-  const trending = page.locator(".home-trendshift a");
-  await expect(trending).toHaveAttribute(
-    "href",
-    "https://trendshift.io/repositories/14509?utm_source=repository-badge&utm_medium=badge&utm_campaign=badge-repository-14509",
-  );
-  await expect(trending.locator("img")).toHaveAttribute("src", "https://trendshift.io/api/badge/repositories/14509");
-  await expect(page.locator(".home-news time")).toHaveCount(2);
-  await expect(page.locator(".home-news")).toContainText("PAN 2");
-  await expect(page.getByRole("heading", { name: "Projects and research", exact: false })).toBeVisible();
-  await expect(page.getByRole("link", { name: "DanceGRPO", exact: true })).toBeVisible();
-  await expect(page.getByText("Use the navigation menu on the left to explore different sections:")).toHaveCount(0);
-  await expect(page.getByText("About FastVideo and performance overview", { exact: true })).toHaveCount(0);
-  await expect(page.locator(".home-page > p").first()).toContainText(
-    "FastVideo is an inference and post-training framework",
-  );
-  await page.getByRole("link", { name: /^Cookbook Choose a model recipe/ }).click();
-  await expect(page).toHaveURL(/FastVideo\/cookbook/);
-  await expect(page.getByRole("heading", { name: "Cookbook", exact: true })).toBeVisible();
+test("the home page leads to the docs, the cookbook and the blog", async ({ page }) => {
+  for (const [name, url] of [
+    ["Get started", /getting_started\/quick_start/],
+    ["Browse recipes", /\/cookbook/],
+    ["All posts", /\/blog/],
+  ] as const) {
+    await page.goto("/FastVideo");
+    await page.getByRole("link", { name, exact: true }).click();
+    await expect(page).toHaveURL(url);
+    await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
+  }
 });
 
-test("Fast Models connects the homepage, family collections, and checkpoints", async ({ page }) => {
+test("choosing a machine switches the clip", async ({ page }) => {
+  await page.route("**/*.mp4", (route) => route.abort());
   await page.goto("/FastVideo");
-  await page.locator(".home-project-links").getByRole("link", { name: "Fast Models", exact: true }).click();
+  const video = page.locator("machine-picker video");
+  await expect(video).toHaveAttribute("src", /rtx5090/);
+  await page.getByRole("radio", { name: /DGX Spark/ }).check({ force: true });
+  await expect(video).toHaveAttribute("src", /spark-1x/);
+  await expect(video).toHaveAttribute("poster", /dgx-spark/);
+});
+
+test("the home page clip waits for the reader when motion is reduced", async ({ page }) => {
+  const clips: string[] = [];
+  await page.route("**/*.mp4", (route) => {
+    clips.push(route.request().url());
+    return route.abort();
+  });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto("/FastVideo");
+  await expect(page.getByRole("button", { name: "Play", exact: true })).toBeVisible();
+  expect(clips).toEqual([]);
+  await page.getByRole("button", { name: "Play", exact: true }).click();
+  await expect.poll(() => clips.length).toBeGreaterThan(0);
+});
+
+test("the blog lists posts newest first", async ({ page }) => {
+  await page.goto("/FastVideo/blog");
+  const dates = await page
+    .locator("main time")
+    .evaluateAll((times) => times.map((time) => time.getAttribute("datetime")!));
+  expect(dates.length).toBeGreaterThan(20);
+  expect(dates).toEqual([...dates].sort().reverse());
+});
+
+test("the home page, blog and overview fit a phone", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  for (const path of ["", "/blog", "/overview"]) {
+    await page.goto("/FastVideo" + path);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
+  }
+});
+
+test("Fast Models connects the overview, family collections, and checkpoints", async ({ page }) => {
+  await page.goto("/FastVideo/overview");
+  await page.locator("#blume-nav-drawer").getByRole("link", { name: "Fast Models", exact: true }).click();
   await expect(page).toHaveURL(/FastVideo\/fast-models$/);
   await expect(page.getByRole("heading", { level: 1, name: "Fast Models", exact: true })).toBeVisible();
   for (const family of ["FastH3", "FastWan", "FastMetal"]) {
@@ -157,14 +177,6 @@ test("search finds a transferred guide and opens it by keyboard", async ({ page 
   await expect(page).toHaveURL(/FastVideo\/inference\/offloading/, { timeout: 30000 });
 });
 
-test("the welcome cards reflow on mobile without horizontal scrolling", async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto("/FastVideo");
-  await expect(page.getByRole("heading", { name: "Welcome to FastVideo", exact: true })).toBeVisible();
-  await expect(page.getByRole("link", { name: /Quick start Generate/ })).toBeVisible();
-  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-});
-
 test("the model catalog filters by family and checkpoint name", async ({ page }) => {
   await page.goto("/FastVideo/fast-models");
   const catalog = page.locator(".model-catalog");
@@ -186,7 +198,7 @@ test("the model catalog filters by family and checkpoint name", async ({ page })
 });
 
 test("hardware guides are grouped below general inference tasks", async ({ page }) => {
-  await page.goto("/FastVideo");
+  await page.goto("/FastVideo/overview");
   const nav = page.locator("#blume-nav-drawer");
   await expect(nav.getByRole("link", { name: "Two DGX Sparks", exact: true })).not.toBeVisible();
   await nav.getByText("Hardware", { exact: true }).click();
@@ -221,36 +233,4 @@ test("hardware overview distinguishes runtime support and AMD documentation limi
   await page.getByRole("link", { name: "ROCm support and current limits", exact: true }).click();
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("AMD and ROCm");
   await expect(page.locator("article")).toContainText("not currently documented");
-});
-
-test("homepage project buttons have visible borders in dark mode", async ({ page }) => {
-  await page.emulateMedia({ colorScheme: "dark" });
-  await page.goto("/FastVideo");
-  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
-  const colors = await page.locator(".home-project-links a").evaluateAll((links) =>
-    links.map((link) => {
-      const style = getComputedStyle(link);
-      return {
-        border: style.borderTopColor,
-        width: style.borderTopWidth,
-        background: getComputedStyle(document.body).backgroundColor,
-      };
-    }),
-  );
-  expect(colors).toHaveLength(3);
-  for (const color of colors) {
-    expect(color.width).toBe("1px");
-    const luminance = (value: string) => {
-      const channels = value
-        .match(/[\d.]+/g)!
-        .slice(0, 3)
-        .map(Number)
-        .map((channel) => (value.startsWith("color(srgb") ? channel : channel / 255))
-        .map((channel) => (channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4));
-      return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
-    };
-    const border = luminance(color.border);
-    const background = luminance(color.background);
-    expect((Math.max(border, background) + 0.05) / (Math.min(border, background) + 0.05)).toBeGreaterThanOrEqual(3);
-  }
 });

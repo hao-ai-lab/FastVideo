@@ -19,10 +19,23 @@ export default defineConfig({
   navigation: {
     actions: [{ label: "GitHub", href: "https://github.com/hao-ai-lab/FastVideo" }],
     tabs: [
-      { label: "Documentation", path: "/" },
+      { label: "Docs", path: "/", href: "/overview" },
       { label: "Cookbook", path: "/cookbook" },
+      { label: "Blog", path: "/blog" },
     ],
     sidebar: { items: JSON.parse(readFileSync(new URL("./.generated/navigation.json", import.meta.url), "utf8")) },
+  },
+  footer: {
+    links: [
+      { label: "Docs", href: "/overview" },
+      { label: "Blog", href: "/blog" },
+      { label: "Contributing", href: "/contributing/overview" },
+      { label: "Hao AI Lab", href: "https://haoailab.com/" },
+    ],
+    socials: {
+      github: "https://github.com/hao-ai-lab/FastVideo",
+      slack: "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOkgpvJRoceuZjNP7pXxJA",
+    },
   },
   // Keep the production prefix in local builds so asset-path regressions are visible.
   deployment: { site: "https://haoailab.com", base: "/FastVideo" },

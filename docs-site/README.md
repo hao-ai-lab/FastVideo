@@ -4,8 +4,6 @@ Blume builds the documentation and React cookbook at
 [haoailab.com/FastVideo](https://haoailab.com/FastVideo/). This PR replaces the
 previous MkDocs site using the existing GitHub Pages publishing workflow.
 
-![Documentation homepage](docs-preview.jpg)
-
 ![Fast Models catalog](fast-models-preview.jpg)
 
 ## Develop and validate
@@ -16,7 +14,7 @@ Python 3.12. `npm run dev --prefix docs-site` serves under `/FastVideo`.
 `npm run build --prefix docs-site` prepares the content and writes `dist/`.
 `npm run preview --prefix docs-site` serves that static build.
 
-Edit canonical guides under `docs/`, the welcome page under `content/`, the model
+Edit canonical guides under `docs/`, the home page and blog index under `pages/`, the model
 catalog in `lib/fast-models.ts`, and sidebar grouping in `navigation.json`.
 Preparation regenerates `.generated/` and `public/`; neither is an editable copy.
 
@@ -45,17 +43,22 @@ readers a single starting point for CUDA, MLX and ROCm.
   the existing Pages actions. Deployment runs only on `main`. The domain,
   environment and `/FastVideo` prefix are unchanged.
 
-## Homepage and catalog
+## Home page, blog and catalog
 
-The welcome page uses Blume frame mode for its centered logo and accessible
-heading. News comes from the first two dated entries under `NEWS` in the root
-README; projects come from its Awesome work section. The original introduction
-and key features come from canonical `docs/index.md`.
+`pages/index.astro` is the home page and `pages/blog/index.astro` the blog index. The
+home page's model times and projects are in `lib/home.ts`, and the clips in
+`components/home/machines.ts`. Every time shown must match the post it links to.
+`content/overview.mdx` opens the docs, with key features from `docs/index.md`.
+
+A new blog post is a page at `docs/blog/<slug>.md` with `title`, `description`, `date`
+and `type: blog` in its frontmatter, plus `authors` if it is not from the whole team. It then appears on the blog index, the home page
+and the RSS feed at `/blog/rss.xml`. To give it a cover, add
+`components/blog/covers/<slug>.webp`. `lib/posts.ts` lists the posts published on the
+Hao AI Lab blog.
 
 The star button fetches GitHub's public repository count on load and every five
 minutes while visible. Failed initial requests show "Star"; failed refreshes
-retain the previous count. No credentials are used. The Trendshift badge loads
-from Trendshift. The lab mark in `assets/hao-ai-lab.png` is the supplied image.
+retain the previous count. No credentials are used.
 
 Fast Models uses family cards, setup links, family filters, search, and consistent
 checkpoint rows. The curated links were checked against the public Hugging Face

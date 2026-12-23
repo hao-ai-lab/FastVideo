@@ -1,4 +1,5 @@
 import { modelDirectory } from "../lib/cookbook-pages.ts";
+import { formatDay } from "../lib/posts.ts";
 /** Rebuild the Blume view from canonical Markdown and the existing Python reference renderer. */
 import { execFileSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
@@ -6,7 +7,6 @@ import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promi
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse, stringify } from "yaml";
-import { readReadmeSections, README_HEADINGS } from "../lib/readme.mjs";
 
 const site = fileURLToPath(new URL("../", import.meta.url));
 const repo = resolve(site, "..");
@@ -19,7 +19,7 @@ const routeFor = (file) =>
   "/" +
   file
     .replace(/\\/g, "/")
-    .replace(/\.(md|mdx)$/, "")
+    .replace(/\.(md|mdx|astro)$/, "")
     .replace(/(^|\/)index$/, "")
     .replace(/\/$/, "");
 
@@ -201,6 +201,10 @@ export async function transferDocs() {
     // GitHub's buttons remain ordinary links; no third-party script is needed in the new shell.
     let converted = rewriteLinks(pinned, rel).replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, "");
     converted = converted.replace(/^(\s*`{3,})slurm\b/gm, "$1bash");
+    if (data.type === "blog") {
+      const authors = [data.authors ?? "FastVideo Team"].flat().map((author) => author.name ?? author);
+      converted = `${formatDay(data.date)} · ${authors.join(", ")}\n\n${converted}`;
+    }
     if (path.endsWith(".mdx"))
       converted = converted.replace(
         /<style>([\s\S]*?)<\/style>/g,
@@ -249,37 +253,6 @@ export async function transferDocs() {
   if (documentation < 0) throw new Error("The homepage documentation section boundary needs updating.");
   await writeFile(join(content, "_snippets/home-details.mdx"), asMdx(originalHome.slice(section, documentation)));
 
-  // The README owns announcements and the community list; the welcome page renders a short news digest.
-  const readme = await readFile(join(repo, "README.md"), "utf8");
-  const { news, projects } = readReadmeSections(readme);
-  if (!news || !projects) {
-    const accepted = (names) => names.map((name) => `"## ${name.replace(/\b\w/g, (c) => c.toUpperCase())}"`).join(", ");
-    throw new Error(
-      `README section not found. Accepted news headings: ${accepted(README_HEADINGS.news)}. ` +
-        `Accepted project headings: ${accepted(README_HEADINGS.projects)}.`,
-    );
-  }
-  const recent = news.slice(0, 2).map(({ date, text }) => {
-    const links = [...text.matchAll(/\[([^\]]+)\]\(([^)]+)\)/g)];
-    const headline = text
-      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-      .split(/:\s|\.\s/)[0]
-      .replace(/\.$/, "");
-    const href = links.at(-1)?.[2] ?? "https://haoailab.com/FastVideo/news/";
-    const iso = date.replaceAll("/", "-");
-    const label = new Intl.DateTimeFormat("en", {
-      month: "short",
-      day: "numeric",
-      year: "numeric",
-      timeZone: "UTC",
-    }).format(new Date(iso));
-    return `<li><time dateTime="${iso}">${label}</time><a href={${JSON.stringify(href)}}>{${JSON.stringify(headline)}}</a></li>`;
-  });
-  await writeFile(
-    join(content, "_snippets/home-news.mdx"),
-    `<section className="home-news not-prose" aria-labelledby="recent-news">\n<div className="home-news-heading"><h2 id="recent-news">Recent news</h2><a className="home-news-more" href="https://haoailab.com/FastVideo/news/">All announcements →</a></div>\n<ul>\n${recent.join("\n")}\n</ul>\n</section>\n`,
-  );
-  await writeFile(join(content, "_snippets/home-projects.mdx"), asMdx(projects.trim()));
   await rm(join(content, "index.md"));
   await rm(join(content, "cookbook/index.md"), { force: true });
   await rm(join(content, "cookbook/index.mdx"), { force: true });
@@ -314,6 +287,8 @@ export async function transferDocs() {
       )
       .map((path) => routeFor(relative(content, path))),
   );
+  // Custom Astro pages.
+  for (const path of await files(join(site, "pages"))) routes.add(routeFor(relative(join(site, "pages"), path)));
   const navigation = JSON.parse(await readFile(join(site, "navigation.json"), "utf8"));
   function checkNavigation(items) {
     for (const item of items) {

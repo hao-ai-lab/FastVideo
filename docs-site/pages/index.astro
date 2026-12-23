@@ -1,0 +1,355 @@
+---
+import { Code } from "astro:components";
+import Page from "../components/Page.astro";
+import MachinePicker from "../components/home/MachinePicker.astro";
+import PostCard from "../components/blog/PostCard.astro";
+import { allPosts } from "../components/blog/posts.ts";
+import GitHubStars from "../islands/GitHubStars.tsx";
+import { sitePath } from "../lib/cookbook-pages.ts";
+import { models, projects } from "../lib/home.ts";
+
+const posts = (await allPosts()).slice(0, 3);
+const description =
+  "FastVideo runs open video models on NVIDIA GPUs, DGX Spark and Macs. The same codebase trains, distills and quantizes them.";
+
+const run = `from fastvideo import VideoGenerator
+
+generator = VideoGenerator.from_pretrained(
+    "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
+    num_gpus=1,
+)
+generator.generate_video(
+    "A raccoon peers through a field of sunflowers.",
+    output_path="videos/",
+    save_video=True,
+)`;
+const train = `# Distill Wan2.1 with DMD2
+CONFIGS=examples/train/configs
+NUM_GPUS=8 bash examples/train/run.sh \\
+    $CONFIGS/distribution_matching/wan/dmd2_t2v.yaml
+
+# Or fine-tune it on your own videos
+NUM_GPUS=4 bash examples/train/run.sh \\
+    $CONFIGS/fine_tuning/wan/t2v.yaml`;
+const themes = { light: "github-light", dark: "github-dark" } as const;
+---
+
+<Page title="FastVideo: fast video generation on hardware you own" description={description}>
+  <div class="home">
+    <header id="welcome-to-fastvideo">
+      <h1>Fast video generation on hardware you own</h1>
+      <div>
+        <p>{description}</p>
+        <div class="actions">
+          <a class="primary" href={sitePath("/getting_started/quick_start")}>Get started</a>
+          <GitHubStars client:load />
+        </div>
+      </div>
+    </header>
+
+    <MachinePicker />
+
+    <section id="key-features" aria-labelledby="run-and-train">
+      <h2 id="run-and-train">Run a model, then make it faster</h2>
+      <div class="pair">
+        <div>
+          <h3>Inference</h3>
+          <p>
+            One Python API across model families, with sparse attention, 4-bit and 8-bit weights, offloading and
+            multi-GPU parallelism. Serve it from the <a href={sitePath("/inference/cli")}>CLI</a>, an{" "}
+            <a href={sitePath("/cookbook/openai-api")}>OpenAI-compatible API</a> or{" "}
+            <a href={sitePath("/inference/comfyui")}>ComfyUI</a>.
+          </p>
+          <Code code={run} lang="python" themes={themes} defaultColor={false} />
+          <a class="more" href={sitePath("/cookbook")}>Browse recipes</a>
+        </div>
+        <div>
+          <h3>Training</h3>
+          <p>
+            The same codebase covers <a href={sitePath("/training/finetune")}>fine-tuning and LoRA</a>,{" "}
+            <a href={sitePath("/distillation/dmd")}>step distillation</a> and{" "}
+            <a href={sitePath("/training/attn_qat")}>quantization-aware training</a>. In the modular trainer, a run is
+            one YAML file.
+          </p>
+          <Code code={train} lang="bash" themes={themes} defaultColor={false} />
+          <a class="more" href={sitePath("/training/overview")}>Training guide</a>
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="models">
+      <h2 id="models">Models we have made fast</h2>
+      <p class="lead">
+        Open weights, with the time we measured for each. Settings differ between rows, so follow the link before
+        comparing them.
+      </p>
+      <ul class="models">
+        {
+          models.map((model) => (
+            <li>
+              <h3>
+                <a href={model.guide.startsWith("/") ? sitePath(model.guide) : model.guide}>{model.name}</a>
+              </h3>
+              <p>{model.what}</p>
+              <p class="measured">
+                <strong>{model.time}</strong>
+                <a href={model.source}>{model.setup}</a>
+              </p>
+            </li>
+          ))
+        }
+      </ul>
+      <p class="also">
+        FastVideo also runs Wan, HunyuanVideo, LTX, Cosmos and others. See the{" "}
+        <a href={sitePath("/inference/support_matrix")}>support matrix</a>.
+      </p>
+    </section>
+
+    <section aria-labelledby="blog">
+      <div class="heading">
+        <h2 id="blog">From the blog</h2>
+        <a class="more" href={sitePath("/blog")}>All posts</a>
+      </div>
+      <div class="posts">{posts.map((post) => <PostCard post={post} />)}</div>
+    </section>
+
+    <section id="documentation" aria-labelledby="projects">
+      <h2 id="projects">Built on FastVideo</h2>
+      <ul class="projects">
+        {
+          projects.map((project) => (
+            <li>
+              <a href={project.href}>{project.name}</a>
+              <span>{project.what}</span>
+            </li>
+          ))
+        }
+      </ul>
+    </section>
+
+    <section class="community" aria-labelledby="community">
+      <h2 id="community">Work on it with us</h2>
+      <p>
+        FastVideo is Apache 2.0. It started at <a href="https://haoailab.com/">Hao AI Lab</a>, UC San Diego, and is
+        developed in the open. Read the{" "}
+        <a href={sitePath("/contributing/overview")}>contributing guide</a>, ask in{" "}
+        <a href="https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOkgpvJRoceuZjNP7pXxJA">Slack</a>, or
+        join the <a href="https://github.com/hao-ai-lab/FastVideo/discussions/982">weekly developer meeting</a>.
+      </p>
+    </section>
+  </div>
+</Page>
+
+<style>
+  .home {
+    --line: color-mix(in srgb, var(--blume-foreground) 16%, transparent);
+    max-inline-size: 76rem;
+    margin-inline: auto;
+    padding: 4rem 1.5rem 6rem;
+  }
+  header {
+    display: grid;
+    gap: 1.5rem 2.5rem;
+    margin-block-end: 3rem;
+  }
+  h1 {
+    max-inline-size: 14ch;
+    margin: 0;
+    font-size: clamp(2.5rem, 6.5vw, 4.75rem);
+    font-weight: 600;
+    line-height: 1.02;
+    text-wrap: balance;
+  }
+  header p {
+    max-inline-size: 38rem;
+    margin: 0 0 1.5rem;
+    color: var(--blume-muted-foreground);
+    font-size: 1.1875rem;
+    line-height: 1.55;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+  }
+  .actions :global(a) {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    min-block-size: 2.75rem;
+    padding-inline: 1.125rem;
+    border: 1px solid var(--line);
+    border-radius: 0.5rem;
+    font-size: 0.9375rem;
+    font-weight: 500;
+  }
+  .actions :global(a:hover) {
+    background: var(--blume-muted);
+  }
+  .actions a.primary {
+    border-color: #2a5fef;
+    background: #2a5fef;
+    color: #fff;
+  }
+  .actions a.primary:hover {
+    background: #1f50d6;
+  }
+  section {
+    margin-block-start: 7rem;
+  }
+  h2 {
+    margin: 0;
+    font-size: clamp(1.75rem, 3.5vw, 2.25rem);
+    font-weight: 600;
+    line-height: 1.15;
+    letter-spacing: -0.035em;
+  }
+  h3 {
+    margin: 0;
+    font-size: 1.125rem;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+  }
+  section p {
+    color: var(--blume-muted-foreground);
+    line-height: 1.6;
+  }
+  section p a,
+  .more {
+    color: var(--blume-foreground);
+    text-decoration: underline;
+    text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
+    text-underline-offset: 0.25em;
+  }
+  section p a:hover,
+  .more:hover {
+    text-decoration-color: currentColor;
+  }
+  .more {
+    font-size: 0.9375rem;
+    font-weight: 500;
+  }
+  .lead,
+  .community p {
+    max-inline-size: 42rem;
+    margin: 0.75rem 0 0;
+    font-size: 1.0625rem;
+  }
+  .pair {
+    display: grid;
+    gap: 3rem 2.5rem;
+    margin-block-start: 2rem;
+  }
+  .pair > div {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    min-inline-size: 0;
+  }
+  .pair p {
+    margin: 0.5rem 0 1.25rem;
+  }
+  .pair :global(pre) {
+    flex: 1;
+    inline-size: 100%;
+    margin: 0 0 1.25rem;
+    padding: 1.25rem;
+    overflow-x: auto;
+    border: 1px solid var(--line);
+    border-radius: 0.5rem;
+    background: transparent;
+    font-size: 0.8125rem;
+    line-height: 1.65;
+  }
+  .pair :global(pre span) {
+    color: var(--shiki-light);
+  }
+  :global([data-theme="dark"]) .pair :global(pre span) {
+    color: var(--shiki-dark);
+  }
+  ul {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .models {
+    margin-block-start: 2rem;
+    border-block-start: 1px solid var(--line);
+  }
+  .models li {
+    display: grid;
+    gap: 0.25rem 2rem;
+    padding-block: 1.25rem;
+    border-block-end: 1px solid var(--line);
+  }
+  .models p {
+    margin: 0;
+  }
+  .models h3 a:hover,
+  .projects a:hover {
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
+  }
+  .measured strong {
+    display: inline-block;
+    min-inline-size: 5.5rem;
+    color: var(--blume-foreground);
+    font-size: 1.125rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.02em;
+  }
+  .measured a {
+    font-size: 0.875rem;
+  }
+  .also {
+    margin: 1.25rem 0 0;
+  }
+  .heading {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.5rem 1.5rem;
+  }
+  .posts {
+    display: grid;
+    gap: 2.5rem 2rem;
+    margin-block-start: 2rem;
+  }
+  .projects {
+    display: grid;
+    gap: 1.25rem 2.5rem;
+    margin-block-start: 2rem;
+  }
+  .projects a {
+    font-weight: 600;
+  }
+  .projects span {
+    display: block;
+    color: var(--blume-muted-foreground);
+    font-size: 0.9375rem;
+    line-height: 1.5;
+  }
+  @media (min-width: 48rem) {
+    .posts {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+    .projects {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+  @media (min-width: 60rem) {
+    header {
+      grid-template-columns: minmax(0, 1.75fr) minmax(19rem, 1fr);
+      align-items: end;
+    }
+    .pair {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .models li {
+      grid-template-columns: 13rem minmax(0, 1fr) minmax(0, 1.15fr);
+      align-items: baseline;
+    }
+  }
+</style>

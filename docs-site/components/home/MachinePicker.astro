@@ -1,0 +1,225 @@
+---
+import { machines } from "./machines.ts";
+const initial = machines[1];
+---
+
+<machine-picker class="picker">
+  <div class="screen">
+    <video
+      src={initial.clip}
+      poster={initial.poster.src}
+      width="832"
+      height="480"
+      preload="none"
+      muted
+      loop
+      playsinline
+      controls
+      aria-label="A corgi in a red bow tie presents the weather from a news desk"></video>
+    <div class="buttons" hidden>
+      <button type="button" data-play>Play</button>
+      <button type="button" data-sound aria-pressed="false">Sound</button>
+    </div>
+  </div>
+  <fieldset>
+    <legend>One prompt, five machines</legend>
+    {
+      machines.map((machine) => (
+        <label>
+          <input
+            type="radio"
+            name="machine"
+            value={machine.id}
+            checked={machine === initial}
+            data-clip={machine.clip}
+            data-poster={machine.poster.src}
+          />
+          <span class="name">{machine.name}</span>
+          <span class="detail">
+            {machine.memory} · {machine.model}
+          </span>
+          <span class="time">
+            {machine.seconds}
+            <abbr title="seconds">s</abbr>
+          </span>
+        </label>
+      ))
+    }
+    <p>
+      Prompt to finished MP4 on a warm server, for 5 seconds at 832×480 with sound. Measured in October 2026.{" "}
+      <a href="https://haoailab.com/blogs/fasth3-rtx/">How we measured</a>
+    </p>
+  </fieldset>
+</machine-picker>
+
+<script>
+  class MachinePicker extends HTMLElement {
+    observer?: IntersectionObserver;
+
+    connectedCallback() {
+      const video = this.querySelector("video")!;
+      const play = this.querySelector<HTMLButtonElement>("[data-play]")!;
+      const sound = this.querySelector<HTMLButtonElement>("[data-sound]")!;
+      const connection = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
+      let wanted = !matchMedia("(prefers-reduced-motion: reduce)").matches && !connection?.saveData;
+
+      video.controls = false;
+      play.parentElement!.hidden = false;
+      const start = () => void video.play().catch(() => {});
+      const sync = () => (play.textContent = video.paused ? "Play" : "Pause");
+      video.addEventListener("play", sync);
+      video.addEventListener("pause", sync);
+
+      play.addEventListener("click", () => {
+        wanted = video.paused;
+        if (wanted) start();
+        else video.pause();
+      });
+      sound.addEventListener("click", () => {
+        video.muted = !video.muted;
+        sound.setAttribute("aria-pressed", String(!video.muted));
+        if (!video.muted) {
+          wanted = true;
+          start();
+        }
+      });
+      this.addEventListener("change", (event) => {
+        const { clip, poster } = (event.target as HTMLInputElement).dataset;
+        video.poster = poster!;
+        video.src = clip!;
+        if (wanted) start();
+      });
+
+      this.observer = new IntersectionObserver(([entry]) => {
+        if (!entry.isIntersecting) video.pause();
+        else if (wanted) start();
+      });
+      this.observer.observe(video);
+    }
+
+    disconnectedCallback() {
+      this.observer?.disconnect();
+    }
+  }
+  if (!customElements.get("machine-picker")) customElements.define("machine-picker", MachinePicker);
+</script>
+
+<style>
+  .picker {
+    display: grid;
+    gap: 1.5rem 2.5rem;
+  }
+  .screen {
+    position: relative;
+    align-self: start;
+  }
+  video {
+    display: block;
+    inline-size: 100%;
+    block-size: auto;
+    aspect-ratio: 832 / 480;
+    border-radius: 0.5rem;
+    background: #000;
+  }
+  .buttons:not([hidden]) {
+    position: absolute;
+    inset: auto 0.75rem 0.75rem auto;
+    display: flex;
+    gap: 0.5rem;
+  }
+  button {
+    min-inline-size: 4.25rem;
+    padding: 0.5rem 0.875rem;
+    border-radius: 0.375rem;
+    background: rgb(0 0 0 / 0.72);
+    color: #fff;
+    font-size: 0.8125rem;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  button:hover {
+    background: #000;
+  }
+  button[aria-pressed="true"] {
+    background: #fff;
+    color: #000;
+  }
+  fieldset {
+    min-inline-size: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+  legend {
+    padding: 0 0 0.75rem;
+    font-size: 1.25rem;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+  }
+  label {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: 1rem;
+    padding: 0.75rem 0.875rem;
+    border-radius: 0.5rem;
+    cursor: pointer;
+  }
+  label:hover {
+    background: var(--blume-muted);
+  }
+  label:has(:checked) {
+    background: #2a5fef;
+    color: #fff;
+  }
+  label:has(:focus-visible) {
+    outline: 2px solid var(--blume-accent);
+    outline-offset: 2px;
+  }
+  input {
+    position: absolute;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .name {
+    font-weight: 600;
+  }
+  .detail {
+    grid-row: 2;
+    color: var(--blume-muted-foreground);
+    font-size: 0.8125rem;
+  }
+  label:has(:checked) .detail {
+    color: #fff;
+  }
+  .time {
+    grid-row: 1 / 3;
+    grid-column: 2;
+    font-size: 1.5rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.03em;
+  }
+  abbr {
+    margin-inline-start: 0.1em;
+    font-size: 1rem;
+    font-weight: 500;
+    text-decoration: none;
+  }
+  p {
+    margin: 0.75rem 0 0;
+    color: var(--blume-muted-foreground);
+    font-size: 0.8125rem;
+    line-height: 1.5;
+  }
+  p a {
+    color: var(--blume-foreground);
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
+  }
+  @media (min-width: 60rem) {
+    .picker {
+      grid-template-columns: minmax(0, 1.75fr) minmax(19rem, 1fr);
+    }
+  }
+</style>

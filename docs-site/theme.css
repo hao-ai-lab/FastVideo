@@ -38,147 +38,11 @@
   min-width: 0;
 }
 
-/* The welcome page uses the stock theme with a centered, compact project introduction. */
-.home-page {
-  max-inline-size: 48rem;
-  margin-inline: auto;
-}
-.home-hero {
-  text-align: center;
-  padding-block-start: 0.5rem;
-}
-.home-logo {
-  margin: 0 0 1rem;
-}
-.home-logo img {
-  display: block;
-  inline-size: 15rem;
-  max-inline-size: 100%;
-  block-size: auto;
-  margin-inline: auto;
-}
-.home-description {
-  margin: 0 auto 1rem;
-  max-inline-size: 38rem;
-  font-size: 1.125rem;
-  line-height: 1.5;
-  color: var(--blume-muted-foreground);
-}
-.home-project-links {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  align-items: center;
-  gap: 0.5rem;
-  margin-block-end: 0.75rem;
-}
-.home-project-links a {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
-  min-block-size: 2.75rem;
-  padding: 0.35rem 0.875rem;
-  border: 1px solid var(--blume-border);
-  border-radius: var(--radius);
-  color: var(--blume-foreground);
-  font-size: 0.8125rem;
-  font-weight: 500;
-  text-decoration: none;
-}
-[data-theme="dark"] .home-project-links a {
-  border-color: color-mix(in srgb, var(--blume-foreground) 38%, var(--blume-background));
-}
-.home-project-links a:hover {
-  background: var(--blume-muted);
-}
-.home-project-links svg {
-  flex-shrink: 0;
-}
 .home-github-stars {
   font-variant-numeric: tabular-nums;
 }
 .home-star {
   color: #eab308;
-}
-.home-lab-link img {
-  display: block;
-  object-fit: contain;
-  background: white;
-  border-radius: 3px;
-}
-.home-trendshift {
-  display: flex;
-  justify-content: center;
-  margin-block-end: 1.5rem;
-}
-.home-trendshift a {
-  display: block;
-  border-radius: 0.5rem;
-}
-.home-trendshift img {
-  display: block;
-  inline-size: 250px;
-  max-inline-size: 100%;
-  block-size: 55px;
-}
-.home-project-links p {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
-  margin: 0;
-}
-.home-page a:focus-visible {
-  outline: 2px solid var(--blume-accent);
-  outline-offset: 3px;
-}
-.home-news {
-  margin-block: 1.25rem 1.5rem;
-  padding-block: 1rem;
-  border-block: 1px solid var(--blume-border);
-  font-size: 0.875rem;
-}
-.home-news h2 {
-  margin: 0;
-  font-size: 0.875rem;
-  font-weight: 600;
-}
-.home-news-heading {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 0.5rem;
-  margin-block-end: 0.75rem;
-}
-.home-news ul {
-  display: grid;
-  gap: 0.5rem;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.home-news li {
-  display: grid;
-  grid-template-columns: 6.25rem minmax(0, 1fr);
-  gap: 0.75rem;
-  line-height: 1.5;
-}
-.home-news time,
-.home-news-more {
-  color: var(--blume-muted-foreground);
-  font-size: 0.8125rem;
-}
-.home-news a {
-  text-underline-offset: 0.2em;
-}
-.home-news-more {
-  display: inline-block;
-}
-@media (max-width: 30rem) {
-  .home-news li {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 0.1rem;
-  }
 }
 .cookbook select {
   min-height: 2.75rem;
@@ -1639,40 +1503,6 @@
 }
 .release-intro p + p {
   margin-block-start: 0.5rem;
-}
-.home-featured-model {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.875rem;
-  padding: 1rem;
-  margin-block: 1.25rem;
-  border: 1px solid var(--blume-border);
-  border-radius: 0.625rem;
-  color: var(--blume-foreground);
-  text-decoration: none;
-}
-.home-featured-model img {
-  display: block;
-  inline-size: 2.5rem;
-  block-size: 2.5rem;
-  border-radius: 0.5rem;
-}
-.home-featured-model > span:first-of-type {
-  flex: 1;
-}
-.home-featured-model small {
-  display: block;
-  color: var(--blume-muted-foreground);
-  font-size: 0.6875rem;
-  margin-block-end: 0.25rem;
-}
-.home-featured-model strong {
-  font-size: 0.875rem;
-  font-weight: 500;
-}
-.home-featured-action {
-  font-size: 0.75rem;
 }
 .recipe-request-code summary {
   padding-block: 0.25rem;
