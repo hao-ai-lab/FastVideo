@@ -38,7 +38,7 @@ jobs:
             echo "::error::The tagged commit is not on main."
             exit 1
           }
-          python scripts/release/release.py check "$TAG"
+          python scripts/release/release.py check "$TAG" --final
       - name: Publish Custom Node
         uses: Comfy-Org/publish-node-action@v1
         with:

@@ -63,11 +63,13 @@ def on_pypi(package: str, version: str) -> bool:
         raise
 
 
-def check(tag: str, stamp: bool) -> None:
+def check(tag: str, stamp: bool, final_only: bool) -> None:
     match = TAG.fullmatch(tag)
     if not match:
         raise SystemExit(f"{tag}: tags look like v0.3.0, v0.3.0rc1 or v0.3.0.post1")
     final, candidate = match.group(1), match.group(2) or ""
+    if final_only and candidate:
+        raise SystemExit(f"{tag} is a release candidate. Only final releases are published here.")
     if read_version() != final:
         raise SystemExit(f"{tag} needs version {final}, but the repository has {read_version()}")
     pins = set(KERNEL_PIN.findall((ROOT / "pyproject.toml").read_text(encoding="utf-8")))
@@ -90,9 +92,10 @@ def main() -> None:
     checker = commands.add_parser("check")
     checker.add_argument("tag")
     checker.add_argument("--stamp", action="store_true")
+    checker.add_argument("--final", action="store_true", help="reject release candidates")
     args = parser.parse_args()
     if args.command == "check":
-        check(args.tag, args.stamp)
+        check(args.tag, args.stamp, args.final)
         return
     match = TAG.fullmatch("v" + args.version)
     if not match or match.group(2):
