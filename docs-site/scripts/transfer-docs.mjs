@@ -198,17 +198,19 @@ async function convertPage(path, oldHeadings = {}, from = path) {
 /** Copy docs/blog, with the images and clips kept beside each post. Also runs on every save in `npm run write`. */
 export async function transferBlog() {
   const from = join(source, "blog");
-  // Start empty, so a deleted post or a removed cover does not stay on the site.
-  for (const old of [join(content, "blog"), join(generated, "covers"), join(publicDir, "assets/blog")])
-    await rm(old, { recursive: true, force: true });
   if (!existsSync(from)) return;
+  const copied = new Set();
   for (const file of await files(from)) {
     const target = join(content, "blog", relative(from, file)).replace(/\.md$/, ".mdx");
     if (/\.ya?ml$/.test(file)) continue;
     await mkdir(dirname(target), { recursive: true });
     if (target.endsWith(".mdx")) await convertPage(target, {}, file);
     else await cp(file, target);
+    copied.add(target);
   }
+  // Last, so an unfinished post, which throws above, leaves the other pages of the preview in place.
+  if (!existsSync(join(content, "blog"))) return;
+  for (const file of await files(join(content, "blog"))) if (!copied.has(file)) await rm(file);
 }
 
 export async function transferDocs() {
@@ -217,6 +219,7 @@ export async function transferDocs() {
   execFileSync(python, [join(site, "scripts/prepare-python-docs.py")], { cwd: repo, stdio: "inherit" });
   await rm(content, { recursive: true, force: true });
   await rm(publicDir, { recursive: true, force: true });
+  await rm(join(generated, "covers"), { recursive: true, force: true });
   await mkdir(content, { recursive: true });
   const ignored = new Set(["js", "tests", "node_modules", "__pycache__", "blog"]);
   await cp(source, content, {

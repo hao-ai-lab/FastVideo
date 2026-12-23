@@ -1,6 +1,6 @@
 /** What a post in docs/blog/ gets on top of an ordinary page. Writing guide: docs/contributing/blog.md. */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { cp, mkdir } from "node:fs/promises";
+import { cp, mkdir, readdir, rm } from "node:fs/promises";
 import { dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
@@ -69,12 +69,14 @@ export async function preparePost(data, body, rel) {
   data.type = "blog";
   const authors = authorsOf(data);
   data.authors = authors;
+  const places = [join(site, ".generated/covers"), join(site, "public/assets/blog")];
+  for (const place of places) {
+    await mkdir(place, { recursive: true });
+    for (const old of await readdir(place)) if (old.slice(0, -extname(old).length) === slug) await rm(join(place, old));
+  }
   if (data.cover) {
     const file = slug + extname(data.cover);
-    for (const target of [join(site, ".generated/covers", file), join(site, "public/assets/blog", file)]) {
-      await mkdir(dirname(target), { recursive: true });
-      await cp(join(folder, data.cover), target);
-    }
+    for (const place of places) await cp(join(folder, data.cover), join(place, file));
     data.seo = { image: `/assets/blog/${file}`, ...data.seo };
   }
   const cite = data.cite ? citation(data, authors, slug) : "";
