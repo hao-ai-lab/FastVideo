@@ -10,6 +10,8 @@ on:
 
 jobs:
   check-version-change:
+    # Skips the whole workflow on forks: every later job needs this one.
+    if: ${{ !github.event.repository.fork }}
     runs-on: ubuntu-latest
     outputs:
       version-changed: ${{ steps.check-version.outputs.changed }}

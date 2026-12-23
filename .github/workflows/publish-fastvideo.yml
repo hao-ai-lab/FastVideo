@@ -1,72 +1,131 @@
-name: Publish FastVideo to PyPI on Version Change
+name: Publish FastVideo
 
+# Pushing a version tag releases that commit. See docs/contributing/releasing.md.
+# PyPI trusts this file name for publishing, so do not rename it.
 on:
   push:
-    branches:
-      - main
+    tags: ["v*"]
+  pull_request:
     paths:
-      - 'pyproject.toml'  # Trigger when pyproject.toml changes
+      - .github/workflows/publish-fastvideo.yml
+      - scripts/release/**
+      - fastvideo/version.py
+      - pyproject.toml
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and check without publishing, such as v0.3.0rc1
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-fastvideo-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  check-version-change:
+  build:
     runs-on: ubuntu-latest
     outputs:
-      version-changed: ${{ steps.check-version.outputs.changed }}
-      new-version: ${{ steps.check-version.outputs.new-version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
-      - name: Check if version changed
-        id: check-version
+      - name: Require a commit that is on main
+        if: github.event_name != 'pull_request'
         run: |
-          # Get current commit's version
-          NEW_VERSION=$(grep -oP "version\\s*=\\s*\"\\K[^\"]+\"" pyproject.toml)
-          echo "New version: $NEW_VERSION"
-          
-          # Get previous version from git history
-          OLD_VERSION=$(git show HEAD~1:./pyproject.toml | grep -oP "version\\s*=\\s*\"\\K[^\"]+\"" || echo "0.0.0")
-          echo "Old version: $OLD_VERSION"
-          
-          if [ "$NEW_VERSION" != "$OLD_VERSION" ]; then
-            echo "Version changed from $OLD_VERSION to $NEW_VERSION"
-            echo "changed=true" >> $GITHUB_OUTPUT
-            echo "new-version=$NEW_VERSION" >> $GITHUB_OUTPUT
-          else
-            echo "Version did not change"
-            echo "changed=false" >> $GITHUB_OUTPUT
-          fi
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor HEAD FETCH_HEAD || {
+            echo "::error::The tagged commit is not on main."
+            exit 1
+          }
 
-  build-publish-main:
-    needs: check-version-change
-    if: ${{ needs.check-version-change.outputs.version-changed == 'true' || github.event_name == 'workflow_dispatch' }}
+      - name: Check the version
+        id: version
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = "pull_request" ]; then
+            TAG="v$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')rc0"
+          fi
+          python scripts/release/release.py check "$TAG" --stamp
+
+      - name: Build
+        run: |
+          python -m pip install build twine
+          python -m build
+          python -m twine check --strict dist/*
+
+      - name: Install the wheel somewhere clean and import it
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python -m venv "$RUNNER_TEMP/clean"
+          # CPU wheels first: the runner has no GPU and little disk space.
+          "$RUNNER_TEMP/clean/bin/pip" install torch==2.12.0 torchvision torchaudio \
+            --index-url https://download.pytorch.org/whl/cpu
+          "$RUNNER_TEMP/clean/bin/pip" install dist/*.whl
+          cd "$RUNNER_TEMP"
+          clean/bin/python -c "import fastvideo, os; assert fastvideo.__version__ == os.environ['VERSION'], fastvideo.__version__"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  pypi:
+    needs: build
+    # Forks can push tags too; only the main repository publishes.
+    if: github.event_name == 'push' && !github.event.repository.fork
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          # Lets a rerun finish after a partial upload.
+          skip-existing: true
+
+  github-release:
+    needs: [build, pypi]
     runs-on: ubuntu-latest
     permissions:
-      id-token: write  # Needed for OIDC Trusted Publishing
-
+      contents: write
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/download-artifact@v4
         with:
-          python-version: '3.10'
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v3
-
-      - name: Install build dependencies
-        run: uv pip install --system build twine wheel
-
-      - name: Build package
+          name: dist
+          path: dist/
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
         run: |
-          python -m build
-          
-      - name: Publish release distributions to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: dist/
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists."
+            exit 0
+          fi
+          flags=(--verify-tag --generate-notes --title "FastVideo $TAG")
+          if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease); fi
+          # Without this, a final release would list only what changed since its last candidate.
+          previous="$(gh release list --exclude-pre-releases --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // empty')"
+          if [ -n "$previous" ]; then flags+=(--notes-start-tag "$previous"); fi
+          gh release create "$TAG" dist/* "${flags[@]}"
