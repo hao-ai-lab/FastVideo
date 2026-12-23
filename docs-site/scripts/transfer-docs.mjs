@@ -310,7 +310,6 @@ export async function transferDocs() {
       )
       .map((path) => routeFor(relative(content, path))),
   );
-  // Custom Astro pages.
   for (const path of await files(join(site, "pages"))) routes.add(routeFor(relative(join(site, "pages"), path)));
   const navigation = JSON.parse(await readFile(join(site, "navigation.json"), "utf8"));
   function checkNavigation(items) {

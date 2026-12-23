@@ -10,7 +10,11 @@ const server = spawn("npx", ["blume", "dev", ...process.argv.slice(2)], { stdio:
 server.on("exit", (code) => process.exit(code ?? 0));
 
 let timer;
+let last = Promise.resolve();
+const rebuild = () => {
+  last = last.then(transferBlog).catch((error) => console.error(`\n${error.message}\n`));
+};
 watch(blog, { recursive: true }, () => {
   clearTimeout(timer);
-  timer = setTimeout(() => transferBlog().catch((error) => console.error(`\n${error.message}\n`)), 100);
+  timer = setTimeout(rebuild, 100);
 });

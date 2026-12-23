@@ -925,7 +925,6 @@ function RecipeDirectory({ error, retry }: { error: string; retry: () => void })
   const fastH3 = visible.filter((model) => FASTH3_SECTION.has(model.id));
   const recent = visible.filter((model) => !FASTH3_SECTION.has(model.id) && recentlyAdded(model.model));
   const rest = visible.filter((model) => !FASTH3_SECTION.has(model.id) && !recentlyAdded(model.model));
-  // A family gets its own section once it has enough models to fill a row.
   const inFamily = (name: string) => rest.filter((model) => model.family === name).length;
   const families = [...new Set(rest.map((model) => model.family))].filter((name) => inFamily(name) > 2);
   const others = rest.filter((model) => !families.includes(model.family));
