@@ -11,6 +11,7 @@
 /.github/scripts/ @aryan5v @SolitaryThinker
 /.buildkite/ @aryan5v @SolitaryThinker
 /pyproject.toml @aryan5v @SolitaryThinker
+/scripts/release/ @aryan5v @SolitaryThinker
 
 # CUDA and custom kernels: wrong builds, arch gates and out-of-bounds writes.
 /fastvideo-kernel/ @aryan5v @SolitaryThinker

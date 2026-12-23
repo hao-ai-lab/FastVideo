@@ -41,10 +41,13 @@ Block a PR for any of these. Each has happened here.
   check that judges it. Required checks must still exist for every path filter;
   Mergify mirrors the `ci-macos-mlx.yml` paths. Fork code must never run with
   repository secrets (#2111, #2059).
-- **Publishing and dependencies** (`pyproject.toml`, publish workflows): a
-  version bump on `main` publishes to PyPI immediately. Check version, notes
-  and tag, and check dependency pins against the code that uses them (#2068,
-  #1791, #2049).
+- **Publishing and dependencies** (`pyproject.toml`, `fastvideo/version.py`,
+  `scripts/release/`, publish workflows): a version change must go through
+  `scripts/release/release.py`, both version files (`pyproject.toml` and
+  `fastvideo/version.py`) must agree, and the pinned `fastvideo-kernel` must
+  already be on PyPI. See `docs/contributing/releasing.md` for the release
+  steps. Check dependency pins against the code that uses them (#2068, #1791,
+  #2049).
 - **Kernels, attention, quantization** (`fastvideo-kernel/`,
   `fastvideo/attention/`, `fastvideo/layers/quantization/`): gate on the
   installed kernel and target arch, not an import (#2067, #2043, #2112).
