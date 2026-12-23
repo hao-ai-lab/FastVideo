@@ -118,5 +118,4 @@ fastvideo/tests/ssim/.reference_videos_download.lock
 !docs/blog/**/*.png
 !docs/blog/**/*.gif
 !docs/blog/**/*.mp4
-!docs-site/components/**/*.jpg
 !docs-site/components/**/*.png

@@ -111,11 +111,21 @@ test("the brand guide is also published as Markdown", async ({ request }) => {
   expect(await response.text()).toContain("# FastVideo design");
 });
 
-test("the about page names the maintainers, the channels and the contacts", async ({ page }) => {
+test("the about page lists the channels and the contacts", async ({ page }) => {
   await page.goto("/FastVideo/about");
-  await expect(page.locator(".people h3")).toHaveText(["William Lin", "Aryan Kumar"]);
   for (const name of ["Slack", "WeChat", "Open an issue", "Read the policy", "Email us"])
     await expect(page.locator("main").getByRole("link", { name, exact: true })).toBeVisible();
+});
+
+test("home and Impact lead to the projects built on FastVideo", async ({ page }) => {
+  for (const [from, name] of [
+    ["", "projects and papers built on FastVideo"],
+    ["/impact", "See all projects"],
+  ]) {
+    await page.goto("/FastVideo" + from);
+    await page.getByRole("link", { name, exact: true }).click();
+    await expect(page.getByRole("heading", { level: 1, name: "Built on FastVideo" })).toBeVisible();
+  }
 });
 
 test("the blog lists posts newest first", async ({ page }) => {

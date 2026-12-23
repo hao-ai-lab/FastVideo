@@ -13,6 +13,7 @@ import labDark from "../components/home/media/hao-ai-lab-dark.webp";
 import lab from "../components/home/media/hao-ai-lab.webp";
 import GitHubStars from "../islands/GitHubStars.tsx";
 import { sitePath } from "../lib/cookbook-pages.ts";
+import { figures } from "../lib/figures.ts";
 import { builtWith, install, jobs, repositories, sponsors, usage } from "../lib/home.ts";
 import { huggingFaceOrg, showAndTell } from "../lib/community.ts";
 import { works } from "../lib/used-by.ts";
@@ -118,9 +119,7 @@ const description =
   <section class="cell intro" aria-labelledby="built">
     <h2 id="built">Built on FastVideo</h2>
     <p>
-      NVIDIA, Tencent Hunyuan and SGLang are among the teams that build on FastVideo. See{" "}
-      <a class="link" href={sitePath("/used-by")}>all {works.length} projects and papers</a> and{" "}
-      <a class="link" href={sitePath("/impact")}>our impact in numbers</a>.
+      NVIDIA, Tencent Hunyuan and SGLang are among the teams that build on FastVideo.
     </p>
   </section>
   <ul class="grid built">
@@ -144,10 +143,23 @@ const description =
     </li>
   </ul>
 
+  <ul class="grid pair more">
+    <li class="cell">
+      <strong>{works.length}</strong>
+      <h3><a href={sitePath("/used-by")}>projects and papers built on FastVideo</a></h3>
+      <span class="small">See them all <span aria-hidden="true">→</span></span>
+    </li>
+    <li class="cell">
+      <strong>{figures[0].value}</strong>
+      <h3><a href={sitePath("/impact")}>{figures[0].what}</a></h3>
+      <span class="small">See our impact <span aria-hidden="true">→</span></span>
+    </li>
+  </ul>
+
   <section class="cell intro" aria-labelledby="community">
     <h2 id="community">Join the community</h2>
     <p>
-      FastVideo is developed in the open with more than 120 contributors. New here? Start with the{" "}
+      FastVideo is developed in the open. New here? Start with the{" "}
       <a class="link" href={sitePath("/contributing/overview")}>contributing guide</a>.
     </p>
   </section>
@@ -177,7 +189,7 @@ const description =
 
   <a id="documentation" class="cell about" href={sitePath("/about")}>
     <h2>About FastVideo</h2>
-    <span class="small">Our story, the team and how to reach us</span>
+    <span class="small">Our story, our projects and how to reach us</span>
   </a>
 </Page>
 
@@ -280,6 +292,22 @@ const description =
   }
   .repos li,
   .jobs li,
+  .more li {
+    position: relative;
+  }
+  .more strong {
+    display: block;
+    font-size: clamp(3rem, 6vw, 4.5rem);
+    font-weight: 500;
+    line-height: 1;
+    letter-spacing: -0.05em;
+  }
+  .more h3 {
+    margin-block: 0.75rem 0.25rem;
+  }
+  .more li:hover {
+    background: var(--fv-surface);
+  }
   .built li {
     position: relative;
     display: flex;
@@ -321,12 +349,12 @@ const description =
   .yours h3 {
     margin-block-start: auto;
   }
-  :is(.repos, .jobs, .built) a::after {
+  :is(.repos, .jobs, .built, .more) a::after {
     content: "";
     position: absolute;
     inset: 0;
   }
-  :is(.repos, .jobs, .built) li:hover a {
+  :is(.repos, .jobs, .built, .more) li:hover a {
     color: var(--blume-accent);
   }
   .jobs li:hover {

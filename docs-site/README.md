@@ -50,7 +50,7 @@ readers a single starting point for CUDA, MLX and ROCm.
 sponsors are in `lib/home.ts`, and its models in `lib/fast-models.ts`, which also feeds Fast
 Models. `pages/impact.astro` reads `lib/figures.ts`, where every number links to its source;
 update the download count and its date together. `pages/used-by.astro` reads `lib/used-by.ts`
-and `pages/about.astro` reads `lib/community.ts`, whose maintainers follow `MAINTAINERS.md`. Name a sponsor only
+and `pages/about.astro` reads `lib/community.ts`. Name a sponsor only
 if `README.md` or a post thanks it, and a project only if its own README or docs credit FastVideo. `content/overview.mdx` opens the docs, with key features from `docs/index.md`.
 
 Posts live in `docs/blog/`; [Write a blog post](../docs/contributing/blog.md) is the guide.

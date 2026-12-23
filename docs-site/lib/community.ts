@@ -2,12 +2,6 @@ const repo = "https://github.com/hao-ai-lab/FastVideo";
 export const huggingFaceOrg = "https://huggingface.co/FastVideo";
 export const showAndTell = `${repo}/discussions/new?category=show-and-tell`;
 
-/** The maintainers in MAINTAINERS.md. Portraits are their GitHub pictures, in components/team/. */
-export const maintainers = [
-  { name: "William Lin", login: "SolitaryThinker", role: "Maintainer" },
-  { name: "Aryan Kumar", login: "aryan5v", role: "Maintainer" },
-];
-
 /** Where the community meets. Shown on the home page and in About. */
 export const channels = [
   {

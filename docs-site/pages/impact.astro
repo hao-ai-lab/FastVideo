@@ -2,6 +2,7 @@
 import Page from "../components/Page.astro";
 import { figures, results, speeds } from "../lib/figures.ts";
 import { sitePath } from "../lib/cookbook-pages.ts";
+import { usedBy, works } from "../lib/used-by.ts";
 
 const description = "FastVideo's performance and adoption, with a source for every number.";
 // The chart's vertical scale is logarithmic, from 0.25 to 250 seconds of work per second of video.
@@ -34,6 +35,26 @@ const times = (before: number, after: number) => {
       ))
     }
   </ul>
+
+  <section class="grid built" aria-labelledby="built">
+    <div class="cell">
+      <h2 id="built"><strong>{works.length}</strong> projects and papers built on FastVideo</h2>
+      <p>Including NVIDIA Dynamo, SGLang Diffusion and Tencent Hunyuan's HY-WorldPlay.</p>
+      <a class="button" href={sitePath("/used-by")}>See all projects</a>
+    </div>
+    <ul>
+      {
+        usedBy.map((group) => (
+          <li>
+            <a href={sitePath(`/used-by#${group.id}`)}>
+              <span>{group.name}</span>
+              <span>{group.works.length}</span>
+            </a>
+          </li>
+        ))
+      }
+    </ul>
+  </section>
 
   <section class="cell intro" aria-labelledby="realtime">
     <h2 id="realtime">Faster than real time</h2>
@@ -108,7 +129,6 @@ const times = (before: number, after: number) => {
       </tbody>
     </table>
   </div>
-  <a class="cell next" href={sitePath("/used-by")}>See the projects and papers built on FastVideo</a>
 </Page>
 
 <style>
@@ -255,12 +275,61 @@ const times = (before: number, after: number) => {
   .ratio {
     font-weight: 500;
   }
-  .next {
+  .built {
+    margin-block-start: 1px;
+  }
+  .built h2 strong {
     display: block;
+    margin-block-end: 0.5rem;
+    font-size: clamp(3rem, 6vw, 4.5rem);
+    font-weight: 500;
+    line-height: 1;
+    letter-spacing: -0.05em;
+  }
+  .built p {
+    margin-block: 0.75rem 1.5rem;
+  }
+  .button {
+    display: inline-flex;
+    align-items: center;
+    min-block-size: 2.625rem;
+    padding-inline: 1.125rem;
+    border-radius: 999px;
+    background: var(--blume-foreground);
+    color: var(--blume-background);
+    font-size: 0.9375rem;
     font-weight: 500;
   }
-  .next:hover {
+  .button:hover {
+    background: var(--fv-signal);
+    color: var(--fv-on-signal);
+  }
+  .built ul {
+    display: flex;
+    flex-direction: column;
+  }
+  .built li {
+    flex: 1;
+  }
+  .built li + li {
+    border-block-start: 1px solid var(--fv-line);
+  }
+  .built li a {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    block-size: 100%;
+    padding: 0.875rem var(--fv-pad);
+    font-weight: 500;
+  }
+  .built li a:hover {
     background: var(--fv-surface);
+    color: var(--blume-accent);
+  }
+  .built li span:last-child {
+    color: var(--blume-muted-foreground);
+    font-weight: 400;
+    font-variant-numeric: tabular-nums;
   }
   @media (max-width: 47.99rem) {
     .chart {
@@ -276,6 +345,9 @@ const times = (before: number, after: number) => {
     }
   }
   @media (min-width: 60rem) {
+    .built {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
     .figures {
       grid-template-columns: repeat(4, minmax(0, 1fr));
     }

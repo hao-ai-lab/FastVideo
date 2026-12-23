@@ -115,7 +115,7 @@ has a pause button.
   Do not straighten, outline or recolour it.
 - **Project marks:** a letter with the same slant and strokes as the F.
 - **Dots:** square, 3 pixels, six colours, placed by a 4 by 4 Bayer grid. They
-  appear in three places only: inside the F at the top of the home page, along
+  appear in three places only: in the picture at the top of the home page, along
   the bottom of a tile that holds a logo, and on the cover of a post without one.
 - **Other people's logos:** one colour, black or white with the page. Never
   redraw one.

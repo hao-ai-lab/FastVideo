@@ -1,7 +1,7 @@
 ---
 /**
- * The hero picture: our F, drawn in orange and yellow dots. Slices peel off its left side and thin out as they go,
- * while light runs through all of it. It appears out of noise in eight steps. With reduced motion it stands still.
+ * The hero picture: a video being generated. Slanted frames, thin to wide like the strokes of our logo, show one
+ * moving landscape. The first is noise and each one after it is further along, so the last is a clear picture.
  */
 ---
 
@@ -15,29 +15,32 @@
 
   const cell = 3; // CSS pixels per dot
   const steps = 8;
-  // The logo in its own units: 90 tall, with a slant of 28.78 from bottom to top.
-  const tall = 89.8;
-  const slant = 28.78;
-  const letter = new Path2D("M201.6 0L172 91.7H201L210.2 58.3H255.1L261.6 38.7H216.7L221.6 23.7H283.9L290.4 0Z");
-  /** Where a slice starts and how wide it is, from inside the F's stem to nothing. The four in the middle are the logo's. */
-  const stops = [
-    [174, 20],
-    [158.7, 9.2],
-    [145, 3.8],
-    [131, 1.5],
-    [115, 0.7],
-    [97, 0],
+  const slant = 0.32; // how far a frame leans, as a share of its height
+  /** Each frame's share of the width, and how much of its noise is gone. */
+  const frames = [
+    [0.008, 0],
+    [0.018, 0.2],
+    [0.04, 0.42],
+    [0.085, 0.62],
+    [0.17, 0.82],
+    [1, 1],
   ];
-  const pace = 2600; // milliseconds for a slice to reach the next stop
+  const gap = 0.022;
+  /** Hills from back to front: height of the line, size and speed of its waves, brightness. */
+  const hills = [
+    [0.6, 0.05, 0.05, 0.5],
+    [0.72, 0.06, 0.11, 0.27],
+    [0.87, 0.07, 0.22, 0.06],
+  ];
+  const inks = palette.map(([red, green, blue]) => (255 << 24) | (blue << 16) | (green << 8) | red);
 
   class HeroPicture extends HTMLElement {
     canvas!: HTMLCanvasElement;
     button!: HTMLButtonElement;
-    small = document.createElement("canvas");
     noise = new Float32Array();
     held = matchMedia("(prefers-reduced-motion: reduce)").matches;
     step = this.held ? steps : 0;
-    /** Milliseconds of movement so far. It does not count time spent paused or out of sight. */
+    /** Seconds of movement so far. It does not count time spent paused or out of sight. */
     time = 0;
     seen = true;
     timer = 0;
@@ -46,8 +49,7 @@
     connectedCallback() {
       this.canvas = this.querySelector("canvas")!;
       this.button = this.querySelector("button")!;
-      const { signal } = this.stops;
-      this.button.addEventListener("click", () => this.hold(!this.held), { signal });
+      this.button.addEventListener("click", () => this.hold(!this.held), { signal: this.stops.signal });
       const resize = new ResizeObserver(() => this.resize());
       resize.observe(this);
       const sight = new IntersectionObserver(([entry]) => {
@@ -55,7 +57,7 @@
         this.run();
       });
       sight.observe(this);
-      signal.addEventListener("abort", () => [resize, sight].forEach((observer) => observer.disconnect()));
+      this.stops.signal.addEventListener("abort", () => [resize, sight].forEach((observer) => observer.disconnect()));
       this.hold(this.held);
     }
 
@@ -66,7 +68,6 @@
 
     hold(held: boolean) {
       this.held = held;
-      this.dataset.state = held ? "paused" : "playing";
       this.button.textContent = held ? "Play" : "Pause";
       this.run();
     }
@@ -75,74 +76,63 @@
     run() {
       clearTimeout(this.timer);
       if (this.held || !this.seen) return;
-      const wait = this.step < steps ? 110 : 1000 / 24;
+      const wait = this.step < steps ? 110 : 50;
       if (this.step < steps) this.step++;
-      else this.time += wait;
+      this.time += wait / 1000;
       this.draw();
       this.timer = window.setTimeout(() => this.run(), wait);
     }
 
     resize() {
       const { width, height } = this.getBoundingClientRect();
-      this.canvas.width = Math.round(width * devicePixelRatio);
-      this.canvas.height = Math.round(height * devicePixelRatio);
-      this.small.width = Math.ceil(width / cell);
-      this.small.height = Math.ceil(height / cell);
-      this.noise = Float32Array.from({ length: this.small.width * this.small.height }, Math.random);
+      this.canvas.width = Math.ceil(width / cell);
+      this.canvas.height = Math.ceil(height / cell);
+      this.noise = Float32Array.from({ length: this.canvas.width * this.canvas.height }, Math.random);
       this.draw();
     }
 
     draw() {
-      const { small, noise, canvas, time } = this;
+      const { canvas, noise, time } = this;
+      const { width, height } = canvas;
       if (!noise.length) return;
-      const { width, height } = small;
-      const beside = width * cell > 850;
-      // The logo sits at the right on a wide page and in the middle on a phone.
-      const size = beside ? Math.min(canvas.height * 0.6, canvas.width * 0.285) : Math.min(canvas.height * 0.72, canvas.width * 0.42);
-      const unit = size / tall;
-      const left = beside ? canvas.width - 290.4 * unit - canvas.width * 0.035 : canvas.width / 2 - 195 * unit;
-      const top = (canvas.height - size) / 2;
-      const dot = cell * devicePixelRatio;
-
-      const dots = small.getContext("2d")!;
-      const image = dots.createImageData(width, height);
-      const clear = (this.step / steps) ** 1.5;
-      const beat = time / 1000;
-      for (let index = 0; index < noise.length; index++) {
-        const [x, y] = [index % width, Math.floor(index / width)];
-        const down = (y * dot - top) / size;
-        // Distance along the logo once its slant is taken out, 0 at the first slice and 1 at the tip of the F.
-        const along = ((x * dot - left) / unit - slant * (1 - down) - 97) / 165;
-        const wave = Math.sin(along * 7 + beat * 1.7) * 0.6 + Math.sin(along * 3.1 - down * 2.6 + beat * 0.9) * 0.4;
-        const light = 0.32 + 0.34 * along + 0.24 * wave + (noise[index] - 0.5) * 0.12;
-        const shown = Math.min(0.88, Math.max(0.12, light)) * clear + noise[index] * (1 - clear);
-        image.data.set(palette[shade(shown, x, y)], index * 4);
-        image.data[index * 4 + 3] = 255;
-      }
-      dots.putImageData(image, 0, 0);
-
-      const mark = new Path2D(letter);
-      const part = (time % pace) / pace;
-      for (let slice = 0; slice < stops.length - 1; slice++) {
-        const [from, to] = [stops[slice], stops[slice + 1]];
-        // At the start of each round the slices sit exactly where the logo has them.
-        const x = from[0] + (to[0] - from[0]) * part;
-        const wide = from[1] + (to[1] - from[1]) * part;
-        if (wide < 0.3) continue; // too thin to draw
-        mark.moveTo(x, 91.7);
-        mark.lineTo(x + slant + 0.8, 0);
-        mark.lineTo(x + slant + 0.8 + wide, 0);
-        mark.lineTo(x + wide, 91.7);
-        mark.closePath();
-      }
       const context = canvas.getContext("2d")!;
-      context.reset();
-      context.translate(left, top);
-      context.scale(unit, unit);
-      context.clip(mark);
-      context.resetTransform();
-      context.imageSmoothingEnabled = false;
-      context.drawImage(small, 0, 0, width * dot, height * dot);
+      const image = context.createImageData(width, height);
+      const pixels = new Uint32Array(image.data.buffer);
+      // On a wide page the frames start beside the text and run off the right edge.
+      const start = width * cell > 850 ? width * 0.47 : -height * slant * 0.5;
+      const span = width - start;
+      const done = (this.step / steps) ** 1.5;
+
+      const lines = hills.map(([line, size, speed], hill) =>
+        Float32Array.from({ length: width }, (_, x) => {
+          const along = ((x - start) / span) * (3 + hill) + time * speed + hill * 2.1;
+          return (line + size * (Math.sin(along * 2.1) * 0.6 + Math.sin(along * 4.7 + 1.3) * 0.4)) * height;
+        }),
+      );
+      const sun = [start + span * 0.68, height * (0.4 + 0.015 * Math.sin(time * 0.3))];
+      const radius = Math.min(height * 0.19, span * 0.2);
+
+      for (let y = 0; y < height; y++) {
+        let left = start + (height - y) * slant;
+        for (const [share, clear] of frames) {
+          const right = Math.min(width, left + share * span);
+          for (let x = Math.max(0, Math.round(left)); x < right; x++) {
+            const index = y * width + x;
+            const away = Math.hypot(x - sun[0], y - sun[1]) / radius;
+            let light = away < 1 ? 1.05 : 0.34 + (y / height) * 0.4 + 0.42 * Math.exp((1 - away) * 1.1);
+            for (let hill = 0; hill < hills.length; hill++) {
+              const below = (y - lines[hill][x]) / height;
+              if (below > 0) light = hills[hill][3] + 0.16 * Math.exp(-below * 26);
+            }
+            const known = clear * done;
+            const grain = 0.5 + 0.5 * Math.sin(noise[index] * 6.283 + time * 2.4);
+            pixels[index] = inks[shade(light * known + grain * (1 - known), x, y)];
+          }
+          left = right + gap * span;
+          if (left >= width) break;
+        }
+      }
+      context.putImageData(image, 0, 0);
     }
   }
   if (!customElements.get("hero-picture")) customElements.define("hero-picture", HeroPicture);
@@ -157,6 +147,7 @@
     display: block;
     inline-size: 100%;
     block-size: 100%;
+    image-rendering: pixelated;
   }
   button {
     position: absolute;
