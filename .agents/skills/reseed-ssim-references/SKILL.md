@@ -7,21 +7,10 @@ description: Re-seed HF reference videos for a single existing SSIM test on Moda
 
 ## Purpose
 
-Replace the existing SSIM reference videos for a single `(test_file, model_id)`
-pair on the HF dataset (`FastVideo/ssim-reference-videos`). This is **destructive**
-on HF — the old refs are overwritten — so the skill always:
-
-1. Confirms intent with a one-liner the user has to type.
-2. Downloads the existing refs as a local, timestamped backup.
-3. Regenerates through the manual legacy Modal L40S maintenance path.
-4. Pauses for a side-by-side eyeball of backup vs new mp4s.
-5. Uploads with `--force`, scoped to the single `--model-id`.
-6. Reminds the user to keep the backup until the PR lands.
-
-Pairs with `seed-ssim-references`, which is the inverse (first-time seeding
-only, refuses to overwrite). Re-seeding is intentionally a separate, more
-ceremonial operation because mistakenly clobbering production refs is much
-harder to recover from than failing closed.
+Overwrite the references on `FastVideo/ssim-reference-videos` for one
+`(test_file, model_id)` pair. This is destructive, so: typed confirmation,
+local backup, regenerate on Modal L40S, side-by-side review, then `--force`
+upload scoped to that `--model-id`.
 
 ## When to use
 
@@ -45,7 +34,7 @@ harder to recover from than failing closed.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
-| `test_file` | Yes | Path to the SSIM test, e.g. `fastvideo/tests/ssim/test_matrixgame_similarity.py`. Validated against `fastvideo/tests/ssim/test_*_similarity.py`. |
+| `test_file` | Yes | Path to the SSIM test, e.g. `fastvideo/tests/ssim/test_matrixgame2_similarity.py`. Validated against `fastvideo/tests/ssim/test_*_similarity.py`. |
 | `model_id` | Yes | Single model id from the test's `*_MODEL_TO_PARAMS`, e.g. `Matrix-Game-2.0-Diffusers-Base`. Re-seed runs are **per model**. For multi-model tests, invoke the skill once per model. |
 | `intent_rationale` | Yes | One-line explanation of *why* refs are being regenerated (e.g. "Relax FA-2 head_size whitelist to include 80 — matrix_game now uses FLASH_ATTN instead of TORCH_SDPA"). Recorded in the backup directory and reused in the PR description. |
 
@@ -142,10 +131,9 @@ Mirror CI's exact env recipe so the regenerated refs are byte-comparable to
 what CI will produce on the same commit. Two differences from CI:
 
 1. **Pass the same env prefix CI uses** (`IMAGE_VERSION`, `BUILDKITE_*`) — see
-   `.buildkite/pipeline.yml:1-3` and `.buildkite/scripts/pr_test.sh:62-83`.
-   Without this, `ssim_test.py:17-18` resolves a different GHCR image tag
-   (default is `latest`, CI is `py3.12-latest`), and `ssim_test.py:38-46`
-   bakes different values into the image's frozen env block. **Mismatched
+   `.buildkite/pipeline.yml` and `.buildkite/scripts/pr_test.sh`.
+   Without this, `ssim_test.py` resolves a different GHCR image tag
+   (default is `latest`, CI is `py3.12-latest`). **Mismatched
    image or env is the most common source of SSIM drift between reseed and
    CI runs.**
 2. **Do not pass `--skip-reference-download`**. Letting the test fetch the
@@ -193,21 +181,7 @@ from a prior run; safe on the first run too.
 
 ### 5. PAUSE — user reviews quality side-by-side
 
-Print the diff and the comparison:
-
-```bash
-echo "=== File list diff (backup vs new) ==="
-diff -u \
-    <(find "$BACKUP_DIR/reference_videos/default/L40S_reference_videos/<model_id>" -name "*.mp4" \
-        | sed "s|$BACKUP_DIR/reference_videos/default/L40S_reference_videos/||" | sort) \
-    <(find ./generated_videos_modal/default/generated_videos/L40S_reference_videos/<model_id> -name "*.mp4" \
-        | sed "s|./generated_videos_modal/default/generated_videos/L40S_reference_videos/||" | sort) \
-    || true
-
-echo
-echo "=== SSIM numbers from this run (paste into PR) ==="
-find ./generated_videos_modal/default/generated_videos/L40S_reference_videos/<model_id> -name "*_ssim.json" -exec cat {} \;
-```
+First run the two comparisons in [compare.md](compare.md).
 
 Then stop and tell the user:
 
@@ -260,85 +234,15 @@ overwrites only files under
 
 ### 8. Report success and retention guidance
 
-Print:
+Follow [report.md](report.md): the HF path overwritten, the backup directory,
+the new SSIM numbers, the restore command, and the PR checklist. Do **not**
+auto-rerun the SSIM test — the user does that as part of the PR.
 
-- The HF path that was overwritten (`<repo>/reference_videos/default/L40S_reference_videos/<model_id>/`).
-- The local backup directory path.
-- The new SSIM numbers from step 5.
-- This restore command, in case the PR review surfaces a problem after
-  upload:
+## Other files
 
-  ```bash
-  python fastvideo/tests/ssim/reference_videos_cli.py upload \
-      --quality-tier default \
-      --device-folder L40S_reference_videos \
-      --model-id "<model_id>" \
-      --reference-dir "$BACKUP_DIR/reference_videos/default/L40S_reference_videos" \
-      --force
-  ```
-
-- This PR-description checklist (see `fastvideo/tests/ssim/AGENTS.md` →
-  *Updating Reference Videos*):
-  1. Source commit that produced the new refs (HEAD at re-seed time).
-  2. Test command and GPU SKU (`L40S`).
-  3. Before/after SSIM numbers.
-  4. The `<intent_rationale>` from step 1.
-  5. A note that the backup lives at `$BACKUP_DIR` and should be retained
-     until CI on the PR is green.
-
-Do **not** auto-rerun the SSIM test — the user does that as part of the PR.
-
-## Failure modes and how to handle them
-
-- **`HF_API_KEY` unset.** Stop before step 2.
-- **Backup is empty (zero mp4s).** Stop before step 3 — the model id is
-  wrong or the refs don't exist yet (use `seed-ssim-references`).
-- **Modal run fails before generation.** No mp4s on the volume. Don't
-  upload. Investigate the failure (test crash, OOM, partition exhaustion),
-  fix, then retry from step 3. Backup is still intact.
-- **Quality regressed (visual or metric).** User aborts at step 5. Backup
-  retained. New videos retained on disk for inspection. Nothing on HF
-  changed. Either fix the underlying code change or abandon the re-seed.
-- **User confirmed `upload` but later realized the new refs are wrong.**
-  Run the restore command from step 8 with the backup `--reference-dir`.
-  This is exactly why the backup exists.
-- **Multi-model test, only one model is being re-seeded.** Run the skill
-  once per model id. The `--model-id` scope on upload guarantees the others
-  are untouched.
-
-## Design notes (for future skill maintainers)
-
-- Per-`model_id` scope is mandatory. The dataset houses many model subtrees;
-  re-seeding the wrong one is hard to undo without backup.
-- `default` tier only; `full_quality` is a separate, deliberate operation
-  with different params and ~doubled runtime, and isn't what CI gates on.
-- The skill deliberately does **not** pass `--skip-reference-download` to
-  Modal so we get pre-reseed SSIM numbers for the PR. The `seed`-skill
-  passes it because no refs exist yet; for re-seed, refs do exist and
-  exposing the comparison is informative.
-- The two-token confirm (`confirm reseed`, then `upload`) is intentional.
-  Re-seeding is high-blast-radius and should not be one-keystroke.
-- The backup directory is plain mp4s + `PROVENANCE.txt`. No HF metadata is
-  preserved; the restore path uses `reference_videos_cli.py upload
-  --reference-dir` which doesn't need it.
-
-## References
-
-- `.agents/skills/seed-ssim-references/SKILL.md` — the first-time seed
-  skill this one parallels. Read it for the Modal flag rationale shared
-  between the two flows.
-- `fastvideo/tests/ssim/AGENTS.md` — directory rules, including the PR
-  expectations for any reference-video change (rationale, before/after
-  SSIM, source commit/model/backend).
-- `fastvideo/tests/ssim/reference_videos_cli.py` — `copy-local`, `upload`
-  (with `--model-id`, `--force`), `download`. The overwrite guard at
-  `upload_reference_videos` is the safety net this skill leans on.
-- `fastvideo/tests/modal/ssim_test.py` — Modal orchestrator;
-  `--sync-generated-to-volume`, `--generated-volume-subdir`,
-  `--skip-reference-download`, `--no-fail-fast`.
-
-## Changelog
-
-| Date | Change |
-|------|--------|
-| 2026-05-02 | Initial version. Sister skill to `seed-ssim-references`, scoped to single `(test_file, model_id)` re-seeds, with mandatory backup and two-token confirm. |
+- [compare.md](compare.md): the backup-versus-new commands for step 5.
+- [report.md](report.md): step 8, including the restore command.
+- [failure-modes.md](failure-modes.md): read when any step fails.
+- [background.md](background.md): design notes, source files, changelog.
+- [../seed-ssim-references/modal-run.md](../seed-ssim-references/modal-run.md):
+  why the Modal env and flags are what they are.

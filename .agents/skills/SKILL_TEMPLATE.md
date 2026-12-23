@@ -51,5 +51,6 @@ Each skill lives in its own directory under `.agents/skills/`:
 ```
 
 Skill discovery is directory-based; no hand-maintained registry entry is
-required. Run `.agents/scripts/sync-skills.sh` if a local Claude Code checkout
-needs refreshed `.claude/skills/` symlinks.
+required. Claude Code only reads `.claude/skills/`, so after adding a skill run
+`.agents/scripts/sync-skills.sh` and commit the new link with
+`git add -f .claude/skills/<skill-name>`.
