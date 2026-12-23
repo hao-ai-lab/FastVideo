@@ -1,105 +1,43 @@
-# `fastvideo/attention/` — Attention Backends
+# Attention backends
 
 `selector.py` resolves a backend class, `layer.py` wraps it as
-`DistributedAttention` (sequence parallel) or `LocalAttention` (single rank),
-and `backends/` holds one module per backend.
+`DistributedAttention` or `LocalAttention`, and `get_attn_backend_cls` in
+`fastvideo/platforms/` maps enum names to classes. Read the `get_attn_backend`
+and `effective_attention_backend` docstrings before changing how a request is
+resolved. Guide: `docs/contributing/attention_backend.md`.
 
-## Where the Decision Is Made
+## Traps
 
-**Resolved once, at load time, and carried on the component.** The environment
-variable is folded into `FastVideoArgs.attention_backend` in `__post_init__`
-(the parse-once adapter); `PipelineComponentLoader.load_module` applies that
-request per component; each loader records what its component resolved onto
-that component's own config as `ModelConfig._resolved_attention_backend`. After
-load, the decision is readable from the component itself:
+- **A wrong choice falls back quietly.** A backend that a layer does not list in
+  `supported_attention_backends`, or that is not installed, can be replaced with
+  only a log line, so a comparison with SDPA still passes. Assert
+  `layer.backend` in tests and benchmarks.
+- **The request is fixed at load time** and recorded on each component's config.
+  Do not switch it at runtime, set `FASTVIDEO_ATTENTION_BACKEND` mid-process, or
+  add `cache_clear()`. `_component_attention_backend_scope` is transitional; do
+  not build on it.
+- **A component that picks its own structure by backend** (Wan's VSA block) calls
+  `effective_attention_backend(config)`. Reading
+  `_resolved_attention_backend` alone lets structure and layers disagree.
+- **Metadata is not automatic.** The shared `pipelines/stages/denoising.py`
+  builds it only for VSA and VMoBA, and other denoising stages build their own.
+  Wire a backend that needs it into every stage that runs it.
+- **Enum values are positional** and
+  `fastvideo/tests/attention/test_flashinfer_scope.py` pins them: append new
+  names at the end.
+- **Importable is not capable.** Gate on what the installed kernel's signature
+  accepts (`utils/flash_attn_cute.py`), not on a successful import.
+- **FP4 kernels are built only for sm_120a and sm_121a.** A test gated on
+  "sm_100 or newer" runs where the extension does not exist.
+- **Masks and scale must match SDPA:** an integer mask means 0/1 validity, and
+  `softmax_scale` applies on every path, including the unpadded one.
+- **Buffers cached on metadata or a builder outlive the step.** Writing into one
+  in place under grad keeps the graph alive and can fail in backward.
+- **Python branches on request shapes recompile** under regional
+  `torch.compile` until `FailOnRecompileLimitHit`.
 
-```python
-transformer.config._resolved_attention_backend
-```
+## Model code
 
-A loader may narrow the request for one component — the DMD teacher/critic
-transformers build dense — and the recorded value is what that component
-actually resolved, not what the run asked for globally.
-
-A component that chooses its own structure by backend (Wan's VSA block,
-LTX-2's distributed attention, the SDPA switch in the Gemma and T5-Gemma
-encoders) calls `effective_attention_backend(self.config)` instead of reading
-`_resolved_attention_backend` directly. It returns the recorded decision, the
-active scope's rule, or, for a component constructed without a loader, the
-environment variable — the same order its attention layers follow.
-
-A call site that already knows its component passes the decision explicitly:
-
-```python
-get_attn_backend(..., requested=component_attention_backend(self.transformer))
-```
-
-`requested` distinguishes three cases, and the distinction matters — `None` is
-an answer, not an absence:
-
-| value | meaning |
-|---|---|
-| a backend | use it; ignore the scope and the environment |
-| `None` | this component resolved to *automatic selection*; do **not** consult the environment behind it |
-| omitted (`NO_REQUEST`) | the caller has no opinion; fall back to the scope, then the environment |
-
-Nothing switches backends at runtime and nothing should: every request is an
-input to *construction*.
-
-## Selection Order
-
-`get_attn_backend()` reads every selection input, then resolves via, in
-precedence order:
-
-1. An explicit `requested=` argument — the component's own recorded decision.
-2. The per-component request carried by the construction scope.
-3. Env-var `FASTVIDEO_ATTENTION_BACKEND` (declared in `fastvideo/envs.py`),
-   consulted only when the caller supplied no request
-   and no scope is active — layers built outside a loader, and direct model
-   construction in tests.
-4. The layer-declared `default_backend`.
-5. Per-platform automatic selection from `fastvideo/platforms/`, which probes
-   the *current device's* capability.
-
-The result is cached on **all** of those inputs (plus component identity and
-device index), so a changed request simply lands on a different cache key —
-no `cache_clear()` is needed and none should be added.
-
-A layer that does not declare support for the requested backend falls back, so
-the component-level decision is the request every layer of that component
-resolves against, not a promise about the kernel any one layer runs.
-
-Never mutate `FASTVIDEO_ATTENTION_BACKEND` mid-process.
-
-### Transitional: how the request reaches layers
-
-The request travels from loader to layers via
-`_component_attention_backend_scope`, a private ContextVar. It is plumbing with
-an end date, not API: layer constructors nested inside a model receive only a
-bare `supported_attention_backends` tuple, threaded through block constructors
-up to four levels deep, so they cannot yet read the decision off their own
-config. Thread the request alongside that tuple, one model family at a time —
-Wan, LTX-2 and Kandinsky5 first, since those carry per-role requests — and the
-scope goes away when the last family lands. Do not build on it.
-
-## Adding a Backend
-
-Use `.agents/skills/add-attention-backend/SKILL.md`. The design guide is
-`docs/contributing/attention_backend.md`. The two facts most often missed:
-
-- Enum names map to classes in `Platform.get_attn_backend_cls`
-  (`fastvideo/platforms/cuda.py` and siblings), not in `selector.py`.
-- A layer only uses a backend listed in its `supported_attention_backends`,
-  usually taken from the DiT config's `_supported_attention_backends` (Wan also
-  intersects it with a tuple on the attention class). Otherwise it logs a
-  warning and runs a different kernel.
-
-## Anti-Patterns
-
-- Calling `torch.nn.functional.scaled_dot_product_attention` directly inside a
-  model's forward. Go through `DistributedAttention` / `LocalAttention`; the
-  one exception is in `fastvideo/layers/AGENTS.md`.
-- Reading the backend environment variable from arbitrary call sites. Use
-  `get_env_variable_attn_backend()`.
-- Caching backend instances per-module. The selector cache is process-wide; do
-  not duplicate it.
+Call attention through `DistributedAttention` or `LocalAttention`, not raw SDPA.
+The exception is an unusual cross-modality flat stream that neither matches;
+document its sequence-parallel gap in the model file.

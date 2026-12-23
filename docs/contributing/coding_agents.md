@@ -1,22 +1,11 @@
 # FastVideo + Coding Agents
 
-Coding agents are now strong at navigating large codebases and iterating fast
-with parity tests and examples. This guide shows how to use them to add new
-model pipelines and ship PRs in a production-grade video diffusion framework.
+This guide is for contributors who use a coding agent on FastVideo. The agent
+can read the code, draft a change, and run checks. You are responsible for the
+change: read it, understand it, and be able to explain it in review.
 
-FastVideo is a great project to contribute to, with production-grade
-infrastructure, active collaborations (including NVIDIA), and a pipeline design
-and inference architecture that has been forked by [SGLang’s
-multimodal generation stack](https://github.com/sgl-project/sglang/tree/main/python/sglang/multimodal_gen).
-
-Goal: run the new pipeline with a minimal script like
-`examples/inference/basic/basic.py`. In production, FastVideo can download
-models automatically via `HF_HOME`; for development, use local directories so
-agents can run scripts and tests deterministically. We standardize local paths
-as:
-
-- `official_weights/<model_name>/` for official checkpoints
-- `converted_weights/<model_name>/` if conversion is required
+A model or pipeline port starts from an issue that a maintainer has accepted. If
+there is none, open the issue and wait for that before writing the port.
 
 ## From clone to a pull request
 
@@ -51,13 +40,16 @@ The links under `.claude/skills/` need symlink support. On Windows, enable
 
 | Task | Start from |
 |---|---|
-| Port a model or pipeline | The [workflow below](#workflow-adding-a-full-pipeline) |
-| Add or change an attention backend | `.agents/skills/add-attention-backend/` |
-| Find why outputs differ from a reference | `.agents/skills/debug-parity/` |
+| Port a model or pipeline | An accepted issue, then the [workflow below](#workflow-adding-a-full-pipeline) |
+| Change an attention backend | `fastvideo/attention/AGENTS.md` and the [attention backend guide](attention_backend.md) |
+| Find why outputs differ from a reference | [Activation tracing](activation_trace.md) and the [testing guide](testing.md) |
 | Add or change an environment variable | `.agents/skills/env-var-conventions/` |
 | Add or replace SSIM reference videos | `.agents/skills/seed-ssim-references/` or `reseed-ssim-references/` |
 | Move a performance baseline on purpose | `.agents/skills/reseed-performance-baseline/` |
 | Change CI lanes | `.agents/skills/ci-runner/` |
+
+Before you start, search open pull requests and issues for the same work, and
+stop if someone is already doing it.
 
 For anything else, give the agent the failing command or the behavior you want,
 the closest example in the repository, and the check that will prove it works.
@@ -70,8 +62,8 @@ the closest example in the repository, and the check that will prove it works.
    [testing guide](testing.md#running-tests-locally).
 3. If you added a test, confirm that CI runs it. A new file is not always
    collected; see `fastvideo/tests/AGENTS.md`.
-4. Read the diff yourself. Remove comments that narrate the code and edits you
-   did not ask for.
+4. Read the full diff yourself before opening a pull request. Remove comments
+   that restate the code and cleanup you did not set out to do.
 
 ### 5. Open the pull request
 
@@ -189,6 +181,17 @@ factors, outputs may not match exactly, but they should be comparable.
 
 This is an example workflow for adding a full model pipeline (model + configs +
 examples + tests). This guide is in active development; feedback is welcome.
+
+Start only once a maintainer has accepted an issue for the port.
+
+Goal: run the new pipeline with a minimal script like
+`examples/inference/basic/basic.py`. In production, FastVideo can download
+models automatically via `HF_HOME`; for development, use local directories so
+agents can run scripts and tests deterministically. We standardize local paths
+as:
+
+- `official_weights/<model_name>/` for official checkpoints
+- `converted_weights/<model_name>/` if conversion is required
 
 :::note
 If you get stuck, refer to existing models/pipelines in FastVideo or ask in Slack.
