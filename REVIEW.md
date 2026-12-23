@@ -96,10 +96,13 @@ Block a PR for any of these. Each has happened here.
 
 ## What to skip
 
-CI already checks formatting, lint, types, spelling, Markdown, workflow syntax,
-filename spaces, test collection, the title tag, labels and merge conflicts.
-Do not comment on those or restate a CI failure. Do not flag pre-existing
-problems the PR did not introduce; tag them `pre-existing` if they matter.
+For files the pre-commit hooks cover, CI already checks formatting, lint,
+types, spelling, Markdown, workflow syntax, filename spaces, test collection,
+the title tag, labels and merge conflicts. Do not comment on those or restate a
+CI failure. The hooks exclude some paths; see the `exclude` list in
+`.pre-commit-config.yaml`. For excluded files, check lint, types and workflow
+syntax by hand. Do not flag pre-existing problems the PR did not introduce; tag
+them `pre-existing` if they matter.
 
 ## Comment limits
 
