@@ -118,8 +118,9 @@ has a pause button.
   appear in four places only: in the picture at the top of the home page, along
   the bottom of a tile that holds a logo, on the cover of a post without one, and
   beside an author without a portrait.
-- **Blog posts:** one column of text, 42rem wide, with the contents on its left
-  and captions and notes on its right. Sections are numbered on signal. The
+- **Blog posts:** a title beside a picture whose edge leans like the F, then
+  text up to 42rem wide with its contents on the left. Clips, charts and tables
+  may be wider. Eight strokes, thin to wide, fill in as the post is read. The
   [writing guide](docs/contributing/blog.md) lists the tools a post can use.
 - **Other people's logos:** one colour, black or white with the page. Never
   redraw one.

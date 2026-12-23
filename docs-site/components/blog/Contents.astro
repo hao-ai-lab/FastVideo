@@ -1,24 +1,30 @@
 ---
-/** The contents of a post: a list beside the text, or on a narrow screen a bar along the bottom that opens it. */
+/** The contents of a post, under eight strokes that fill in as it is read, like the steps of a video being generated. */
 interface Props {
   headings: { depth: number; slug: string; text: string }[];
 }
 const { headings } = Astro.props;
+const steps = Array.from({ length: 8 }, (_, index) => index);
 ---
 
 <post-contents class="not-prose">
-  <nav aria-label="On this page">
-    <button type="button" aria-expanded="false"><span>On this page</span></button>
-    <ol>
-      {
-        headings.map(({ depth, slug, text }) => (
-          <li class:list={{ inner: depth === 3 }}>
-            <a href={`#${slug}`}>{text}</a>
-          </li>
-        ))
-      }
-    </ol>
-  </nav>
+  <details open>
+    <summary>Contents</summary>
+    <nav aria-label="On this page">
+      <div class="steps" aria-hidden="true">
+        {steps.map((step) => <i style={`--step: ${step}`} />)}
+      </div>
+      <ol>
+        {
+          headings.map(({ depth, slug, text }) => (
+            <li class:list={{ inner: depth === 3 }}>
+              <a href={`#${slug}`}>{text}</a>
+            </li>
+          ))
+        }
+      </ol>
+    </nav>
+  </details>
 </post-contents>
 
 <script>
@@ -27,34 +33,36 @@ const { headings } = Astro.props;
 
     connectedCallback() {
       const { signal } = this.stops;
-      const button = this.querySelector("button")!;
+      const list = this.querySelector("ol")!;
       const links = [...this.querySelectorAll("a")];
       const targets = links.map((link) => document.getElementById(decodeURIComponent(link.hash.slice(1))));
-      const open = (value: boolean) => button.setAttribute("aria-expanded", String(value));
+      const steps = [...this.querySelectorAll("i")];
+      const body = this.parentElement!.querySelector(".body")!;
+      // Beside the text the list is always open. Above it, on a narrow screen, it starts closed.
+      const wide = matchMedia("(min-width: 64rem)");
+      const fold = () => (this.querySelector("details")!.open = wide.matches);
+      wide.addEventListener("change", fold, { signal });
+      fold();
+
       const update = () => {
+        if (!wide.matches) return;
         // The last heading above a line a third of the way down is the one being read.
-        const line = innerHeight / 3;
-        const past = targets.filter((target) => target && target.getBoundingClientRect().top < line).length;
+        const past = targets.filter((target) => target && target.getBoundingClientRect().top < innerHeight / 3).length;
         links.forEach((link, index) => {
-          link.toggleAttribute("data-past", index < past);
-          if (index === Math.max(0, past - 1)) link.setAttribute("aria-current", "true");
+          if (index === past - 1) link.setAttribute("aria-current", "true");
           else link.removeAttribute("aria-current");
         });
-        const current = links[Math.max(0, past - 1)];
-        if (!current) return;
-        button.querySelector("span")!.textContent = current.textContent;
-        const list = this.querySelector("ol")!;
-        if (current.offsetTop < list.scrollTop || current.offsetTop > list.scrollTop + list.clientHeight - 48)
+        const { top, height } = body.getBoundingClientRect();
+        const read = Math.max(0, Math.min(1, -top / Math.max(1, height - innerHeight)));
+        steps.forEach((step, index) => step.toggleAttribute("data-done", read * steps.length > index));
+        const current = links[past - 1];
+        if (current && (current.offsetTop < list.scrollTop || current.offsetTop > list.scrollTop + list.clientHeight - 48))
           list.scrollTop = current.offsetTop - list.clientHeight / 2;
       };
       let queued = 0;
       const later = () => (queued ||= requestAnimationFrame(() => ((queued = 0), update())));
       addEventListener("scroll", later, { signal, passive: true });
       addEventListener("resize", later, { signal, passive: true });
-      button.addEventListener("click", () => open(button.ariaExpanded !== "true"), { signal });
-      this.addEventListener("click", ({ target }) => (target as Element).closest("a") && open(false), { signal });
-      document.addEventListener("click", ({ target }) => !this.contains(target as Node) && open(false), { signal });
-      document.addEventListener("keydown", ({ key }) => key === "Escape" && open(false), { signal });
       later();
     }
 
@@ -67,128 +75,77 @@ const { headings } = Astro.props;
 
 <style>
   ol {
+    position: relative;
     margin: 0;
     padding: 0;
     list-style: none;
   }
   a {
-    position: relative;
     display: block;
-    padding: 0.375rem 0 0.375rem 1.5rem;
+    padding-block: 0.375rem;
     color: var(--blume-muted-foreground);
     font-size: 0.875rem;
     line-height: 1.45;
   }
   .inner a {
-    padding-inline-start: 2.25rem;
+    padding-inline-start: 1rem;
     font-size: 0.8125rem;
-  }
-  /* A square for each heading, joined by a dashed line, filled in as you pass it. */
-  a::before {
-    content: "";
-    position: absolute;
-    inset: 0.8125rem auto auto 0;
-    inline-size: 0.4375rem;
-    block-size: 0.4375rem;
-    background: var(--blume-background);
-    box-shadow: inset 0 0 0 1px var(--blume-muted-foreground);
-  }
-  .inner a::before {
-    inset: 0.875rem auto auto 0.125rem;
-    inline-size: 0.1875rem;
-    block-size: 0.1875rem;
-  }
-  li {
-    background: linear-gradient(var(--fv-line) 50%, transparent 0) 3px 0 / 1px 6px repeat-y;
-  }
-  a[data-past]::before {
-    background: var(--blume-foreground);
-    box-shadow: none;
   }
   a[aria-current],
   a:hover {
     color: var(--blume-foreground);
   }
-  a[aria-current]::before {
-    background: var(--fv-orange);
-    box-shadow: 0 0 0 2px var(--blume-background);
+  a[aria-current] {
+    font-weight: 500 !important;
+  }
+  /* The strokes widen like the ones in the logo. */
+  .steps {
+    display: flex;
+    gap: 0.25rem;
+    block-size: 1.75rem;
+    margin: 0 0 1.25rem 0.375rem;
+  }
+  i {
+    inline-size: calc(0.125rem + var(--step) * 0.11rem);
+    background: color-mix(in srgb, var(--blume-foreground) 14%, transparent);
+    transform: skewX(-18deg);
+    transition: background 0.3s;
+  }
+  i[data-done] {
+    background: color-mix(in oklab, var(--fv-orange), var(--fv-yellow) calc(var(--step) * 14%));
   }
   @media (max-width: 63.99rem) {
-    nav {
-      position: fixed;
-      inset: auto 1rem max(1rem, env(safe-area-inset-bottom)) 1rem;
-      z-index: 30;
-      border: 1px solid var(--fv-line);
-      border-radius: var(--fv-radius);
-      background: var(--fv-surface);
+    details {
+      border-block-end: 1px solid var(--fv-line);
     }
-    post-contents:not(:defined) {
-      display: none;
-    }
-    button {
-      display: flex;
-      align-items: center;
-      gap: 0.75rem;
-      inline-size: 100%;
-      min-block-size: 3rem;
-      padding-inline: 1rem;
-      font-size: 0.875rem;
-      text-align: start;
+    summary {
+      padding: 1rem var(--fv-pad);
+      font-size: 0.9375rem;
+      font-weight: 500;
       cursor: pointer;
     }
-    button::before {
-      content: "";
-      flex: none;
-      inline-size: 0.4375rem;
-      block-size: 0.4375rem;
-      background: var(--fv-orange);
+    nav {
+      padding: 0 var(--fv-pad) 1rem;
     }
-    button span {
-      flex: 1;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    button::after {
-      content: "";
-      inline-size: 0.5rem;
-      block-size: 0.5rem;
-      border: solid currentColor;
-      border-width: 1px 0 0 1px;
-      transform: translateY(2px) rotate(45deg);
-    }
-    button[aria-expanded="true"]::after {
-      transform: translateY(-2px) rotate(225deg);
-    }
-    ol {
-      position: relative;
-      max-block-size: 50vh;
-      overflow-y: auto;
-      padding: 0.5rem 1rem;
-      border-block-start: 1px solid var(--fv-line);
+    /* Closed from the first paint, so the text does not jump up when the script closes it. */
+    post-contents:not(:defined) nav,
+    .steps {
+      display: none;
     }
     a {
       padding-block: 0.625rem;
     }
-    a::before,
-    .inner a::before {
-      inset-block-start: 1.0625rem;
-    }
-    button[aria-expanded="false"] + ol {
-      display: none;
-    }
   }
   @media (min-width: 64rem) {
-    nav {
-      position: sticky;
-      inset-block-start: 6rem;
-    }
-    button {
+    summary {
       display: none;
     }
+    details {
+      position: sticky;
+      inset-block-start: 6.5rem;
+    }
     ol {
-      position: relative;
-      max-block-size: calc(100dvh - 8rem);
+      max-block-size: calc(100dvh - 12rem);
       overflow-y: auto;
       scrollbar-width: none;
     }

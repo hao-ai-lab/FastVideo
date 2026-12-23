@@ -50,7 +50,7 @@ references:
 | `title`, `description`, `date` | Required. |
 | `kind` | `Release`, `Research`, `Engineering` or `Guide`. |
 | `authors` | Keys from `docs/blog/authors.yml`, or full names. Without any, the post is by the FastVideo Team. |
-| `cover` | A picture in the post's folder. The title sits on its lower half, so keep words out of it. Without a cover, the site draws one. |
+| `cover` | A picture in the post's folder. The post opens beside it, and on the blog index the title sits on its lower half, so keep words out of it. Without a cover, the site draws one. |
 | `references` | Sources you cite in the text with `[@dmd2]`. The post ends with the list. |
 | `cite` | `true` ends the post with a BibTeX entry for the post itself. |
 
@@ -64,8 +64,8 @@ A reader should know the result after the first paragraph and be able to run it 
 4. **Give the results,** including where it does worse.
 5. **End with how to run it:** the shortest command that works, the weights and the recipe.
 
-Sections start with `##` and are numbered for you. Use `###` inside them. Both appear in
-the contents beside the post, so keep headings to a few words.
+Sections start with `##`, and `###` divides them. Both appear in the contents of the post,
+so keep headings to a few words.
 
 ## Tools
 
@@ -78,7 +78,7 @@ the contents beside the post, so keep headings to a few words.
 | A table with a caption | `<Figure table caption="...">` around it |
 | A few values | `<Bars unit="s" values={{ FastVideo: 1.8, Baseline: 6.1 }} caption="Lower is better." />` |
 | A trend | `<Lines x="Steps" y="Seconds" values={{ FastVideo: [[4, 1.2], [8, 2.1]] }} caption="..." />` |
-| An aside, in the margin | `<Note>` around it |
+| An aside most readers can skip | `<Note>` around it |
 | Something a reader must not miss | `:::note` and `:::` around it |
 | Maths | `$$` and `$$` around it, in a sentence or on lines of its own |
 | A diagram | A `mermaid` code block |

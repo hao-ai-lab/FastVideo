@@ -1,10 +1,11 @@
 ---
-/** A blog post: contents on the left, text in the middle, captions and notes in the right margin. */
+/** A blog post: a title beside a slanted picture, then the text with its contents on the left. */
+import { Image } from "astro:assets";
 import { sitePath } from "../../lib/cookbook-pages.ts";
-import { avatar } from "../../lib/dot-images.ts";
+import { avatar, cover as drawn } from "../../lib/dot-images.ts";
 import Contents from "./Contents.astro";
 import PostCard from "./PostCard.astro";
-import { allPosts } from "./posts.ts";
+import { allPosts, coverFor } from "./posts.ts";
 
 interface Props {
   entry: { data: Record<string, any> };
@@ -14,36 +15,48 @@ interface Props {
 const { entry, slug, headings } = Astro.props;
 const { title, description, date, kind, minutes, draft } = entry.data;
 const authors = [entry.data.authors ?? []].flat() as { name: string; url?: string; image?: string }[];
+const picture = coverFor(slug);
 const day = new Date(date);
 const shown = new Intl.DateTimeFormat("en", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
 const others = (await allPosts()).filter((post) => post.slug !== slug).slice(0, 3);
 ---
 
 <div class="post">
-  <Contents headings={headings.filter(({ depth }) => depth === 2 || depth === 3)} />
-  <div class="body">
-    <header class="not-prose">
-      <p class="label">
-        {draft && <strong>Draft</strong>}
-        {kind && <span>{kind}</span>}
-        <time datetime={day.toISOString().slice(0, 10)}>{shown.format(day)}</time>
-        <span>{minutes} min read</span>
-      </p>
+  <header class="not-prose">
+    <div class="title">
       <h1>{title}</h1>
-      <p class="summary">{description}</p>
+      <p>{description}</p>
+    </div>
+    <div class="picture">
+      {
+        picture ? (
+          <Image src={picture} alt="" widths={[480, 960]} sizes="(min-width: 64rem) 28rem, 100vw" loading="eager"  decoding="sync" fetchpriority="high" data-no-zoom />
+        ) : (
+          <img class="drawn" src={drawn(slug, 192, 108)} alt="" decoding="sync" fetchpriority="high" data-no-zoom />
+        )
+      }
+    </div>
+    <div class="byline">
       <ul>
         {
           authors.map(({ name, url, image }) => (
             <li>
-              <img src={image ?? avatar(name)} alt="" width="28" height="28" data-no-zoom />
+              <img src={image ?? avatar(name)} alt="" width="24" height="24" data-no-zoom />
               {url ? <a href={url}>{name}</a> : name}
             </li>
           ))
         }
       </ul>
-    </header>
-    <slot />
-  </div>
+      <p>
+        {draft && <strong>Draft</strong>}
+        {kind && <span>{kind}</span>}
+        <time datetime={day.toISOString().slice(0, 10)}>{shown.format(day)}</time>
+        <span>{minutes} min read</span>
+      </p>
+    </div>
+  </header>
+  <Contents headings={headings.filter(({ depth }) => depth === 2 || depth === 3)} />
+  <div class="body"><slot /></div>
 </div>
 <aside class="more-posts not-prose" aria-labelledby="more-posts">
   <h2 id="more-posts">More posts</h2>
@@ -52,113 +65,135 @@ const others = (await allPosts()).filter((post) => post.slug !== slug).slice(0, 
 </aside>
 
 <style is:global>
-  .post {
-    --note: 13rem;
-    max-inline-size: 42rem;
+  /* The same frame and hairlines as our other pages. */
+  .post,
+  .more-posts {
+    max-inline-size: 75rem;
     margin-inline: auto;
-    padding-block: 3rem 5rem;
-    counter-reset: section figure table;
+    border-inline: 1px solid var(--fv-line);
   }
-  .post .body {
-    min-inline-size: 0;
-    font-size: 1rem;
-    line-height: 1.7;
+  .post {
+    counter-reset: figure table;
   }
   .post :is(header, post-contents) a,
   .more-posts article a {
     font-weight: inherit;
     text-decoration: none !important;
   }
-  .post header .label {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.25rem 1.25rem;
-    margin: 0;
-    color: var(--blume-muted-foreground);
-    font: 0.8125rem/1.5 var(--blume-font-mono, monospace);
-    text-transform: uppercase;
-  }
-  .post header .label strong {
-    padding-inline: 0.375rem;
-    background: var(--fv-signal);
-    color: var(--fv-on-signal);
-    font-weight: 500;
-  }
   .post header {
-    margin-block-end: 3.5rem;
-    padding-block-end: 2.5rem;
-    border-block-end: 1px dashed var(--fv-line);
+    display: grid;
+    border-block-end: 1px solid var(--fv-line);
+  }
+  .post .title {
+    padding: 3.5rem var(--fv-pad);
   }
   .post h1 {
-    margin: 1.25rem 0 0;
+    margin: 0;
     color: var(--blume-foreground);
-    font-size: clamp(1.75rem, 4vw, 2.25rem);
+    font-size: clamp(2.25rem, 4.6vw, 3.25rem);
     font-weight: 500;
-    line-height: 1.15;
-    letter-spacing: -0.035em;
+    line-height: 1.06;
+    letter-spacing: -0.045em;
     text-wrap: balance;
   }
-  .post .summary {
-    margin: 1rem 0 0;
+  .post .title p {
+    max-inline-size: 34rem;
+    margin: 1.25rem 0 0;
     color: var(--blume-muted-foreground);
-    font-size: 1.1875rem;
-    line-height: 1.45;
-    letter-spacing: -0.01em;
+    font-size: 1.125rem;
+    line-height: 1.55;
     text-wrap: pretty;
   }
-  .post header ul {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr));
-    gap: 0.625rem 1.5rem;
-    margin: 2rem 0 0;
+  .post .picture {
+    min-block-size: 13rem;
+    overflow: hidden;
+  }
+  .post .picture img {
+    inline-size: 100%;
+    block-size: 100%;
+    margin: 0;
+    border-radius: 0;
+    object-fit: cover;
+  }
+  .post .picture .drawn {
+    image-rendering: pixelated;
+  }
+  .post .byline {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0.75rem 2rem;
+    padding: 1rem var(--fv-pad);
+    border-block-start: 1px solid var(--fv-line);
+    font-size: 0.9375rem;
+  }
+  .post .byline :is(ul, p) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 1.5rem;
+    margin: 0;
     padding: 0;
     list-style: none;
   }
-  .post header li {
+  .post .byline p {
+    color: var(--blume-muted-foreground);
+  }
+  .post .byline strong {
+    padding: 0.0625rem 0.625rem;
+    border-radius: 999px;
+    background: var(--fv-signal);
+    color: var(--fv-on-signal);
+    font-size: 0.8125rem;
+    font-weight: 500;
+  }
+  .post .byline li {
     display: flex;
     align-items: center;
-    gap: 0.75rem;
-    font-size: 0.9375rem;
+    gap: 0.625rem;
+    font-weight: 500;
   }
-  .post header img {
-    inline-size: 1.75rem;
-    block-size: 1.75rem;
+  .post .byline img {
+    inline-size: 1.5rem;
+    block-size: 1.5rem;
+    margin: 0;
+    border-radius: 999px;
     object-fit: cover;
     image-rendering: pixelated;
   }
-  .post header a:hover {
+  .post .byline a:hover {
     color: var(--blume-accent);
   }
 
-  /* Sections are numbered, apart from the ones that close a post. */
-  .post .body h2 {
-    display: flex;
-    align-items: baseline;
-    margin: 4rem 0 1rem;
-    font-size: 1.375rem;
-    font-weight: 500;
-    line-height: 1.3;
-    letter-spacing: -0.025em;
+  .post .body {
+    min-inline-size: 0;
+    padding: 2.5rem var(--fv-pad) 5rem;
+    font-size: 1.0625rem;
+    line-height: 1.7;
   }
-  .post .body h2:not(#references, #citation, #appendix, #acknowledgements)::before {
-    counter-increment: section;
-    content: counter(section);
-    flex: none;
-    min-inline-size: 1.375rem;
-    margin-inline-end: 0.875rem;
-    padding-inline: 0.25rem;
-    background: var(--fv-signal);
-    color: var(--fv-on-signal);
-    font: 0.8125rem/1.375rem var(--blume-font-mono, monospace);
-    text-align: center;
-    transform: translateY(-0.125rem);
+  /* Text keeps to a readable width. Clips, charts and tables may use more. */
+  .post .body > * {
+    max-inline-size: 42rem;
+  }
+  .post .body > :is(figure, dl) {
+    max-inline-size: none;
+  }
+  .post .body > :first-child {
+    margin-block-start: 0;
+  }
+  .post .body h2 {
+    margin: 4.5rem 0 1rem;
+    font-size: 1.75rem;
+    font-weight: 500;
+    line-height: 1.2;
+    letter-spacing: -0.035em;
   }
   .post .body h3 {
-    margin: 2.25rem 0 0.75rem;
-    font-size: 1.0625rem;
+    margin: 2.5rem 0 0.75rem;
+    font-size: 1.1875rem;
     font-weight: 500;
     line-height: 1.4;
-    letter-spacing: -0.01em;
+    letter-spacing: -0.015em;
   }
   .post .body :is(h2, h3) {
     scroll-margin-block-start: 6rem;
@@ -169,13 +204,14 @@ const others = (await allPosts()).filter((post) => post.slug !== slug).slice(0, 
 
   /* Figures, tables and their captions. */
   .post figure {
-    margin-block: 2.5rem;
+    margin-block: 2.75rem;
   }
   .post figcaption,
   .post .side-note {
+    max-inline-size: 42rem;
     margin-block-start: 0.875rem;
     color: var(--blume-muted-foreground);
-    font-size: 0.875rem;
+    font-size: 0.9375rem;
     line-height: 1.55;
     text-wrap: pretty;
   }
@@ -186,13 +222,17 @@ const others = (await allPosts()).filter((post) => post.slug !== slug).slice(0, 
     counter-increment: table;
   }
   .post figcaption::before {
-    content: "Figure " counter(figure);
-    display: block;
+    content: "Figure " counter(figure) ". ";
     color: var(--blume-foreground);
-    font: 500 0.8125rem/1.5 var(--blume-font-mono, monospace);
+    font-weight: 500;
   }
   .post figure[data-table] > figcaption::before {
-    content: "Table " counter(table);
+    content: "Table " counter(table) ". ";
+  }
+  .post .side-note {
+    margin-block: 1.75rem;
+    padding-inline-start: 1.25rem;
+    background: var(--fv-run) left / 3px 100% no-repeat;
   }
   .post .body table {
     display: table;
@@ -241,8 +281,8 @@ const others = (await allPosts()).filter((post) => post.slug !== slug).slice(0, 
   }
 
   .more-posts {
-    max-inline-size: 75rem;
-    margin: 0 auto 4rem;
+    padding: 3rem var(--fv-pad);
+    border-block-start: 1px solid var(--fv-line);
   }
   .more-posts h2 {
     float: inline-start;
@@ -275,34 +315,56 @@ const others = (await allPosts()).filter((post) => post.slug !== slug).slice(0, 
       grid-template-columns: repeat(3, minmax(0, 1fr));
     }
   }
+  /* On a phone the frame reaches the edges of the screen. */
+  @media (max-width: 47.99rem) {
+    .post,
+    .more-posts {
+      margin-inline: calc(50% - 50vw);
+      border-inline: 0;
+    }
+    .post .title {
+      padding-block: 2.5rem 2rem;
+    }
+    .post .byline p {
+      gap: 0.5rem 1rem;
+    }
+    .post .body h2 {
+      margin-block-start: 3.5rem;
+    }
+  }
   @media (min-width: 64rem) {
     .post {
       display: grid;
-      grid-template-columns: 14rem minmax(0, 42rem);
-      justify-content: center;
-      gap: 4rem;
-      max-inline-size: none;
+      grid-template-columns: 17rem minmax(0, 1fr);
     }
-  }
-  /* Room for a margin: captions and notes sit beside the text. */
-  @media (min-width: 82rem) {
-    .post {
-      grid-template-columns: 14rem minmax(0, 42rem) var(--note);
+    .post header {
+      grid-column: 1 / -1;
+      grid-template-columns: minmax(0, 1fr) 30rem;
     }
-    .post figure,
-    .post .side-note {
+    .post .title {
+      display: grid;
+      align-content: center;
+      min-block-size: 24rem;
+    }
+    /* The left edge leans like the frames of the hero. */
+    .post .picture {
       position: relative;
+      clip-path: polygon(32% 0, 100% 0, 100% 100%, 0 100%);
     }
-    .post figcaption,
-    .post .side-note > span {
+    .post .picture img {
       position: absolute;
-      inset-block-start: 0;
-      inset-inline-start: calc(100% + 2.5rem);
-      inline-size: var(--note);
-      margin: 0;
+      inset: 0;
     }
-    .post .side-note {
-      margin: 0;
+    .post .byline {
+      grid-column: 1 / -1;
+    }
+    .post post-contents {
+      padding: 3.5rem 1.5rem 5rem var(--fv-pad);
+      border-inline-end: 1px solid var(--fv-line);
+    }
+    .post .body {
+      padding-block-start: 3.5rem;
+      padding-inline-start: 3.5rem;
     }
   }
 </style>
