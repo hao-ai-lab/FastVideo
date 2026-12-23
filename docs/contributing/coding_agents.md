@@ -18,6 +18,67 @@ as:
 - `official_weights/<model_name>/` for official checkpoints
 - `converted_weights/<model_name>/` if conversion is required
 
+## From clone to a pull request
+
+These steps work with any coding agent.
+
+### 1. Set up the checkout
+
+Follow [local development](overview.md#local-development-uv--editable-install)
+to install FastVideo in editable mode and enable the pre-commit hooks. Without a
+CUDA GPU you can still edit and lint, but GPU, golden, and SSIM tests cannot
+run; say so in the pull request.
+
+### 2. Know what your agent reads
+
+The instructions are in `AGENTS.md` files: one at the root and more next to the
+code they describe. Task procedures are skills in `.agents/skills/`, and past
+failures are in `.agents/lessons/`. You do not need to run a setup script.
+
+| Agent | Directory instructions | Skills |
+|---|---|---|
+| Claude Code | Loads each `CLAUDE.md` (which imports the `AGENTS.md` beside it) when it reads a file there | `.claude/skills/`, links to `.agents/skills/` |
+| Codex | Loads `AGENTS.md` from the repository root down to the directory you start it in, not below | `.agents/skills/` |
+| Cursor | Applies nested `AGENTS.md` to files in that directory | `.agents/skills/` |
+
+With any other agent, or when you start Codex at the root, tell it to read the
+`AGENTS.md` nearest to the files it will edit.
+
+The links under `.claude/skills/` need symlink support. On Windows, enable
+`core.symlinks` before cloning.
+
+### 3. Point the agent at the task
+
+| Task | Start from |
+|---|---|
+| Port a model or pipeline | The [workflow below](#workflow-adding-a-full-pipeline) |
+| Add or change an attention backend | `.agents/skills/add-attention-backend/` |
+| Find why outputs differ from a reference | `.agents/skills/debug-parity/` |
+| Add or change an environment variable | `.agents/skills/env-var-conventions/` |
+| Add or replace SSIM reference videos | `.agents/skills/seed-ssim-references/` or `reseed-ssim-references/` |
+| Move a performance baseline on purpose | `.agents/skills/reseed-performance-baseline/` |
+| Change CI lanes | `.agents/skills/ci-runner/` |
+
+For anything else, give the agent the failing command or the behavior you want,
+the closest example in the repository, and the check that will prove it works.
+
+### 4. Check the change
+
+1. `pre-commit run --files <changed paths>`. Hooks skip most model code and
+   every test directory, so `(no files to check)` there is expected.
+2. Run the smallest test that covers the change, as ordered in the
+   [testing guide](testing.md#running-tests-locally).
+3. If you added a test, confirm that CI runs it. A new file is not always
+   collected; see `fastvideo/tests/AGENTS.md`.
+4. Read the diff yourself. Remove comments that narrate the code and edits you
+   did not ask for.
+
+### 5. Open the pull request
+
+Use a [tagged title](pull_requests.md#pr-title), keep one concern per pull
+request, and include the commands you ran with their output. List what you did
+not run and why. A skipped test is not a passing test.
+
 ## Tips when prompting the agent
 
 When prompting the agent, include:
@@ -330,13 +391,14 @@ Purpose:
 - `fastvideo/configs/pipelines/` describes pipeline wiring and model module
   names.
 - `fastvideo/api/sampling_param.py` defines runtime sampling parameters.
-  Defaults come from profiles in `fastvideo/pipelines/basic/<family>/profiles.py`.
+  Defaults come from presets in `fastvideo/pipelines/basic/<family>/presets.py`.
 
 Action:
 
 - Add a new pipeline config + sampling params.
 - Register them in `fastvideo/registry.py` using explicit
-  `register_configs(...)` blocks (this file is the single source of truth now).
+  `register_configs(...)` blocks (this file is the single source of truth now),
+  and import the preset constants in `_register_presets`.
 
 ### 5) Wire pipeline stages
 
@@ -457,8 +519,9 @@ add opt‑in activation logging to locate the first divergent layer.
 
 ## Case study: LTX‑2 port (from PLAN.md)
 
-The LTX‑2 port in `PLAN.md` shows the real sequence of steps and backtracking
-that happened during integration. Use it as a reference for how parity work
+The LTX‑2 port, logged in a contributor's local `PLAN.md` that is not in this
+repository, shows the real sequence of steps and backtracking that happened
+during integration. Use it as a reference for how parity work
 actually unfolds:
 
 - Ported components first (transformer, VAE, audio, text encoder).
