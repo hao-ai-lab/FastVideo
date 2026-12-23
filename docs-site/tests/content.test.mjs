@@ -74,3 +74,15 @@ test("the deployment artifact contains no retired site scripts or styles", async
   assert.ok(!family.includes("legacy-cookbook"));
   assert.ok(family.includes("recipe-card"));
 });
+
+test("the changelog publishes one page per release series and links them from the index", async () => {
+  for (const route of ["/changelog", "/changelog/0-3", "/changelog/0-2", "/changelog/0-1", "/changelog/0-0"]) {
+    assert.ok(routes.includes(route), `Missing route: ${route}`);
+  }
+  const index = await readFile(new URL("dist/changelog/index.html", site), "utf8");
+  for (const page of ["0-3", "0-2", "0-1", "0-0"]) assert.ok(index.includes(`/FastVideo/changelog/${page}`));
+  const draft = await readFile(new URL("dist/changelog/0-3/index.html", site), "utf8");
+  assert.ok(draft.includes("0.3.0 (unreleased)"));
+  assert.ok(draft.includes("Breaking changes and removals"));
+  assert.ok(draft.includes("/FastVideo/pull/1926"));
+});

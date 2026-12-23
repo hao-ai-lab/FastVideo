@@ -13,6 +13,10 @@
     "href": "/news"
   },
   {
+    "label": "Changelog",
+    "href": "/changelog"
+  },
+  {
     "label": "Get started",
     "icon": "rocket",
     "items": [
