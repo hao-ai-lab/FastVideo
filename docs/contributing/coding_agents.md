@@ -13,7 +13,7 @@ These steps work with any coding agent.
 
 ### 1. Set up the checkout
 
-Follow [local development](overview.md#local-development-uv--editable-install)
+Follow [local development](overview.md)
 to install FastVideo in editable mode and enable the pre-commit hooks. Without a
 CUDA GPU you can still edit and lint, but GPU, golden, and SSIM tests cannot
 run; say so in the pull request.
