@@ -6,6 +6,9 @@
     "prepare:content": "node scripts/prepare-content.mjs",
     "predev": "npm run prepare:content",
     "dev": "blume dev",
+    "post": "node scripts/new-post.mjs",
+    "prewrite": "npm run prepare:content",
+    "write": "node scripts/write.mjs",
     "prebuild": "npm run prepare:content",
     "build": "blume build",
     "preview": "blume preview",
@@ -15,14 +18,13 @@
     "test": "playwright test",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "test:content": "node --test tests/content.test.mjs tests/commands.test.mjs tests/readme-sections.test.mjs tests/memory-assessment.test.mjs"
+    "test:content": "node --test tests/blog.test.mjs tests/content.test.mjs tests/commands.test.mjs tests/memory-assessment.test.mjs"
   },
   "dependencies": {
     "blume": "2.2.3",
     "class-variance-authority": "0.7.1",
     "cn": "^0.4.0",
     "lucide-react": "1.59.0",
-    "motion": "14.4.0",
     "radix-ui": "^1.8.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",

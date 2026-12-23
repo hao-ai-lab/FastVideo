@@ -1,0 +1,357 @@
+---
+import Logo from "../components/Logo.astro";
+import Page from "../components/Page.astro";
+import ProjectMark from "../components/ProjectMark.astro";
+import icon from "../../assets/logos/icon_simple.svg?raw";
+import wordmark from "../../assets/logos/logo.svg?raw";
+import { sitePath } from "../lib/cookbook-pages.ts";
+import { cover } from "../lib/dot-images.ts";
+import { palette } from "../lib/dots.ts";
+import { repositories, sponsors } from "../lib/home.ts";
+
+const description = "The logo, colours, type and dot pictures of FastVideo, and how to use them.";
+const sections = [
+  ["logo", "Logo"],
+  ["projects", "Project marks"],
+  ["colour", "Colour"],
+  ["type", "Type"],
+  ["dots", "Dots"],
+  ["pictures", "Pictures"],
+  ["writing", "Writing"],
+];
+
+/** The logo in one colour. The wordmark's bolt keeps its own shade in the original colours only. */
+const inked = (svg: string, ink: string) => svg.replaceAll(/#(356CFF|FDC717)/g, ink);
+const file = (svg: string) => `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
+const logos = [
+  { name: "Mark, black", file: "fastvideo-mark-black.svg", svg: inked(icon, "#0a0a0a"), on: "light" },
+  { name: "Mark, white", file: "fastvideo-mark-white.svg", svg: inked(icon, "#ffffff"), on: "dark" },
+  { name: "Mark, original blue", file: "fastvideo-mark-blue.svg", svg: icon, on: "light" },
+  { name: "Wordmark, original colours", file: "fastvideo-wordmark.svg", svg: wordmark, on: "light" },
+];
+const hex = (color: number[]) => "#" + color.map((part) => part.toString(16).padStart(2, "0")).join("");
+const colours = [
+  { name: "Orange", value: "#ff6b1a", use: "Where the run starts." },
+  { name: "Signal", value: "#ffa30f", use: "Small marks, labels and hover." },
+  { name: "Yellow", value: "#ffe03d", use: "Where the run ends." },
+  { name: "Ink", value: "#0a0a0a", use: "Text on any of the three." },
+  { name: "Paper", value: "#fafafa", use: "The light background." },
+  { name: "Night", value: "#0c0d0f", use: "The dark background." },
+];
+---
+
+<Page title="FastVideo brand guide" description={description}>
+  <header class="cell">
+    <h1>Brand guide</h1>
+    <p>
+      {description} The same rules are in <a class="link" href={sitePath("/design.md")}>design.md</a>, which a coding agent can read.
+    </p>
+    <nav aria-label="On this page">
+      {sections.map(([id, name]) => <a href={`#${id}`}>{name}</a>)}
+    </nav>
+  </header>
+
+  <section class="cell intro" aria-labelledby="logo">
+    <h2 id="logo">Logo</h2>
+    <p>
+      A slanted F with four strokes behind it that thin out as they go. Use it in black or white. The original blue is
+      for places that already have it, such as our Hugging Face page.
+    </p>
+  </section>
+  <ul class="grid two">
+    {
+      logos.map((logo) => (
+        <li class:list={["show", logo.on]}>
+          <img src={file(logo.svg)} alt={logo.name} />
+          <a class="small" href={file(logo.svg)} download={logo.file}>
+            {logo.name}
+            <span>Download SVG</span>
+          </a>
+        </li>
+      ))
+    }
+  </ul>
+  <div class="grid two rules">
+    <div class="cell">
+      <h3>Do</h3>
+      <ul class="list">
+        <li>Leave clear space around it, at least as wide as the F's stem.</li>
+        <li>Keep it at 16 pixels tall or more. Below that the thin strokes disappear.</li>
+        <li>Write the name as FastVideo, one word with a capital F and V.</li>
+      </ul>
+    </div>
+    <div class="cell">
+      <h3>Don't</h3>
+      <ul class="list">
+        <li>Straighten it, outline it, or remove the strokes.</li>
+        <li>Recolour it, or fill it with the orange run.</li>
+        <li>Use it to suggest that we made or endorse your project.</li>
+      </ul>
+    </div>
+  </div>
+
+  <section class="cell intro" aria-labelledby="projects">
+    <h2 id="projects">Project marks</h2>
+    <p>
+      Each repository has a letter built like the F: the same slant, the same strokes. Draw the letter upright, then
+      slant it with the strokes.
+    </p>
+  </section>
+  <ul class="grid five">
+    {
+      repositories.map((repo) => (
+        <li class="cell mark">
+          <ProjectMark mark={repo.mark} />
+          <span class="small">{repo.name}</span>
+        </li>
+      ))
+    }
+  </ul>
+
+  <section class="cell intro" aria-labelledby="colour">
+    <h2 id="colour">Colour</h2>
+    <p>
+      Black, white and grey carry the page. One colour stands out: orange that runs into yellow. Large areas take the
+      whole run and small ones its middle, Signal. Never set text in it on white. Links use a darker orange, #a84a00,
+      so they stay readable.
+    </p>
+  </section>
+  <div class="run"></div>
+  <ul class="grid six">
+    {
+      colours.map((colour) => (
+        <li>
+          <span class="swatch" style={`background: ${colour.value}`} />
+          <div>
+            <h3>{colour.name}</h3>
+            <code>{colour.value}</code>
+            <p>{colour.use}</p>
+          </div>
+        </li>
+      ))
+    }
+  </ul>
+
+  <section class="cell intro" aria-labelledby="type">
+    <h2 id="type">Type</h2>
+    <p>
+      <a class="link" href="https://vercel.com/font">Geist</a> for everything and Geist Mono for code. Two weights:
+      regular for text, medium for headings and buttons. Large headings are set tight.
+    </p>
+  </section>
+  <div class="grid two">
+    <div class="cell sample">
+      <span class="large">Aa</span>
+      <h3>Geist</h3>
+      <p>56 / 28 / 18 for headings, 16 for text, 14 for notes.</p>
+    </div>
+    <div class="cell sample">
+      <span class="large mono">Aa</span>
+      <h3>Geist Mono</h3>
+      <p>Code, commands and file names. Not for decoration.</p>
+    </div>
+  </div>
+
+  <section class="cell intro" aria-labelledby="dots">
+    <h2 id="dots">Dots</h2>
+    <p>
+      A diffusion model starts from noise and settles into a picture. Our dots do the same. A frame is reduced to six
+      colours and square dots of 3 pixels, placed by a 4 by 4 Bayer grid.
+    </p>
+  </section>
+  <div class="grid two">
+    <div class="art"><img src={cover("fastvideo-brand")} alt="Slanted strokes drawn in orange and yellow dots" /></div>
+    <div class="cell">
+      <h3>Where they go</h3>
+      <ul class="list">
+        <li>In the picture at the top of the home page, where noise turns into a video.</li>
+        <li>Rising from the bottom of a tile that holds a logo.</li>
+        <li>As the cover of a blog post that has none. The picture is drawn from the post's name.</li>
+      </ul>
+      <p class="palette">
+        {palette.map((color) => <span style={`background: ${hex(color)}`} title={hex(color)} />)}
+      </p>
+    </div>
+  </div>
+
+  <section class="cell intro" aria-labelledby="pictures">
+    <h2 id="pictures">Pictures</h2>
+    <p>
+      Show what the models make: full-colour frames, no stock photos. Say which model made a clip and
+      on what hardware. Blog titles sit on the cover, so keep words out of its lower half.
+    </p>
+  </section>
+  <div class="grid two">
+    <div class="cell">
+      <h3>Other people's logos</h3>
+      <p>One colour, black or white with the page, at a similar visual size. Never redraw one.</p>
+    </div>
+    <ul class="grid others">
+      {
+        sponsors.slice(0, 4).map((sponsor) => (
+          <li class="cell">
+            <Logo name={sponsor.logo} label={sponsor.name} />
+          </li>
+        ))
+      }
+    </ul>
+  </div>
+
+  <section class="cell intro last" aria-labelledby="writing">
+    <h2 id="writing">Writing</h2>
+    <p>
+      Professional, direct and specific. Lead with the strongest result we can prove, name the hardware and link to the
+      source. Use the field's terms, keep sentences short, and avoid words such as blazing, seamless and revolutionary.
+    </p>
+  </section>
+</Page>
+
+<style>
+  header.cell {
+    padding-block: 3rem 2.5rem;
+  }
+  header p {
+    margin-block-start: 1rem;
+    font-size: 1.125rem;
+  }
+  nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin-block-start: 2rem;
+  }
+  nav a {
+    padding: 0.375rem 0.875rem;
+    border: 1px solid var(--fv-line);
+    border-radius: 999px;
+    font-size: 0.875rem;
+  }
+  nav a:hover {
+    border-color: var(--fv-signal);
+    background: var(--fv-signal);
+    color: var(--fv-on-signal);
+  }
+  h2 {
+    scroll-margin-block-start: 6rem;
+  }
+  .intro {
+    padding-block: 5rem 2rem !important;
+  }
+  .last {
+    padding-block-end: 5rem !important;
+  }
+  .intro p {
+    max-inline-size: 42rem;
+    margin-block-start: 0.75rem;
+  }
+  .show {
+    display: grid;
+    grid-template-rows: 1fr auto;
+    min-block-size: 18rem;
+  }
+  .show.light {
+    background: #fafafa !important;
+    color: #0a0a0a;
+  }
+  .show.dark {
+    background: #0c0d0f !important;
+    color: #fff;
+  }
+  .show img {
+    place-self: center;
+    inline-size: min(60%, 14rem);
+  }
+  .show a {
+    display: flex;
+    justify-content: space-between;
+    padding: 1rem var(--fv-pad);
+    color: inherit;
+  }
+  .show a span {
+    text-decoration: underline;
+    text-underline-offset: 0.25em;
+  }
+  .list {
+    display: grid;
+    gap: 0.625rem;
+    margin-block-start: 1rem !important;
+    color: var(--blume-muted-foreground);
+    line-height: 1.6;
+  }
+  .mark {
+    display: grid;
+    gap: 2rem;
+    align-content: space-between;
+  }
+  .run {
+    block-size: 8rem;
+    background: var(--fv-run);
+  }
+  .swatch {
+    display: block;
+    block-size: 6rem;
+    border-block-end: 1px solid var(--fv-line);
+  }
+  .swatch + div {
+    padding: 1rem 1.25rem 1.5rem;
+  }
+  .swatch + div p {
+    margin-block-start: 0.5rem;
+    font-size: 0.875rem;
+  }
+  code {
+    font-size: 0.8125rem;
+  }
+  .large {
+    display: block;
+    margin-block-end: 2rem;
+    font-size: 8rem;
+    font-weight: 500;
+    line-height: 1;
+    letter-spacing: -0.06em;
+  }
+  .mono {
+    font-family: var(--blume-font-mono);
+  }
+  .art img {
+    display: block;
+    inline-size: 100%;
+    block-size: 100%;
+    object-fit: cover;
+    image-rendering: pixelated;
+  }
+  .palette {
+    display: flex;
+    margin-block-start: 2rem;
+  }
+  .palette span {
+    flex: 1;
+    block-size: 2.5rem;
+  }
+  .others {
+    --logo-place: center;
+    --logo-height: 3rem;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  @media (min-width: 40rem) {
+    .two,
+    .five,
+    .six {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .five li:first-child {
+      grid-column: span 2;
+    }
+  }
+  @media (min-width: 60rem) {
+    .five {
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+    }
+    .five li:first-child {
+      grid-column: auto;
+    }
+    .six {
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+    }
+  }
+</style>

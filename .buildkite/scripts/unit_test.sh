@@ -8,16 +8,12 @@ source "$(dirname "${BASH_SOURCE[0]}")/spark_kernel_sync.sh"
 # coverage on every runner rather than a nominal collection.
 export FASTVIDEO_FA4=0
 
-# The livestream app's tests are CPU-only; its single gpu-marked module is
-# deselected, and DreamVerse's GPU tests have their own lane.
 exec pytest \
-  ./apps/infinite_livestream/infinite_livestream/tests \
   ./fastvideo/tests/api/ \
   ./fastvideo/tests/contract/ \
   ./fastvideo/tests/dataset/ \
   ./fastvideo/tests/workflow/ \
   ./fastvideo/tests/entrypoints/ \
-  ./apps/fastvideo_studio/tests/test_inference_output.py \
   ./fastvideo/tests/loader/ \
   ./fastvideo/tests/pipelines/ \
   ./fastvideo/tests/platforms/ \

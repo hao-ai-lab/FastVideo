@@ -83,6 +83,11 @@ scheduled builds continue to work with webhook processing disabled.
 
 The workflow runs `.pre-commit-config.yaml` with `--hook-stage manual`.
 
+It uses the `pull_request` event. Hooks such as mypy read settings from the PR's
+own `pyproject.toml`, so the run must have a read-only token and no secrets. Do
+not move it to `pull_request_target`. The first run from a new contributor may
+wait until a maintainer approves it in the PR's checks.
+
 | Hook | Checks |
 |---|---|
 | `yapf` | Python formatting |
@@ -207,6 +212,14 @@ on the GitHub runner. The changed-file list includes both sides of renames. An
 API failure, truncated response, empty list, unknown build input, or unknown
 source path fails closed to all thirteen integration lanes.
 
+GitHub blocks `pull_request_target` in public repositories unless an Actions
+policy allows it. This workflow needs the event because PRs from forks must reach
+`BUILDKITE_API_TOKEN`. Keep an active policy under **Settings > Actions >
+Policies** that targets only `.github/workflows/ci-trigger-full-suite.yml` and
+allows `pull_request_target`, `issue_comment` and `workflow_call`. Without it, runs
+end in `startup_failure` and adding `ready` or pushing to a ready PR does nothing.
+No other workflow should use `pull_request_target`.
+
 A `ready`-labeled PR does not hit Buildkite immediately:
 `ci-trigger-full-suite.yml` first runs `.github/scripts/gate_full_suite.sh`,
 which waits for the cheap Tier-1 checks (pre-commit, docs build) on the PR
@@ -242,7 +255,6 @@ switch and VAE gates do not depend on an unused attention backend.
 | Transformer | `transformer` | 1 | Universal Fastcheck |
 | Kernel | `kernel_tests` | 1 | Universal Fastcheck |
 | Unit | `unit_test` | 1 | Universal Fastcheck |
-| DreamVerse | `dreamverse_app` | 1 | Universal Fastcheck |
 | Golden gate | `golden_gate` | 1 | Model, pipeline, attention, layer, or output changes |
 | SSIM | `ssim` | 4 | Matching model/SSIM paths; focused files when possible |
 | LoRA inference | `inference_lora` | 1 | LoRA inference/shared LoRA paths |
@@ -437,7 +449,6 @@ Valid direct test names:
 | `/test transformer` | `transformer` |
 | `/test kernel` | `kernel_tests` |
 | `/test unit` | `unit_test` |
-| `/test dreamverse` | `dreamverse_app` |
 | `/test ssim` | `ssim` |
 | `/test golden-gate` | `golden_gate` |
 | `/test training` | `training` |
@@ -516,7 +527,6 @@ Scope labels are inferred from changed files.
 | `scope: infra` | `.github/`, `.buildkite/`, `fastvideo/tests/`, `docker/` |
 | `scope: distributed` | `fastvideo/distributed/` |
 | `scope: docs` | `docs/` |
-| `scope: studio` | `apps/fastvideo_studio/` |
 | `scope: model` | `fastvideo/models/`, `fastvideo/layers/`, `fastvideo/configs/models/` |
 
 Process labels:
