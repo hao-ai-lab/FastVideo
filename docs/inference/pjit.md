@@ -43,8 +43,9 @@ FASTVIDEO_ATTENTION_BACKEND=TORCH_SDPA \
 This command generates two variations of the YAML example's caption in one denoising run.
 
 ```bash
-fastvideo generate --config examples/inference/basic/pjit_21k_t2i.yaml \
-  --request.sampling.seed 2 --request.sampling.num_videos_per_prompt 2
+FASTVIDEO_ATTENTION_BACKEND=TORCH_SDPA \
+  fastvideo generate --config examples/inference/basic/pjit_21k_t2i.yaml \
+    --request.sampling.seed 2 --request.sampling.num_videos_per_prompt 2
 ```
 
 The Python example accepts the equivalent `--seed 2 --num-images 2`. Each image
