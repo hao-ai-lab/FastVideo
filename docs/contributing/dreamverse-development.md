@@ -1,16 +1,13 @@
 # Dreamverse Development
 
-Dreamverse lives under `apps/dreamverse/` as a product app inside the
-FastVideo monorepo. Backend code uses the local FastVideo workspace package;
-frontend tooling remains standalone under `apps/dreamverse/web/`.
+Dreamverse now lives in the standalone [`fastvideo-project/fastvideo-apps`](https://github.com/fastvideo-project/fastvideo-apps) repository under [`dreamverse/`](https://github.com/fastvideo-project/fastvideo-apps/tree/main/dreamverse), depending on `fastvideo` as a standard package. Frontend tooling lives under `dreamverse/web/` inside `fastvideo-apps`.
 
 ## Backend tests
 
-Run backend tests excluding GPU-marked cases from the FastVideo repository
-root:
+Run backend tests excluding GPU-marked cases from the `fastvideo-apps` repository root:
 
 ```bash
-uv run --locked --package dreamverse --extra test pytest apps/dreamverse/dreamverse/tests/ -m 'not gpu' -q
+uv run --package dreamverse --extra test pytest dreamverse/dreamverse/tests/ -m 'not gpu' -q
 ```
 
 Collection can still touch FastVideo streaming imports that probe for an active
@@ -19,33 +16,32 @@ excluded.
 
 ## Backend launch
 
-Launch the migrated backend through the installed console commands:
+Launch the backend through the installed console commands:
 
 ```bash
 dreamverse-server --port 8009
 dreamverse-mock-server --port 8009
 ```
 
-If `dreamverse-server` is missing, install FastVideo with the `dreamverse`
-extra from the checkout:
+If `dreamverse-server` is missing, install `dreamverse` from your `fastvideo-apps` checkout:
 
 ```bash
-UV_TORCH_BACKEND=cu126 uv pip install -e ".[dreamverse]"  # use cu130 on CUDA 13
+UV_TORCH_BACKEND=cu126 uv pip install -e "./dreamverse[server]"  # use cu130 on CUDA 13
 ```
 
 ## Frontend build and tests
 
-Run frontend commands from the standalone web app:
+Run frontend commands from `dreamverse/web` in `fastvideo-apps`:
 
 ```bash
-cd apps/dreamverse/web
+cd dreamverse/web
 npm ci
 npm run build
 npm test
 ```
 
 Playwright is intentionally run against a live backend as part of the local GPU
-manual verification flow, not in the Phase 3 migration gate.
+manual verification flow.
 
 ## Local GPU verification
 
@@ -54,10 +50,10 @@ Choose an available physical GPU for full-stack smoke tests. For example,
 the process.
 
 For a managed backend-and-frontend redeploy with readiness checks and logs,
-use the repo-local skill helper:
+use the deploy helper in `fastvideo-apps`:
 
 ```bash
-./.agents/skills/dreamverse-deploy/scripts/dreamverse-deploy.sh 4 8009 5299
+./skills/dreamverse-deploy/scripts/dreamverse-deploy.sh 4 8009 5299
 ```
 
 The helper's legacy frontend default is `5274`, so the example passes the web
@@ -92,7 +88,7 @@ This profile uses the full `MiniMaxAI/MiniMax-H3` weights, 50 denoising steps,
 and four GPUs on one node by default. It does not apply the T2VA-only Preview
 LoRA. On Slurm, run inside your allocation and preserve the scheduler's
 `CUDA_VISIBLE_DEVICES`; the local single-GPU deployment helper is not suitable.
-See the [Slurm demo launcher](../../apps/dreamverse/scripts/slurm/README.md).
+See the [Slurm demo launcher](https://github.com/fastvideo-project/fastvideo-apps/blob/main/dreamverse/scripts/slurm/README.md).
 
 | Mode | Inputs | H3 pipeline |
 | --- | --- | --- |
@@ -154,8 +150,8 @@ GPU-independent upload, parser, and mock-stream contract tests can run with a
 minimal Python environment (FastAPI, Pillow, HTTPX, NumPy, and pytest):
 
 ```bash
-python -m pytest apps/dreamverse/dreamverse/tests/test_generation_inputs.py \
-  apps/dreamverse/dreamverse/tests/test_mock_server.py -q
+python -m pytest dreamverse/dreamverse/tests/test_generation_inputs.py \
+  dreamverse/dreamverse/tests/test_mock_server.py -q
 ```
 
 For UI development, start `dreamverse-mock-server --port 8009`, then the normal

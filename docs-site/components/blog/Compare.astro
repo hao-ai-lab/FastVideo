@@ -1,0 +1,104 @@
+---
+/** Clips side by side, started together: <Compare labels={["50 steps", "8 steps"]}> two or more <video> </Compare> */
+interface Props {
+  labels: string[];
+  caption?: string;
+}
+const { labels, caption } = Astro.props;
+---
+
+<post-compare class="not-prose">
+  <figure style={`--columns: ${labels.length}`}>
+    <div class="labels">{labels.map((label) => <span>{label}</span>)}</div>
+    <div class="clips"><slot /></div>
+    <figcaption>
+      <span>{caption}</span>
+      <button type="button" hidden>Play</button>
+    </figcaption>
+  </figure>
+</post-compare>
+
+<script>
+  class PostCompare extends HTMLElement {
+    connectedCallback() {
+      const clips = [...this.querySelectorAll("video")];
+      const button = this.querySelector("button")!;
+      if (!clips.length) return;
+      for (const clip of clips) {
+        clip.muted = true;
+        clip.playsInline = true;
+        clip.controls = false;
+      }
+      button.hidden = false;
+      const sync = () => (button.textContent = clips.some((clip) => !clip.paused) ? "Pause" : "Play");
+      const start = () => {
+        for (const clip of clips) {
+          clip.currentTime = 0;
+          void clip.play().catch(() => {});
+        }
+      };
+      button.addEventListener("click", () => {
+        if (clips.some((clip) => !clip.paused)) clips.forEach((clip) => clip.pause());
+        else start();
+      });
+      for (const clip of clips) {
+        clip.addEventListener("play", sync);
+        clip.addEventListener("pause", sync);
+        // The longest clip decides when they all start again.
+        clip.addEventListener("ended", () => clips.every((other) => other.ended) && start());
+      }
+    }
+  }
+  if (!customElements.get("post-compare")) customElements.define("post-compare", PostCompare);
+</script>
+
+<style>
+  post-compare {
+    display: block;
+    margin-block: 2rem;
+  }
+  figure {
+    margin: 0;
+  }
+  .labels,
+  .clips {
+    display: grid;
+    grid-template-columns: repeat(var(--columns), minmax(0, 1fr));
+    gap: 0.5rem;
+  }
+  .labels {
+    margin-block-end: 0.5rem;
+    font-size: 0.8125rem;
+    font-weight: 500;
+  }
+  .clips :global(:is(video, img)) {
+    display: block;
+    inline-size: 100%;
+    block-size: auto;
+    margin: 0;
+    border-radius: var(--fv-radius);
+  }
+  .clips :global(p) {
+    display: contents;
+  }
+  figcaption {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 1rem;
+    margin-block-start: 0.5rem;
+    color: var(--blume-muted-foreground);
+    font-size: 0.8125rem;
+  }
+  button {
+    padding: 0.25rem 0.75rem;
+    border: 1px solid var(--fv-line);
+    border-radius: 999px;
+    color: var(--blume-foreground);
+    font-weight: 500;
+    cursor: pointer;
+  }
+  button:hover {
+    background: var(--blume-muted);
+  }
+</style>
