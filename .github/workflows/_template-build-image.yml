@@ -47,6 +47,8 @@ on:
 
 jobs:
   build-and-push:
+    # Immutable ID of the canonical repository; forks have a different ID.
+    if: github.repository_id == '877649153'
     runs-on: ${{ inputs.runner }}
     permissions:
       contents: read

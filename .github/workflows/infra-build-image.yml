@@ -58,10 +58,10 @@ jobs:
   # 2.8.3 comes from the architecture-specific prebuilt releases.
   build-cuda-images:
     # Runs on a manual dispatch when build_cuda_matrix is set, or automatically
-    # on an in-scope main push (inputs are null on push). The
-    # repository guard keeps fork syncs from auto-building; manual dispatch
-    # still works in forks.
-    if: ${{ (github.event_name == 'push' && github.repository == 'hao-ai-lab/FastVideo') || github.event.inputs.build_cuda_matrix == 'true' }}
+    # on an in-scope main push (inputs are null on push). The repository guard
+    # keeps forks from building or publishing images; manual dispatch works in
+    # the canonical repository.
+    if: ${{ github.repository_id == '877649153' && (github.event_name == 'push' || github.event.inputs.build_cuda_matrix == 'true') }}
     strategy:
       fail-fast: false
       matrix:
@@ -221,7 +221,7 @@ jobs:
   # Publish a single-architecture variant so the self-hosted CI runner can reuse
   # the exact prebuilt kernel instead of compiling it in every job.
   build-ci-runner-image:
-    if: ${{ (github.event_name == 'push' && github.repository == 'hao-ai-lab/FastVideo') || github.event.inputs.build_ci_runner_image == 'true' }}
+    if: ${{ github.repository_id == '877649153' && (github.event_name == 'push' || github.event.inputs.build_ci_runner_image == 'true') }}
     uses: ./.github/workflows/_template-build-image.yml
     with:
       python_version: '3.12'
