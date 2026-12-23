@@ -2,8 +2,8 @@
 import { Image } from "astro:assets";
 import Page from "../components/Page.astro";
 import CodeTabs from "../components/home/CodeTabs.astro";
+import Dive from "../components/home/Dive.astro";
 import MachinePicker from "../components/home/MachinePicker.astro";
-import Mark from "../components/home/Mark.astro";
 import ModelGrid from "../components/home/ModelGrid.astro";
 import labDark from "../components/home/media/hao-ai-lab-dark.webp";
 import lab from "../components/home/media/hao-ai-lab.webp";
@@ -35,7 +35,7 @@ const slack = "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOk
         <GitHubStars client:load />
       </div>
     </div>
-    <div class="mark"><Mark /></div>
+    <div class="dive"><Dive /></div>
   </header>
 
   <a class="cell latest" href={latest.href}>
@@ -163,8 +163,8 @@ const slack = "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOk
   .hero .cell {
     padding-block: 3.5rem;
   }
-  .mark {
-    padding: 0 var(--fv-pad) 3rem;
+  .dive {
+    block-size: 15rem;
   }
   .lab {
     display: inline-flex;
@@ -314,11 +314,17 @@ const slack = "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOk
   }
   @media (min-width: 60rem) {
     .hero {
-      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-      min-block-size: 34rem;
+      min-block-size: 36rem;
     }
-    .mark {
-      padding: 0 var(--fv-pad) 0 0;
+    .hero .cell {
+      position: relative;
+      z-index: 1;
+      max-inline-size: 34rem;
+    }
+    .dive {
+      position: absolute;
+      inset: 0 0 0 40%;
+      block-size: auto;
     }
     .pair {
       grid-template-columns: repeat(2, minmax(0, 1fr));

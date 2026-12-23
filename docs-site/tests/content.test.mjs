@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, access } from "node:fs/promises";
+import { readdir, readFile, access } from "node:fs/promises";
 import { test } from "node:test";
 
 const site = new URL("../", import.meta.url);
@@ -73,7 +73,12 @@ test("the deployment artifact contains no retired site scripts or styles", async
 });
 
 test("every post in docs/blog is on the blog index and in the RSS feed", async () => {
-  const posts = routes.filter((route) => route.startsWith("/blog/"));
+  const folder = new URL("../docs/blog/", site);
+  const posts = [];
+  for (const file of await readdir(folder, { recursive: true })) {
+    if (!/\.mdx?$/.test(file) || /^draft: true$/m.test(await readFile(new URL(file, folder), "utf8"))) continue;
+    posts.push(`/blog/${file.replace(/(\/index)?\.mdx?$/, "")}`);
+  }
   if (!posts.length) return;
   const index = await readFile(new URL("dist/blog/index.html", site), "utf8");
   const feed = await readFile(new URL("dist/blog/rss.xml", site), "utf8");

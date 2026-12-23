@@ -70,10 +70,13 @@ compatibility. Check the support matrix and matching setup guide.
 - **Type:** Geist for text, Geist Mono for code. Two weights, 400 and 500.
 - **Times:** measured times are set in Geist Pixel. Use it for nothing else. The font
   file holds only digits, the point and "s".
-- **Colour:** black, white and grey, plus one orange that runs into yellow. The mark, the
+- **Colour:** black, white and grey, plus one orange that runs into yellow. The
   selected machine and our bar in a chart take the whole run (`--fv-run`); small marks take
   the flat middle (`--fv-signal`). Text on either is black. Links use a darker orange on
   hover, so they stay readable.
+- **Hero:** `components/home/Dive.astro` redraws a FastPAN2 clip as dots in those colours. It
+  appears out of noise in eight steps, plays once, and breaks up into the logo's strokes at
+  its left edge. Use this treatment for the hero only.
 - **Layout:** one framed column divided by single hairlines, no shadows. Corners are
   6px on media and code, and fully round on buttons.
 - **Tokens:** `theme.css` has the `--fv-*` values, and `components/Page.astro` the shared rules.

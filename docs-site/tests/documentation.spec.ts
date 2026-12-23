@@ -88,7 +88,7 @@ test("choosing a machine switches the clip", async ({ page }) => {
 
 test("the home page clip waits for the reader when motion is reduced", async ({ page }) => {
   const clips: string[] = [];
-  await page.route("**/*.mp4", (route) => {
+  await page.route("**/website-demo-media*/*.mp4", (route) => {
     clips.push(route.request().url());
     return route.abort();
   });
