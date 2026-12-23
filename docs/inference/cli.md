@@ -1,4 +1,4 @@
-# FastVideo CLI Inference
+# Command line
 
 The FastVideo CLI is config-first. Inference runs are driven by a nested JSON or
 YAML config, with optional dotted-path overrides on the command line. The

@@ -1,4 +1,4 @@
-# NVIDIA DGX Spark (GB10)
+# NVIDIA DGX Spark
 
 Instructions to install FastVideo on an **NVIDIA DGX Spark** — the GB10
 Grace-Blackwell platform.

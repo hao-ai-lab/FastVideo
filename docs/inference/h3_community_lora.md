@@ -1,4 +1,4 @@
-# Community LoRAs for MiniMax-H3 and FastH3
+# Community LoRAs for MiniMax H3
 
 FastVideo loads LoRAs published for MiniMax-H3 in the layouts that ComfyUI, fal, ai-toolkit, and musubi-tuner
 trainers write. The loader detects the layout, converts it to FastVideo's module names, and applies the adapter to

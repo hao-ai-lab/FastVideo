@@ -1,4 +1,8 @@
-# Compatibility Matrix
+---
+mode: wide
+---
+
+# Supported models
 
 This page summarizes common model + optimization combinations.
 
