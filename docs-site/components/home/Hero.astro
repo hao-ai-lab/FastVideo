@@ -8,7 +8,10 @@
 
 <hero-picture>
   <canvas aria-hidden="true"></canvas>
-  <button type="button">Pause</button>
+  <div>
+    <button type="button">New picture</button>
+    <button type="button">Pause</button>
+  </div>
 </hero-picture>
 
 <script>
@@ -53,11 +56,12 @@
 
     connectedCallback() {
       this.canvas = this.querySelector("canvas")!;
-      this.button = this.querySelector("button")!;
+      const [next, pause] = this.querySelectorAll("button");
+      this.button = pause;
       const { signal } = this.stops;
       this.button.addEventListener("click", () => this.hold(!this.held), { signal });
       this.canvas.addEventListener("pointermove", (event) => this.stir(event), { signal, passive: true });
-      this.canvas.addEventListener("click", () => this.another(), { signal });
+      for (const target of [this.canvas, next]) target.addEventListener("click", () => this.another(), { signal });
       const resize = new ResizeObserver(() => this.resize());
       resize.observe(this);
       const sight = new IntersectionObserver(([entry]) => {
@@ -203,10 +207,13 @@
     image-rendering: pixelated;
     cursor: pointer;
   }
-  button {
+  div {
     position: absolute;
-    inset-block-end: 0.75rem;
-    inset-inline-end: 0.75rem;
+    inset: auto 0.75rem 0.75rem auto;
+    display: flex;
+    gap: 0.375rem;
+  }
+  button {
     min-block-size: 1.75rem;
     padding-inline: 0.75rem;
     border: 1px solid var(--fv-line);

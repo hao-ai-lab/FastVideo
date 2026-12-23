@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+import { ticks } from "../lib/ticks.ts";
 import { blog, preparePost, problems, slugOf } from "../scripts/blog.mjs";
 
 const post = { title: "A post", description: "What is new.", date: "2026-12-22", slug: "blog/a-post" };
@@ -41,6 +42,12 @@ test("a citation links to its reference, and every reference is complete and cit
     assert.match(found, problem);
 });
 
+test("a citation inside double backticks stays as it is", async () => {
+  const body = "Write ``[@dmd2]`` or `` `[@dmd2]` `` to cite.";
+  assert.deepEqual(problems(post, body, blog), []);
+  assert.equal(await preparePost({ ...post }, body, "blog/a-post.mdx"), body);
+});
+
 test("a post gets its type, authors, reading time and citation", async () => {
   const data = { ...post, authors: ["aryan", "Someone <b>Else</b>"], cite: true };
   const body = await preparePost(data, "Text.", "blog/a-post.mdx");
@@ -53,4 +60,10 @@ test("a post gets its type, authors, reading time and citation", async () => {
 
 test("titles become plain slugs", () => {
   assert.equal(slugOf("Café: 7× faster, in 4-bit!"), "cafe-7-faster-in-4-bit");
+});
+
+test("chart ticks cover the values, and a flat line still gets a range", () => {
+  assert.deepEqual(ticks([3, 50]), [0, 20, 40, 60]);
+  assert.deepEqual(ticks([2, 2]), [1.5, 2, 2.5]);
+  assert.ok(ticks([0, 0]).length > 1);
 });

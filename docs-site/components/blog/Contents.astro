@@ -128,7 +128,11 @@ const steps = Array.from({ length: 8 }, (_, index) => index);
       padding: 0 var(--fv-pad) 1rem;
     }
     /* Closed from the first paint, so the text does not jump up when the script closes it. */
-    post-contents:not(:defined) nav,
+    @media (scripting: enabled) {
+      post-contents:not(:defined) nav {
+        display: none;
+      }
+    }
     .steps {
       display: none;
     }

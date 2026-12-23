@@ -67,7 +67,8 @@ const { caption, id, table, sound } = Astro.props;
     }
 
     play() {
-      for (const clip of this.clips) void clip.play().catch(() => {});
+      const again = this.clips.every((clip) => clip.ended);
+      for (const clip of this.clips) if (again || !clip.ended) void clip.play().catch(() => {});
     }
   }
   if (!customElements.get("post-clips")) customElements.define("post-clips", PostClips);

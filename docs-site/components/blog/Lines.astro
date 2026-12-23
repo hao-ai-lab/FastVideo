@@ -4,6 +4,7 @@
  * <Lines x="Steps" y="Seconds" values={{ FastVideo: [[4, 1.1], [8, 2]], Baseline: [[4, 3], [8, 6.1]] }} caption="..." />
  * `log` spaces the vertical axis by powers of ten.
  */
+import { ticks } from "../../lib/ticks.ts";
 import Figure from "./Figure.astro";
 
 type Point = [number, number];
@@ -19,15 +20,6 @@ const { x, y, values, log = false, ...rest } = Astro.props;
 const lines = Object.entries(values);
 const points = lines.flatMap(([, line]) => line);
 
-/** Round numbers that cover the values, about five of them. */
-function ticks(numbers: number[]) {
-  const [low, high] = [Math.min(...numbers), Math.max(...numbers)];
-  const rough = (high - low || Math.abs(high) || 1) / 4;
-  const power = 10 ** Math.floor(Math.log10(rough));
-  const step = [1, 2, 5, 10].find((size) => size * power >= rough)! * power;
-  const first = Math.floor(low / step);
-  return Array.from({ length: Math.ceil(high / step) - first + 1 }, (_, index) => Number(((first + index) * step).toPrecision(6)));
-}
 function powers(numbers: number[]) {
   const first = Math.floor(Math.log10(Math.min(...numbers)));
   const last = Math.ceil(Math.log10(Math.max(...numbers)));

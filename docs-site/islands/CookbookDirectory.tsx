@@ -9,7 +9,6 @@ export const client = "load";
 
 const FASTH3_SECTION = new Set(["fasth3-omniref", "fasth3-8step", "fasth3-4step", "fasth3-trim", "fasth3-omniref-mlx"]);
 
-/** Old links to a deployment named it on the catalog page. Send them to the page of its model. */
 async function followDeployment() {
   if (!new URL(window.location.href).searchParams.has("deployment")) return;
   const { api, deploymentFromUrl, indexUrl } = await import("@/lib/cookbook");
@@ -23,7 +22,7 @@ async function followDeployment() {
 /** Every recipe, with search and filters. It loads none of the recipe editor. */
 export default function CookbookDirectory() {
   useEffect(() => {
-    followDeployment().catch(() => {}); // The catalog still works without it.
+    followDeployment().catch(() => {});
   }, []);
   const [initial] = useState(() =>
     typeof window === "undefined" ? new URLSearchParams() : new URL(window.location.href).searchParams,

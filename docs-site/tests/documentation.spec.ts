@@ -105,9 +105,12 @@ test("clicking the hero draws another picture", async ({ page }) => {
   const drawn = () => canvas.evaluate((element: HTMLCanvasElement) => element.toDataURL());
   await page.waitForTimeout(500);
   const before = await drawn();
+  await page.getByRole("button", { name: "New picture", exact: true }).press("Enter");
+  const next = await drawn();
+  expect(next).not.toBe(before);
   const { width } = (await canvas.boundingBox())!;
   await canvas.click({ position: { x: width - 40, y: 40 } });
-  expect(await drawn()).not.toBe(before);
+  expect(await drawn()).not.toBe(next);
 });
 
 test("the brand guide offers the logo as files", async ({ page }) => {

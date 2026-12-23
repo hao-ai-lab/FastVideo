@@ -12,13 +12,13 @@ const dayOf = (date) => new Date(date).toISOString().slice(0, 10);
 const escape = (text) => text.replace(/[&<>"{}]/g, (character) => `&#${character.charCodeAt(0)};`);
 
 export const kinds = ["Release", "Research", "Engineering", "Guide"];
-/** Words DESIGN.md rules out. */
 const hype = /\b(blazing(?:ly)?|seamless(?:ly)?|revolutionary|game.chang\w+|cutting.edge|unleash\w*|supercharg\w+)\b/gi;
 /** Code, which no rule below may touch, or a citation: [@dmd2] or [@dmd2; @sta]. */
-const codeOrCitation = /(`{3,}|~{3,})[\s\S]*?\n\s*\1|`[^`\n]*`|\[(@[\w-]+(?:;\s*@[\w-]+)*)\]/g;
-const prose = (body) => body.replace(codeOrCitation, (all, _, keys) => (keys ? all : ""));
+const codeOrCitation =
+  /(`{3,}|~{3,})[\s\S]*?\n\s*\1|(?<!`)(`+)(?!`)[^\n]*?(?<!`)\2(?!`)|\[(@[\w-]+(?:;\s*@[\w-]+)*)\]/g;
+const prose = (body) => body.replace(codeOrCitation, (all, _fence, _ticks, keys) => (keys ? all : ""));
 const cited = (body) => [
-  ...new Set([...body.matchAll(codeOrCitation)].flatMap(([, , keys]) => keys?.match(/[\w-]+/g) ?? [])),
+  ...new Set([...body.matchAll(codeOrCitation)].flatMap(([, , , keys]) => keys?.match(/[\w-]+/g) ?? [])),
 ];
 
 /** Everything wrong with a post, so its writer can fix it in one pass. */
@@ -65,7 +65,7 @@ function authorsOf(data) {
 function withReferences(body, references = {}) {
   const keys = cited(body);
   if (!keys.length) return body;
-  const linked = body.replace(codeOrCitation, (all, _, group) => {
+  const linked = body.replace(codeOrCitation, (all, _fence, _ticks, group) => {
     if (!group) return all;
     const links = group.match(/[\w-]+/g).map((key) => {
       const { authors, year } = references[key];
