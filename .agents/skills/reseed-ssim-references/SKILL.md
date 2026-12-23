@@ -34,7 +34,9 @@ backup until the PR lands and CI is green.
 Bootstrap drafts only cover missing references, so for an existing GB200
 reference run the test on a GB200 with `FASTVIDEO_FA4=1`, unless the test pins
 another backend. Outputs land in
-`fastvideo/tests/ssim/generated_videos/default/GB200_reference_videos/`. For L40S
+`fastvideo/tests/ssim/generated_videos/default/GB200_reference_videos/`. Move
+`<model_id>/` there aside before the run: `upload` sends everything in it,
+including outputs left by earlier runs that nobody reviewed. For L40S
 use the Modal commands in `seed-ssim-references` without
 `--skip-reference-download`, which also prints the old-versus-new score.
 
