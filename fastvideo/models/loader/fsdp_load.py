@@ -490,11 +490,17 @@ def maybe_load_fsdp_model(
     # A packed NVFP4 export is always staged on CPU.
     # Layerwise offload passes device=cpu but disables dit_cpu_offload, so the
     # device itself must select CPU staging or the iterator would fill the GPU.
-    load_weights_to_cpu = (device.type == "cpu" or _should_stage_transformer_weights_on_cpu(
-        cpu_offload=cpu_offload,
-        fsdp_inference=fsdp_inference,
-        has_unified_memory=has_unified_memory,
-    ) or packed_nvfp4_export is not None)
+    # A model whose parameters are rank-local slices of a checkpoint larger
+    # than one GPU (expert parallelism through ``weight_loader``) sets
+    # ``_fastvideo_stage_weights_on_cpu``: every source tensor is collected
+    # before any is sliced, so GPU-direct loading would hold the whole
+    # checkpoint on each GPU.
+    load_weights_to_cpu = (device.type == "cpu" or getattr(model, "_fastvideo_stage_weights_on_cpu", False)
+                           or _should_stage_transformer_weights_on_cpu(
+                               cpu_offload=cpu_offload,
+                               fsdp_inference=fsdp_inference,
+                               has_unified_memory=has_unified_memory,
+                           ) or packed_nvfp4_export is not None)
     weight_iterator = safetensors_weights_iterator(weight_dir_list, to_cpu=load_weights_to_cpu)
     logger.info("Loading transformer weights with to_cpu=%s", load_weights_to_cpu)
     param_names_mapping_fn = get_param_names_mapping(model.param_names_mapping)
