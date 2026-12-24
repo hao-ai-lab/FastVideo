@@ -1,5 +1,5 @@
 {
-  "version": 20,
+  "version": 21,
   "recipes": [
     {
       "id": "fastwan21-t2v",
@@ -513,6 +513,21 @@
       "evidence": "Source-backed",
       "expected_artifact": "PNG images under outputs/flux_dev/samples/",
       "limitations": ["FLUX.1 is loadable by ID but registers no model_family in fastvideo/registry.py; it is grouped under FLUX for documentation only."]
+    },
+    {
+      "id": "pjit-21k-t2i",
+      "family": "pjit",
+      "stage": "inference",
+      "task": "Text to image",
+      "label": "Pyramid-JiT 21K",
+      "summary": "Generate RGB images using Linum's pixel-space transformer and Torch SDPA. The recipe configures one CUDA GPU. CUDA image parity and minimum VRAM are pending.",
+      "model": "Linum-AI/pjit-21k",
+      "source": "examples/inference/basic/pjit_21k_t2i.yaml",
+      "command": "FASTVIDEO_ATTENTION_BACKEND=TORCH_SDPA fastvideo generate --config examples/inference/basic/pjit_21k_t2i.yaml",
+      "gpu_types": ["NVIDIA"],
+      "hardware": {"gpu_count": 1, "evidence": "source-configured"},
+      "evidence": "Source-backed",
+      "expected_artifact": "RGB PNG at outputs/pjit/teapot.png by default."
     },
     {
       "id": "qwen-image21-t2i",
