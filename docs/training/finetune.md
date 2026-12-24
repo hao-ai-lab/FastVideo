@@ -57,13 +57,17 @@ required flags:
 | `--pipeline-class` | Pipeline class to run, e.g. `WanTrainingPipeline` |
 | `--pipeline-module` | Module that defines the class, e.g. `fastvideo.training.wan_training_pipeline` |
 
+The [preprocessing guide](data_preprocess.md) uses `preprocess_wan_data_t2v_new.sh`.
+Pass its `training_dataset/` directory as shown below. Any validation shards are in `validation_dataset/`.
+The legacy `preprocess_wan_data_t2v.sh` writes `combined_parquet_dataset/` under the same output root.
+
 ```bash
 torchrun --nnodes 1 --nproc_per_node 4 \
   fastvideo/training/runner.py \
   --pipeline-class WanTrainingPipeline \
   --pipeline-module fastvideo.training.wan_training_pipeline \
   --pretrained_model_name_or_path Wan-AI/Wan2.1-T2V-1.3B-Diffusers \
-  --data_path data/crush-smol_processed_t2v/combined_parquet_dataset
+  --data_path data/crush-smol_processed_t2v/training_dataset
 ```
 
 Running a pipeline module directly (e.g. `fastvideo/training/wan_training_pipeline.py`) still works
@@ -74,7 +78,7 @@ but prints a deprecation banner.
 Full finetuning updates all model weights. This provides the best quality but requires more GPU memory.
 
 ```bash
-# Example: Wan2.1 T2V 1.3B full finetune (4 GPUs)
+# Example: Wan2.1 T2V 1.3B full finetune (4 GPUs, legacy preprocessing)
 bash examples/training/finetune/wan_t2v_1.3B/crush_smol/finetune_t2v.sh
 ```
 
@@ -119,7 +123,7 @@ LoRA (Low-Rank Adaptation) trains lightweight adapters while keeping the base mo
 ### Example LoRA Training
 
 ```bash
-# Example: Wan2.1 T2V 1.3B LoRA finetune (1 GPU)
+# Example: Wan2.1 T2V 1.3B LoRA finetune (1 GPU, legacy preprocessing)
 bash examples/training/finetune/wan_t2v_1.3B/crush_smol/finetune_t2v_lora.sh
 ```
 
