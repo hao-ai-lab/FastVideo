@@ -1,6 +1,6 @@
 # MiniMax H3 port status
 
-## Status
+## Video and audio status
 
 - workloads: T2VA, FL2VA, Ref2VA joint video/audio generation
 - component parity: complete
@@ -8,7 +8,21 @@
 - official end-to-end pipeline parity: complete
 - modular Ref2VA/LoRA training: single-rank real-checkpoint LoRA/FSDP initialization complete; full train/export/inference pending
 
-## Coverage
+## MiniMax-H3-Image
+
+Run the CPU smoke test with
+`pytest -q fastvideo/tests/models/test_minimax_h3_image.py::test_image_pipeline_generation_and_reference_edit`.
+It loads a local manifest through `from_pretrained` and runs text-to-image generation and a single-reference edit.
+The test uses a small DiT and VAE with synthetic weights and substitutes for Qwen3-VL and its processor.
+It checks that each of the six PDD heads runs in order and that the 2D decoder produces distinct 32×32 RGB
+outputs for the two requests.
+
+The CPU smoke test passed. A separate two-rank CPU run used FSDP with CPU offload, BF16 transformer
+blocks and FP32 output heads. Each rank's prediction matched an unsharded copy with the same synthetic
+weights exactly at all six steps for both requests. The final RGB outputs also matched across ranks.
+CUDA offload, full-checkpoint generation and SSIM against the official image sampler remain unverified.
+
+## Video and audio coverage
 
 | Scope | Evidence | State |
 |---|---|---|

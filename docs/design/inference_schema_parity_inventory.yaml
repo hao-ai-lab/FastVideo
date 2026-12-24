@@ -155,6 +155,9 @@ surfaces:
 
   pipeline_config_extensions:
     preset_owned:
+      min_generation_area:
+        sources:
+          - fastvideo.configs.pipelines.minimax_h3_image.MiniMaxH3ImagePipelineConfig
       draft_size:
         sources:
           - fastvideo.configs.pipelines.open_h3_regenerate_2k.OpenH3Regenerate2KPipelineConfig
