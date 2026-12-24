@@ -568,6 +568,19 @@ def test_unified_memory_history_shares_adapter_storage(monkeypatch) -> None:
     assert saved.lora_B.data_ptr() == layer.lora_B.data_ptr()
 
 
+def test_first_adapter_on_a_sharded_layer_without_a_snapshot(monkeypatch) -> None:
+    # Unified memory keeps no base snapshot, and FSDP makes the weight a DTensor. Nothing is merged yet, so there is
+    # nothing to restore.
+    monkeypatch.setattr(lora_linear, "_skips_unmerge_snapshot", lambda base_layer: True)
+    base = ReplicatedLinear(4, 4, bias=False)
+    layer = BaseLayerWithLoRA(base)
+    weight = base.weight.detach().clone()
+    monkeypatch.setattr(lora_linear, "DTensor", torch.nn.Parameter)
+    layer._reset_to_base_weight()
+    assert not layer.merged
+    assert torch.equal(base.weight, weight)
+
+
 def test_unmerged_history_follows_module_moves_and_is_visible_to_offloader(env_overrides) -> None:
     from fastvideo.hooks.layerwise_offload import _offload_tensors
 

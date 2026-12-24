@@ -502,10 +502,10 @@ class BaseLayerWithLoRA(nn.Module):
         if self.cpu_weight is None:
             if self.training_mode:
                 raise RuntimeError("Training-mode LoRA layers do not retain an inference unmerge snapshot")
-            if self.base_layer.weight is not None and not isinstance(self.base_layer.weight, DTensor):
+            if self.base_layer.weight is not None:
                 if not self.merged:
                     return
-                if self._active_loras:
+                if self._active_loras and not isinstance(self.base_layer.weight, DTensor):
                     device = self.base_layer.weight.data.device
                     data = self.base_layer.weight.data.to(get_local_torch_device())
                     self.base_layer.weight.data = self._unmerged_weight(data).to(device, non_blocking=True)
