@@ -26,7 +26,6 @@ from fastvideo.pipelines.basic.minimax_h3_image.stages import (
 from fastvideo.pipelines.composed_pipeline_base import ComposedPipelineBase
 from fastvideo.pipelines.lora_pipeline import LoRAPipeline
 from fastvideo.pipelines.pipeline_batch_info import ForwardBatch
-from fastvideo.utils import verify_model_config_and_directory
 
 logger = init_logger(__name__)
 
@@ -73,11 +72,7 @@ class MiniMaxH3ImageModularPipeline(LoRAPipeline, ComposedPipelineBase):
         return tuple(sorted(cls._extra_config_module_map.get(name, name) for name in cls._required_config_modules))
 
     def _load_config(self, model_path: str) -> dict[str, Any]:
-        # Require the diffusers folders, not the native ``transformer/`` tree.
-        config = verify_model_config_and_directory(
-            model_path,
-            required_component_dirs=self.get_hf_download_component_dirs(),
-        )
+        config = super()._load_config(model_path)
         cleaned: dict[str, Any] = {}
         for key, value in config.items():
             if key.startswith("_"):
@@ -169,6 +164,10 @@ class MiniMaxH3ImageModularPipeline(LoRAPipeline, ComposedPipelineBase):
         released = False
         for name in _DENOISE_MODULE_NAMES:
             self.trainable_transformer_modules.pop(name, None)
+            # LoRA's block mapping otherwise keeps the DiT alive while the encoder reloads.
+            if self.lora_layers.pop(name, None) is not None:
+                self.cur_adapter_name = ""
+                self.cur_adapter_path = ""
             module = self.modules.pop(name, None)
             if module is not None:
                 released = True

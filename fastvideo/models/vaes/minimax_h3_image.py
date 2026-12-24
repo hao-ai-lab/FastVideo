@@ -116,6 +116,8 @@ class AutoencoderKLMiniMaxH3Image(nn.Module):
         self.model_config = config
         self.config = config.arch_config
         arch = config.arch_config
+        if not arch.latents_mean or not arch.latents_std:
+            raise ValueError("MiniMax-H3-Image requires latents_mean and latents_std from vae_diffusers/config.json.")
         self.latent_channels = int(arch.latent_channels)
         self.spatial_compression_ratio = math.prod(arch.spatial_downsample_factors)
 

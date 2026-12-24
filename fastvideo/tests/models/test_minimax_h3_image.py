@@ -4,12 +4,9 @@
 from __future__ import annotations
 
 import json
-import os
-
-os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-os.environ.setdefault("MASTER_PORT", "29531")
-os.environ.setdefault("RANK", "0")
-os.environ.setdefault("WORLD_SIZE", "1")
+import weakref
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -24,8 +21,10 @@ from fastvideo.configs.models.vaes.minimax_h3_image import MiniMaxH3ImageVAEArch
 from fastvideo.fastvideo_args import FastVideoArgs
 from fastvideo.layers.quantization.nvfp4_config import is_minimax_h3_nvfp4_linear_prefix
 from fastvideo.models.dits.minimax_h3 import MiniMaxH3ImageTransformer2DModel, MiniMaxH3Transformer3DModel
+from fastvideo.models.schedulers.scheduling_minimax_h3 import MiniMaxH3Scheduler
 from fastvideo.models.vaes.minimax_h3_image import AutoencoderKLMiniMaxH3Image
 from fastvideo.models.vaes.minimax_h3_video import AutoencoderKLMiniMaxH3, _split_spatial_tiles, _stitch_spatial_tiles
+from fastvideo.pipelines.basic.minimax_h3_image import stages
 from fastvideo.pipelines.basic.minimax_h3_image.minimax_h3_image_pipeline import MiniMaxH3ImageModularPipeline
 from fastvideo.pipelines.basic.minimax_h3_image.packing import (
     MINIMAX_H3_IMAGE_SAMPLE_SIGMAS,
@@ -34,6 +33,8 @@ from fastvideo.pipelines.basic.minimax_h3_image.packing import (
     get_image_canvas_size,
     rounded_sample_sigmas,
 )
+from fastvideo.pipelines.lora_pipeline import LoRAModelLayers
+from fastvideo.pipelines.pipeline_batch_info import ForwardBatch
 from fastvideo.platforms import AttentionBackendEnum
 from fastvideo.registry import _is_minimax_h3_image, _is_minimax_h3_video, get_model_family
 
@@ -183,9 +184,8 @@ def _tiny_image_arch() -> MiniMaxH3ImageArchConfig:
     return MiniMaxH3ImageArchConfig(**values)
 
 
-def test_image_ffn_still_selects_nvfp4_when_cuda_is_available() -> None:
-    if not torch.cuda.is_available():
-        pytest.skip("NVFP4QuantizeMethod construction requires CUDA")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="NVFP4QuantizeMethod construction requires CUDA")
+def test_image_ffn_still_selects_nvfp4_when_cuda_is_available(distributed_setup) -> None:
     from fastvideo.layers.linear import UnquantizedLinearMethod
     from fastvideo.layers.quantization.nvfp4_config import NVFP4Config, NVFP4QuantizeMethod
 
@@ -204,6 +204,16 @@ def test_image_ffn_still_selects_nvfp4_when_cuda_is_available() -> None:
     assert isinstance(model.proj_in.quant_method, UnquantizedLinearMethod)
 
 
+def test_image_vae_requires_checkpoint_statistics() -> None:
+    config = MiniMaxH3ImageVAEConfig()
+    with torch.device("meta"), pytest.raises(ValueError, match="latents_mean and latents_std"):
+        AutoencoderKLMiniMaxH3Image(config)
+    with pytest.raises(ValueError, match="one entry per latent channel"):
+        config.update_model_arch({"latents_mean": [0.0], "latents_std": [1.0]})
+    with pytest.raises(ValueError, match="finite positive"):
+        config.update_model_arch({"latent_channels": 1, "latents_mean": [0.0], "latents_std": [0.0]})
+
+
 def test_image_vae_encoder_decoder_shapes() -> None:
     arch = MiniMaxH3ImageVAEArchConfig(
         latent_channels=4,
@@ -216,10 +226,11 @@ def test_image_vae_encoder_decoder_shapes() -> None:
         decoder_attention_head_dim=8,
         decoder_num_register_tokens=2,
         decoder_rope_dim_ratio=0.5,
-        latents_mean=(0.0, ) * 4,
-        latents_std=(1.0, ) * 4,
     )
-    vae = AutoencoderKLMiniMaxH3Image(MiniMaxH3ImageVAEConfig(arch_config=arch, use_tiling=True))
+    config = MiniMaxH3ImageVAEConfig(arch_config=arch, use_tiling=True)
+    config.update_model_arch({"latents_mean": [1.0, 2.0, 3.0, 4.0], "latents_std": [2.0] * 4})
+    vae = AutoencoderKLMiniMaxH3Image(config)
+    assert vae.normalize_latents(torch.zeros(1, 4, 1, 1)).flatten().tolist() == [-0.5, -1.0, -1.5, -2.0]
     pixels = torch.rand(1, 3, 32, 32)
     latents = vae.encode(vae.normalize_pixels(pixels)).latent_dist.mode()
     assert latents.shape == (1, 4, 16, 16)
@@ -245,6 +256,40 @@ def test_sequential_load_defaults_on_for_the_image_pipeline() -> None:
     assert pipeline._defer_denoise_modules(disabled) is False
 
 
+def test_image_from_pretrained_resolves_hub_revision(tmp_path, monkeypatch, distributed_setup) -> None:
+    model_id = "MiniMaxAI/MiniMax-H3-Image"
+    manifest = {
+        "_class_name": "MiniMaxH3ImagePipeline",
+        "_diffusers_version": "0.37.0",
+        "text_encoder": ["transformers", "Qwen3VLForConditionalGeneration", {"subfolder": "text_encoder"}],
+        "tokenizer": ["transformers", "Qwen2TokenizerFast"],
+        "processor": ["transformers", "Qwen3VLProcessor"],
+        "transformer": ["diffusers", "MiniMaxH3DiTModel"],
+        "vae": ["diffusers", "MiniMaxH3ImageVAE"],
+        "scheduler": None,
+    }
+    (tmp_path / "model_index.json").write_text(json.dumps(manifest), encoding="utf-8")
+    for name in ("text_encoder", "tokenizer", "processor", "transformer_diffusers", "vae_diffusers", "scheduler"):
+        (tmp_path / name).mkdir()
+    download = Mock(return_value=str(tmp_path))
+    monkeypatch.setattr("fastvideo.utils.snapshot_download", download)
+    modules = {name: torch.nn.Identity() for name in manifest if not name.startswith("_")}
+    pipeline = MiniMaxH3ImageModularPipeline.from_pretrained(
+        model_id, workload_type="t2i", revision="test-revision", tp_size=1, sp_size=1, loaded_modules=modules)
+
+    download.assert_called_once()
+    assert download.call_args.kwargs["repo_id"] == model_id
+    assert download.call_args.kwargs["revision"] == "test-revision"
+    patterns = download.call_args.kwargs["allow_patterns"]
+    assert "transformer_diffusers/**" in patterns and "vae_diffusers/**" in patterns
+    assert "transformer/**" not in patterns and "vae/**" not in patterns
+    assert pipeline.model_path == str(tmp_path)
+    assert pipeline.get_module("scheduler") is modules["scheduler"]
+    assert pipeline.get_module("text_encoder") is modules["text_encoder"]
+    pipeline._load_config(pipeline.model_path)
+    download.assert_called_once()
+
+
 def test_diffusers_folders_still_dispatch_to_canonical_loaders() -> None:
     pipeline = MiniMaxH3ImageModularPipeline.__new__(MiniMaxH3ImageModularPipeline)
     pipeline.model_path = "/models/custom-export"
@@ -260,12 +305,17 @@ def test_reloading_the_text_encoder_drops_the_denoise_modules() -> None:
     pipeline = MiniMaxH3ImageModularPipeline.__new__(MiniMaxH3ImageModularPipeline)
     transformer = torch.nn.Linear(1, 1)
     vae = torch.nn.Linear(1, 1)
-    stage = type("Stage", (), {"vae": vae, "transformer": transformer, "scheduler": object()})()
+    stage = SimpleNamespace(vae=vae, transformer=transformer, scheduler=object())
     pipeline._stage_name_mapping = {"sampling_stage": stage}
     pipeline._sampling_stage_ready = True
     pipeline.modules = {"transformer": transformer, "vae": vae, "text_encoder": object()}
     pipeline.trainable_transformer_modules = {"transformer": transformer}
+    pipeline.lora_layers = {"transformer": LoRAModelLayers([("transformer_blocks.0", transformer)])}
+    transformer_ref = weakref.ref(transformer)
+    del transformer
     pipeline._release_denoise_modules()
+    assert transformer_ref() is None
+    assert not pipeline.lora_layers
     assert "transformer" not in pipeline.modules
     assert "vae" not in pipeline.modules
     assert "text_encoder" in pipeline.modules
@@ -309,31 +359,59 @@ def test_image_pdd_heads_are_separate_fp32_fsdp_groups(distributed_setup) -> Non
             assert image._get_parameter_dtype(name, torch.bfloat16) == torch.float32
 
 
-def test_dit_offload_leaves_the_transformer_before_vae_decode() -> None:
-    from types import SimpleNamespace
+@pytest.mark.parametrize("layerwise", [True, False])
+def test_image_conditioning_respects_encoder_placement(monkeypatch, layerwise) -> None:
+    device = torch.device("cpu")
+    monkeypatch.setattr(stages, "get_local_torch_device", lambda: device)
+    moves = []
+    encoder = SimpleNamespace(parameters=lambda: iter([torch.empty(1)]), to=moves.append)
+    if layerwise:
+        encoder._h3_encoder_layerwise_device = device
+    stage = stages.MiniMaxH3ImageConditioningStage(encoder, object(), None)
+    monkeypatch.setattr(stage, "_encode", lambda *_: (torch.zeros(1, 2, 16), torch.ones(2, dtype=torch.long)))
+    batch = ForwardBatch(data_type="image", prompt="test")
+    stage.forward(batch, SimpleNamespace(text_encoder_cpu_offload=True))
+    assert moves == ([] if layerwise else [device, "cpu"])
+    assert batch.prompt_embeds[0].shape == (1, 2, 16)
 
-    from fastvideo.pipelines.basic.minimax_h3_image.stages import (
-        MiniMaxH3ImageSamplingStage,
-        _dit_full_cpu_offload,
-    )
 
-    enabled = SimpleNamespace(dit_cpu_offload=True, dit_layerwise_offload=False, use_fsdp_inference=False)
-    assert _dit_full_cpu_offload(enabled) is True
-    assert _dit_full_cpu_offload(
-        SimpleNamespace(dit_cpu_offload=True, dit_layerwise_offload=True, use_fsdp_inference=False)) is False
-    assert _dit_full_cpu_offload(
-        SimpleNamespace(dit_cpu_offload=True, dit_layerwise_offload=False, use_fsdp_inference=True)) is False
+@pytest.mark.parametrize("fsdp,layerwise", [(True, False), (False, True), (False, False)])
+def test_image_sampling_uses_compute_device_and_offloads_before_decode(monkeypatch, fsdp, layerwise) -> None:
+    device = torch.device("cpu")
+    monkeypatch.setattr(stages, "get_local_torch_device", lambda: device)
+    events = []
 
-    stage = MiniMaxH3ImageSamplingStage.__new__(MiniMaxH3ImageSamplingStage)
-    module = torch.nn.Linear(1, 1)
-    moves: list[str] = []
+    class OffloadedDiT(torch.nn.Module):
+        patch_size = (1, 2, 2)
 
-    def track(device: object, *args: object, **kwargs: object) -> torch.nn.Linear:
-        moves.append(str(device))
-        return torch.nn.Module.to(module, device, *args, **kwargs)
+        def __init__(self):
+            super().__init__()
+            # Simulate offloaded storage distinct from the compute device on CPU-only runners.
+            self.weight = torch.nn.Parameter(torch.empty(1, device="meta"))
 
-    module.to = track  # type: ignore[method-assign]
-    stage.transformer = module
-    with stage._transformer_on_device(True, torch.device("cpu")):
-        assert moves == ["cpu"]
-    assert moves == ["cpu", "cpu"]
+        def to(self, target):
+            events.append(target)
+
+        def forward(self, **kwargs):
+            assert all(t.device == device for t in kwargs.values() if isinstance(t, torch.Tensor))
+            events.append(kwargs["pdd_step_index"])
+            return torch.zeros_like(kwargs["hidden_states"]), None
+
+    def decode(latents, return_dict):
+        events.append("decode")
+        return (latents.new_zeros(1, 3, 32, 32), )
+
+    vae = SimpleNamespace(spatial_compression_ratio=16, latent_channels=4, decode=decode,
+                          denormalize_latents=lambda x: x, denormalize_pixels=lambda x: x)
+    stage = stages.MiniMaxH3ImageSamplingStage(vae, OffloadedDiT(), MiniMaxH3Scheduler(), 1024)
+    args = SimpleNamespace(dit_cpu_offload=True, dit_layerwise_offload=layerwise, use_fsdp_inference=fsdp,
+                           vae_cpu_offload=False)
+    batch = ForwardBatch(data_type="image", prompt="test", height=32, width=32, num_frames=1,
+                         num_inference_steps=6, guidance_scale=1.0)
+    stages.MiniMaxH3ImageInputStage(1024).forward(batch, args)
+    batch.prompt_embeds = [torch.zeros(1, 2, 16)]
+    batch.extra[stages.TEXT_TOKEN_TAGS_KEY] = torch.ones(2, dtype=torch.long)
+    stage.forward(batch, args)
+    steps = list(range(6))
+    assert events == (steps + ["decode"] if fsdp or layerwise else ["cpu", device, *steps, "cpu", "decode"])
+    assert batch.output.shape == (1, 3, 1, 32, 32)

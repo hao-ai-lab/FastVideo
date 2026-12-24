@@ -171,7 +171,8 @@ class MiniMaxH3ImageConditioningStage(PipelineStage):
         device = get_local_torch_device()
         first_param = next(self.conditioner.parameters(), None)
         moved_for_forward = (fastvideo_args.text_encoder_cpu_offload and first_param is not None
-                             and not isinstance(first_param, DTensor))
+                             and not isinstance(first_param, DTensor)
+                             and getattr(self.conditioner, "_h3_encoder_layerwise_device", None) is None)
         if moved_for_forward:
             self.conditioner.to(device)
         try:
@@ -281,7 +282,8 @@ class MiniMaxH3ImageSamplingStage(PipelineStage):
         if self.vae is None or self.transformer is None or self.scheduler is None:
             raise RuntimeError("MiniMax-H3-Image denoise modules are not loaded.")
         full_cpu_offload = _dit_full_cpu_offload(fastvideo_args)
-        device = get_local_torch_device() if full_cpu_offload else next(self.transformer.parameters()).device
+        # FSDP can park parameter shards on CPU between forwards. Sampling runs on the rank's compute device.
+        device = get_local_torch_device()
         if full_cpu_offload:
             self.transformer.to("cpu")
         generator = _request_generator(batch)
