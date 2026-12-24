@@ -9,9 +9,8 @@
 # Semantics:
 #   - watched run completed with a bad conclusion  -> exit 1 (fail CLOSED:
 #     no merge gate; the next push re-arms via the 'synchronize' trigger)
-#   - watched run cancelled                         -> still pending: the docs
-#     workflow's repo-global 'pages' concurrency group cancels runs superseded
-#     by unrelated pushes, so 'cancelled' is not a verdict on this PR
+#   - watched run cancelled                         -> still pending: a newer
+#     run replaces it, so 'cancelled' is not a verdict on this PR
 #   - watched runs pending                          -> poll until done
 #   - docs run absent                               -> not applicable after a
 #     short grace period ('Deploy Documentation' is path-filtered on PRs)
