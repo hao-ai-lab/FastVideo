@@ -328,9 +328,11 @@ class BaseLayerWithLoRA(nn.Module):
     def _current_lora_contribution(self) -> LoRAContribution:
         assert self.lora_A is not None and self.lora_B is not None, "LoRA weights not set. Please set them first."
         scale = ((self.lora_alpha / self.lora_rank) if (self.lora_alpha and self.lora_rank) else 1.0)
-        return LoRAContribution(lora_A=self.lora_A.detach().to("cpu", copy=True),
-                                lora_B=self.lora_B.detach().to("cpu", copy=True),
-                                scale=scale * self.lora_strength)
+        lora_A, lora_B = self.lora_A.detach(), self.lora_B.detach()
+        # On unified memory a CPU copy is a second allocation from the same pool as the device factors.
+        if not _unified_memory_weight(self.lora_A):
+            lora_A, lora_B = lora_A.to("cpu", copy=True), lora_B.to("cpu", copy=True)
+        return LoRAContribution(lora_A=lora_A, lora_B=lora_B, scale=scale * self.lora_strength)
 
     @torch.no_grad()
     def merge_lora_weights(self, accumulate: bool = False) -> None:

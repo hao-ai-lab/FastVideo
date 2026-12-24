@@ -560,6 +560,14 @@ def test_merged_adapter_history_keeps_only_cpu_snapshots() -> None:
                for tensor in (contribution.lora_A, contribution.lora_B))
 
 
+def test_unified_memory_history_shares_adapter_storage(monkeypatch) -> None:
+    monkeypatch.setattr(lora_linear, "_unified_memory_weight", lambda weight: True)
+    layer, _ = _accumulated_dense_layer(adapters=1)
+    saved = layer._active_loras[0]
+    assert saved.lora_A.data_ptr() == layer.lora_A.data_ptr()
+    assert saved.lora_B.data_ptr() == layer.lora_B.data_ptr()
+
+
 def test_unmerged_history_follows_module_moves_and_is_visible_to_offloader(env_overrides) -> None:
     from fastvideo.hooks.layerwise_offload import _offload_tensors
 
