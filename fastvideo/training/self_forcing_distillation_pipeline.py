@@ -7,7 +7,6 @@ from typing import Any
 import numpy as np
 import torch
 import torch.distributed as dist
-from einops import rearrange
 from tqdm.auto import tqdm
 
 import fastvideo.envs as envs
@@ -90,15 +89,12 @@ class SelfForcingDistillationPipeline(DistillationPipeline):
                     num_denoising_steps,
                     str(device),
                     local_main_process_only=False)
-        rank = dist.get_rank() if dist.is_initialized() else 0
-
-        if rank == 0:
-            # Generate random indices
-            indices = torch.randint(low=0, high=num_denoising_steps, size=(num_blocks, ), device=device)
-            if self.last_step_only:
-                indices = torch.ones_like(indices) * (num_denoising_steps - 1)
-        else:
-            indices = torch.empty(num_blocks, dtype=torch.long, device=device)
+        # Every rank draws, even though rank 0's values win the broadcast: the
+        # ranks of an SP group share a seed, and a draw on rank 0 alone would
+        # give them different noise and timesteps from here on.
+        indices = torch.randint(low=0, high=num_denoising_steps, size=(num_blocks, ), device=device)
+        if self.last_step_only:
+            indices = torch.ones_like(indices) * (num_denoising_steps - 1)
 
         if dist.is_initialized():
             dist.broadcast(indices, src=0)  # Broadcast the random indices to all ranks
@@ -179,9 +175,6 @@ class SelfForcingDistillationPipeline(DistillationPipeline):
             noise_shape = [batch_size, num_generated_frames, *self.video_latent_shape[2:]]
 
         noise = torch.randn(noise_shape, device=self.device, dtype=dtype)
-        if self.sp_world_size > 1:
-            noise = rearrange(noise, "b (n t) c h w -> b n t c h w", n=self.sp_world_size).contiguous()
-            noise = noise[:, self.rank_in_sp_group, :, :, :, :]
 
         batch_size, num_frames, num_channels, height, width = noise.shape
 

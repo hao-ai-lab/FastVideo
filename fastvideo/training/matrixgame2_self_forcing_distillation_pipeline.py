@@ -6,7 +6,6 @@ from typing import Any, cast
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from einops import rearrange
 
 from fastvideo.api.sampling_param import SamplingParam
 from fastvideo.dataset.dataloader.schema import (pyarrow_schema_matrixgame2)
@@ -339,9 +338,6 @@ class MatrixGame2SelfForcingDistillationPipeline(SelfForcingDistillationPipeline
 
         noise_shape = [batch_size, num_generated_frames, *self.video_latent_shape[2:]]
         noise = torch.randn(noise_shape, device=self.device, dtype=dtype)
-        if self.sp_world_size > 1:
-            noise = rearrange(noise, "b (n t) c h w -> b n t c h w", n=self.sp_world_size).contiguous()
-            noise = noise[:, self.rank_in_sp_group, :, :, :, :]
 
         batch_size, num_frames, num_channels, height, width = noise.shape
 
@@ -675,17 +671,6 @@ class MatrixGame2SelfForcingDistillationPipeline(SelfForcingDistillationPipeline
         elif image_latents.shape[1] != expected_cond_channels:
             raise ValueError("Unexpected first_frame_latent channels, "
                              "Expected {expected_cond_channels} (cond_concat), got {image_latents.shape[1]}.")
-
-        if self.sp_world_size > 1:
-            total_frames = image_latents.shape[2]
-            # Split cond latents to local SP shard only when tensor is still global.
-            if total_frames == self.training_args.num_latent_t:
-                if total_frames % self.sp_world_size != 0:
-                    raise ValueError("image_latents temporal dim is not divisible by SP world size: "
-                                     f"frames={total_frames}, sp_world_size={self.sp_world_size}")
-                image_latents = rearrange(image_latents, "b c (n t) h w -> b c n t h w",
-                                          n=self.sp_world_size).contiguous()
-                image_latents = image_latents[:, :, self.rank_in_sp_group, :, :, :]
 
         training_batch.image_latents = image_latents
 
