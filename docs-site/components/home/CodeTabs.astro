@@ -1,0 +1,122 @@
+---
+import { Code } from "astro:components";
+
+interface Props {
+  /** Names the group for screen readers. */
+  label: string;
+  tabs: { name: string; code: string; lang: "bash" | "python" }[];
+}
+const { label, tabs } = Astro.props;
+const themes = { light: "github-light-default", dark: "github-dark-default" } as const;
+---
+
+<code-tabs>
+  <div class="bar">
+    <div role="tablist" aria-label={label}>
+      {
+        tabs.map((tab, index) => (
+          <button type="button" role="tab" aria-selected={String(index === 0)} tabindex={index === 0 ? 0 : -1}>
+            {tab.name}
+          </button>
+        ))
+      }
+    </div>
+    <button type="button" data-copy>Copy</button>
+  </div>
+  {
+    tabs.map((tab, index) => (
+      <div role="tabpanel" aria-label={tab.name} hidden={index > 0}>
+        <Code code={tab.code} lang={tab.lang} themes={themes} defaultColor={false} />
+      </div>
+    ))
+  }
+</code-tabs>
+
+<script>
+  class CodeTabs extends HTMLElement {
+    connectedCallback() {
+      const tabs = [...this.querySelectorAll<HTMLButtonElement>("[role=tab]")];
+      const panels = [...this.querySelectorAll<HTMLElement>("[role=tabpanel]")];
+      const copy = this.querySelector<HTMLButtonElement>("[data-copy]")!;
+      const show = (next: number) => {
+        tabs.forEach((tab, index) => {
+          tab.setAttribute("aria-selected", String(index === next));
+          tab.tabIndex = index === next ? 0 : -1;
+          panels[index].hidden = index !== next;
+        });
+        copy.textContent = "Copy";
+      };
+      tabs.forEach((tab, index) => {
+        tab.addEventListener("click", () => show(index));
+        tab.addEventListener("keydown", (event) => {
+          const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+          if (!step) return;
+          const next = (index + step + tabs.length) % tabs.length;
+          show(next);
+          tabs[next].focus();
+        });
+      });
+      copy.addEventListener("click", async () => {
+        await navigator.clipboard.writeText(panels.find((panel) => !panel.hidden)!.textContent!.trim());
+        copy.textContent = "Copied";
+      });
+    }
+  }
+  if (!customElements.get("code-tabs")) customElements.define("code-tabs", CodeTabs);
+</script>
+
+<style>
+  code-tabs {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    inline-size: 100%;
+    min-inline-size: 0;
+    border: 1px solid var(--fv-line);
+    border-radius: var(--fv-radius);
+    background: var(--fv-surface);
+    overflow: hidden;
+  }
+  .bar {
+    display: flex;
+    justify-content: space-between;
+    border-block-end: 1px solid var(--fv-line);
+    font-size: 0.8125rem;
+  }
+  [role="tablist"] {
+    display: flex;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  button {
+    flex: none;
+    padding: 0.625rem 0.875rem;
+    color: var(--blume-muted-foreground);
+    font-weight: 500;
+    cursor: pointer;
+  }
+  button:hover {
+    color: var(--blume-foreground);
+  }
+  [aria-selected="true"] {
+    color: var(--blume-foreground);
+    box-shadow: inset 0 -2px var(--fv-signal);
+  }
+  button:focus-visible {
+    outline-offset: -2px !important;
+  }
+  [role="tabpanel"] :global(pre) {
+    margin: 0;
+    padding: 1.25rem;
+    overflow-x: auto;
+    background: none !important;
+    font-size: 0.8125rem;
+    line-height: 1.7;
+  }
+  [role="tabpanel"] :global(pre span) {
+    color: var(--shiki-light);
+  }
+  :global([data-theme="dark"]) [role="tabpanel"] :global(pre span) {
+    color: var(--shiki-dark);
+  }
+</style>

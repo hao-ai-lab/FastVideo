@@ -1,7 +1,7 @@
 [
   {
-    "label": "Welcome",
-    "href": "/"
+    "label": "Overview",
+    "href": "/overview"
   },
   {
     "label": "Fast Models",
@@ -46,7 +46,7 @@
         "href": "/inference/configuration"
       },
       {
-        "label": "CLI",
+        "label": "Command line",
         "href": "/inference/cli"
       },
       {
@@ -66,7 +66,7 @@
         "href": "/utilities/lora"
       },
       {
-        "label": "Community LoRAs for MiniMax-H3",
+        "label": "Community LoRAs for MiniMax H3",
         "href": "/inference/h3_community_lora"
       },
       {
@@ -74,15 +74,11 @@
         "collapsed": true,
         "items": [
           {
-            "label": "Choose your runtime",
-            "href": "/getting_started/hardware"
-          },
-          {
-            "label": "NVIDIA GPU setup",
+            "label": "NVIDIA GPUs",
             "href": "/getting_started/installation/gpu"
           },
           {
-            "label": "Apple Silicon / MLX",
+            "label": "Apple silicon",
             "href": "/getting_started/installation/mlx"
           },
           {
@@ -94,15 +90,15 @@
             "href": "/getting_started/installation/spark_pair"
           },
           {
-            "label": "RTX PRO 6000 / FastH3",
+            "label": "FastH3 on RTX PRO 6000",
             "href": "/inference/fasth3_rtx_pro_6000"
           },
           {
-            "label": "FastH3 OmniRef on consumer GPUs",
+            "label": "FastH3 Omni on consumer GPUs",
             "href": "/inference/fasth3_omniref"
           },
           {
-            "label": "FastH3 OmniRef on Apple Silicon",
+            "label": "FastH3 Omni on Apple silicon",
             "href": "/inference/fasth3_omniref_mlx"
           },
           {
@@ -110,7 +106,7 @@
             "href": "/getting_started/installation/spark_performance"
           },
           {
-            "label": "AMD / ROCm",
+            "label": "AMD ROCm",
             "href": "/getting_started/installation/amd"
           }
         ],
@@ -132,8 +128,8 @@
         "display": "group"
       },
       {
-        "label": "PAN 2 text/image to video",
-        "href": "/inference/pan2"
+        "label": "FastKandinsky 6.0 NVFP4",
+        "href": "/inference/fastkandinsky6"
       },
       {
         "label": "Examples",
@@ -159,7 +155,7 @@
             "href": "/cookbook/minimax-h3/models/minimax-h3-t2v"
           },
           {
-            "label": "FastH3 Omni v1",
+            "label": "FastH3 Omni",
             "href": "/cookbook/minimax-h3/fasth3-omniref"
           },
           {
@@ -187,7 +183,7 @@
             "href": "/cookbook/minimax-h3"
           },
           {
-            "label": "Checkpoint schedules",
+            "label": "FastH3 checkpoint schedules",
             "href": "/inference/fasth3-distilled"
           }
         ]
@@ -225,7 +221,7 @@
             "href": "/cookbook/ltx"
           },
           {
-            "label": "LTX-2.5 reference",
+            "label": "LTX-2.5",
             "href": "/inference/ltx2_5"
           }
         ]
@@ -248,11 +244,11 @@
             "href": "/cookbook/kandinsky6"
           },
           {
-            "label": "Generation reference",
+            "label": "Kandinsky 6 generation",
             "href": "/inference/kandinsky6"
           },
           {
-            "label": "Upscaling reference",
+            "label": "Kandinsky 6 upscaling",
             "href": "/inference/kandinsky6_sr"
           }
         ]
@@ -267,11 +263,15 @@
             "href": "/cookbook/pan/pan2"
           },
           {
+            "label": "FastPAN2",
+            "href": "/cookbook/pan/fastpan2"
+          },
+          {
             "label": "Family guide",
             "href": "/cookbook/pan"
           },
           {
-            "label": "Model reference",
+            "label": "PAN 2 text and image to video",
             "href": "/inference/pan2"
           }
         ]
@@ -322,11 +322,11 @@
         "href": "/training/train_infra"
       },
       {
-        "label": "Experiment Tracking",
+        "label": "Experiment tracking",
         "href": "/training/trackers"
       },
       {
-        "label": "Data Preprocessing",
+        "label": "Data preprocessing",
         "href": "/training/data_preprocess"
       },
       {
@@ -346,7 +346,7 @@
         "href": "/training/pika_h3_flex_qad"
       },
       {
-        "label": "HunyuanVideo 1.5 T2V",
+        "label": "HunyuanVideo 1.5 training",
         "href": "/training/hunyuan15_overfit"
       },
       {
@@ -388,11 +388,11 @@
     "collapsed": true,
     "items": [
       {
-        "label": "Data Preprocessing",
+        "label": "Data preprocessing for distillation",
         "href": "/distillation/data_preprocess"
       },
       {
-        "label": "DMD",
+        "label": "Distillation with DMD",
         "href": "/distillation/dmd"
       },
       {
@@ -415,12 +415,8 @@
         "href": "/attention/vsa"
       },
       {
-        "label": "Sliding Tile Attention (Archived)",
+        "label": "Sliding Tile Attention (archived)",
         "href": "/attention/sta"
-      },
-      {
-        "label": "Backend Development",
-        "href": "/contributing/attention_backend"
       }
     ]
   },
@@ -503,6 +499,10 @@
       {
         "label": "Documenting FastVideo",
         "href": "/contributing/documentation"
+      },
+      {
+        "label": "Write a blog post",
+        "href": "/contributing/blog"
       }
     ]
   },

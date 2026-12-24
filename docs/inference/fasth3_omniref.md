@@ -1,4 +1,4 @@
-# FastH3 OmniRef inference
+# FastH3 Omni on consumer GPUs
 
 FastH3 OmniRef (Ref2VA) is a reference-conditioned PDD student: a prompt plus
 ordered image, video and audio references become one video and audio clip in

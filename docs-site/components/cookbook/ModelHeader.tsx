@@ -12,6 +12,7 @@ export default function ModelHeader({ model, actions }: { model: DirectoryModel;
         <div>
           <p className="recipe-publisher">{model.provider}</p>
           <h1>{model.title}</h1>
+          <p className="recipe-model-summary">{model.description}</p>
           <p className="recipe-model-task">{model.tags.join(" · ")}</p>
           {!model.model.startsWith("./") && (
             <a href={`https://huggingface.co/${model.model}`}>View on Hugging Face ↗</a>

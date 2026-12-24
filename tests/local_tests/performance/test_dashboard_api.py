@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-from fastapi.testclient import TestClient
 from datetime import datetime, timedelta
+from pathlib import Path
 
+from fastapi.testclient import TestClient
+
+from fastvideo.performance_dashboard import api
 from fastvideo.performance_dashboard.api import PerformanceDataStore, create_app
 
 
@@ -53,6 +56,42 @@ def _record(model_id, gpu_type, ts, commit, latency, throughput, success=True, *
     }
     record.update(metadata)
     return record
+
+
+def test_frontend_dist_can_be_overridden_via_env_or_argument(tmp_path):
+    from fastvideo import envs
+
+    custom = tmp_path / "custom-dist"
+    assert Path(api.resolve_frontend_dist(str(custom))) == custom
+    with envs.FASTVIDEO_PERFORMANCE_DASHBOARD_FRONTEND_DIST.override(str(custom)):
+        assert Path(api.resolve_frontend_dist()) == custom
+
+
+def test_dashboard_serves_frontend_and_api_on_one_port(tmp_path):
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    index = '<script type="module" src="/assets/dashboard.js"></script>'
+    (tmp_path / "index.html").write_text(index, encoding="utf-8")
+    (assets / "dashboard.js").write_text("console.log('dashboard');", encoding="utf-8")
+
+    with TestClient(create_app(FakeStore([]), frontend_dist=str(tmp_path))) as client:
+        page = client.get("/")
+        assert page.status_code == 200
+        assert page.headers["content-type"].startswith("text/html")
+        assert page.text == index
+
+        script = client.get("/assets/dashboard.js")
+        assert script.status_code == 200
+        assert script.text == "console.log('dashboard');"
+        assert client.get("/assets/missing.js").status_code == 404
+        assert client.get("/api/performance/health").json()["ok"] is True
+
+
+def test_dashboard_serves_api_without_frontend_build(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "FRONTEND_DIST", str(tmp_path / "dist"))
+    with TestClient(create_app(FakeStore([]))) as client:
+        assert client.get("/").status_code == 404
+        assert client.get("/api/performance/health").json()["ok"] is True
 
 
 def test_summary_endpoint_returns_latest_group_status():

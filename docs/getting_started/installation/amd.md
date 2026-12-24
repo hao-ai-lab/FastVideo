@@ -1,4 +1,4 @@
-# AMD and ROCm
+# AMD ROCm
 
 FastVideo has a ROCm platform implementation for AMD GPUs. This page describes
 the checked-in support paths; a complete device-by-model validation matrix and

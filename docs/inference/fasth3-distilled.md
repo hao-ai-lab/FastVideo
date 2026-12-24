@@ -1,4 +1,4 @@
-# FastH3 distilled checkpoint schedules
+# FastH3 checkpoint schedules
 
 Base MiniMax-H3 still uses the scheduler shifts in its checkpoint (video 12,
 audio 3), BF16 text encoding, and the existing uniform schedule. The default

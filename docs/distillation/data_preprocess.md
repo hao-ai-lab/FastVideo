@@ -1,5 +1,5 @@
 
-# 🧱 Data Preprocess for Distillation
+# Data preprocessing for distillation
 
 For distillation, we use the same data preprocessing pipeline as training. Please refer to the [Training Data Preprocess](../training/data_preprocess.md) for general preprocessing steps.
 
