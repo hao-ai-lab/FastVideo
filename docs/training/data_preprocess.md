@@ -1,4 +1,4 @@
-# 🧱 Data Preprocessing
+# Data preprocessing
 
 To save GPU memory during training, FastVideo precomputes text embeddings and VAE latents. This eliminates the need to load the text encoder and VAE during training.
 

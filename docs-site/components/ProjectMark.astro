@@ -1,0 +1,51 @@
+---
+/** Our projects' marks: a slanted letter behind the logo's strokes. Dreamverse's is from its own logo. */
+import type { Mark } from "../lib/home.ts";
+
+interface Props {
+  mark: Mark;
+}
+const { mark } = Astro.props;
+// Drawn upright, then slanted with the strokes.
+const upright: Partial<Record<Mark, string>> = {
+  uniserve: "M23 8h15v31q0 5 5 5h7q5 0 5-5V8h15v32q0 16-16 16H39q-16 0-16-16z",
+  apps: "M23 56V24Q23 8 39 8h15q16 0 16 16v32H55V46H38v10zM38 34.500h17V25q0-5-5-5h-7q-5 0-5 5z",
+  eval: "M23 8h46v12H38v6.500h27v11H38V44h31v12H23z",
+};
+---
+
+{
+  mark === "fastvideo" ? (
+    <svg viewBox="0 0 160 93" aria-hidden="true">
+      <path d="M28.8511 91.66L57.6319 1.86368H64.5394L35.7585 91.66H28.8511Z" stroke-width="2.3" />
+      <path d="M15.0376 91.66L43.8185 1.86368H46.1209L17.3401 91.66H15.0376Z" stroke-width="2.3" />
+      <path d="M1.22217 91.66L30.003 1.86366H31.1543L2.3734 91.66H1.22217Z" stroke-width="1.15" />
+      <path
+        d="M71.4465 1.86483L42.666 91.6599H69.144L78.3538 58.2746H123.251L129.007 39.855H84.1099L89.866 22.5868H152.032L157.788 1.86483H71.4465Z"
+        stroke-width="2.3"
+      />
+    </svg>
+  ) : (
+    <svg viewBox="4 7.500 83 49" aria-hidden="true" stroke="none">
+      <path d="M13.8 56L29.4 8H33.6L18 56ZM8.8 56L24.4 8H26.8L11.2 56ZM5 56L20.6 8H21.8L6.2 56Z" />
+      {mark === "dreamverse" ? (
+        <path d="M23.2 56 38.73 8 61.54 8Q67.51 8 71.88 10.16 76.26 12.32 78.45 16.39 80.64 20.45 79.99 26.26 79.83 27.68 79.47 29.17 79.12 30.66 78.56 32.3 75.77 40.57 71.6 45.83 67.43 51.08 61.23 53.54 55.03 56 46.01 56Z" />
+      ) : (
+        <path d={upright[mark]} fill-rule="evenodd" transform="matrix(1 0 -0.3235 1 18.1 0)" />
+      )}
+    </svg>
+  )
+}
+
+<style>
+  svg {
+    display: block;
+    block-size: var(--mark-height, 3rem);
+    inline-size: auto;
+    fill: currentColor;
+    stroke: currentColor;
+  }
+  svg[stroke="none"] {
+    stroke: none;
+  }
+</style>

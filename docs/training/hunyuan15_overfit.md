@@ -1,4 +1,4 @@
-# HunyuanVideo 1.5 T2V Training
+# HunyuanVideo 1.5 training
 
 This guide walks through training HunyuanVideo 1.5 (480p, text-to-video) in
 FastVideo's modular training stack: preprocessing one clip, running a

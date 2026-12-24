@@ -113,3 +113,9 @@ fastvideo/tests/ssim/.reference_videos_download.lock
 /DFDReference/
 scripts/benchmarks/minimax_h3_pro6000/headline_results/
 fastvideo/tests/ssim/.reference_videos_download.lock
+# Pictures and clips that belong to the docs site and blog posts.
+!docs/blog/**/*.jpg
+!docs/blog/**/*.png
+!docs/blog/**/*.gif
+!docs/blog/**/*.mp4
+!docs-site/components/**/*.png
