@@ -66,7 +66,7 @@ jobs:
           python -m build
           python -m twine check --strict dist/*
 
-      - name: Install the wheel somewhere clean and import it
+      - name: Install the wheel somewhere clean
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -75,8 +75,8 @@ jobs:
           "$RUNNER_TEMP/clean/bin/pip" install torch==2.12.0 torchvision torchaudio \
             --index-url https://download.pytorch.org/whl/cpu
           "$RUNNER_TEMP/clean/bin/pip" install dist/*.whl
-          cd "$RUNNER_TEMP"
-          clean/bin/python -c "import fastvideo, os; assert fastvideo.__version__ == os.environ['VERSION'], fastvideo.__version__"
+          # fastvideo-kernel needs a GPU to import, so the release candidate covers importing.
+          "$RUNNER_TEMP/clean/bin/python" -c "import os; from importlib.metadata import version; assert version('fastvideo') == os.environ['VERSION'], version('fastvideo')"
 
       - uses: actions/upload-artifact@v4
         with:

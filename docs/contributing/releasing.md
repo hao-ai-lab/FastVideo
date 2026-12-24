@@ -27,7 +27,7 @@ This example releases 0.3.0.
    what users gain, give every number with its hardware and pull request, say what
    breaks and what to do instead, then list every change and contributor.
 
-   The PR builds the package and checks that it installs and imports.
+   The PR builds the package and checks that it installs. Importing needs a GPU, so the release candidate covers that.
 
 2. After it merges, tag a release candidate on `main`. The version in the
    repository stays `0.3.0`; the build adds `rc1`.
