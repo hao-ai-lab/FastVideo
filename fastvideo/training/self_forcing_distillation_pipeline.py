@@ -306,6 +306,8 @@ class SelfForcingDistillationPipeline(DistillationPipeline):
                                                                                training_batch.conditional_dict,
                                                                                training_batch)
 
+                        # Skip the cross-attention cache: its k/v carry no gradient,
+                        # and its state changes before backward recomputes this call.
                         pred_flow = current_model(
                             hidden_states=training_batch_temp.input_kwargs['hidden_states'],
                             encoder_hidden_states=training_batch_temp.input_kwargs['encoder_hidden_states'],
@@ -313,7 +315,7 @@ class SelfForcingDistillationPipeline(DistillationPipeline):
                             encoder_hidden_states_image=training_batch_temp.input_kwargs.get(
                                 'encoder_hidden_states_image'),
                             kv_cache=self.kv_cache1,
-                            crossattn_cache=self.crossattn_cache,
+                            crossattn_cache=None,
                             current_start=current_start_frame * self.frame_seq_length,
                             start_frame=current_start_frame).permute(0, 2, 1, 3, 4)
 
@@ -425,11 +427,8 @@ class SelfForcingDistillationPipeline(DistillationPipeline):
                                                                                 dtype=torch.float32,
                                                                                 device=self.device)
 
-        # Clean up caches
-        assert self.kv_cache1 is not None
-        assert self.crossattn_cache is not None
-        self._reset_simulation_caches(self.kv_cache1, self.crossattn_cache)
-
+        # Leave the KV cache filled: backward recomputes the checkpointed blocks
+        # and reads the context frames from it. Each rollout starts with new caches.
         return final_output if gradient_mask is not None else pred_image_or_video
 
     def _initialize_simulation_caches(
@@ -494,27 +493,6 @@ class SelfForcingDistillationPipeline(DistillationPipeline):
             })
 
         return kv_cache, crossattn_cache
-
-    def _reset_simulation_caches(self, kv_cache: list[dict[str, Any]], crossattn_cache: list[dict[str, Any]]) -> None:
-        """Reset KV cache and cross-attention cache to clean state."""
-        if kv_cache is not None:
-            for cache_dict in kv_cache:
-                if isinstance(cache_dict["global_end_index"], torch.Tensor):
-                    cache_dict["global_end_index"].fill_(0)
-                else:
-                    cache_dict["global_end_index"] = 0
-                if isinstance(cache_dict["local_end_index"], torch.Tensor):
-                    cache_dict["local_end_index"].fill_(0)
-                else:
-                    cache_dict["local_end_index"] = 0
-                cache_dict["k"].zero_()
-                cache_dict["v"].zero_()
-
-        if crossattn_cache is not None:
-            for cache_dict in crossattn_cache:
-                cache_dict["is_init"] = False
-                cache_dict["k"].zero_()
-                cache_dict["v"].zero_()
 
     def _get_next_batch(self, training_batch: TrainingBatch) -> TrainingBatch:
         batch = next(self.train_loader_iter, None)  # type: ignore

@@ -449,11 +449,13 @@ class MatrixGame2SelfForcingDistillationPipeline(SelfForcingDistillationPipeline
                         snap_kv_cache_mouse = self._snapshot_streaming_kv_cache(self.kv_cache_mouse)
                         snap_kv_cache_keyboard = self._snapshot_streaming_kv_cache(self.kv_cache_keyboard)
 
+                        # Skip the cross-attention cache: its k/v carry no gradient,
+                        # and its state changes before backward recomputes this call.
                         pred_flow = current_model(**training_batch_temp.input_kwargs,
                                                   kv_cache=snap_kv_cache,
                                                   kv_cache_mouse=snap_kv_cache_mouse,
                                                   kv_cache_keyboard=snap_kv_cache_keyboard,
-                                                  crossattn_cache=self.crossattn_cache,
+                                                  crossattn_cache=None,
                                                   current_start=current_start_frame * self.frame_seq_length,
                                                   start_frame=current_start_frame).permute(0, 2, 1, 3, 4)
 
