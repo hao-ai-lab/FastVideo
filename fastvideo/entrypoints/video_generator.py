@@ -9,6 +9,7 @@ diffusion models.
 import os
 import re
 import shutil
+from fractions import Fraction
 import subprocess
 import threading
 import time
@@ -1132,7 +1133,9 @@ class VideoGenerator:
                 assert frames is not None  # implied by save_to_disk and not audio_only
                 # ``batch`` is the request-side batch. A pipeline that derives the frame rate from its input (Kandinsky6
                 # SR follows the source clip) mutates a worker-side copy, so it reports the rate via ``extra``.
-                save_fps = int(output_batch.extra.get("output_fps") or batch.fps)
+                save_fps = output_batch.extra.get("output_fps") or batch.fps
+                # Integral rates stay ints; a fractional rate (MAGI-2's 12.5 fps preview) is kept as is.
+                save_fps = int(save_fps) if float(save_fps).is_integer() else float(save_fps)
                 audio = output_batch.extra.get("audio")
                 audio_sample_rate = output_batch.extra.get("audio_sample_rate")
                 if audio is not None and audio_sample_rate is not None:
@@ -1295,7 +1298,7 @@ class VideoGenerator:
             audio_int16, num_channels = cls._audio_to_int16(audio)
             layout = "stereo" if num_channels == 2 else "mono"
             output = av.open(output_path, mode="w")
-            video_stream = output.add_stream("libx264", rate=fps)
+            video_stream = output.add_stream("libx264", rate=Fraction(fps).limit_denominator(1001))
             video_stream.width = int(frames[0].shape[1])
             video_stream.height = int(frames[0].shape[0])
             video_stream.pix_fmt = "yuv420p"
