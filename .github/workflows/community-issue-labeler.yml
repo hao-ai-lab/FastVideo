@@ -9,7 +9,8 @@ permissions:
 
 jobs:
   label-issues:
-    if: github.repository == 'hao-ai-lab/FastVideo'
+    # Skip forks; the canonical repository is never a fork.
+    if: github.event.repository.fork == false
     runs-on: ubuntu-latest
     steps:
       - name: Label by keywords
