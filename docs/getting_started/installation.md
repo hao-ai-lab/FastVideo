@@ -12,6 +12,7 @@ The installation paths below cover:
   [pair two Sparks](installation/spark_pair.md)
 - [Apple silicon (MLX)](installation/mlx.md)
 - [AMD / ROCm support and current limits](installation/amd.md)
+- [Installation troubleshooting](installation/troubleshooting.md) — GPU detection, attention backends, and memory errors
 
 ## Quick Installation
 

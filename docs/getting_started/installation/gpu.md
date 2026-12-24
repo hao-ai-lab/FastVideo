@@ -132,6 +132,9 @@ If you're planning to contribute to FastVideo please see the following page:
 
 ## Troubleshooting
 
+See [Installation troubleshooting](troubleshooting.md) for GPU detection,
+WSL, attention backend, and memory checks.
+
 If you encounter any issues during installation, please open an issue on our [GitHub repository](https://github.com/hao-ai-lab/FastVideo).
 
 You can also join our [Slack community](https://join.slack.com/t/fastvideo/shared_invite/zt-3f4lao1uq-u~Ipx6Lt4J27AlD2y~IdLQ) for additional support.
