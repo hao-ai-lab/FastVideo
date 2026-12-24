@@ -8,6 +8,8 @@ covers the end-to-end WS protocol against a direct backend.
 from __future__ import annotations
 
 import asyncio
+import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -124,6 +126,27 @@ class TestReplicaRegistry:
 
 class TestHealthCheckLoop:
 
+    @pytest.mark.parametrize("base_url", ["http://host:8000", "http://host:8000/"], ids=["plain", "trailing-slash"])
+    def test_probe_url(self, base_url):
+        config = RouterConfig(replicas=[ReplicaEndpoint(url=base_url)])
+        reg = ReplicaRegistry(config.replicas)
+        stop_event = asyncio.Event()
+        calls: list[str] = []
+
+        async def probe(url, *, timeout):
+            calls.append(url)
+            stop_event.set()
+            return 1.0, None
+
+        async def run() -> None:
+            await asyncio.wait_for(
+                run_health_check_loop(reg, config, stop_event=stop_event, http_get=probe),
+                timeout=1.0,
+            )
+
+        asyncio.run(run())
+        assert calls == ["http://host:8000/health"]
+
     def test_loop_transitions_replicas_on_probe_results(self):
         config = RouterConfig(
             replicas=[
@@ -168,6 +191,27 @@ class TestHealthCheckLoop:
 
 
 class TestRouterApp:
+
+    @pytest.mark.parametrize("base_url", ["http://host:8000", "http://host:8000/"], ids=["plain", "trailing-slash"])
+    def test_bridge_url(self, monkeypatch, base_url):
+        from fastvideo.entrypoints.streaming.router.main import _bridge_session, _websocket_url_for
+
+        config = RouterConfig(replicas=[ReplicaEndpoint(url=base_url)])
+        calls: list[str] = []
+
+        class StopConnect(Exception):
+            pass
+
+        def connect(url):
+            calls.append(url)
+            raise StopConnect
+
+        monkeypatch.setitem(sys.modules, "websockets", SimpleNamespace(connect=connect))
+        ws_url = _websocket_url_for(config.replicas[0].url)
+        with pytest.raises(StopConnect):
+            asyncio.run(_bridge_session(None, ws_url))
+
+        assert calls == ["ws://host:8000/v1/stream"]
 
     def test_status_endpoint_lists_replicas(self):
         from starlette.testclient import TestClient
