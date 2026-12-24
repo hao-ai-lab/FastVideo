@@ -21,7 +21,6 @@ def release(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "FILES", {tmp_path / p.relative_to(module.ROOT): r for p, r in module.FILES.items()})
     monkeypatch.setattr(module, "ROOT", tmp_path)
     monkeypatch.setattr(module, "on_pypi", lambda package, version: version == "0.3.6")
-    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
     return module
 
 
