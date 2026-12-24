@@ -43,7 +43,7 @@ FastVideo has the following features:
   - Support Linux, Windows, MacOS
   - See this [page](https://haoailab.com/FastVideo/inference/support_matrix/) for full list of supported models, hardware assumptions, and optimization compatibility.
 - Realtime video generation & editing
-  - [Dreamverse](apps/dreamverse/README.md): stream and "vibe direct" video in realtime ([live demo](https://dreamverse.fastvideo.org/)), deployable on local GPU, a self-hosted B200 server, Docker, or serverless Modal
+  - [Dreamverse](https://dreamverse.fastvideo.org/): stream and "vibe direct" video in realtime (apps live in [`fastvideo-project/fastvideo-apps`](https://github.com/fastvideo-project/fastvideo-apps))
 
 ## Getting Started
 
@@ -65,18 +65,9 @@ To have a coding agent do the install, give it the [agent install prompt](https:
 
 Sparse distillation reaches >50× denoising speedup. See the [distillation guide](https://haoailab.com/FastVideo/distillation/dmd/) and the [blog](https://haoailab.com/blogs/fastvideo_post_training/); the training recipes live under [`examples/distill/`](examples/distill/) with the [FastVideo Synthetic datasets](https://huggingface.co/FastVideo).
 
-## Dreamverse — Realtime Video Generation & Editing
+## Dreamverse & FastVideo Apps
 
-[Dreamverse](apps/dreamverse/README.md) is FastVideo's realtime video generation
-and editing platform — "vibe directing" a video as it streams. It lives in the
-monorepo under [`apps/dreamverse/`](apps/dreamverse/) and ships its own backend
-(`dreamverse-server`) plus a web UI.
-
-Try the [live demo](https://dreamverse.fastvideo.org/), read the
-[blog](https://haoailab.com/blogs/dreamverse/), or run it yourself. Dreamverse
-deploys on a local GPU, a self-hosted B200 server over SSH, Docker, or
-serverless [Modal](apps/dreamverse/scripts/modal/README.md) — see the
-[Dreamverse README](apps/dreamverse/README.md).
+Interactive applications built on FastVideo (**Dreamverse**, **FastVideo Studio**, **Infinite Livestream**, and **Performance Dashboard**) now live in [`fastvideo-project/fastvideo-apps`](https://github.com/fastvideo-project/fastvideo-apps). Try the [Dreamverse live demo](https://dreamverse.fastvideo.org/) or read the [blog](https://haoailab.com/blogs/dreamverse/).
 
 ## Inference
 

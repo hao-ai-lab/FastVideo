@@ -1,4 +1,4 @@
-# FastKandinsky 6.0 NVFP4 inference
+# FastKandinsky 6.0 NVFP4
 
 FastKandinsky 6.0 Pro generates a five-second video with synchronized audio
 from a text prompt. The NVFP4 example runs eight pi-Flow steps with guidance 1.0.

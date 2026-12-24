@@ -1,0 +1,54 @@
+---
+import Page from "../../components/Page.astro";
+import PostCard from "../../components/blog/PostCard.astro";
+import { allPosts } from "../../components/blog/posts.ts";
+
+const [latest, ...rest] = await allPosts();
+const description = "Releases, benchmarks and research from the FastVideo team.";
+---
+
+<Page title="FastVideo blog" description={description}>
+  <header class="cell">
+    <h1>Blog</h1>
+    <p>{description}</p>
+  </header>
+  <PostCard post={latest} lead />
+  <div class="grid">{rest.map((post) => <PostCard post={post} />)}</div>
+</Page>
+
+<style>
+  header {
+    padding-block: 3rem 2.5rem !important;
+  }
+  header p {
+    margin-block-start: 1rem;
+    font-size: 1.125rem;
+  }
+  @media (min-width: 40rem) {
+    .grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+  @media (min-width: 60rem) {
+    .grid {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+  }
+  /* A last row with room to spare is filled by its last post. */
+  @media (min-width: 40rem) and (max-width: 59.99rem) {
+    .grid > :global(:last-child:nth-child(odd)) {
+      grid-column: span 2;
+      aspect-ratio: 16 / 5;
+    }
+  }
+  @media (min-width: 60rem) {
+    .grid > :global(:last-child:nth-child(3n + 1)) {
+      grid-column: span 3;
+      aspect-ratio: 24 / 5;
+    }
+    .grid > :global(:last-child:nth-child(3n + 2)) {
+      grid-column: span 2;
+      aspect-ratio: 16 / 5;
+    }
+  }
+</style>

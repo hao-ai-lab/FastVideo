@@ -1,4 +1,4 @@
-# LTX-2.5 inference
+# LTX-2.5
 
 FastVideo supports BF16 inference for the LTX-2.5 dev and distilled
 transformers. Both text-to-video and image-to-video generate synchronized
