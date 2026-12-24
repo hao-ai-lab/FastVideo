@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse
 from fastvideo.entrypoints.streaming.router.config import RouterConfig
 from fastvideo.entrypoints.streaming.router.registry import (
     ReplicaRegistry,
+    join_replica_url,
     run_health_check_loop,
 )
 from fastvideo.logger import init_logger
@@ -148,7 +149,7 @@ async def _bridge_session(
     except ImportError as exc:  # pragma: no cover - optional extra
         raise RuntimeError("router requires the `websockets` package for backend proxying") from exc
 
-    async with websockets.connect(backend_ws_url + "/v1/stream") as backend_ws:
+    async with websockets.connect(join_replica_url(backend_ws_url, "/v1/stream")) as backend_ws:
         c2b = asyncio.create_task(_forward_client_to_backend(client_ws, backend_ws))
         b2c = asyncio.create_task(_forward_backend_to_client(backend_ws, client_ws))
         try:
