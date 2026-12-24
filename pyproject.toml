@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fastvideo"
-version = "0.2.1"
+version = "0.2.5"
 description = "FastVideo"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -88,7 +88,7 @@ dependencies = [
     # tested wheel; the in-repo FastH3 extra still selects this checkout's
     # kernel source via the uv sources mapping. Bump this pin in the
     # companion PR of each kernel release.
-    "fastvideo-kernel==0.3.5; sys_platform == 'linux'",
+    "fastvideo-kernel==0.3.6; sys_platform == 'linux'",
     "wheel",
 
     # Training Dependencies
@@ -173,7 +173,7 @@ dev = [ "fastvideo[lint]", "fastvideo[test]", ]
 # installs without putting a direct URL in published package metadata.
 fasth3 = [
     "flash-attn-4",
-    "fastvideo-kernel==0.3.5; sys_platform == 'linux'",
+    "fastvideo-kernel==0.3.6; sys_platform == 'linux'",
     "quack-kernels==0.5.3",
 ]
 
