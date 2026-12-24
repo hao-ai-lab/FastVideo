@@ -1,8 +1,6 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { MotionConfig } from "motion/react";
-import { ArrowUpRight } from "lucide-react";
 import { Tabs } from "radix-ui";
-import { modelDirectory, recipePages, recentlyAdded, sitePath, type DirectoryModel } from "@/lib/cookbook-pages";
+import { modelDirectory, recipePages, sitePath, type DirectoryModel } from "@/lib/cookbook-pages";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -10,14 +8,6 @@ import { Textarea } from "@/components/ui/textarea";
 import SourceRecipe from "./SourceRecipe";
 import HardwarePicker from "@/components/cookbook/HardwarePicker";
 import ModelHeader from "@/components/cookbook/ModelHeader";
-import {
-  CardCurtain,
-  CardCurtainReveal,
-  CardCurtainRevealBody,
-  CardCurtainRevealDescription,
-  CardCurtainRevealFooter,
-  CardCurtainRevealTitle,
-} from "@/components/ui/card-curtain-reveal";
 import RecipeFacts from "@/components/cookbook/RecipeFacts";
 import { assessRecipe, assessWeightsRecipe, useCapacityModel, weightsFor } from "@/lib/capacity";
 import { configAndLaunch, inferenceOutput, sdkCommand } from "@/lib/cookbook-commands";
@@ -31,7 +21,9 @@ import {
 } from "@/lib/hardware";
 import {
   api,
+  deploymentFromUrl,
   guideUrl,
+  indexUrl,
   parseField,
   types,
   type Catalog,
@@ -720,12 +712,8 @@ function MatrixRow({ title, children }: { title: string; children: ReactNode }) 
   );
 }
 
-function deploymentFromUrl() {
-  const requested = new URL(window.location.href).searchParams.get("deployment");
-  return requested === "fasth3-omniref/cuda-rest" ? "fasth3-omniref/rtx5090-rest" : requested;
-}
-
-export default function Cookbook({ modelId }: { modelId?: string }) {
+/** One model's recipe. The catalog is CookbookDirectory. */
+export default function Cookbook({ modelId }: { modelId: string }) {
   const [mounted, setMounted] = useState(false);
   useEffect(() => setMounted(true), []);
   const [index, setIndex] = useState<Index>();
@@ -736,31 +724,15 @@ export default function Cookbook({ modelId }: { modelId?: string }) {
   useEffect(() => {
     const controller = new AbortController();
     setError("");
-    const url = new URL(
-      `${import.meta.env.BASE_URL.replace(/\/$/, "")}/assets/cookbook-config/index.json`,
-      window.location.origin,
-    );
     api
-      .loadIndex(url.href, { signal: controller.signal })
+      .loadIndex(indexUrl(), { signal: controller.signal })
       .then((data) => {
         if (!data.models.some((model) => model.deployments.length)) {
           throw new Error("No cookbook deployments are available. Check the catalog and retry.");
         }
         setIndex(data);
         const requested = deploymentFromUrl();
-        const requestedModel = data.models.find((model) =>
-          model.deployments.some((deployment) => deployment.id === requested),
-        );
-        if (!modelId && requestedModel) {
-          const page = recipePages.find((page) => page.id === requestedModel.id);
-          if (page) {
-            window.location.replace(`${sitePath(page.path)}${window.location.search}`);
-            return;
-          }
-        }
-        const deployments = data.models
-          .filter((model) => !modelId || model.id === modelId)
-          .flatMap((model) => model.deployments);
+        const deployments = data.models.filter((model) => model.id === modelId).flatMap((model) => model.deployments);
         setSelected(deployments.some((item) => item.id === requested) ? requested! : (deployments[0]?.id ?? ""));
       })
       .catch((error) => {
@@ -769,7 +741,7 @@ export default function Cookbook({ modelId }: { modelId?: string }) {
     return () => controller.abort();
   }, [retry, modelId]);
   useEffect(() => {
-    if (!index || !selected || !modelId || !recipePages.some((page) => page.id === modelId)) return;
+    if (!index || !selected || !recipePages.some((page) => page.id === modelId)) return;
     const controller = new AbortController();
     setCatalog(undefined);
     setError("");
@@ -804,7 +776,6 @@ export default function Cookbook({ modelId }: { modelId?: string }) {
     return () => window.removeEventListener("popstate", restore);
   }, [index, modelId]);
   const model = index?.models.find((model) => model.id === modelId);
-  if (!modelId) return <RecipeDirectory index={index} error={error} retry={() => setRetry(retry + 1)} />;
   const directoryModel = modelDirectory.find((model) => model.id === modelId);
   if (directoryModel && !directoryModel.configurable)
     return mounted ? (
@@ -881,305 +852,4 @@ function deploymentLabel(deployment: DeploymentChoice, deployments: DeploymentCh
   const backend = (item: DeploymentChoice) => (item.runtime.includes("mlx") ? "MLX" : "CUDA");
   if (deployments.filter((item) => backend(item) === backend(deployment)).length < 2) return backend(deployment);
   return deployment.label.replace(/\s*REST$/i, "");
-}
-
-/** Mirrors the editor: MLX and WebSocket deployments offer serving only. */
-function modelModes(index: Index | undefined, model: DirectoryModel): string[] | undefined {
-  const modes = model.configurable ? configurableModes(index, model.id) : exampleModes(model);
-  const hasMlx = model.recipes.some((recipe) => recipe.gpu_types.includes("Apple Silicon"));
-  if (hasMlx && modes && !modes.some((mode) => /mlx/i.test(mode))) return [...modes, "MLX"];
-  return modes;
-}
-
-function configurableModes(index: Index | undefined, modelId: string): string[] | undefined {
-  const deployments = index?.models.find((model) => model.id === modelId)?.deployments;
-  if (!deployments?.length) return undefined;
-  const servingOnly = (deployment: { runtime: string; workload: string }) =>
-    deployment.runtime.includes("mlx") || deployment.runtime.includes("streaming") || deployment.workload === "v2v";
-  return deployments.some((deployment) => !servingOnly(deployment)) ? ["Python SDK", "CLI", "Serving"] : ["Serving"];
-}
-
-/** Mirrors the source recipe page: Python SDK and CLI always, serving when a recipe declares it. */
-function exampleModes(model: DirectoryModel): string[] {
-  return ["Python SDK", "CLI", ...(model.recipes.some((recipe) => recipe.serving) ? ["Serving"] : [])];
-}
-
-const FASTH3_SECTION = new Set(["fasth3-omniref", "fasth3-8step", "fasth3-4step", "fasth3-trim"]);
-
-/** Rest state shows identity only; hover or keyboard focus opens a curtain over the details. */
-function RecipeCard({
-  model,
-  href,
-  modes,
-  badge,
-}: {
-  model: DirectoryModel;
-  href: string;
-  modes?: string[];
-  badge?: string;
-}) {
-  const [focused, setFocused] = useState(false);
-  const details = useRef<HTMLDivElement>(null);
-  const [restOffset, setRestOffset] = useState(72);
-  useEffect(() => {
-    const element = details.current;
-    if (!element) return;
-    const measure = () => setRestOffset(element.offsetHeight + 8);
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
-  return (
-    <a className="recipe-card" href={href} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}>
-      <CardCurtainReveal active={focused} className="recipe-card-reveal">
-        <CardCurtainRevealBody className="recipe-card-body">
-          <div className="recipe-card-top">
-            <img src={sitePath(`/assets/logos/${model.logo}.webp`)} alt="" width="40" height="40" />
-            <span className="recipe-card-kicker">{model.provider}</span>
-            {model.featured ? <span className="recipe-featured">Featured</span> : null}
-            {badge ? <span className="recipe-featured recipe-new">{badge}</span> : null}
-          </div>
-          <CardCurtainRevealTitle
-            as={model.configurable ? "h3" : "h4"}
-            hiddenOffset={restOffset}
-            className="recipe-card-title"
-          >
-            {model.title}
-          </CardCurtainRevealTitle>
-          <CardCurtainRevealDescription ref={details} className="recipe-card-details">
-            <p className="recipe-card-description">{model.description}</p>
-            <div className="recipe-tags">
-              <span>{model.category}</span>
-              {model.tags.slice(0, 2).map((tag) => (
-                <span key={tag}>{tag}</span>
-              ))}
-            </div>
-            {modes ? <p className="recipe-card-modes">{modes.join(" · ")}</p> : null}
-          </CardCurtainRevealDescription>
-          <CardCurtain className="recipe-card-curtain" />
-        </CardCurtainRevealBody>
-        <CardCurtainRevealFooter className="recipe-card-footer">
-          <span>
-            {model.platforms.map((platform) => (platform === "Apple Silicon" ? "MLX" : platform)).join(" · ")}
-          </span>
-          <span className="recipe-card-cta">
-            {model.configurable ? "Configure" : "View recipe"} <ArrowUpRight aria-hidden="true" />
-          </span>
-        </CardCurtainRevealFooter>
-      </CardCurtainReveal>
-    </a>
-  );
-}
-
-function RecipeDirectory({ index, error, retry }: { index?: Index; error: string; retry: () => void }) {
-  const [initial] = useState(() =>
-    typeof window === "undefined" ? new URLSearchParams() : new URL(window.location.href).searchParams,
-  );
-  const [query, setQuery] = useState(initial.get("q") ?? "");
-  const [category, setCategory] = useState(initial.get("category") ?? "All models");
-  const [family, setFamily] = useState(initial.get("family") ?? "All families");
-  const [runtime, setRuntime] = useState(initial.get("runtime") ?? "all");
-  const [task, setTask] = useState(initial.get("task") ?? "All tasks");
-  useEffect(() => {
-    const url = new URL(window.location.href);
-    const search = url.searchParams;
-    const set = (key: string, value: string | undefined) => {
-      if (value) search.set(key, value);
-      else search.delete(key);
-    };
-    set("q", query.trim() || undefined);
-    set("category", category === "All models" ? undefined : category);
-    set("family", family === "All families" ? undefined : family);
-    set("runtime", runtime === "all" ? undefined : runtime);
-    set("task", task === "All tasks" ? undefined : task);
-    window.history.replaceState(null, "", url);
-  }, [category, family, query, runtime, task]);
-  const runtimeMatches = (platforms: string[]) => {
-    if (runtime === "cuda") return platforms.includes("NVIDIA");
-    if (runtime === "mlx") return platforms.includes("Apple Silicon");
-    return true;
-  };
-  const visible = modelDirectory.filter(
-    (model) =>
-      !model.hidden &&
-      (category === "All models" || model.category === category) &&
-      (family === "All families" || model.family === family) &&
-      (task === "All tasks" || model.task === task) &&
-      runtimeMatches(model.platforms) &&
-      `${model.title} ${model.family} ${model.tags.join(" ")} ${model.description}`
-        .toLowerCase()
-        .includes(query.trim().toLowerCase()),
-  );
-  function clear() {
-    setQuery("");
-    setCategory("All models");
-    setFamily("All families");
-    setRuntime("all");
-    setTask("All tasks");
-  }
-  const fastH3 = visible.filter((model) => FASTH3_SECTION.has(model.id));
-  const recent = visible.filter((model) => !FASTH3_SECTION.has(model.id) && recentlyAdded(model.model));
-  const rest = visible.filter((model) => !FASTH3_SECTION.has(model.id) && !recentlyAdded(model.model));
-  const families = [...new Set(rest.map((model) => model.family))];
-  const filtered =
-    !!query.trim() ||
-    category !== "All models" ||
-    family !== "All families" ||
-    runtime !== "all" ||
-    task !== "All tasks";
-  const categoryCount = (value: string) =>
-    modelDirectory.filter((model) => !model.hidden && (value === "All models" || model.category === value)).length;
-  return (
-    <MotionConfig reducedMotion="user">
-      <div className="cookbook not-prose recipe-directory">
-        <div className="recipe-directory-tools">
-          <div className="recipe-family-filters" aria-label="Filter recipes by category">
-            {["All models", "Video", "Image", "Audio", "World"].map((value) => (
-              <button
-                key={value}
-                type="button"
-                aria-pressed={category === value}
-                onClick={() => {
-                  setCategory(value);
-                  setFamily("All families");
-                }}
-              >
-                {value}
-                <span className="recipe-filter-count" aria-hidden="true">
-                  {categoryCount(value)}
-                </span>
-              </button>
-            ))}
-          </div>
-          <Input
-            aria-label="Search recipes"
-            type="search"
-            placeholder="Search models…"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-          />
-        </div>
-        <div className="recipe-directory-subbar">
-          <p role="status">
-            {visible.length} {visible.length === 1 ? "model" : "models"}
-            {runtime !== "all" ? ` · ${runtime === "mlx" ? "MLX" : "CUDA"} only` : ""}
-            {task !== "All tasks" ? ` · ${task}` : ""}
-            {filtered && visible.length ? (
-              <button type="button" className="recipe-clear" onClick={clear}>
-                Reset filters
-              </button>
-            ) : null}
-          </p>
-          <div className="recipe-directory-selects">
-            <label>
-              <span>Family</span>
-              <select aria-label="Model family" value={family} onChange={(event) => setFamily(event.target.value)}>
-                <option>All families</option>
-                {[
-                  ...new Set(
-                    modelDirectory
-                      .filter((model) => category === "All models" || model.category === category)
-                      .map((model) => model.family),
-                  ),
-                ].map((value) => (
-                  <option key={value}>{value}</option>
-                ))}
-              </select>
-            </label>
-            <label>
-              <span>Task</span>
-              <select aria-label="Task" value={task} onChange={(event) => setTask(event.target.value)}>
-                <option>All tasks</option>
-                {[...new Set(modelDirectory.map((model) => model.task))].sort().map((value) => (
-                  <option key={value}>{value}</option>
-                ))}
-              </select>
-            </label>
-            <label>
-              <span>Runtime</span>
-              <select aria-label="Runtime" value={runtime} onChange={(event) => setRuntime(event.target.value)}>
-                <option value="all">All runtimes</option>
-                <option value="cuda">CUDA</option>
-                <option value="mlx">MLX</option>
-              </select>
-            </label>
-          </div>
-        </div>
-        {error ? (
-          <div role="alert" className="recipe-error">
-            <p>{error}</p>
-            <Button variant="outline" onClick={retry}>
-              Retry loading recipes
-            </Button>
-          </div>
-        ) : null}
-        {fastH3.length ? (
-          <section className="recipe-section" aria-labelledby="recipe-fasth3-heading">
-            <header className="recipe-section-head">
-              <h2 id="recipe-fasth3-heading">FastVideo FastH3</h2>
-            </header>
-            <div className="recipe-card-grid recipe-card-grid-configurable">
-              {fastH3.map((model) => (
-                <RecipeCard key={model.id} model={model} href={sitePath(model.path)} modes={modelModes(index, model)} />
-              ))}
-            </div>
-          </section>
-        ) : null}
-        {recent.length ? (
-          <section className="recipe-section" aria-labelledby="recipe-new-heading">
-            <header className="recipe-section-head">
-              <h2 id="recipe-new-heading">New</h2>
-            </header>
-            <div className="recipe-card-grid recipe-card-grid-configurable">
-              {recent.map((model) => (
-                <RecipeCard
-                  key={model.id}
-                  model={model}
-                  href={sitePath(model.path)}
-                  modes={modelModes(index, model)}
-                  badge="New"
-                />
-              ))}
-            </div>
-          </section>
-        ) : null}
-        {families.map((name) => {
-          const members = rest.filter((model) => model.family === name);
-          return (
-            <section className="recipe-section" key={name} aria-label={name}>
-              <div className="recipe-family-group">
-                <div className="recipe-family-head">
-                  <h3>{name}</h3>
-                  <span>
-                    {members.length} {members.length === 1 ? "recipe" : "recipes"}
-                  </span>
-                  <a href={sitePath(members[0].familyPath)}>Family guide →</a>
-                </div>
-                <div className="recipe-card-grid">
-                  {members.map((model) => (
-                    <RecipeCard
-                      key={model.id}
-                      model={model}
-                      href={sitePath(model.path)}
-                      modes={modelModes(index, model)}
-                    />
-                  ))}
-                </div>
-              </div>
-            </section>
-          );
-        })}
-        {!visible.length ? (
-          <div className="recipe-empty">
-            <h2>No matching recipes</h2>
-            <p>Clear a filter or choose a different runtime.</p>
-            <Button variant="outline" onClick={clear}>
-              Clear filters
-            </Button>
-          </div>
-        ) : null}
-      </div>
-    </MotionConfig>
-  );
 }

@@ -1,0 +1,370 @@
+---
+/** A blog post: a title beside a slanted picture, then the text with its contents on the left. */
+import { Image } from "astro:assets";
+import { sitePath } from "../../lib/cookbook-pages.ts";
+import { avatar, cover as drawn } from "../../lib/dot-images.ts";
+import Contents from "./Contents.astro";
+import PostCard from "./PostCard.astro";
+import { allPosts, coverFor } from "./posts.ts";
+
+interface Props {
+  entry: { data: Record<string, any> };
+  slug: string;
+  headings: { depth: number; slug: string; text: string }[];
+}
+const { entry, slug, headings } = Astro.props;
+const { title, description, date, kind, minutes, draft } = entry.data;
+const authors = [entry.data.authors ?? []].flat() as { name: string; url?: string; image?: string }[];
+const picture = coverFor(slug);
+const day = new Date(date);
+const shown = new Intl.DateTimeFormat("en", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
+const others = (await allPosts()).filter((post) => post.slug !== slug).slice(0, 3);
+---
+
+<div class="post">
+  <header class="not-prose">
+    <div class="title">
+      <h1>{title}</h1>
+      <p>{description}</p>
+    </div>
+    <div class="picture">
+      {
+        picture ? (
+          <Image src={picture} alt="" widths={[480, 960]} sizes="(min-width: 64rem) 28rem, 100vw" loading="eager"  decoding="sync" fetchpriority="high" data-no-zoom />
+        ) : (
+          <img class="drawn" src={drawn(slug, 192, 108)} alt="" decoding="sync" fetchpriority="high" data-no-zoom />
+        )
+      }
+    </div>
+    <div class="byline">
+      <ul>
+        {
+          authors.map(({ name, url, image }) => (
+            <li>
+              <img src={image ?? avatar(name)} alt="" width="24" height="24" data-no-zoom />
+              {url ? <a href={url}>{name}</a> : name}
+            </li>
+          ))
+        }
+      </ul>
+      <p>
+        {draft && <strong>Draft</strong>}
+        {kind && <span>{kind}</span>}
+        <time datetime={day.toISOString().slice(0, 10)}>{shown.format(day)}</time>
+        <span>{minutes} min read</span>
+      </p>
+    </div>
+  </header>
+  <Contents headings={headings.filter(({ depth }) => depth === 2 || depth === 3)} />
+  <div class="body"><slot /></div>
+</div>
+<aside class="more-posts not-prose" aria-labelledby="more-posts">
+  <h2 id="more-posts">More posts</h2>
+  <p><a href={sitePath("/blog")}>All posts</a><a href={sitePath("/blog/rss.xml")}>RSS</a></p>
+  <div>{others.map((post) => <PostCard post={post} />)}</div>
+</aside>
+
+<style is:global>
+  /* The same frame and hairlines as our other pages. */
+  .post,
+  .more-posts {
+    max-inline-size: 75rem;
+    margin-inline: auto;
+    border-inline: 1px solid var(--fv-line);
+  }
+  .post {
+    counter-reset: figure table;
+  }
+  .post :is(header, post-contents) a,
+  .more-posts article a {
+    font-weight: inherit;
+    text-decoration: none !important;
+  }
+  .post header {
+    display: grid;
+    border-block-end: 1px solid var(--fv-line);
+  }
+  .post .title {
+    padding: 3.5rem var(--fv-pad);
+  }
+  .post h1 {
+    margin: 0;
+    color: var(--blume-foreground);
+    font-size: clamp(2.25rem, 4.6vw, 3.25rem);
+    font-weight: 500;
+    line-height: 1.06;
+    letter-spacing: -0.045em;
+    text-wrap: balance;
+  }
+  .post .title p {
+    max-inline-size: 34rem;
+    margin: 1.25rem 0 0;
+    color: var(--blume-muted-foreground);
+    font-size: 1.125rem;
+    line-height: 1.55;
+    text-wrap: pretty;
+  }
+  .post .picture {
+    min-block-size: 13rem;
+    overflow: hidden;
+  }
+  .post .picture img {
+    inline-size: 100%;
+    block-size: 100%;
+    margin: 0;
+    border-radius: 0;
+    object-fit: cover;
+  }
+  .post .picture .drawn {
+    image-rendering: pixelated;
+  }
+  .post .byline {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0.75rem 2rem;
+    padding: 1rem var(--fv-pad);
+    border-block-start: 1px solid var(--fv-line);
+    font-size: 0.9375rem;
+  }
+  .post .byline :is(ul, p) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 1.5rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .post .byline p {
+    color: var(--blume-muted-foreground);
+  }
+  .post .byline strong {
+    padding: 0.0625rem 0.625rem;
+    border-radius: 999px;
+    background: var(--fv-signal);
+    color: var(--fv-on-signal);
+    font-size: 0.8125rem;
+    font-weight: 500;
+  }
+  .post .byline li {
+    display: flex;
+    align-items: center;
+    gap: 0.625rem;
+    font-weight: 500;
+  }
+  .post .byline img {
+    inline-size: 1.5rem;
+    block-size: 1.5rem;
+    margin: 0;
+    border-radius: 999px;
+    object-fit: cover;
+    image-rendering: pixelated;
+  }
+  .post .byline a:hover {
+    color: var(--blume-accent);
+  }
+
+  .post .body {
+    min-inline-size: 0;
+    padding: 2.5rem var(--fv-pad) 5rem;
+    font-size: 1.0625rem;
+    line-height: 1.7;
+  }
+  /* Text keeps to a readable width. Clips, charts and tables may use more. */
+  .post .body > * {
+    max-inline-size: 42rem;
+  }
+  .post .body > :is(figure, dl) {
+    max-inline-size: none;
+  }
+  .post .body > :first-child {
+    margin-block-start: 0;
+  }
+  .post .body h2 {
+    margin: 4.5rem 0 1rem;
+    font-size: 1.75rem;
+    font-weight: 500;
+    line-height: 1.2;
+    letter-spacing: -0.035em;
+  }
+  .post .body h3 {
+    margin: 2.5rem 0 0.75rem;
+    font-size: 1.1875rem;
+    font-weight: 500;
+    line-height: 1.4;
+    letter-spacing: -0.015em;
+  }
+  .post .body :is(h2, h3) {
+    scroll-margin-block-start: 6rem;
+  }
+  .post .body > :is(p, ul, ol) {
+    text-wrap: pretty;
+  }
+
+  /* Figures, tables and their captions. */
+  .post figure {
+    margin-block: 2.75rem;
+  }
+  .post figcaption,
+  .post .side-note {
+    max-inline-size: 42rem;
+    margin-block-start: 0.875rem;
+    color: var(--blume-muted-foreground);
+    font-size: 0.9375rem;
+    line-height: 1.55;
+    text-wrap: pretty;
+  }
+  .post figure:has(> figcaption) {
+    counter-increment: figure;
+  }
+  .post figure[data-table]:has(> figcaption) {
+    counter-increment: table;
+  }
+  .post figcaption::before {
+    content: "Figure " counter(figure) ". ";
+    color: var(--blume-foreground);
+    font-weight: 500;
+  }
+  .post figure[data-table] > figcaption::before {
+    content: "Table " counter(table) ". ";
+  }
+  .post .side-note {
+    margin-block: 1.75rem;
+    padding-inline-start: 1.25rem;
+    background: var(--fv-run) left / 3px 100% no-repeat;
+  }
+  .post .body table {
+    display: table;
+    inline-size: 100%;
+    margin: 0;
+    font-size: 0.9375rem;
+    font-variant-numeric: tabular-nums;
+  }
+  .post .body :is(th, td) {
+    padding: 0.625rem 0.875rem;
+    border: 0;
+    border-block-end: 1px solid var(--fv-line);
+    background: var(--fv-surface);
+    text-align: start;
+  }
+  .post .body th {
+    font-weight: 500;
+  }
+  /* Diagrams in our colours instead of mermaid's. */
+  .post .body svg[id^="blume-mermaid"] {
+    min-inline-size: 34rem;
+    font-family: inherit !important;
+  }
+  .post .body svg[id^="blume-mermaid"] :is(rect, polygon, circle, path.basic) {
+    fill: var(--fv-surface) !important;
+    stroke: var(--blume-muted-foreground) !important;
+  }
+  .post .body svg[id^="blume-mermaid"] :is(.nodeLabel, .edgeLabel, .label) {
+    color: var(--blume-foreground) !important;
+    font-family: inherit !important;
+  }
+  .references {
+    padding-inline-start: 1.5rem;
+    list-style: decimal;
+    font-size: 0.9375rem;
+  }
+  .references li {
+    padding-block: 0.25rem;
+  }
+  .references a {
+    text-decoration: underline;
+    text-underline-offset: 4px;
+  }
+  .references li:target {
+    background: color-mix(in srgb, var(--fv-signal) 25%, transparent);
+  }
+
+  .more-posts {
+    padding: 3rem var(--fv-pad);
+    border-block-start: 1px solid var(--fv-line);
+  }
+  .more-posts h2 {
+    float: inline-start;
+    margin: 0;
+    color: var(--blume-foreground);
+    line-height: 2rem;
+    font-size: 1.375rem;
+    font-weight: 500;
+    letter-spacing: -0.025em;
+  }
+  .more-posts p {
+    display: flex;
+    justify-content: end;
+    gap: 1.25rem;
+    margin: 0 0 1.25rem;
+    font-size: 0.9375rem;
+    line-height: 2rem;
+  }
+  .more-posts p a {
+    text-decoration: underline;
+    text-underline-offset: 4px;
+  }
+  .more-posts > div {
+    clear: both;
+    display: grid;
+    gap: 1px;
+  }
+  @media (min-width: 48rem) {
+    .more-posts > div {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+  }
+  /* On a phone the frame reaches the edges of the screen. */
+  @media (max-width: 47.99rem) {
+    .post,
+    .more-posts {
+      margin-inline: calc(50% - 50vw);
+      border-inline: 0;
+    }
+    .post .title {
+      padding-block: 2.5rem 2rem;
+    }
+    .post .byline p {
+      gap: 0.5rem 1rem;
+    }
+    .post .body h2 {
+      margin-block-start: 3.5rem;
+    }
+  }
+  @media (min-width: 64rem) {
+    .post {
+      display: grid;
+      grid-template-columns: 17rem minmax(0, 1fr);
+    }
+    .post header {
+      grid-column: 1 / -1;
+      grid-template-columns: minmax(0, 1fr) 30rem;
+    }
+    .post .title {
+      display: grid;
+      align-content: center;
+      min-block-size: 24rem;
+    }
+    /* The left edge leans like the frames of the hero. */
+    .post .picture {
+      position: relative;
+      clip-path: polygon(32% 0, 100% 0, 100% 100%, 0 100%);
+    }
+    .post .picture img {
+      position: absolute;
+      inset: 0;
+    }
+    .post .byline {
+      grid-column: 1 / -1;
+    }
+    .post post-contents {
+      padding: 3.5rem 1.5rem 5rem var(--fv-pad);
+      border-inline-end: 1px solid var(--fv-line);
+    }
+    .post .body {
+      padding-block-start: 3.5rem;
+      padding-inline-start: 3.5rem;
+    }
+  }
+</style>
