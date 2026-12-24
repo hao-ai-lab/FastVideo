@@ -299,11 +299,11 @@ def test_flow_map_scheduler_step_one_euler_iteration_matches_formula() -> None:
 
 
 def test_flow_map_scheduler_get_train_weight_beta08_shape_and_renorm() -> None:
-    """beta08: t * sqrt(1-t), renormalized so sum equals num_train_timesteps.
-    The interior of the schedule must dominate the endpoints (monotone up
-    then monotone down)."""
+    """beta08: t * sqrt(1-t), renormalized so the weights of the training
+    grid sum to num_train_timesteps. The interior of the schedule must dominate
+    the endpoints (monotone up then monotone down)."""
     sched = _scheduler()
-    t = torch.linspace(0.001, 0.999, 1000)
+    t = torch.linspace(1.0, 0.0, 1001)[:-1].flip(0)
     w = sched.get_train_weight(t, weight_type="beta08")
     assert torch.allclose(w.sum(), torch.tensor(1000.0), rtol=1e-3)
     assert torch.all(w >= 0.0)
@@ -331,6 +331,36 @@ def test_flow_map_scheduler_get_train_weight_accepts_absolute_units() -> None:
     w_norm = sched.get_train_weight(t_norm, weight_type="beta08")
     w_abs = sched.get_train_weight(t_abs, weight_type="beta08")
     torch.testing.assert_close(w_norm, w_abs, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("weight_type", ["beta08", "gaussian"])
+def test_flow_map_scheduler_get_train_weight_is_independent_of_batch(weight_type: str) -> None:
+    """A sample's weight depends only on its own timestep, as in AnyFlow's
+    reference (a lookup into a table normalized over the full training grid),
+    not on the other timesteps drawn into the same training batch."""
+    sched = _scheduler(shift=5.0)
+    t_a = torch.tensor([500.0])
+    alone = sched.get_train_weight(t_a, weight_type=weight_type)
+    in_batch = sched.get_train_weight(torch.tensor([500.0, 950.0, 120.0, 800.0]), weight_type=weight_type)
+    torch.testing.assert_close(in_batch[:1], alone)
+    low = sched.get_train_weight(torch.tensor([30.0]), weight_type=weight_type)
+    assert not torch.allclose(low, alone)
+
+
+def test_flow_map_scheduler_get_train_weight_matches_reference_table() -> None:
+    """Weights equal the reference table: beta08 evaluated on the shifted
+    num_train_timesteps grid, scaled so the grid weights sum to num_train_timesteps,
+    then looked up at the nearest grid timestep."""
+    sched = _scheduler(shift=5.0)
+    n = 1000
+    grid = sched.apply_shift(torch.linspace(1.0, 0.0, n + 1, dtype=torch.float64)[:-1])
+    table = grid * (1.0 - grid).sqrt()
+    table = table * (n / table.sum())
+    t = grid[[0, 100, 400, 999]].float() * n
+    expected = table[[0, 100, 400, 999]].float()
+    w = sched.get_train_weight(t, weight_type="beta08")
+    torch.testing.assert_close(w, expected, rtol=1e-5, atol=1e-6)
+    assert float(w.max()) < 5.0
 
 
 def test_flow_map_scheduler_add_noise_matches_flow_matching_formula() -> None:
