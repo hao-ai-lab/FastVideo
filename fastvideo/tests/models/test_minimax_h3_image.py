@@ -10,6 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from PIL import Image
 
 from fastvideo.configs.models.dits.minimax_h3 import (
     MiniMaxH3ArchConfig,
@@ -214,7 +215,7 @@ def test_image_vae_requires_checkpoint_statistics() -> None:
         config.update_model_arch({"latent_channels": 1, "latents_mean": [0.0], "latents_std": [0.0]})
 
 
-def test_image_vae_encoder_decoder_shapes() -> None:
+def _tiny_image_vae() -> AutoencoderKLMiniMaxH3Image:
     arch = MiniMaxH3ImageVAEArchConfig(
         latent_channels=4,
         block_out_channels=(32, ),
@@ -229,7 +230,11 @@ def test_image_vae_encoder_decoder_shapes() -> None:
     )
     config = MiniMaxH3ImageVAEConfig(arch_config=arch, use_tiling=True)
     config.update_model_arch({"latents_mean": [1.0, 2.0, 3.0, 4.0], "latents_std": [2.0] * 4})
-    vae = AutoencoderKLMiniMaxH3Image(config)
+    return AutoencoderKLMiniMaxH3Image(config)
+
+
+def test_image_vae_encoder_decoder_shapes() -> None:
+    vae = _tiny_image_vae()
     assert vae.normalize_latents(torch.zeros(1, 4, 1, 1)).flatten().tolist() == [-0.5, -1.0, -1.5, -2.0]
     pixels = torch.rand(1, 3, 32, 32)
     latents = vae.encode(vae.normalize_pixels(pixels)).latent_dist.mode()
@@ -256,8 +261,8 @@ def test_sequential_load_defaults_on_for_the_image_pipeline() -> None:
     assert pipeline._defer_denoise_modules(disabled) is False
 
 
-def test_image_from_pretrained_resolves_hub_revision(tmp_path, monkeypatch, distributed_setup) -> None:
-    model_id = "MiniMaxAI/MiniMax-H3-Image"
+@pytest.fixture
+def image_snapshot(tmp_path) -> str:
     manifest = {
         "_class_name": "MiniMaxH3ImagePipeline",
         "_diffusers_version": "0.37.0",
@@ -271,9 +276,14 @@ def test_image_from_pretrained_resolves_hub_revision(tmp_path, monkeypatch, dist
     (tmp_path / "model_index.json").write_text(json.dumps(manifest), encoding="utf-8")
     for name in ("text_encoder", "tokenizer", "processor", "transformer_diffusers", "vae_diffusers", "scheduler"):
         (tmp_path / name).mkdir()
-    download = Mock(return_value=str(tmp_path))
+    return str(tmp_path)
+
+
+def test_image_from_pretrained_resolves_hub_revision(image_snapshot, monkeypatch, distributed_setup) -> None:
+    model_id = "MiniMaxAI/MiniMax-H3-Image"
+    download = Mock(return_value=image_snapshot)
     monkeypatch.setattr("fastvideo.utils.snapshot_download", download)
-    modules = {name: torch.nn.Identity() for name in manifest if not name.startswith("_")}
+    modules = {name: torch.nn.Identity() for name in MiniMaxH3ImageModularPipeline._required_config_modules}
     pipeline = MiniMaxH3ImageModularPipeline.from_pretrained(
         model_id, workload_type="t2i", revision="test-revision", tp_size=1, sp_size=1, loaded_modules=modules)
 
@@ -283,11 +293,76 @@ def test_image_from_pretrained_resolves_hub_revision(tmp_path, monkeypatch, dist
     patterns = download.call_args.kwargs["allow_patterns"]
     assert "transformer_diffusers/**" in patterns and "vae_diffusers/**" in patterns
     assert "transformer/**" not in patterns and "vae/**" not in patterns
-    assert pipeline.model_path == str(tmp_path)
+    assert pipeline.model_path == image_snapshot
     assert pipeline.get_module("scheduler") is modules["scheduler"]
     assert pipeline.get_module("text_encoder") is modules["text_encoder"]
     pipeline._load_config(pipeline.model_path)
     download.assert_called_once()
+
+
+def test_image_pipeline_generation_and_reference_edit(image_snapshot, distributed_setup, monkeypatch) -> None:
+    """Run the six image heads and 2D decoder with synthetic weights and a stand-in for Qwen3-VL."""
+    monkeypatch.setattr(stages, "get_local_torch_device", lambda: torch.device("cpu"))
+    for name in ("REFERENCE_MIN_SHORT_EDGE", "VISION_MIN_SHORT_EDGE", "VISION_MAX_SHORT_EDGE"):
+        monkeypatch.setattr(stages, name, 32)
+
+    class Conditioner(torch.nn.Module):
+        dtype = torch.float32
+
+        def forward(self, input_ids, **kwargs):
+            return torch.zeros(input_ids.numel(), 16)
+
+    tokenizer = Mock(return_value={"input_ids": [1, 2]})
+    tokenizer.convert_tokens_to_ids.return_value = 3
+    processor = Mock(merge_size=2, return_value={
+        "pixel_values": torch.zeros(1, 3, 32, 32),
+        "image_grid_thw": torch.tensor([[1, 2, 2]]),
+    })
+    arch = _tiny_image_arch()
+    arch.num_pdd_heads = 6
+    dit = MiniMaxH3ImageTransformer2DModel(MiniMaxH3ImageConfig(arch_config=arch, prefix="minimax_h3"), {})
+    # ReplicatedLinear allocates empty weights for checkpoint loading.
+    for param in dit.parameters():
+        torch.nn.init.normal_(param, std=0.02)
+    head_calls = []
+    for index, head in enumerate(dit.pdd_proj_out):
+        head.register_forward_hook(lambda _module, _args, _out, i=index: head_calls.append(i))
+
+    pipeline = MiniMaxH3ImageModularPipeline.from_pretrained(
+        image_snapshot,
+        workload_type="t2i",
+        tp_size=1,
+        sp_size=1,
+        min_generation_area=1024,
+        h3_sequential_load=False,
+        lazy_module_load=False,
+        dit_cpu_offload=False,
+        dit_layerwise_offload=False,
+        text_encoder_cpu_offload=False,
+        vae_cpu_offload=False,
+        use_fsdp_inference=False,
+        loaded_modules={
+            "text_encoder": Conditioner(),
+            "tokenizer": tokenizer,
+            "processor": SimpleNamespace(image_processor=processor),
+            "transformer": dit.eval(),
+            "vae": _tiny_image_vae().eval(),
+            "scheduler": MiniMaxH3Scheduler(),
+        },
+    )
+    assert pipeline.fastvideo_args.pipeline_config.min_generation_area == 1024
+    outputs = []
+    for reference in (None, Image.new("RGB", (32, 32))):
+        head_calls.clear()
+        batch = ForwardBatch(data_type="image", prompt="test", height=32, width=32, num_frames=1, seed=0,
+                             num_inference_steps=6, guidance_scale=1.0, pil_image=reference)
+        output = pipeline.forward(batch, pipeline.fastvideo_args).output
+        assert head_calls == list(range(6))
+        assert output.shape == (1, 3, 1, 32, 32) and output.dtype == torch.uint8
+        assert output.min() < output.max()
+        assert processor.called == (reference is not None)
+        outputs.append(output)
+    assert not torch.equal(*outputs)
 
 
 def test_diffusers_folders_still_dispatch_to_canonical_loaders() -> None:
