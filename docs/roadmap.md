@@ -22,7 +22,7 @@ things follow from that:
 ## Now: 0.3.0
 
 - Regular releases with release candidates, as set up in 0.2.5. See the
-  [changelog](changelog/index.md).
+  [release notes](https://github.com/hao-ai-lab/FastVideo/releases).
 - Merge the reviewed bug fixes that are waiting, starting with hangs, wrong output
   and lost training state.
 - Clearer contribution rules and a shorter review queue.
