@@ -6,7 +6,20 @@ on:
       - main
     paths:
       - "fastvideo-kernel/pyproject.toml"
+  # A PR that changes the version builds the same wheels, so a broken build shows
+  # up before the merge that publishes them. Only pushes and manual runs publish.
+  pull_request:
+    paths:
+      - "fastvideo-kernel/pyproject.toml"
+      - ".github/workflows/publish-kernel.yml"
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-kernel-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check-version-change:
@@ -236,7 +249,7 @@ jobs:
   publish_package:
     name: Publish package
     needs: [build_wheels, check-version-change]
-    if: ${{ needs.check-version-change.outputs.version-changed == 'true' || github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name != 'pull_request' && (needs.check-version-change.outputs.version-changed == 'true' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-22.04
     permissions:
       id-token: write  # Needed for OIDC Trusted Publishing
