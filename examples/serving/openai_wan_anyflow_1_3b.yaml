@@ -1,0 +1,35 @@
+# OpenAI-compatible server for AnyFlow Wan2.1 text-to-video generation.
+#   fastvideo serve --config examples/serving/openai_wan_anyflow_1_3b.yaml
+generator:
+  model_path: nvidia/AnyFlow-Wan2.1-T2V-1.3B-Diffusers
+  engine:
+    num_gpus: 1
+    use_fsdp_inference: false
+    parallelism:
+      tp_size: 1
+      sp_size: 1
+    offload:
+      dit: false
+      dit_layerwise: false
+      text_encoder: true
+  pipeline:
+    workload_type: t2v
+    experimental:
+      attention_backend: TORCH_SDPA
+
+server:
+  host: 127.0.0.1
+  port: 8000
+  output_dir: outputs/openai_wan_anyflow_1_3b
+  served_model_name: wan-anyflow-1.3b
+
+default_request:
+  sampling:
+    height: 480
+    width: 832
+    num_frames: 81
+    fps: 16
+    num_inference_steps: 4
+    guidance_scale: 1.0
+  output:
+    return_frames: false

@@ -48,6 +48,8 @@ LEGACY_VARIANTS = (
     ("FastVideo/Wan2.2-S2V-14B-Diffusers", "WanS2V14BConfig", "wan_s2v_14b", ()),
 )
 
+ANYFLOW_MODEL_ID = "nvidia/AnyFlow-Wan2.1-T2V-1.3B-Diffusers"
+
 
 @pytest.fixture(autouse=True)
 def no_hub_access(monkeypatch):
@@ -118,6 +120,7 @@ def test_unknown_snapshot_falls_back_to_real_manifest(tmp_path, suffix):
     ("custom", "WanPipeline", "wan", "wan_t2v_1_3b"),
     ("custom", "WanImageToVideoPipeline", "wan", "wan_i2v_14b_480p"),
     ("custom", "WanDMDPipeline", "wan", "fast_wan_t2v_480p"),
+    ("custom", "AnyFlowPipeline", "wan", "wan_anyflow_t2v_1_3b"),
     ("custom", "WanCausalDMDPipeline", "wan", "sf_wan_t2v_1_3b"),
     ("Lucy-Edit-custom", "UnknownPipeline", "wan", "lucy_edit_dev"),
     ("SFWan2.2-custom", "UnknownPipeline", "wan", "sf_wan_2_2_t2v_a14b"),
@@ -202,7 +205,7 @@ def test_component_precision_and_sampling_defaults(config_name, flow_shift, dmd_
 def test_definitions_are_complete_data_only_and_reference_existing_configs():
     paths = [path for definition in WAN_MODEL_DEFINITIONS for path in definition.hf_model_paths]
     assert len(paths) == len(set(paths))
-    assert set(paths) == {case[0] for case in LEGACY_VARIANTS}
+    assert set(paths) == {case[0] for case in LEGACY_VARIANTS} | {ANYFLOW_MODEL_ID}
     assert {definition.preset for definition in WAN_MODEL_DEFINITIONS} == {preset.name for preset in ALL_PRESETS}
     assert len(WAN_MODEL_DEFINITIONS) == len(ALL_PRESETS)
     assert DMD_TRAINING_NOISE_SHIFT == 8.0
@@ -216,11 +219,35 @@ def test_definitions_are_complete_data_only_and_reference_existing_configs():
         elif definition.sampling == "dmd":
             assert not config.is_causal
             assert config.dmd_denoising_steps == [1000, 757, 522]
+        elif definition.sampling == "flow_map":
+            assert not config.is_causal
+            assert config.dit_config.r_embedder_fusion == "gated"
         else:
             assert definition.sampling == "unipc"
             assert not config.is_causal
         with pytest.raises(dataclasses.FrozenInstanceError):
             definition.preset = "changed"
+
+
+def test_anyflow_manifest_resolves_native_pipeline_and_preserves_checkpoint_fields(monkeypatch, tmp_path):
+    manifest = {"_class_name": "AnyFlowPipeline", "_diffusers_version": "0.35.1"}
+    monkeypatch.setattr(registry, "maybe_download_model_index", lambda *args, **kwargs: manifest)
+    (tmp_path / "model_index.json").write_text(json.dumps(manifest))
+    for model_path in (ANYFLOW_MODEL_ID, str(tmp_path)):
+        model = registry.get_model_info(model_path)
+        assert model.pipeline_cls.__name__ == "AnyFlowPipeline"
+        assert model.pipeline_config_cls is pipeline_config.WanAnyFlowT2VConfig
+        sampling = SamplingParam.from_pretrained(model_path)
+        assert (sampling.height, sampling.width, sampling.num_frames, sampling.fps) == (480, 832, 81, 16)
+        assert (sampling.num_inference_steps, sampling.guidance_scale) == (4, 1.0)
+        config = model.pipeline_config_cls()
+        assert config.flow_shift is None
+        assert config.dit_config.r_embedder
+        assert config.preprocess_text_funcs[0]("  fox\t&amp;amp;  owl ") == "fox & owl"
+        config.dit_config.update_model_arch({"gate_value": 0.5, "deltatime_type": "t-r"})
+        assert config.dit_config.r_embedder_gate_value == 0.5
+        assert config.dit_config.r_embedder_deltatime_type == "t-r"
+    assert not pipeline_config.WanT2V480PConfig().dit_config.r_embedder
 
 
 def test_legacy_pipeline_config_aliases_and_pickle_transport():

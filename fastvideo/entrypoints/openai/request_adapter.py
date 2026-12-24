@@ -695,9 +695,9 @@ def build_generation_request(
         kwargs["num_videos_per_prompt"] = request.resolved_num_outputs
 
     try:
-        _, model_family = get_preset_selection(args.model_path)
+        default_preset, model_family = get_preset_selection(args.model_path)
     except (RuntimeError, ValueError):
-        model_family = None
+        default_preset = model_family = None
     if request.resolved_num_outputs != 1:
         raise RequestAdaptationError("FastVideo serving currently supports exactly one video output per request.")
     if "short_edge" in body_set and request.short_edge is not None and request.aspect_ratio is None:
@@ -772,6 +772,16 @@ def build_generation_request(
             raise RequestAdaptationError(str(error)) from error
         if frames_explicit and aligned_num_frames != requested_num_frames:
             raise RequestAdaptationError("MiniMax-H3 num_frames must be on the causal-VAE grid (17 * n + 5); "
+                                         f"got {requested_num_frames}, next valid value is {aligned_num_frames}.")
+        kwargs["num_frames"] = aligned_num_frames
+
+    if default_preset == "wan_anyflow_t2v_1_3b" and kwargs.get("num_frames") is not None:
+        from fastvideo.pipelines.basic.wan.stages.anyflow import align_anyflow_num_frames
+
+        requested_num_frames = kwargs["num_frames"]
+        aligned_num_frames = align_anyflow_num_frames(requested_num_frames)
+        if frames_explicit and aligned_num_frames != requested_num_frames:
+            raise RequestAdaptationError("AnyFlow num_frames must be on the VAE grid (4 * n + 1); "
                                          f"got {requested_num_frames}, next valid value is {aligned_num_frames}.")
         kwargs["num_frames"] = aligned_num_frames
 

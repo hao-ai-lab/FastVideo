@@ -27,7 +27,7 @@ TRANSFORMER_EXPORTS = (
     "WanTransformerBlock",
     "WanTransformerBlock_VSA",
 )
-CONFIG_EXPORTS = ("WanVideoArchConfig", "WanVideoConfig", "is_blocks")
+CONFIG_EXPORTS = ("WanAnyFlowVideoConfig", "WanVideoArchConfig", "WanVideoConfig", "is_blocks")
 VAE_EXPORTS = (
     "CACHE_T", "AutoencoderKLWan", "AvgDown3D", "DiagonalGaussianDistribution",
     "DupUp3D", "EntryClass", "ParallelTiledVAE", "WanAttentionBlock", "WanCausalConv3d",

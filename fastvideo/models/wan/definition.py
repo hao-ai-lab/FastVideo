@@ -20,7 +20,7 @@ DMD_TRAINING_NOISE_SHIFT = 8.0
 class WanModelDefinition:
     pipeline_config: str
     preset: str
-    sampling: Literal["unipc", "dmd", "causal_dmd"]
+    sampling: Literal["unipc", "dmd", "causal_dmd", "flow_map"]
     hf_model_paths: tuple[str, ...]
     workload_types: tuple[Literal["t2v", "i2v"], ...]
     match_any: tuple[str, ...] = ()
@@ -36,6 +36,14 @@ class WanModelDefinition:
 
 # Declaration order is registration order; model detectors are first-match.
 WAN_MODEL_DEFINITIONS = (
+    WanModelDefinition(
+        pipeline_config="WanAnyFlowT2VConfig",
+        preset="wan_anyflow_t2v_1_3b",
+        sampling="flow_map",
+        hf_model_paths=("nvidia/AnyFlow-Wan2.1-T2V-1.3B-Diffusers", ),
+        workload_types=("t2v", ),
+        match_any=("anyflowpipeline", ),
+    ),
     WanModelDefinition(
         pipeline_config="WanT2V480PConfig",
         preset="wan_t2v_1_3b",

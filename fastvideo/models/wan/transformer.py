@@ -739,6 +739,9 @@ class WanTransformerBlock_VSA(nn.Module):
 
 
 class WanTransformer3DModel(BaseDiT):
+    condition_embedder_cls = WanTimeTextImageEmbedding
+    dense_block_cls = WanTransformerBlock
+    output_norm_cls = LayerNormScaleShift
     _fsdp_shard_conditions = WanVideoConfig()._fsdp_shard_conditions
     _compile_conditions = WanVideoConfig()._compile_conditions
     _supported_attention_backends = (
@@ -781,7 +784,7 @@ class WanTransformer3DModel(BaseDiT):
                                           flatten=False)
 
         # 2. Condition embeddings
-        self.condition_embedder = WanTimeTextImageEmbedding(
+        self.condition_embedder = self.condition_embedder_cls(
             dim=inner_dim,
             time_freq_dim=config.freq_dim,
             text_embed_dim=config.text_dim,
@@ -797,7 +800,7 @@ class WanTransformer3DModel(BaseDiT):
         # layers follow (see fastvideo/attention/AGENTS.md).
         attn_backend = effective_attention_backend(config)
         transformer_block = (WanTransformerBlock_VSA
-                             if attn_backend == AttentionBackendEnum.VIDEO_SPARSE_ATTN else WanTransformerBlock)
+                             if attn_backend == AttentionBackendEnum.VIDEO_SPARSE_ATTN else self.dense_block_cls)
         self.blocks = nn.ModuleList([
             transformer_block(inner_dim,
                               config.ffn_dim,
@@ -812,12 +815,12 @@ class WanTransformer3DModel(BaseDiT):
         ])
 
         # 4. Output norm & projection
-        self.norm_out = LayerNormScaleShift(inner_dim,
-                                            norm_type="layer",
-                                            eps=config.eps,
-                                            elementwise_affine=False,
-                                            dtype=torch.float32,
-                                            compute_dtype=torch.float32)
+        self.norm_out = self.output_norm_cls(inner_dim,
+                                             norm_type="layer",
+                                             eps=config.eps,
+                                             elementwise_affine=False,
+                                             dtype=torch.float32,
+                                             compute_dtype=torch.float32)
         self.proj_out = nn.Linear(inner_dim, config.out_channels * math.prod(config.patch_size))
         self.scale_shift_table = nn.Parameter(torch.randn(1, 2, inner_dim) / inner_dim**0.5)
 
