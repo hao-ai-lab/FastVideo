@@ -626,7 +626,7 @@ The reusable implementation lives in
 | Workflow | Trigger | Publishes |
 |---|---|---|
 | `publish-fastvideo.yml` | `pyproject.toml` changes on `main`, or manual dispatch | `fastvideo` package to PyPI when the version changes |
-| `publish-kernel.yml` | `fastvideo-kernel/pyproject.toml` changes on `main`, or manual dispatch | `fastvideo-kernel` wheels to PyPI when the version changes |
+| `publish-kernel.yml` | `fastvideo-kernel/pyproject.toml` changes on `main`, or manual dispatch; PRs that change the version only build the wheels | `fastvideo-kernel` wheels to PyPI when the version changes |
 | `publish-comfyui.yml` | `pyproject.toml` changes on `main`/`master`, or manual dispatch | ComfyUI custom node to the Comfy registry |
 
 ## Community Automations
