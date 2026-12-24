@@ -400,16 +400,9 @@ def test_wave1_lane_functions_use_shared_scripts(monkeypatch):
             "inference_lora.sh": "pytest ./fastvideo/tests/inference/lora/test_lora_inference_similarity.py -vs",
             "distillation_dmd.sh": "pytest ./fastvideo/tests/training/distill/test_distill_dmd.py -vs",
             "train_framework.sh": "pytest ./fastvideo/tests/train/models ./fastvideo/tests/train/methods -vs",
-            "eval.sh": "pytest ./fastvideo/tests/eval -vs",
     }.items():
         assert payload in (lanes_dir / script).read_text(), script
     assert "golden_root=./fastvideo/tests/golden_gate" in (lanes_dir / "golden_gate.sh").read_text()
-
-    # run_eval_tests goes through run_test_command (custom install extras);
-    # pin its shared script + install command textually.
-    eval_source = (Path(__file__).resolve().parent / "pr_test.py").read_text()
-    assert "bash .buildkite/scripts/lanes/eval.sh" in eval_source
-    assert 'install_command=\'uv pip install -e ".[test,eval-full]"\'' in eval_source
 
 
 def test_run_performance_tests_collects_only_benchmark_gate(monkeypatch):

@@ -41,7 +41,7 @@ export const recipePages = [
   {
     id: "fasth3-omniref",
     family: "MiniMax H3",
-    title: "FastH3 Omni v1",
+    title: "FastH3 Omni",
     mark: "H3",
     path: "/cookbook/minimax-h3/fasth3-omniref",
     description: "Video and audio from a prompt plus ordered image, video, and audio references.",
@@ -92,6 +92,15 @@ export const recipePages = [
     path: "/cookbook/pan/pan2",
     description: "Text-to-video and first-frame image-to-video from the 29B PAN 2 model.",
     tags: ["Text or image to video", "29B"],
+  },
+  {
+    id: "fastpan2",
+    family: "PAN 2",
+    title: "FastPAN2",
+    mark: "PAN",
+    path: "/cookbook/pan/fastpan2",
+    description: "The 8-call distilled student of the 29B PAN 2 model, with VSA2 sparse attention on Blackwell GPUs.",
+    tags: ["Text or image to video", "29B", "8-step"],
   },
   {
     id: "ltx2-distilled",
@@ -159,6 +168,7 @@ const backendModels: Record<string, string> = {
   "Wan-AI/Wan2.1-I2V-14B-480P-Diffusers": "wan21-i2v",
   "FastVideo/LTX2-Distilled-Diffusers": "ltx2-distilled",
   "IFM/PAN2": "pan2",
+  "IFM/FastPAN2": "fastpan2",
 };
 const hiddenBackends = new Set(["fasth3-preview"]);
 
@@ -176,7 +186,7 @@ const TASK_GROUPS: Array<[RegExp, string]> = [
   [/text to audio/, "Text to audio"],
   [/text to image/, "Text to image"],
   [/image to image/, "Image to image"],
-  [/reference media to video/, "Reference to video"],
+  [/reference.* to video/, "Reference to video"],
   [/first\/last frame to video/, "Image to video"],
   [/text or image to video/, "Text/image to video"],
   [/image to video/, "Image to video"],
@@ -222,7 +232,9 @@ const mappedModels = [...new Set(sourceRecipes.map((recipe) => recipe.model))].m
           ? "FastH3 Preview V0.2"
           : model === "MiniMaxAI/MiniMax-H3"
             ? "MiniMax H3"
-            : first.label.split(" on ")[0]),
+            : model === "FastVideo/FastVideo-FastH3-Omni-8-Step-V1"
+              ? "FastH3 Omni on a Mac"
+              : first.label.split(" on ")[0]),
     family: backend?.family ?? family.title,
     familyPath: `/cookbook/${family.path}`,
     path: backend?.path ?? `/cookbook/${family.path}/models/${first.id}`,

@@ -1,6 +1,10 @@
 name: Trigger Merge Gate
 
 on:
+  # Needs pull_request_target: fork PRs must reach BUILDKITE_API_TOKEN, and this
+  # workflow never checks out or runs PR code. GitHub blocks this event by
+  # default, so the repository needs an Actions policy that allows this file.
+  # See docs/contributing/ci_architecture.md.
   pull_request_target:
     types: [labeled, synchronize]
   workflow_call:
