@@ -132,8 +132,10 @@ jobs:
         id: cuda-toolkit
         with:
           cuda: ${{ matrix.torch-cuda.cuda-version }}
-          linux-local-args: '["--toolkit"]'
           method: 'network'
+          # Install the toolkit only. The full CUDA package also builds the GPU
+          # driver, which fails on runners whose kernel is newer than the driver.
+          sub-packages: '["toolkit"]'
 
       - name: Install dependencies (GCC, Clang, CUDA Paths, Git)
         run: |
