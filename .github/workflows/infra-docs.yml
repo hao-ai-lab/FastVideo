@@ -33,9 +33,11 @@ permissions:
   pages: write
   id-token: write
 
+# Deploys from main share one queue. Each PR has its own group: with a shared
+# one, GitHub keeps a single waiting run and cancels the docs build of other PRs.
 concurrency:
-  group: "pages"
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'pull_request' && format('docs-pr-{0}', github.event.pull_request.number) || 'pages' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
