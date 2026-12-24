@@ -41,7 +41,7 @@ export const recipePages = [
   {
     id: "fasth3-omniref",
     family: "MiniMax H3",
-    title: "FastH3 Omni v1",
+    title: "FastH3 Omni",
     mark: "H3",
     path: "/cookbook/minimax-h3/fasth3-omniref",
     description: "Video and audio from a prompt plus ordered image, video, and audio references.",
@@ -176,7 +176,7 @@ const TASK_GROUPS: Array<[RegExp, string]> = [
   [/text to audio/, "Text to audio"],
   [/text to image/, "Text to image"],
   [/image to image/, "Image to image"],
-  [/reference media to video/, "Reference to video"],
+  [/reference.* to video/, "Reference to video"],
   [/first\/last frame to video/, "Image to video"],
   [/text or image to video/, "Text/image to video"],
   [/image to video/, "Image to video"],
@@ -222,7 +222,9 @@ const mappedModels = [...new Set(sourceRecipes.map((recipe) => recipe.model))].m
           ? "FastH3 Preview V0.2"
           : model === "MiniMaxAI/MiniMax-H3"
             ? "MiniMax H3"
-            : first.label.split(" on ")[0]),
+            : model === "FastVideo/FastVideo-FastH3-Omni-8-Step-V1"
+              ? "FastH3 Omni on a Mac"
+              : first.label.split(" on ")[0]),
     family: backend?.family ?? family.title,
     familyPath: `/cookbook/${family.path}`,
     path: backend?.path ?? `/cookbook/${family.path}/models/${first.id}`,

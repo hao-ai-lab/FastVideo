@@ -1,0 +1,63 @@
+---
+/** Two to four headline numbers: <Stats values={[["1.8 s", "for a 5-second clip on one RTX 5090"]]} /> */
+interface Props {
+  values: [number: string, what: string][];
+}
+const { values } = Astro.props;
+---
+
+<dl class="not-prose" style={`--columns: ${values.length}`}>
+  {
+    values.map(([number, what]) => (
+      <div>
+        <dt>{number}</dt>
+        <dd>{what}</dd>
+      </div>
+    ))
+  }
+</dl>
+
+<style>
+  dl {
+    display: grid;
+    gap: 1px;
+    margin-block: 2.5rem;
+    border: 1px solid var(--fv-line);
+    background: var(--fv-line);
+  }
+  div {
+    display: grid;
+    grid-template-columns: 7rem minmax(0, 1fr);
+    align-items: baseline;
+    padding: 1rem 1.25rem;
+    background: var(--fv-surface);
+  }
+  dt {
+    color: var(--blume-foreground);
+    font-size: 1.75rem;
+    font-weight: 500;
+    line-height: 1.1;
+    letter-spacing: -0.045em;
+  }
+  dd {
+    margin: 0;
+    color: var(--blume-muted-foreground);
+    font-size: 0.875rem;
+    line-height: 1.45;
+  }
+  @media (min-width: 40rem) {
+    dl {
+      grid-template-columns: repeat(var(--columns), minmax(0, 1fr));
+    }
+    div {
+      display: block;
+      padding: 1.25rem;
+    }
+    dt {
+      font-size: 2.25rem;
+    }
+    dd {
+      margin-block-start: 0.5rem;
+    }
+  }
+</style>

@@ -24,6 +24,7 @@ exec pytest \
   ./fastvideo/tests/worker/ \
   ./fastvideo/tests/distributed/test_pyhccl_stream.py \
   ./fastvideo/tests/distributed/test_sp_warmup_device.py \
+  ./fastvideo/tests/distributed/test_sp_matrixgame2.py \
   ./fastvideo/tests/training/test_runner.py \
   ./fastvideo/tests/training/test_trackers.py \
   ./fastvideo/tests/training/test_ltx2_rope_fps.py \

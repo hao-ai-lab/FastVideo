@@ -1,4 +1,4 @@
-# Training Trackers
+# Experiment tracking
 
 FastVideo can send training metrics and validation media to Weights & Biases
 or SwanLab. Tracking runs only on global rank 0, and local tracker files are

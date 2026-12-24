@@ -1,0 +1,110 @@
+---
+/**
+ * Anything with a numbered caption: <Figure caption="What to notice."> an image, clips, a table or a diagram </Figure>
+ * Clips loop silently while they are on screen. With `sound` they wait for the reader, with the browser's controls.
+ */
+interface Props {
+  caption?: string;
+  /** For links to it: [Figure 1](#speed). */
+  id?: string;
+  /** Number it with the tables instead of the figures. */
+  table?: boolean;
+  sound?: boolean;
+}
+const { caption, id, table, sound } = Astro.props;
+---
+
+<figure id={id} data-table={table} data-sound={sound} class="not-prose">
+  <post-clips>
+    <slot />
+    <button type="button" hidden>Pause</button>
+  </post-clips>
+  {caption && <figcaption set:html={caption} />}
+</figure>
+
+<script>
+  class PostClips extends HTMLElement {
+    clips: HTMLVideoElement[] = [];
+    /** The reader's choice, which scrolling away and back does not undo. */
+    held = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    seen = false;
+    sight?: IntersectionObserver;
+
+    connectedCallback() {
+      this.clips = [...this.querySelectorAll("video")];
+      if (!this.clips.length) return;
+      if (this.closest("[data-sound]")) {
+        for (const clip of this.clips) clip.controls = true;
+        return;
+      }
+      for (const clip of this.clips) {
+        clip.muted = true;
+        clip.playsInline = true;
+        // The longest clip decides when they all start again.
+        clip.onended = () => this.clips.every((other) => other.ended) && this.play();
+      }
+      const button = this.querySelector<HTMLButtonElement>(":scope > button")!;
+      button.hidden = false;
+      button.onclick = () => {
+        this.held = !this.held;
+        this.update();
+      };
+      this.sight = new IntersectionObserver(([entry]) => {
+        this.seen = entry.isIntersecting;
+        this.update();
+      });
+      this.sight.observe(this);
+    }
+
+    disconnectedCallback() {
+      this.sight?.disconnect();
+    }
+
+    update() {
+      this.querySelector(":scope > button")!.textContent = this.held ? "Play" : "Pause";
+      if (this.held || !this.seen) this.clips.forEach((clip) => clip.pause());
+      else this.play();
+    }
+
+    play() {
+      const again = this.clips.every((clip) => clip.ended);
+      for (const clip of this.clips) if (again || !clip.ended) void clip.play().catch(() => {});
+    }
+  }
+  if (!customElements.get("post-clips")) customElements.define("post-clips", PostClips);
+</script>
+
+<style>
+  post-clips {
+    position: relative;
+    display: block;
+  }
+  figure :global(:is(video, img)) {
+    display: block;
+    inline-size: 100%;
+    block-size: auto;
+    margin: 0;
+    border-radius: var(--fv-radius);
+  }
+  figure :global(post-clips > p) {
+    margin: 0;
+  }
+  figure:not(:has(video)) post-clips {
+    overflow-x: auto;
+  }
+  button {
+    position: absolute;
+    inset: auto 0.625rem 0.625rem auto;
+    min-block-size: 1.75rem;
+    padding-inline: 0.75rem;
+    border: 1px solid var(--fv-line);
+    border-radius: 999px;
+    background: var(--blume-background);
+    color: var(--blume-muted-foreground);
+    font-size: 0.8125rem;
+    cursor: pointer;
+  }
+  button:hover {
+    color: var(--blume-foreground);
+  }
+</style>
