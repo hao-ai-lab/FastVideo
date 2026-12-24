@@ -517,6 +517,9 @@ def classify_paths(paths: list[str], removed_paths: Iterable[str] = ()) -> Merge
 
         plan.require_all(f"unclassified path; failing closed: {path}")
 
+    plan.golden_tests = {name for name in plan.golden_tests if f"fastvideo/tests/golden_gate/{name}" not in removed}
+    plan.ssim_tests = {name for name in plan.ssim_tests if f"fastvideo/tests/ssim/{name}" not in removed}
+
     return plan
 
 
