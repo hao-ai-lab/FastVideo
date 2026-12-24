@@ -92,6 +92,12 @@ class ValidationDataset(IterableDataset):
             self.end_idx,
             local_main_process_only=False)
 
+    def _resolve_media_path(self, path: str) -> str:
+        """Resolve a path against the dataset directory, leaving URLs unchanged."""
+        if path.startswith(("http://", "https://")):
+            return path
+        return os.path.join(self.dir, path)
+
     def __len__(self):
         """Return the number of samples for this SP group."""
         return len(self.sp_group_samples)
@@ -109,7 +115,7 @@ class ValidationDataset(IterableDataset):
 
             if sample.get("image_path", None) is not None:
                 image_path = sample["image_path"]
-                image_path = os.path.join(self.dir, image_path)
+                image_path = self._resolve_media_path(image_path)
                 sample["image_path"] = image_path
                 if not pathlib.Path(image_path).is_file() and not image_path.startswith("http"):
                     logger.warning("Image file %s does not exist.", image_path)
@@ -118,7 +124,7 @@ class ValidationDataset(IterableDataset):
 
             if sample.get("video_path", None) is not None:
                 video_path = sample["video_path"]
-                video_path = os.path.join(self.dir, video_path)
+                video_path = self._resolve_media_path(video_path)
                 sample["video_path"] = video_path
                 if not pathlib.Path(video_path).is_file() and not video_path.startswith("http"):
                     logger.warning("Video file %s does not exist.", video_path)
@@ -136,7 +142,7 @@ class ValidationDataset(IterableDataset):
 
             if sample.get("control_image_path", None) is not None:
                 control_image_path = sample["control_image_path"]
-                control_image_path = os.path.join(self.dir, control_image_path)
+                control_image_path = self._resolve_media_path(control_image_path)
                 sample["control_image_path"] = control_image_path
                 if not pathlib.Path(control_image_path).is_file() and not control_image_path.startswith("http"):
                     logger.warning("Control Image file %s does not exist.", control_image_path)
@@ -145,7 +151,7 @@ class ValidationDataset(IterableDataset):
 
             if sample.get("control_video_path", None) is not None:
                 control_video_path = sample["control_video_path"]
-                control_video_path = os.path.join(self.dir, control_video_path)
+                control_video_path = self._resolve_media_path(control_video_path)
                 sample["control_video_path"] = control_video_path
                 if not pathlib.Path(control_video_path).is_file() and not control_video_path.startswith("http"):
                     logger.warning("Control Video file %s does not exist.", control_video_path)
