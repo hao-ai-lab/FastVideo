@@ -13,6 +13,10 @@
     "href": "/news"
   },
   {
+    "label": "Roadmap",
+    "href": "/roadmap"
+  },
+  {
     "label": "Get started",
     "icon": "rocket",
     "items": [
@@ -451,6 +455,10 @@
       {
         "label": "Pull Requests",
         "href": "/contributing/pull_requests"
+      },
+      {
+        "label": "Model Policy",
+        "href": "/contributing/model_policy"
       },
       {
         "label": "CI/CD Architecture",

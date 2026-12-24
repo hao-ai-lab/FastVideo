@@ -5,6 +5,11 @@ Thank you for your interest in contributing to FastVideo. We want the process
 to be smooth and beginner‑friendly, whether you are adding a new pipeline,
 improving performance, or fixing a bug.
 
+Before you write a new model, feature, dependency, public API or refactor, open an
+issue and wait for a maintainer's yes.
+[CONTRIBUTING.md](https://github.com/hao-ai-lab/FastVideo/blob/main/CONTRIBUTING.md)
+has the full rules, including how we work with coding agents.
+
 ## Quick prerequisites
 
 - **OS**: Linux is the primary development target (WSL can work).

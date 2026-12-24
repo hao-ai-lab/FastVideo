@@ -1,0 +1,58 @@
+# Code owners for paths where a mistake has caused wrong output, crashes,
+# lost checkpoints, broken installs or a weakened merge gate.
+# Owners are asked for review. This file does not add a required approval
+# today: branch protection and Mergify still require one approval from anyone.
+# Last matching pattern wins, so broad paths come first.
+
+# CI, merge gate and publishing: a change here can weaken the checks that
+# judge every PR, run fork code with secrets, or publish to PyPI.
+/.github/workflows/ @aryan5v @SolitaryThinker
+/.github/mergify.yml @aryan5v @SolitaryThinker
+/.github/scripts/ @aryan5v @SolitaryThinker
+/.buildkite/ @aryan5v @SolitaryThinker
+/.pre-commit-config.yaml @aryan5v @SolitaryThinker
+/pyproject.toml @aryan5v @SolitaryThinker
+/fastvideo/version.py @aryan5v @SolitaryThinker
+/scripts/release/ @aryan5v @SolitaryThinker
+
+# CUDA and custom kernels: wrong builds, arch gates and out-of-bounds writes.
+/fastvideo-kernel/ @aryan5v @SolitaryThinker
+
+# Attention backends and quantization: wrong output, kernel gating and LoRA
+# weight lifecycle.
+/fastvideo/attention/ @aryan5v @SolitaryThinker
+/fastvideo/layers/quantization/ @aryan5v @SolitaryThinker
+/fastvideo/layers/lora/ @aryan5v @SolitaryThinker
+
+# Distributed runtime and sequence parallelism: hangs, wrong devices and
+# sharding invariants.
+/fastvideo/distributed/ @aryan5v @SolitaryThinker
+/fastvideo/models/dits/minimax_h3_fusions/ @aryan5v @SolitaryThinker
+
+# Checkpoint loading, export and conversion: lost or misnamed weights.
+/fastvideo/models/loader/ @aryan5v @SolitaryThinker
+/fastvideo/train/entrypoint/ @aryan5v @SolitaryThinker
+/scripts/checkpoint_conversion/ @aryan5v @SolitaryThinker
+/fastvideo/pipelines/lora_pipeline.py @aryan5v @SolitaryThinker
+
+# Training: checkpoint save/resume and replica synchronization.
+/fastvideo/train/ @aryan5v @SolitaryThinker
+/fastvideo/training/ @aryan5v @SolitaryThinker
+
+# Serving and streaming: contract drift and validation before side effects.
+/fastvideo/entrypoints/ @aryan5v @SolitaryThinker
+/fastvideo/worker/ @aryan5v @SolitaryThinker
+/docs/design/server_contracts/ @aryan5v @SolitaryThinker
+
+# Datasets and preprocessing: data loss and unbounded memory.
+/fastvideo/dataset/ @aryan5v @SolitaryThinker
+/fastvideo/pipelines/preprocess/ @aryan5v @SolitaryThinker
+
+# Contract tests and review rules: a change must not weaken the check that
+# judges it.
+/fastvideo/tests/contract/ @aryan5v @SolitaryThinker
+/REVIEW.md @aryan5v @SolitaryThinker
+/MAINTAINERS.md @aryan5v @SolitaryThinker
+/.github/CODEOWNERS @aryan5v @SolitaryThinker
+/CONTRIBUTING.md @aryan5v @SolitaryThinker
+/SECURITY.md @aryan5v @SolitaryThinker
