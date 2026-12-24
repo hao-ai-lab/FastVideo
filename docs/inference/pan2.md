@@ -1,4 +1,4 @@
-# PAN 2 Text/Image to Video
+# PAN 2 text and image to video
 
 PAN 2 is a 29B mixture-of-transformers video DiT with separate video and text streams, a Qwen3.5 text encoder and the
 Wan2.2 VAE. One pipeline serves text-to-video and image-to-video: pass `image_path` to condition on a first frame and

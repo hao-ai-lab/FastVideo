@@ -1,4 +1,4 @@
-# Video Sparse Attention (VSA)
+# Video Sparse Attention
 
 Sparse attention mechanism selecting top-k blocks.
 

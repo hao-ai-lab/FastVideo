@@ -1,0 +1,483 @@
+---
+import { Image } from "astro:assets";
+import Logo from "../components/Logo.astro";
+import Page from "../components/Page.astro";
+import ProjectMark from "../components/ProjectMark.astro";
+import PostCard from "../components/blog/PostCard.astro";
+import { allPosts } from "../components/blog/posts.ts";
+import Channels from "../components/home/Channels.astro";
+import CodeTabs from "../components/home/CodeTabs.astro";
+import Families from "../components/home/Families.astro";
+import GitHubStars from "../components/home/GitHubStars.astro";
+import Hero from "../components/home/Hero.astro";
+import labDark from "../components/home/media/hao-ai-lab-dark.webp";
+import lab from "../components/home/media/hao-ai-lab.webp";
+import { sitePath } from "../lib/cookbook-pages.ts";
+import { figures } from "../lib/figures.ts";
+import { builtWith, install, jobs, repositories, sponsors, usage } from "../lib/home.ts";
+import { huggingFaceOrg, showAndTell } from "../lib/community.ts";
+import { familyCount, modelCount } from "../lib/support.ts";
+import { works } from "../lib/used-by.ts";
+
+const posts = (await allPosts()).slice(0, 3);
+const [latest] = posts;
+const counts = [
+  { value: modelCount, what: "models supported", href: "/inference/support_matrix" },
+  { value: familyCount, what: "model families", href: "/inference/support_matrix" },
+  { value: figures[0].value, what: figures[0].what, href: "/impact" },
+  { value: works.length, what: "projects and papers built on FastVideo", href: "/used-by" },
+];
+const description =
+  "Open-source inference, distillation, quantization and fine-tuning for leading video models, from a single GPU to a multi-node cluster.";
+---
+
+<Page title="FastVideo: the unified engine for video models" description={description}>
+  <header id="welcome-to-fastvideo" class="hero">
+    <div class="cell">
+      <h1>The unified engine for video models</h1>
+      <p>{description}</p>
+      <div class="actions">
+        <a class="primary" href={sitePath("/getting_started/quick_start")}>Get started</a>
+        <GitHubStars />
+        <a href={huggingFaceOrg}>Hugging Face</a>
+      </div>
+      <a class="lab" href="https://haoailab.com/">
+        <span>Started at</span>
+        <Image class="light" src={lab} alt="Hao AI Lab, UC San Diego" height={32} densities={[1, 2]} loading="eager" />
+        <Image class="dark" src={labDark} alt="" height={32} densities={[1, 2]} loading="eager" />
+      </a>
+    </div>
+    <div class="picture"><Hero /></div>
+  </header>
+
+  <a class="cell latest" href={latest.href}>
+    <span>New</span>
+    {latest.title}
+  </a>
+
+  <section class="cell intro" aria-labelledby="projects">
+    <h2 id="projects">The FastVideo project</h2>
+    <p>A complete open-source stack for video generation: the core engine, production serving, applications and evaluation.</p>
+  </section>
+  <ul class="grid repos">
+    {
+      repositories.map((repo) => (
+        <li class="cell dotted">
+          <ProjectMark mark={repo.mark} />
+          <h3>
+            <a href={repo.href}>{repo.name}</a>
+          </h3>
+          <p>{repo.what}</p>
+          <span class="small">{repo.detail}</span>
+        </li>
+      ))
+    }
+  </ul>
+
+  <section id="key-features" class="cell intro" aria-labelledby="start">
+    <h2 id="start">What you can do with FastVideo</h2>
+    <p>
+      One codebase takes a model from first inference to a faster version of your own. See{" "}
+      <a class="link" href={sitePath("/inference/support_matrix")}>all supported models</a>.
+    </p>
+  </section>
+  <ul class="grid jobs">
+    {
+      jobs.map((job) => (
+        <li class="cell">
+          <h3>
+            <a href={sitePath(job.href)}>{job.name}</a>
+          </h3>
+          <p>{job.what}</p>
+        </li>
+      ))
+    }
+  </ul>
+  <section class="cell intro" aria-labelledby="install">
+    <h2 id="install">Get started</h2>
+    <p>Install FastVideo and generate your first video from Python.</p>
+  </section>
+  <div class="grid pair">
+    <div class="cell code">
+      <CodeTabs label="Your hardware" tabs={[...install]} />
+      <p class="small">
+        <a class="link" href={sitePath("/getting_started/installation")}>Full install guide</a>, including{" "}
+        <a class="link" href={sitePath("/getting_started/installation/amd")}>AMD ROCm</a>
+      </p>
+    </div>
+    <div class="cell code">
+      <CodeTabs label="What to do" tabs={[...usage]} />
+      <p class="small">
+        <a class="link" href={sitePath("/cookbook")}>Browse recipes</a> or read the{" "}
+        <a class="link" href={sitePath("/training/overview")}>training guide</a>
+      </p>
+    </div>
+  </div>
+
+  <section class="cell intro" aria-labelledby="models">
+    <h2 id="models">Fast models</h2>
+    <p>
+      Leading open video models, distilled to a fraction of the steps and quantized for more hardware. Weights are open on{" "}
+      <a class="link" href={huggingFaceOrg}>Hugging Face</a>. <a class="link" href={sitePath("/fast-models")}>Browse every model</a>.
+    </p>
+  </section>
+  <Families />
+
+  <section class="cell intro" aria-labelledby="built">
+    <h2 id="built">Built on FastVideo</h2>
+    <p>
+      NVIDIA, vLLM, SGLang and Tencent Hunyuan are among the teams that build on FastVideo.
+    </p>
+  </section>
+  <ul class="grid built">
+    {
+      builtWith.map((project) => (
+        <li class="cell dotted">
+          {project.logo && <Logo name={project.logo} />}
+          <h3 class:list={{ wordmark: !project.logo }}>
+            <a href={project.href}>{project.name}</a>
+          </h3>
+          <span class="small">{project.by}</span>
+          <p>{project.what}</p>
+        </li>
+      ))
+    }
+    <li class="cell yours">
+      <h3>
+        <a href={showAndTell}>Building with FastVideo?</a>
+      </h3>
+      <p>Let us know and we will feature your project.</p>
+    </li>
+  </ul>
+
+  <ul class="grid more">
+    {
+      counts.map((count) => (
+        <li class="cell">
+          <strong>{count.value}</strong>
+          <h3>
+            <a href={sitePath(count.href)}>{count.what}</a>
+          </h3>
+        </li>
+      ))
+    }
+  </ul>
+
+  <section class="cell intro" aria-labelledby="community">
+    <h2 id="community">Join the community</h2>
+    <p>
+      FastVideo is developed in the open. New here? Start with the{" "}
+      <a class="link" href={sitePath("/contributing/overview")}>contributing guide</a>.
+    </p>
+  </section>
+  <Channels />
+
+  <section class="cell intro" aria-labelledby="blog">
+    <h2 id="blog">From the blog</h2>
+    <p><a class="link" href={sitePath("/blog")}>All posts</a></p>
+  </section>
+  <div class="grid posts">{posts.map((post) => <PostCard post={post} />)}</div>
+
+  <section class="cell intro" aria-labelledby="sponsors">
+    <h2 id="sponsors">Sponsors</h2>
+    <p>Thank you to the organizations that support FastVideo and our model releases.</p>
+  </section>
+  <ul class="grid sponsors">
+    {
+      sponsors.map((sponsor) => (
+        <li>
+          <a class="cell dotted" href={sponsor.href}>
+            <Logo name={sponsor.logo} label={sponsor.name} />
+          </a>
+        </li>
+      ))
+    }
+  </ul>
+
+  <a id="documentation" class="cell about" href={sitePath("/about")}>
+    <h2>About FastVideo</h2>
+    <span class="small">Our story, our projects and how to reach us</span>
+  </a>
+</Page>
+
+<style>
+  .hero {
+    position: relative;
+    display: grid;
+    align-items: center;
+    overflow: hidden;
+  }
+  .hero .cell {
+    padding-block: 3.5rem;
+  }
+  .picture :global(hero-picture) {
+    block-size: 18rem;
+  }
+  .lab {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 0.875rem;
+    margin-block-start: 3rem;
+    color: var(--blume-muted-foreground);
+    font-size: 0.875rem;
+  }
+  .lab :global(img) {
+    inline-size: auto;
+    block-size: 2rem;
+  }
+  :global([data-theme="dark"]) .lab :global(.light),
+  :global(html:not([data-theme="dark"])) .lab :global(.dark) {
+    display: none;
+  }
+  h1 {
+    max-inline-size: 11ch;
+  }
+  .hero p {
+    max-inline-size: 27rem;
+    margin-block: 1.25rem 2rem;
+    font-size: 1.125rem;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.625rem;
+  }
+  .actions :global(a) {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    min-block-size: 2.625rem;
+    padding-inline: 1.125rem;
+    border: 1px solid var(--fv-line);
+    border-radius: 999px;
+    font-size: 0.9375rem;
+    font-weight: 500;
+  }
+  .actions :global(a:hover) {
+    background: var(--blume-muted);
+  }
+  .actions a.primary {
+    border-color: var(--blume-foreground);
+    background: var(--blume-foreground);
+    color: var(--blume-background);
+  }
+  .actions a.primary:hover {
+    border-color: var(--fv-signal);
+    background: var(--fv-signal);
+    color: var(--fv-on-signal);
+  }
+  .latest {
+    display: flex;
+    align-items: baseline;
+    gap: 0.75rem;
+    padding-block: 0.875rem !important;
+    font-size: 0.875rem;
+  }
+  .latest span {
+    padding: 0.125rem 0.5rem;
+    border-radius: 999px;
+    background: var(--fv-signal);
+    color: var(--fv-on-signal);
+    font-size: 0.75rem;
+    font-weight: 500;
+  }
+  .latest:hover {
+    background: var(--fv-surface);
+  }
+  .intro {
+    padding-block: 5rem 2rem !important;
+  }
+  .intro p {
+    max-inline-size: 42rem;
+    margin-block-start: 0.75rem;
+  }
+  .code {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+  .repos li,
+  .jobs li,
+  .more li {
+    position: relative;
+  }
+  .more strong {
+    display: block;
+    font-size: clamp(2.5rem, 6vw, 4.25rem);
+    font-weight: 500;
+    line-height: 1;
+    letter-spacing: -0.05em;
+  }
+  .more h3 {
+    margin-block-start: 0.75rem;
+  }
+  .more li:hover {
+    background: var(--fv-surface);
+  }
+  .built li {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: start;
+    gap: 0.375rem;
+  }
+  .repos li {
+    min-block-size: 17rem;
+  }
+  .repos h3,
+  .built h3:not(.wordmark) {
+    margin-block-start: auto;
+    padding-block-start: 2rem;
+  }
+  .repos li:first-child {
+    --mark-height: clamp(6rem, 14vw, 11rem);
+  }
+  .repos li:first-child h3 {
+    font-size: 1.75rem;
+    letter-spacing: -0.035em;
+  }
+  .repos .small {
+    margin-block-start: 0.5rem;
+  }
+  .jobs li {
+    min-block-size: 11rem;
+  }
+  .built li {
+    --logo-height: 3.5rem;
+    min-block-size: 15rem;
+  }
+  .wordmark {
+    margin-block-end: auto !important;
+    font-size: 2rem !important;
+    line-height: 3.5rem !important;
+    letter-spacing: -0.045em;
+  }
+  .built .yours {
+    grid-column: 1 / -1;
+    min-block-size: 0;
+  }
+  .built .yours h3 {
+    margin: 0;
+    padding: 0;
+  }
+  .more {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  :is(.repos, .jobs, .built, .more) a::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+  }
+  :is(.repos, .jobs, .built, .more) li:hover a {
+    color: var(--blume-accent);
+  }
+  .jobs li:hover {
+    background: var(--fv-surface);
+  }
+  .sponsors {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .sponsors a {
+    --logo-place: center;
+    --logo-width: min(100%, 14rem);
+    --logo-height: 4rem;
+    display: grid;
+    place-items: center;
+    block-size: 100%;
+    min-block-size: 10rem;
+  }
+  @media (max-width: 39.99rem) {
+    .hero .cell {
+      padding-block: 2.5rem;
+    }
+    .lab {
+      margin-block-start: 2rem;
+    }
+    .intro {
+      padding-block: 3.5rem 1.5rem !important;
+    }
+    .repos,
+    .built {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .repos li:first-child {
+      grid-column: span 2;
+    }
+    .repos li,
+    .jobs li,
+    .built li {
+      min-block-size: 0;
+    }
+    .jobs li {
+      padding-block: 1rem;
+    }
+    .built li {
+      --logo-height: 2.5rem;
+    }
+    :is(.repos, .built) p {
+      font-size: 0.9375rem;
+      line-height: 1.5;
+    }
+    .wordmark {
+      font-size: 1.5rem !important;
+      line-height: 2.5rem !important;
+    }
+    .sponsors a {
+      min-block-size: 8rem;
+    }
+  }
+  .about {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.5rem 1.5rem;
+    padding-block: 3rem;
+  }
+  .about:hover {
+    background: var(--fv-surface);
+  }
+  @media (min-width: 40rem) {
+    .repos,
+    .jobs,
+    .built {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .repos li:first-child {
+      grid-column: span 2;
+    }
+  }
+  @media (min-width: 60rem) {
+    .hero {
+      min-block-size: 36rem;
+    }
+    .hero .cell {
+      position: relative;
+      z-index: 1;
+      max-inline-size: 34rem;
+    }
+    .picture,
+    .picture :global(hero-picture) {
+      position: absolute;
+      inset: 0;
+      block-size: auto;
+    }
+    .pair {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .posts,
+    .built {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+    .repos,
+    .jobs,
+    .more,
+    .sponsors {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+    .repos li:first-child {
+      grid-area: span 2 / span 2;
+    }
+  }
+</style>
