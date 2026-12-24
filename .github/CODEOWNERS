@@ -10,6 +10,7 @@
 /.github/mergify.yml @aryan5v @SolitaryThinker
 /.github/scripts/ @aryan5v @SolitaryThinker
 /.buildkite/ @aryan5v @SolitaryThinker
+/.pre-commit-config.yaml @aryan5v @SolitaryThinker
 /pyproject.toml @aryan5v @SolitaryThinker
 /fastvideo/version.py @aryan5v @SolitaryThinker
 /scripts/release/ @aryan5v @SolitaryThinker
@@ -40,6 +41,7 @@
 
 # Serving and streaming: contract drift and validation before side effects.
 /fastvideo/entrypoints/ @aryan5v @SolitaryThinker
+/fastvideo/worker/ @aryan5v @SolitaryThinker
 /docs/design/server_contracts/ @aryan5v @SolitaryThinker
 
 # Datasets and preprocessing: data loss and unbounded memory.
