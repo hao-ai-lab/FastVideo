@@ -90,12 +90,10 @@ PY
 #    matches the published HD-Mixkit-Finetune-Wan shard layout
 #    (worker_0/data_chunk_*.parquet).
 echo "[preprocess] running v1_preprocessing_new on ${NUM_GPUS} GPU(s)"
-# FastVideoArgs / PreprocessConfig register dash-separated CLI flags
-# (--model-path, --preprocess.dataset-type, ...); the underscore spellings are
-# rejected as "unrecognized arguments". preprocess-video-batch-size=1 keeps the
-# text encoder from batch-tokenizing variable-length captions into a ragged
-# tensor (the MixKit captions differ in length), which otherwise raises
-# "expected sequence of length N at dim 1" before any clip is encoded.
+# preprocess-video-batch-size=1 keeps the text encoder from batch-tokenizing
+# variable-length captions into a ragged tensor (the MixKit captions differ in
+# length), which otherwise raises "expected sequence of length N at dim 1"
+# before any clip is encoded.
 torchrun --nproc_per_node="${NUM_GPUS}" \
     -m fastvideo.pipelines.preprocess.v1_preprocessing_new \
     --model-path "${MODEL_PATH}" \
