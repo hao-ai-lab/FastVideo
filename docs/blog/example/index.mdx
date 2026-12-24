@@ -1,0 +1,120 @@
+---
+title: Every tool a post can use
+description: A draft that is never published. It shows each building block next to the source that makes it, so you can copy the ones you need.
+date: 2026-12-23
+kind: Guide
+authors: [aryan, will]
+draft: true
+cite: true
+references:
+  dmd2:
+    authors: Yin et al.
+    title: Improved Distribution Matching Distillation for Fast Image Synthesis
+    year: 2024
+    url: https://arxiv.org/abs/2405.14867
+  wan:
+    authors: Wan Team
+    title: "Wan: Open and Advanced Large-Scale Video Generative Models"
+    year: 2025
+    url: https://arxiv.org/abs/2503.20314
+---
+
+Open with the result, in one short paragraph. The numbers below come from our
+[FastWan-QAD post](https://haoailab.com/blogs/fastwan-qad/): a 5-second 480p clip from
+Wan2.1 1.3B [@wan], distilled to 3 steps with DMD [@dmd2].
+
+<Stats
+  values={[
+    ["1.8 s", "for a 5-second 480p clip on one RTX 5090"],
+    ["94×", "faster than Wan2.1 1.3B on the same GPU"],
+    ["3", "sampling steps, without guidance"],
+  ]}
+/>
+
+## Clips and pictures
+
+<Compare labels={["Swimming", "Gymnastics"]} caption="Two clips made by FastPAN2. They start together and loop while they are on screen.">
+  <video src="./swimmer.mp4" aria-label="A swimmer diving into a pool" />
+  <video src="./pommel.mp4" aria-label="A gymnast on a pommel horse" />
+</Compare>
+
+`Compare` puts clips or images side by side. One clip, image or diagram on its own goes in
+a `Figure`. Both number themselves and may be wider than the text.
+
+<Note>
+  A note is for how something was measured, or a detail most readers can skip.
+</Note>
+
+A figure with an `id` can be linked from the text, as in [Figure 2](#latency).
+
+## Charts and tables
+
+### Bars
+
+<Bars
+  id="latency"
+  unit="s"
+  values={{ "FastWan-QAD": 1.8, TurboDiffusion: 6.1, "LightX2V NVFP4": 6.91 }}
+  caption="Time for a 5-second 480p clip on one RTX 5090, start to finish. Lower is better."
+/>
+
+The first bar is ours, in orange. The others are grey.
+
+### Lines
+
+<Lines
+  x="Sampling steps"
+  y="Transformer passes for one clip"
+  values={{
+    "Without guidance": [[3, 3], [8, 8], [20, 20], [35, 35], [50, 50]],
+    "With guidance": [[3, 6], [8, 16], [20, 40], [35, 70], [50, 100]],
+  }}
+  caption="Classifier-free guidance runs the transformer twice at each step, so removing it halves the work."
+/>
+
+Hover over a point for its values. Add `log` for a vertical axis in powers of ten.
+
+### Tables
+
+<Figure table caption="The three FastWan-QAD checkpoints.">
+
+| Checkpoint      | GPU      | Linear | Attention | 5 s of 480p |
+| --------------- | -------- | ------ | --------- | ----------- |
+| FastWan-QAD     | RTX 5090 | FP4    | FP4       | 1.8 s       |
+| FastWan-QAD SA2 | RTX 5090 | FP4    | FP8       | 2.01 s      |
+| FastWan-QAD FP8 | RTX 4090 | FP8    | FP8       | 3.4 s       |
+
+</Figure>
+
+## Code, maths and diagrams
+
+```python title="generate.py"
+from fastvideo import VideoGenerator
+
+generator = VideoGenerator.from_pretrained("Wan-AI/Wan2.1-T2V-1.3B-Diffusers", num_gpus=1)
+generator.generate_video("A raccoon peers through a field of sunflowers.", output_path="videos/")
+```
+
+Maths goes between double dollar signs, in a sentence like $$x_t = (1 - t)\,x_0 + t\,\epsilon$$ or on lines of its own:
+
+$$
+v_\theta(x_t, t) \approx \epsilon - x_0
+$$
+
+<Figure caption="Diagrams are written as text in a mermaid block.">
+
+```mermaid
+flowchart LR
+  A[Wan2.1 1.3B] --> B[Quantization-aware fine-tuning] --> C[Distillation to 3 steps] --> D[FastWan-QAD]
+```
+
+</Figure>
+
+:::note
+Callouts are for something a reader must not miss, such as a licence or a hardware limit.
+:::
+
+## Sources
+
+Write `[@dmd2]` to cite a source and describe it once under `references`. The post then ends with a
+list like the one below, and `cite: true` adds an entry for citing the post itself.

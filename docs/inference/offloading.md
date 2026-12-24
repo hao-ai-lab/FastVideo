@@ -1,4 +1,4 @@
-# Offloading
+# Memory and offloading
 
 This page describes how to use offloading techniques for inference to reduce GPU memory usage while maintaining acceptable performance.
 

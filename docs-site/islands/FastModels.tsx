@@ -1,43 +1,58 @@
+/// <reference types="vite/client" />
 import { useId, useState } from "react";
-import { families } from "@/lib/fast-models";
+import { families, huggingFace } from "@/lib/fast-models";
 
 export const client = "load";
-const local = (path: string) => `${import.meta.env.BASE_URL.replace(/\/$/, "")}${path}`;
+const logos = import.meta.glob<string>("../components/home/logos/*.webp", {
+  eager: true,
+  query: "?url",
+  import: "default",
+});
+const catalog = families.map((family) => ({
+  ...family,
+  checkpoints: family.models.flatMap((model) =>
+    Object.entries(model.weights).map(([format, id]) => ({ id, name: model.name, format })),
+  ),
+}));
+const local = (path: string) =>
+  path.startsWith("https:") ? path : `${import.meta.env.BASE_URL.replace(/\/$/, "")}${path}`;
 
 export default function FastModels() {
   const [family, setFamily] = useState("All models");
   const [query, setQuery] = useState("");
   const id = useId();
-  const visible = families
+  const visible = catalog
     .map((group) => ({
       ...group,
-      models: group.models.filter(
-        (model) =>
+      checkpoints: group.checkpoints.filter(
+        ({ id, name, format }) =>
           (family === "All models" || family === group.name) &&
-          `${group.name} ${model.id}`.toLowerCase().includes(query.trim().toLowerCase()),
+          `${group.name} ${name} ${format} ${id}`.toLowerCase().includes(query.trim().toLowerCase()),
       ),
     }))
-    .filter((group) => group.models.length);
-  const count = visible.reduce((total, group) => total + group.models.length, 0);
+    .filter((group) => group.checkpoints.length);
+  const count = visible.reduce((total, group) => total + group.checkpoints.length, 0);
   return (
     <div className="models-page not-prose">
       <section className="model-families" aria-label="Model families">
         {families.map((group) => (
           <article className="model-family" key={group.name}>
             <a href={group.collection} className="model-family-visual" aria-label={`${group.name} collection`}>
-              <span aria-hidden="true">{group.mark}</span>
-              <img src={local("/icon.svg")} alt="" width="24" height="24" />
+              <span
+                aria-hidden="true"
+                style={{ maskImage: `url("${logos[`../components/home/logos/${group.logo}.webp`]}")` }}
+              />
             </a>
             <div className="model-family-body">
               <h2>{group.name}</h2>
               <p>{group.summary}</p>
-              <p className="model-family-detail">{group.detail}</p>
+              <p className="model-family-detail">{group.models.map((model) => model.name).join(" · ")}</p>
               <div className="model-family-links">
                 <a href={group.collection}>
-                  View collection <span aria-hidden="true">↗</span>
+                  Hugging Face <span aria-hidden="true">↗</span>
                 </a>
                 <a href={local(group.guide)}>
-                  {group.name === "FastMetal" ? "MLX setup" : "Recipes and setup"} <span aria-hidden="true">→</span>
+                  Recipes and setup <span aria-hidden="true">→</span>
                 </a>
               </div>
             </div>
@@ -80,13 +95,15 @@ export default function FastModels() {
           <section className="model-checkpoints" key={group.name} aria-labelledby={`catalog-${group.name}`}>
             <h3 id={`catalog-${group.name}`}>{group.name}</h3>
             <ul>
-              {group.models.map((model) => (
-                <li key={model.id}>
+              {group.checkpoints.map(({ id, name, format }) => (
+                <li key={id}>
                   <div>
-                    <a href={model.url}>{model.id.replace(/^FastVideo-/, "").replace(/-Diffusers$/, "")}</a>
-                    <code>FastVideo/{model.id}</code>
+                    <a href={huggingFace(id)}>
+                      {name}, {format}
+                    </a>
+                    <code>{id}</code>
                   </div>
-                  <a className="model-checkpoint-link" href={model.url} aria-label={`Open ${model.id} on Hugging Face`}>
+                  <a className="model-checkpoint-link" href={huggingFace(id)} aria-label={`Open ${id} on Hugging Face`}>
                     Hugging Face <span aria-hidden="true">↗</span>
                   </a>
                 </li>

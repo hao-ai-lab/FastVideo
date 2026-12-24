@@ -20,7 +20,7 @@ image = (
     .pip_install("uv")
     .add_local_dir(WORKTREE, "/src/fastvideo", copy=True,
                    ignore=[".git", "**/__pycache__", "fastvideo-kernel/include/cutlass/**",
-                           "fastvideo-kernel/include/tk/**", "fastvideo/third_party/eval/**", "docs/**",
+                           "fastvideo-kernel/include/tk/**", "docs/**",
                            "assets/**", "comfyui/**", "apps/**", "**/*.mp4", "**/*.log"])
     .run_commands("cd /src/fastvideo && UV_TORCH_BACKEND=cu130 uv pip install --system -e . --no-sources")
     .run_commands("uv pip install --system 'cmake==3.31.6' ninja 'scikit-build-core>=0.10' pybind11 hf_transfer")

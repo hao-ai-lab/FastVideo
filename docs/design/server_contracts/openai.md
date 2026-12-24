@@ -32,11 +32,15 @@ Sampling schedules, attention and memory policies are unchanged by discovery.
 | --- | --- | --- |
 | `GET` | `/v1/models` | List the served model and optional startup adapter |
 | `GET` | `/v1/models/{model}` | Retrieve one served model card |
+| `GET` | `/v1/model_state` | Report the loaded catalog model (catalog servers) |
+| `POST` | `/v1/models/load` | Load a catalog model/task (catalog servers) |
+| `POST` | `/v1/models/unload` | Unload the catalog model (catalog servers) |
 | `POST` | `/v1/videos` | Submit an asynchronous video job |
 | `POST` | `/v1/videos/sync` | Generate and return an MP4 response directly |
 | `GET` | `/v1/videos` | List in-memory jobs with `after`, `limit`, and `order` |
 | `GET` | `/v1/videos/{id}` | Retrieve job status and metadata |
 | `GET` | `/v1/videos/{id}/content` | Download a completed MP4 |
+| `GET` | `/v1/videos/{id}/draft_bundle` | Download the MiniMax-H3 draft bundle of a video created with `return_draft_bundle` |
 | `DELETE` | `/v1/videos/{id}` | Delete a job and its completed artifact |
 | `POST` | `/v1/images` | Generate an image |
 | `POST` | `/v1/images/generations` | OpenAI-compatible alias for image generation |
@@ -102,6 +106,17 @@ block. If `num_frames` is absent, `seconds * fps` is used. FastVideo also keeps
 the legacy `input_reference`, `reference_url`, `video_path`, and `video_url`
 spellings.
 
+A MiniMax-H3 generator keeps the finished draft as a *draft bundle* (its
+normalized latent plus the prompt embeddings it was conditioned on) when the
+request sets `"return_draft_bundle": true`. The bundle is written beside the
+video and served by `GET /v1/videos/{id}/draft_bundle` as
+`application/x-fastvideo-h3-draft`. An Open-H3-Regenerate-2K server takes that
+bundle as `"draft_bundle"` instead of `video_reference`. The
+`pipeline.experimental.draft_bundle_prompt_embeds` policy (`match` by default)
+decides whether the 2K server reuses the bundle's embeddings or re-encodes the
+prompt. `return_draft_bundle` is rejected on `/v1/videos/sync`; submit
+`POST /v1/videos` and download the bundle from the job.
+
 Reference objects carry one string each through `image_url`, `video_url`, and
 `audio_url`. Each field accepts these forms:
 
@@ -110,6 +125,7 @@ Reference objects carry one string each through `image_url`, `video_url`, and
 | `image_reference[].image_url`, `input_reference`, `reference_url` | yes | `data:image/...;base64,` | under `server.media_roots` |
 | `video_reference[].video_url`, `video_path`, `video_url`, `continuation_video` | yes | `data:video/...;base64,` | under `server.media_roots` |
 | `audio_reference[].audio_url` | yes | `data:audio/...;base64,` | under `server.media_roots` |
+| `draft_bundle` (Open-H3-Regenerate-2K) | yes | `data:application/x-fastvideo-h3-draft;base64,` | a `.pt` file under `server.media_roots` |
 
 `input_reference` also accepts a multipart upload. `file_id` references are
 schema-compatible but return HTTP 400 because FastVideo does not provide an
@@ -170,6 +186,31 @@ The selector must match the adapter already loaded at startup. FastH3 adapter
 files can contain dense replacement tensors and VSA gates in addition to
 low-rank factors, so swapping them inside concurrent requests would corrupt
 shared pipeline state. A mismatch is rejected with HTTP 400.
+
+## Model catalog
+
+`server.model_catalog` points at a JSON document that lets one single-GPU server hold several
+serve configurations and switch between them:
+
+```json
+{
+  "shared_components": ["text_encoder"],
+  "models": {
+    "fasth3-4step": {
+      "tasks": {"t2va": "fasth3_4step.yaml"},
+      "environment": {"FASTVIDEO_H3_SOL_ATTN": "sol_engine_fast"}
+    },
+    "open-h3-regen-2k": {"tasks": {"ref2va": "open_h3_regen_2k.yaml"}}
+  }
+}
+```
+
+Each `tasks` entry names a normal single-GPU serve config whose `served_model_name` is the
+catalog alias. `GET /v1/models` lists the aliases with their tasks and install state,
+`GET /v1/model_info?model=&task=` reports one profile, `GET /v1/model_state` reports what is
+loaded, and `POST /v1/models/load` / `POST /v1/models/unload` change it. A generation request
+for another alias loads it first, serialized behind the generation lock. A catalog server
+mounts the video routes only, so `/v1/images` is unavailable.
 
 ## MiniMax-H3 and FastH3
 
