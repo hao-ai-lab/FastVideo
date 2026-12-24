@@ -55,15 +55,42 @@ jobs:
               return statuses;
             }
 
+            // Derive expected lane counts from the target commit's own
+            // .buildkite/pipeline.yml so older PR heads (e.g. 6 Fastcheck lanes
+            // before apps extraction) still repair aggregates on direct retry.
+            let expectedFastcheck = 5;
+            let expectedFullSuiteOnly = 13;
+            try {
+              const { data: pipelineFile } = await github.rest.repos.getContent({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                path: '.buildkite/pipeline.yml',
+                ref: sha,
+              });
+              if (pipelineFile && typeof pipelineFile.content === 'string') {
+                const pipelineText = Buffer.from(pipelineFile.content, 'base64').toString('utf8');
+                const labels = [...pipelineText.matchAll(/label:\s*"(:[a-z_]+: [^"]+)"/g)].map(m => m[1]);
+                const fcCount = labels.filter(l => l.startsWith(':microscope:')).length;
+                const fullCount = labels.filter(l => l.startsWith(':test_tube:') || l.startsWith(':bar_chart:')).length;
+                if (fcCount > 0 && fullCount > 0) {
+                  expectedFastcheck = fcCount;
+                  expectedFullSuiteOnly = fullCount;
+                }
+              }
+            } catch (err) {
+              core.warning(`Failed to inspect .buildkite/pipeline.yml at ${sha}: ${err.message}; using defaults.`);
+            }
+
             const fastcheck = newestByLane(FASTCHECK_PREFIXES);
             const fullSuiteOnly = newestByLane(FULL_SUITE_PREFIXES);
             const fastcheckPassed =
-              fastcheck.size === 6
+              fastcheck.size === expectedFastcheck
               && [...fastcheck.values()].every(s => s.state === 'success');
             const fullSuitePassed =
               fastcheckPassed
-              && fullSuiteOnly.size === 13
+              && fullSuiteOnly.size === expectedFullSuiteOnly
               && [...fullSuiteOnly.values()].every(s => s.state === 'success');
+            const totalFullSuite = expectedFastcheck + expectedFullSuiteOnly;
 
             // Direct reruns may repair a failed suite, never create a gate for
             // a suite that did not run.
@@ -87,7 +114,7 @@ jobs:
 
             if (failedAggregate('full-suite-passed') && fullSuitePassed) {
               core.info(
-                'All 19 full suite tests passed — updating full-suite-passed'
+                `All ${totalFullSuite} full suite tests passed — updating full-suite-passed`
               );
               await github.rest.repos.createCommitStatus({
                 owner: context.repo.owner,
@@ -95,6 +122,6 @@ jobs:
                 sha,
                 state: 'success',
                 context: 'full-suite-passed',
-                description: 'All 19 full suite tests passed',
+                description: `All ${totalFullSuite} full suite tests passed`,
               });
             }

@@ -1,4 +1,4 @@
-# LoRA Extraction and Merging
+# LoRA adapters
 
 Generic runtime adapter extraction plus the existing legacy merge utilities for FastVideo models.
 

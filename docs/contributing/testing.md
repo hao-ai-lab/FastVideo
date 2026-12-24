@@ -17,7 +17,6 @@ slash-command mappings, and workflow ownership live in
 | Inference tests | `fastvideo/tests/inference` | Validate specialized inference paths such as LoRA inference and V-MoBA. |
 | Performance tests | `fastvideo/tests/performance` | Gate latency, throughput, peak memory, and stage timings. See [Performance Benchmarks](performance_benchmarks.md). |
 | Local performance behavior tests | `tests/local_tests/performance` | Validate performance config, policy, identity, result schemas, dashboards, and worker-log capture outside CI. |
-| DreamVerse app tests | `apps/dreamverse` | Validate the DreamVerse backend, frontend, and mock-backed browser flows. |
 
 ## Running Tests Locally
 

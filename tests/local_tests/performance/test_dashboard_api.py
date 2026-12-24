@@ -58,20 +58,23 @@ def _record(model_id, gpu_type, ts, commit, latency, throughput, success=True, *
     return record
 
 
-def test_frontend_dist_matches_dashboard_build_directory():
-    repo_root = Path(__file__).resolve().parents[3]
-    assert Path(api.FRONTEND_DIST) == repo_root / "apps/performance_dashboard/frontend/dist"
+def test_frontend_dist_can_be_overridden_via_env_or_argument(tmp_path):
+    from fastvideo import envs
+
+    custom = tmp_path / "custom-dist"
+    assert Path(api.resolve_frontend_dist(str(custom))) == custom
+    with envs.FASTVIDEO_PERFORMANCE_DASHBOARD_FRONTEND_DIST.override(str(custom)):
+        assert Path(api.resolve_frontend_dist()) == custom
 
 
-def test_dashboard_serves_frontend_and_api_on_one_port(tmp_path, monkeypatch):
-    monkeypatch.setattr(api, "FRONTEND_DIST", str(tmp_path))
+def test_dashboard_serves_frontend_and_api_on_one_port(tmp_path):
     assets = tmp_path / "assets"
     assets.mkdir()
     index = '<script type="module" src="/assets/dashboard.js"></script>'
     (tmp_path / "index.html").write_text(index, encoding="utf-8")
     (assets / "dashboard.js").write_text("console.log('dashboard');", encoding="utf-8")
 
-    with TestClient(create_app(FakeStore([]))) as client:
+    with TestClient(create_app(FakeStore([]), frontend_dist=str(tmp_path))) as client:
         page = client.get("/")
         assert page.status_code == 200
         assert page.headers["content-type"].startswith("text/html")

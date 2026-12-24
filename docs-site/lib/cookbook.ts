@@ -105,3 +105,12 @@ export function guideUrl(path: string): string {
   }
   return url.href;
 }
+
+export const indexUrl = () =>
+  new URL(`${import.meta.env.BASE_URL.replace(/\/$/, "")}/assets/cookbook-config/index.json`, window.location.origin)
+    .href;
+
+export function deploymentFromUrl() {
+  const requested = new URL(window.location.href).searchParams.get("deployment");
+  return requested === "fasth3-omniref/cuda-rest" ? "fasth3-omniref/rtx5090-rest" : requested;
+}

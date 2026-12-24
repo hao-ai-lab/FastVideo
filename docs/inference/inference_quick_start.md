@@ -1,4 +1,4 @@
-# Inference Quick Start
+# Inference guide
 
 This page contains step-by-step instructions to get you quickly started with video generation using FastVideo.
 

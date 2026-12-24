@@ -1,4 +1,4 @@
-# Contact and Maintainers
+# Contact
 
 ## Contact
 

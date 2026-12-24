@@ -282,7 +282,7 @@ def prepare() -> None:
                                int(level), members.split(","), source=False) + "\n"
 
     v1 = re.sub(r'<api-reference path="([^"]+)" heading="(\d+)" members="([^"]+)" />', reference, v1)
-    write_page("getting_started/v1_api", "V1 API", prose(v1.removeprefix("# V1 API\n")), anchors)
+    write_page("getting_started/v1_api", "Python API basics", prose(v1.removeprefix("# Python API basics\n")), anchors)
     (GENERATED / "old-headings.json").write_text(json.dumps(anchors))
     print(f"Rendered {len(modules) + 1} Python reference pages directly from source, without MkDocs or runtime imports.")
 
