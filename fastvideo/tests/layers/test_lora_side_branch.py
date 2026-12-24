@@ -723,6 +723,8 @@ def test_accumulated_adapters_follow_real_layerwise_offload(monkeypatch) -> None
     device = torch.device("cuda", torch.cuda.current_device())
     monkeypatch.setattr(lora_linear, "get_local_torch_device", lambda: device)
     layer, x = _accumulated_dense_layer(device)
+    # Unified memory keeps the history on the device, because a CPU copy would come from the same pool.
+    history_device = "cuda" if lora_linear._unified_memory_weight(x) else "cpu"
     state = LayerwiseOffloadState(torch.cuda.Stream(), device)
     hook = LayerwiseOffloadHook(state)
     manager = ModuleHookManager.get_from_or_default(layer)
@@ -738,7 +740,7 @@ def test_accumulated_adapters_follow_real_layerwise_offload(monkeypatch) -> None
             assert not state.gpu_named_parameters
             assert all(parameter.numel() == 0 for parameter in layer.parameters())
             assert all(buffer.numel() == 0 for buffer in layer.buffers())
-            assert all(tensor.device.type == "cpu" for contribution in layer._active_loras
+            assert all(tensor.device.type == history_device for contribution in layer._active_loras
                        for tensor in (contribution.lora_A, contribution.lora_B))
         with hook.mutate_params_scope():
             layer.merge_lora_weights()
