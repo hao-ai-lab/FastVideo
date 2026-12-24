@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Set the FastVideo version and check release tags.
 
-  release.py bump 0.3.0            set the version in both files that hold it
+  release.py bump 0.3.0            set the version in every file that holds it
   release.py check v0.3.0rc1       check a tag against the repository
   release.py check v0.3.0rc1 --stamp   also write the tag's version into the files
 
@@ -22,6 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 FILES = {
     ROOT / "pyproject.toml": re.compile(r'^version = "([^"]+)"$', re.MULTILINE),
+    ROOT / "pyproject_other.toml": re.compile(r'^version = "([^"]+)"$', re.MULTILINE),
     ROOT / "fastvideo" / "version.py": re.compile(r'^__version__ = "([^"]+)"$', re.MULTILINE),
 }
 TAG = re.compile(r"v(\d+\.\d+\.\d+(?:\.post\d+)?)(rc\d+)?")
@@ -100,7 +101,7 @@ def main() -> None:
     match = TAG.fullmatch("v" + args.version)
     if not match or match.group(2):
         raise SystemExit("Use the final version, such as 0.3.0. Candidates are made by tagging v0.3.0rc1.")
-    read_versions()  # Both files must have exactly one version line before either is written.
+    read_versions()  # Every file must have exactly one version line before either is written.
     write_version(args.version)
 
 

@@ -23,6 +23,10 @@ This example releases 0.3.0.
    python scripts/release/release.py bump 0.3.0
    ```
 
+   Each release has a page in `docs/changelog/` and a row in its index. Lead with
+   what users gain, give every number with its hardware and pull request, say what
+   breaks and what to do instead, then list every change and contributor.
+
    The PR builds the package and checks that it installs and imports.
 
 2. After it merges, tag a release candidate on `main`. The version in the

@@ -461,6 +461,10 @@
         "href": "/contributing/ci_architecture"
       },
       {
+        "label": "Releasing",
+        "href": "/contributing/releasing"
+      },
+      {
         "label": "Testing",
         "href": "/contributing/testing"
       },
