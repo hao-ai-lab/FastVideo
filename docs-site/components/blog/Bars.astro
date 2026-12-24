@@ -1,0 +1,66 @@
+---
+/** Horizontal bars, the first one ours: <Bars unit="s" values={{ FastVideo: 3.1, Baseline: 5.2 }} caption="Lower is better." /> */
+import Figure from "./Figure.astro";
+
+interface Props {
+  values: Record<string, number>;
+  unit?: string;
+  caption?: string;
+  id?: string;
+}
+const { values, unit = "", ...rest } = Astro.props;
+const rows = Object.entries(values);
+const most = Math.max(...rows.map(([, value]) => value));
+---
+
+<Figure {...rest}>
+  <dl class="chart-panel">
+    {
+      rows.map(([name, value]) => (
+        <div>
+          <dt>{name}</dt>
+          <dd>
+            <span style={`inline-size: ${(value / most) * 100}%`} />
+            {value} {unit}
+          </dd>
+        </div>
+      ))
+    }
+  </dl>
+</Figure>
+
+<style>
+  dl {
+    display: grid;
+    gap: 0.75rem;
+    margin: 0;
+    padding: 1.5rem;
+    border: 1px solid var(--fv-line);
+    background: var(--fv-surface);
+    font-size: 0.875rem;
+    line-height: 1.4;
+  }
+  dd {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0.75rem;
+    margin: 0;
+    font-variant-numeric: tabular-nums;
+  }
+  span {
+    block-size: 1.5rem;
+    background: color-mix(in srgb, var(--blume-foreground) 18%, transparent);
+  }
+  div:first-child > dd > span {
+    background: var(--fv-run);
+  }
+  @media (min-width: 40rem) {
+    dl div {
+      display: grid;
+      grid-template-columns: 9rem minmax(0, 1fr);
+      align-items: center;
+      gap: 1rem;
+    }
+  }
+</style>
