@@ -125,6 +125,11 @@ def get_optional_float(mapping: dict[str, Any], key: str, *, where: str) -> floa
                      f"got {type(raw).__name__}")
 
 
+def _float_with_default(mapping: dict[str, Any], key: str, default: float) -> float:
+    value = get_optional_float(mapping, key, where=key)
+    return default if value is None else value
+
+
 def parse_betas(raw: Any, *, where: str) -> tuple[float, float]:
     if raw is None:
         raise ValueError(f"Missing betas for {where}")
@@ -540,15 +545,15 @@ def _build_training_config(
         optimizer=OptimizerConfig(
             learning_rate=float(o.get("learning_rate", 0.0) or 0.0),
             betas=betas,
-            eps=float(o.get("eps", 1e-8) or 1e-8),
+            eps=_float_with_default(o, "eps", 1e-8),
             weight_decay=float(o.get("weight_decay", 0.0) or 0.0),
             lr_scheduler=str(o.get("lr_scheduler", "constant") or "constant"),
             lr_warmup_steps=int(o.get("lr_warmup_steps", 0) or 0),
             lr_num_cycles=int(o.get("lr_num_cycles", 0) or 0),
             lr_power=float(o.get("lr_power", 0.0) or 0.0),
-            min_lr_ratio=float(o.get("min_lr_ratio", 0.5) or 0.5),
+            min_lr_ratio=_float_with_default(o, "min_lr_ratio", 0.5),
             lr_milestones=tuple(int(step) for step in (o.get("lr_milestones", []) or [])),
-            lr_gamma=float(o.get("lr_gamma", 0.1) or 0.1),
+            lr_gamma=_float_with_default(o, "lr_gamma", 0.1),
             fused=bool(o.get("fused", False)),
         ),
         loop=TrainingLoopConfig(
@@ -592,8 +597,8 @@ def _build_training_config(
         model=ModelTrainingConfig(
             weighting_scheme=str(m.get("weighting_scheme", "uniform") or "uniform"),
             logit_mean=float(m.get("logit_mean", 0.0) or 0.0),
-            logit_std=float(m.get("logit_std", 1.0) or 1.0),
-            mode_scale=float(m.get("mode_scale", 1.0) or 1.0),
+            logit_std=_float_with_default(m, "logit_std", 1.0),
+            mode_scale=_float_with_default(m, "mode_scale", 1.0),
             precondition_outputs=bool(m.get("precondition_outputs", False)),
             moba_config=dict(m.get("moba_config", {}) or {}),
             enable_gradient_checkpointing_type=(m.get("enable_gradient_checkpointing_type")),
