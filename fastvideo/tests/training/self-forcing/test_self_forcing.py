@@ -114,7 +114,7 @@ def run_worker():
         "--max_timestep_ratio",
         "0.98",
         "--dfake_gen_update_ratio",
-        "5",
+        "2",  # Of the two steps, the second also updates the generator
         "--real_score_guidance_scale",
         "3.0",
         "--fake_score_learning_rate",
