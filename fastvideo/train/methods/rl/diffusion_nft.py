@@ -55,7 +55,7 @@ class _DiffusionNFTEMAState:
     def state_dict(self) -> dict[str, Any]:
         ema = self._method._student_ema
         return {
-            "shadow": ema.state_dict() if ema is not None else {},
+            "shadow": ema.dcp_state_dict() if ema is not None else {},
             "update_count": torch.tensor(self._method._ema_update_count, dtype=torch.long),
         }
 

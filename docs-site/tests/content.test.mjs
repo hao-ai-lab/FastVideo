@@ -72,16 +72,33 @@ test("the deployment artifact contains no retired site scripts or styles", async
   assert.ok(family.includes("recipe-card"));
 });
 
+test("the changelog publishes one page per release series and links them from the index", async () => {
+  for (const route of ["/changelog", "/changelog/0-2-5", "/changelog/0-2", "/changelog/0-1", "/changelog/0-0"]) {
+    assert.ok(routes.includes(route), `Missing route: ${route}`);
+  }
+  const index = await readFile(new URL("dist/changelog/index.html", site), "utf8");
+  for (const page of ["0-2-5", "0-2", "0-1", "0-0"]) assert.ok(index.includes(`/FastVideo/changelog/${page}`));
+  const latest = await readFile(new URL("dist/changelog/0-2-5/index.html", site), "utf8");
+  assert.ok(latest.includes("All changes"));
+  assert.ok(latest.includes("Breaking changes and removals"));
+  assert.ok(latest.includes("/FastVideo/pull/1926"));
+});
+
 test("every post in docs/blog is on the blog index and in the RSS feed", async () => {
   const folder = new URL("../docs/blog/", site);
   const posts = [];
+  const drafts = [];
   for (const file of await readdir(folder, { recursive: true })) {
-    if (!/\.mdx?$/.test(file) || /^draft: true$/m.test(await readFile(new URL(file, folder), "utf8"))) continue;
-    posts.push(`/blog/${file.replace(/(\/index)?\.mdx?$/, "")}`);
+    if (!/\.mdx?$/.test(file)) continue;
+    const draft = /^draft: true$/m.test(await readFile(new URL(file, folder), "utf8"));
+    (draft ? drafts : posts).push(`/blog/${file.replace(/(\/index)?\.mdx?$/, "")}`);
   }
-  if (!posts.length) return;
   const index = await readFile(new URL("dist/blog/index.html", site), "utf8");
-  const feed = await readFile(new URL("dist/blog/rss.xml", site), "utf8");
+  const feed = await readFile(new URL("dist/blog/rss.xml", site), "utf8").catch(() => "");
+  for (const draft of drafts) {
+    assert.ok(!index.includes(`"/FastVideo${draft}"`) && !feed.includes(`${draft}<`), `${draft} is a draft`);
+    await assert.rejects(readFile(new URL(`dist${draft}/index.html`, site)), `${draft} was published`);
+  }
   for (const post of posts) {
     assert.ok(index.includes(`href="/FastVideo${post}"`), `${post} is missing from the index`);
     assert.ok(feed.includes(`/FastVideo${post}</link>`), `${post} is missing from the feed`);

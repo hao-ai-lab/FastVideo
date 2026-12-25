@@ -7,7 +7,7 @@ interface Props {
   tabs: { name: string; code: string; lang: "bash" | "python" }[];
 }
 const { label, tabs } = Astro.props;
-const themes = { light: "github-light", dark: "github-dark" } as const;
+const themes = { light: "github-light-default", dark: "github-dark-default" } as const;
 ---
 
 <code-tabs>

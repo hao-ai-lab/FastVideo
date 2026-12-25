@@ -25,7 +25,7 @@ test("GitHub stars refresh automatically and survive a failed refresh", async ({
   await page.goto("/FastVideo");
   const stars = page.locator(".home-github-stars");
   await expect(stars).toHaveText("4.6k");
-  await expect(stars).toHaveAccessibleName("FastVideo on GitHub, 4,612 stars");
+  await expect(stars).toHaveAccessibleName("4.6k stars, FastVideo on GitHub");
   await page.clock.fastForward(5 * 60 * 1000);
   await expect.poll(() => requests).toBe(2);
   await expect(stars).toHaveText("4.6k");
@@ -96,6 +96,21 @@ test("the hero can be paused, and waits for the reader when motion is reduced", 
   const still = await drawn();
   await page.waitForTimeout(500);
   expect(await drawn()).toBe(still);
+});
+
+test("clicking the hero draws another picture", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto("/FastVideo");
+  const canvas = page.locator("hero-picture canvas");
+  const drawn = () => canvas.evaluate((element: HTMLCanvasElement) => element.toDataURL());
+  await page.waitForTimeout(500);
+  const before = await drawn();
+  await page.getByRole("button", { name: "New picture", exact: true }).press("Enter");
+  const next = await drawn();
+  expect(next).not.toBe(before);
+  const { width } = (await canvas.boundingBox())!;
+  await canvas.click({ position: { x: width - 40, y: 40 } });
+  expect(await drawn()).not.toBe(next);
 });
 
 test("the brand guide offers the logo as files", async ({ page }) => {

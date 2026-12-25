@@ -1641,6 +1641,9 @@ class EMA_FSDP:
         self.decay = float(decay)
         self.mode = mode
         self.shadow: dict[str, torch.Tensor] = {}
+        # local_shard: global sharding layout of each DTensor parameter, used to
+        # describe the CPU shadow shards to torch.distributed.checkpoint.
+        self._shard_specs: dict[str, Any] = {}
         self.rank = dist.get_rank() if dist.is_initialized() else 0
         if self.mode not in {"local_shard", "rank0_full"}:
             raise ValueError(f"Unsupported EMA_FSDP mode: {self.mode}")
@@ -1657,6 +1660,22 @@ class EMA_FSDP:
             pass
         return t
 
+    @staticmethod
+    def _shard_spec(t: torch.Tensor) -> Any:
+        """Global layout of a DTensor parameter as an fp32 spec, or None for a plain tensor."""
+        try:
+            from torch.distributed.tensor import DTensor  # type: ignore
+            from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta  # type: ignore
+        except Exception:
+            return None
+        if not isinstance(t, DTensor):
+            return None
+        return DTensorSpec(
+            t.device_mesh,
+            tuple(t.placements),
+            tensor_meta=TensorMeta(t.shape, t.stride(), torch.float32),
+        )
+
     @torch.no_grad()
     def _init_shadow(self, module):
         if self.mode == "rank0_full":
@@ -1671,11 +1690,14 @@ class EMA_FSDP:
         # Shadow keys use canonical names so EMA state stays loadable when the
         # activation checkpointing policy changes between runs.
         self.shadow = {}
+        self._shard_specs = {}
         for name, p in module.named_parameters():
             if not p.requires_grad:
                 continue
+            name = canonical_param_name(name)
             local = self._to_local_tensor(p.detach())
-            self.shadow[canonical_param_name(name)] = local.clone().float().cpu()
+            self.shadow[name] = local.clone().float().cpu()
+            self._shard_specs[name] = self._shard_spec(p)
 
     @torch.no_grad()
     def update(self, module):
@@ -1701,6 +1723,7 @@ class EMA_FSDP:
             v_cpu = local.float().cpu()
             if name not in self.shadow:
                 self.shadow[name] = v_cpu.clone()
+                self._shard_specs[name] = self._shard_spec(p)
             else:
                 self.shadow[name].mul_(d).add_(v_cpu, alpha=1.0 - d)
 
@@ -1709,9 +1732,32 @@ class EMA_FSDP:
             return {k: v.clone() for k, v in self.shadow.items()} if self.rank == 0 else {}
         return {k: v.clone() for k, v in self.shadow.items()}
 
+    def dcp_state_dict(self) -> dict[str, torch.Tensor]:
+        """EMA state for ``torch.distributed.checkpoint`` (DCP).
+
+        ``state_dict()`` returns plain local-shard tensors in local_shard mode,
+        which suits per-rank ``torch.save`` files but not DCP: DCP treats a plain
+        tensor as replicated, so ranks writing different shards under the same
+        key are deduplicated to one rank's copy and every rank loads that copy.
+        Here each shard is wrapped as a DTensor with its parameter's mesh and
+        placements (the local tensor stays on CPU), so DCP stores every shard at
+        its global offset and can reshard on load. Shards of plain (non-DTensor)
+        parameters are returned as-is. The tensors alias the shadow; DCP loads
+        into them in place before ``load_state_dict`` is called.
+        """
+        if self.mode != "local_shard":
+            return self.state_dict()
+        from torch.distributed.tensor import DTensor  # type: ignore
+        out: dict[str, torch.Tensor] = {}
+        for name, shard in self.shadow.items():
+            spec = self._shard_specs.get(name)
+            out[name] = shard if spec is None else DTensor(shard, spec, requires_grad=False)
+        return out
+
     def load_state_dict(self, sd: dict[str, torch.Tensor]):
         # Checkpoints saved before keys were canonical carry wrapper segments.
-        self.shadow = {canonical_param_name(k): v.clone() for k, v in sd.items()}
+        # Values from ``dcp_state_dict()`` are DTensors; keep only the local shard.
+        self.shadow = {canonical_param_name(k): self._to_local_tensor(v).clone() for k, v in sd.items()}
 
     @torch.no_grad()
     def copy_to_unwrapped(self, module) -> None:

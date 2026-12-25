@@ -113,6 +113,17 @@ const guide = (family: Family) => (family.guide.startsWith("/") ? sitePath(famil
     .family li .small {
       display: none;
     }
+    .family ul,
+    .small-families {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .small-families li {
+      min-block-size: 11rem;
+      padding-inline: 1rem;
+    }
+    header {
+      min-block-size: 11rem;
+    }
   }
   @media (min-width: 40rem) {
     .family ul,

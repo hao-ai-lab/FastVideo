@@ -70,3 +70,10 @@ export function cover(slug: string, width = 240, height = 135) {
     return shade(stroke ? 0.12 + light : light * 0.35 - 0.06, x, y);
   });
 }
+
+/** A square of dots for an author without a picture. The same name gives the same square. */
+export function avatar(name: string, size = 14) {
+  const seed = crc32(name);
+  const [x0, y0, reach] = [(seed & 15) / 15, ((seed >> 4) & 15) / 15, 0.7 + ((seed >> 8) & 7) / 12];
+  return png(size, size, palette, (x, y) => shade(1.1 - Math.hypot(x / size - x0, y / size - y0) / reach, x, y));
+}
