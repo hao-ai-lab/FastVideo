@@ -1,11 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for FastVideo modular trainer optimizer construction."""
 
+from pathlib import Path
+
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Replicate, Shard
 
 from fastvideo.train.utils.optimizer import (
     build_optimizer_and_scheduler,
+    clip_grad_norm_if_needed,
     seed_adamw_parameter_state,
 )
 from fastvideo.train.utils.training_config import OptimizerConfig, TrainingLoopConfig
@@ -104,3 +111,33 @@ def test_scheduler_wrapper_stabilizes_multistep_milestone_keys() -> None:
     wrapper.load_state_dict(state)
     restored = scheduler.state_dict()["_schedulers"][1]["milestones"]
     assert restored == {3: 1, 5: 1}
+
+
+def _clip_with_equal_meshes_worker(rank: int, init_method: str) -> None:
+    dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=2)
+    try:
+        module = torch.nn.Module()
+        placements = (Replicate(), Shard(0))
+        for name, local_size, grad_value in (("a", 2, 3.0), ("b", 8, 2.0)):
+            mesh = init_device_mesh("cpu", (1, 2), mesh_dim_names=("replicate", "shard"))
+            parameter = torch.nn.Parameter(DTensor.from_local(torch.zeros(local_size), mesh, placements))
+            parameter.grad = DTensor.from_local(torch.full((local_size, ), grad_value), mesh, placements)
+            module.register_parameter(name, parameter)
+        mesh_a, mesh_b = module.a.grad.device_mesh, module.b.grad.device_mesh
+        assert mesh_a == mesh_b and mesh_a is not mesh_b
+
+        # sqrt(4 * 3**2 + 16 * 2**2) over both ranks
+        grad_norm = clip_grad_norm_if_needed(module, max_grad_norm=5.0)
+        assert grad_norm == pytest.approx(10.0), f"grad norm {grad_norm}"
+        torch.testing.assert_close(module.a.grad.to_local(), torch.full((2, ), 1.5))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_clip_grad_norm_counts_equal_meshes_once(tmp_path: Path) -> None:
+    """Loading several models gives one model's gradients equal but distinct meshes."""
+    if dist.is_initialized():
+        pytest.skip("requires ownership of the default process group")
+
+    rendezvous = (tmp_path / "grad-norm-rendezvous").resolve().as_uri()
+    mp.spawn(_clip_with_equal_meshes_worker, args=(rendezvous, ), nprocs=2, join=True)
