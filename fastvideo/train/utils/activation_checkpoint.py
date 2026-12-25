@@ -1,9 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Activation checkpointing policies for the modular training framework.
-
-The modular trainer owns these policies under ``fastvideo.train``, which keeps
-model plugins within one training package.
-"""
+"""Activation checkpointing policies for the modular training framework."""
 
 from contextlib import nullcontext
 from enum import Enum
@@ -16,24 +12,14 @@ from fastvideo.logger import init_logger
 
 logger = init_logger(__name__)
 
-# Model families expose transformer layers under these stable attributes. The
-# shared policy discovers them without importing each model implementation.
+# Attributes under which model families expose their transformer layers.
 _TRANSFORMER_BLOCK_NAMES = [
-    "blocks",
-    "double_blocks",
-    "single_blocks",
-    "transformer_blocks",
-    "temporal_transformer_blocks",
-    "transformer_double_blocks",
-    "transformer_single_blocks",
-    "text_transformer_blocks",
-    "visual_transformer_blocks",
+    "blocks", "double_blocks", "single_blocks", "transformer_blocks", "temporal_transformer_blocks",
+    "transformer_double_blocks", "transformer_single_blocks", "text_transformer_blocks", "visual_transformer_blocks"
 ]
 
 
 class CheckpointType(str, Enum):
-    """Supported activation checkpointing policies."""
-
     FULL = "full"
     OPS = "ops"
     BLOCK_SKIP = "block_skip"
@@ -56,19 +42,15 @@ _SELECTIVE_ACTIVATION_CHECKPOINTING_OP_NAMES = {
     # point, not an op, and naming that here would match nothing.
     "fastvideo_kernel::block_sparse_attn_ptx_blackwell",
     "fastvideo_kernel::block_sparse_attn_sm90",
-    "fastvideo_kernel::block_sparse_attn_triton",
+    "fastvideo_kernel::block_sparse_attn_triton"
 }
 
-# No collective is listed. The replaced set named
-# _c10d_functional::reduce_scatter_tensor, which is correct in torchtitan, where
-# Megatron-style sequence parallelism reduce-scatters inside the forward.
-# FSDP2's reduce-scatter runs in the post-backward hook, outside the region, and
-# retaining the parameter all-gather that runs inside a block would keep every
-# checkpointed block's unsharded weights resident at once, which is what FSDP
-# exists to avoid. Ulysses sequence parallelism moves q/k/v and the attention
-# output with all-to-alls inside each block; those run through
-# torch.autograd.Function or in-place c10d collectives that no policy entry can
-# retain, so they run again during recompute.
+# No collective is listed. FSDP2's reduce-scatter runs in the post-backward
+# hook, outside the region, and retaining the parameter all-gather that runs
+# inside a block would keep every checkpointed block's unsharded weights
+# resident at once, which is what FSDP exists to avoid. The Ulysses all-to-alls
+# run through torch.autograd.Function or in-place c10d collectives that no
+# policy entry can retain, so they run again during recompute.
 
 # Math SDPA is decomposed before this policy sees it. These paths run attention
 # inside a torch.autograd.Function rather than a dispatcher op, so no policy
@@ -80,20 +62,13 @@ _SELECTIVE_ACTIVATION_CHECKPOINTING_OP_NAMES = {
 _warned_nothing_retained = False
 
 
-def resolve_checkpointing_type(
-    checkpointing_type: str | None,
-    training_config: Any,
-) -> str | None:
+def resolve_checkpointing_type(checkpointing_type: str | None, training_config: Any) -> str | None:
     """Return a role's checkpointing type, falling back to ``training.model``."""
-    return checkpointing_type or getattr(
-        getattr(training_config, "model", None),
-        "enable_gradient_checkpointing_type",
-        None,
-    )
+    return checkpointing_type or getattr(getattr(training_config, "model", None), "enable_gradient_checkpointing_type",
+                                         None)
 
 
 def is_activation_checkpointed(module: torch.nn.Module) -> bool:
-    """Return whether any submodule runs inside an activation checkpoint."""
     return any(isinstance(submodule, CheckpointWrapper) for submodule in module.modules())
 
 
@@ -102,22 +77,16 @@ def apply_activation_checkpointing(
     checkpointing_type: str = CheckpointType.FULL,
     n_layer: int = 1,
 ) -> torch.nn.Module:
-    """Apply the selected activation checkpointing policy to a module."""
     if checkpointing_type == CheckpointType.FULL:
-        module = _apply_activation_checkpointing_blocks(module)
-    elif checkpointing_type == CheckpointType.OPS:
+        return _apply_activation_checkpointing_blocks(module)
+    if checkpointing_type == CheckpointType.OPS:
         # Wrapping each block, not the transformer root, keeps one block's
         # activations live during recompute instead of the whole model's.
-        module = _apply_activation_checkpointing_blocks(
-            module,
-            context_fn=_selective_checkpointing_context_fn,
-        )
-    elif checkpointing_type == CheckpointType.BLOCK_SKIP:
-        module = _apply_activation_checkpointing_blocks(module, n_layer)
-    else:
-        raise ValueError(f"Checkpointing type '{checkpointing_type}' not supported. "
-                         f"Supported types are {CheckpointType.__members__.keys()}")
-    return module
+        return _apply_activation_checkpointing_blocks(module, context_fn=_selective_checkpointing_context_fn)
+    if checkpointing_type == CheckpointType.BLOCK_SKIP:
+        return _apply_activation_checkpointing_blocks(module, n_layer)
+    raise ValueError(f"Checkpointing type '{checkpointing_type}' not supported. "
+                     f"Supported types are {CheckpointType.__members__.keys()}")
 
 
 def _apply_activation_checkpointing_blocks(
@@ -127,16 +96,16 @@ def _apply_activation_checkpointing_blocks(
 ) -> torch.nn.Module:
     """Checkpoint every block or every nth block when ``n_layer`` is set."""
     applied = False
-    for transformer_block_name in _TRANSFORMER_BLOCK_NAMES:
-        blocks: torch.nn.Module | None = getattr(module, transformer_block_name, None)
+    for name in _TRANSFORMER_BLOCK_NAMES:
+        blocks: torch.nn.Module | None = getattr(module, name, None)
         if blocks is None:
             continue
         for index, (layer_id, block) in enumerate(blocks.named_children()):
             if n_layer is None or index % n_layer == 0:
-                # The wrapped transformer blocks contain no stochastic masks
-                # that must replay during recomputation.
-                checkpointed_block = checkpoint_wrapper(block, preserve_rng_state=False, **checkpoint_kwargs)
-                blocks.register_module(layer_id, checkpointed_block)
+                # The blocks contain no stochastic masks to replay during recomputation.
+                blocks.register_module(layer_id, checkpoint_wrapper(block,
+                                                                    preserve_rng_state=False,
+                                                                    **checkpoint_kwargs))
         applied = True
     if not applied:
         raise ValueError("Activation checkpointing is not applied successfully")

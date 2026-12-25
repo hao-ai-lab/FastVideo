@@ -52,7 +52,14 @@ _WORKER_KILL_JOIN_TIMEOUT_S = 1.0
 
 
 def _shutdown_torch_compile_workers() -> None:
-    # Avoid importing Inductor in eager workers; only tear down an already-loaded pool.
+    """Close an already-initialized Inductor pool before interpreter exit.
+
+    PyTorch registers the same cleanup as an ``atexit`` callback. Running it
+    while the FastVideo worker is still in its graceful shutdown phase avoids
+    having the parent send SIGTERM while that callback is waiting for the
+    compiler subprocess. Do not import Inductor here: eager workers should not
+    initialize compiler state just because they are exiting.
+    """
     async_compile = sys.modules.get("torch._inductor.async_compile")
     shutdown_fn = getattr(async_compile, "shutdown_compile_workers", None) if async_compile is not None else None
     if not callable(shutdown_fn):
@@ -60,10 +67,13 @@ def _shutdown_torch_compile_workers() -> None:
     try:
         shutdown_fn()
     except Exception:
+        # Compiler cleanup must not prevent the worker process from exiting.
+        # PyTorch's atexit callback can make one final best-effort attempt.
         logger.exception("Failed to shut down torch.compile workers cleanly")
 
 
 def _wait_for_processes_to_exit(processes: list[BaseProcess], timeout: float) -> bool:
+    """Join processes against one shared deadline and report if all exited."""
     deadline = time.monotonic() + timeout
     for proc in processes:
         if proc.is_alive():
@@ -72,6 +82,7 @@ def _wait_for_processes_to_exit(processes: list[BaseProcess], timeout: float) ->
 
 
 def _copy_mps_tensors_to_cpu(value: Any) -> Any:
+    """Copy nested MPS results to CPU without changing the worker's tensors."""
     if isinstance(value, torch.Tensor):
         return value.detach().cpu() if value.device.type == "mps" else value
     if isinstance(value, PipelineLoggingInfo):
@@ -107,6 +118,8 @@ def _raise_for_rpc_errors(method: str | Callable, responses: list[Any]) -> None:
 class _WorkerSignalExit(SystemExit):
 
     def __init__(self, signum: int) -> None:
+        # Keep the original argument-less SystemExit semantics while retaining
+        # the signal identity for diagnostics.
         super().__init__()
         self.signum = signum
 
@@ -116,6 +129,8 @@ def _make_queue_log_handler(log_queue: Queue) -> logging.Handler:
 
 
 class StreamingTaskType(str, Enum):
+    """Inherits from str to allow string comparison for backward compatibility."""
+
     RESET = "reset"
     STEP = "step"
     CLEAR = "clear"
@@ -179,6 +194,8 @@ class MultiprocExecutor(Executor):
                         streaming_output_queue=self._streaming_output_queue,
                         log_queue=self._log_queue,
                     ))
+            # Workers must be created before wait_for_ready to avoid
+            # deadlock, since worker.init_device() does a device sync.
             self.workers = WorkerMultiprocProc.wait_for_ready(unready)
             started = True
         finally:
@@ -196,10 +213,11 @@ class MultiprocExecutor(Executor):
             },
         )
         head = responses[0]
+        output = head["output_batch"]
         logging_info = head["logging_info"] if envs.FASTVIDEO_STAGE_LOGGING.get() else None
         return ForwardBatch(
             data_type=forward_batch.data_type,
-            output=head["output_batch"],
+            output=output,
             logging_info=logging_info,
             extra=head.get("extra", {}),
             trajectory_latents=head.get("trajectory_latents"),
@@ -258,14 +276,12 @@ class MultiprocExecutor(Executor):
     def submit_reset(self, forward_batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> None:
         if not self._streaming_enabled:
             self.enable_streaming()
-        assert self._streaming_input_queue is not None
         self._streaming_input_queue.put(
             StreamingTask(task_type=StreamingTaskType.RESET, batch=forward_batch, fastvideo_args=fastvideo_args))
 
     def submit_step(self, keyboard_action: torch.Tensor | None, mouse_action: torch.Tensor | None) -> None:
         if not self._streaming_enabled:
             raise RuntimeError("Streaming mode not enabled. Call enable_streaming() first.")
-        assert self._streaming_input_queue is not None
         self._streaming_input_queue.put(
             StreamingTask(
                 task_type=StreamingTaskType.STEP,
@@ -351,6 +367,8 @@ class MultiprocExecutor(Executor):
         except TimeoutError as exc:
             raise TimeoutError(f"RPC call to {method} timed out.") from exc
         except KeyboardInterrupt:
+            # if we catch a KeyboardInterrupt, user wants to stop the execution.
+            # we need to send a signal to all workers to stop.
             logger.info("Received KeyboardInterrupt, sending SIGINT to all workers")
             for worker in self.workers:
                 if worker.proc.pid is not None:
@@ -369,12 +387,17 @@ class MultiprocExecutor(Executor):
         loop = asyncio.get_running_loop()
         for worker in self.workers:
             worker.pipe.send(payload)
-        responses = list(await asyncio.gather(*(loop.run_in_executor(None, w.pipe.recv) for w in self.workers)))
+
+        async def recv_from_worker(worker: WorkerProcHandle) -> Any:
+            return await loop.run_in_executor(None, worker.pipe.recv)
+
+        responses = list(await asyncio.gather(*[recv_from_worker(worker) for worker in self.workers]))
         _raise_for_rpc_errors(method, responses)
         return responses
 
     @property
     def healthy(self) -> bool:
+        """Check process liveness even while a worker is executing a forward pass."""
         workers = getattr(self, "workers", None)
         return bool(workers) and all(w.proc.is_alive() for w in workers)
 
@@ -394,6 +417,9 @@ class MultiprocExecutor(Executor):
                     w.pipe.send({"method": "shutdown", "args": (), "kwargs": {}})
 
             procs = [w.proc for w in workers]
+            # torch.compile keeps an Inductor subprocess pool alive. Let the
+            # worker close that pool before escalating to SIGTERM; five seconds
+            # is too short on low-priority or memory-constrained hosts.
             if not _wait_for_processes_to_exit(procs, _WORKER_GRACEFUL_SHUTDOWN_TIMEOUT_S):
                 logger.warning(
                     "Workers did not exit within %.1f seconds; sending SIGTERM",
@@ -426,6 +452,8 @@ class MultiprocExecutor(Executor):
 
         def _wait_dead(procs: list[BaseProcess], timeout: float) -> bool:
             if not time:
+                # If we are in late stage shutdown, the interpreter may replace
+                # `time` with `None`.
                 return all(not p.is_alive() for p in procs)
             deadline = time.time() + timeout
             while time.time() < deadline:
@@ -548,11 +576,14 @@ class WorkerMultiprocProc:
     @staticmethod
     def worker_main(*args, **kwargs):
         log_queue = kwargs.pop("log_queue", None)
+        # Add log handler before model loading so we capture fsdp_load, cuda, etc.
         if log_queue is not None:
             handler = _make_queue_log_handler(log_queue)
             logging.getLogger("fastvideo").addHandler(handler)
             kwargs["_initial_log_handler"] = handler
 
+        # SystemExit exception is only raised once to allow this and worker
+        # processes to terminate without error
         shutdown_requested = False
 
         def _on_signal(signum, frame):
@@ -568,6 +599,10 @@ class WorkerMultiprocProc:
         parent_proc = None
 
         try:
+            # Keep all setup after handler installation inside this guarded
+            # region. The parent may terminate peer workers as soon as one
+            # worker fails, including while another peer is still starting.
+            # Either SIGTERM or SIGINT will terminate the worker.
             signal.signal(signal.SIGTERM, _on_signal)
             signal.signal(signal.SIGINT, _on_signal)
             kill_itself_when_parent_died()
@@ -581,6 +616,16 @@ class WorkerMultiprocProc:
 
             worker.worker_busy_loop()
         except _WorkerSignalExit as exc:
+            # Raised by the SIGTERM/SIGINT handler installed above, so it is a
+            # BaseException and not an Exception: without this clause it walks
+            # straight past the handler below and the worker dies having reported
+            # nothing at all. The parent then sees only a closed pipe and raises
+            # "See stack trace for root cause" with no stack trace attached.
+            #
+            # Log with the traceback rather than a bare message. A signal handler
+            # runs on top of whatever the process was executing, so the frames
+            # here are the frames that were interrupted, which is the only clue
+            # to what the worker was doing when it was told to stop.
             sig_name = signal.Signals(exc.signum).name
             if exc.signum == signal.SIGINT:
                 logger.exception(
@@ -614,6 +659,9 @@ class WorkerMultiprocProc:
             else:
                 logger.exception("WorkerMultiprocProc failed.")
 
+            # The parent sends a SIGTERM to all worker processes if
+            # any worker dies. Set this value so we don't re-throw
+            # SystemExit() to avoid zmq exceptions in __del__.
             shutdown_requested = True
             logger.error("Worker %d hit an exception: %s", rank, get_exception_traceback())
             if parent_proc:
@@ -652,6 +700,7 @@ class WorkerMultiprocProc:
                     else:
                         errors.append(f"Worker returned unexpected status: {status}")
                 except EOFError:
+                    # Pipe closed without sending status - worker crashed
                     errors.append("Worker process crashed (pipe closed unexpectedly)")
                     crash_err.__suppress_context__ = True
                     raise crash_err from None
@@ -723,12 +772,16 @@ class WorkerMultiprocProc:
                     if method == "execute_forward":
                         out_batch = self.worker.execute_forward(kwargs["forward_batch"], kwargs["fastvideo_args"])
                         log_info = out_batch.logging_info if envs.FASTVIDEO_STAGE_LOGGING.get() else None
-                        out_tensor = _prepare_worker_output_for_parent(out_batch.output, kwargs["fastvideo_args"])
+                        # Latent outputs are small and are commonly consumed by
+                        # the parent process (for example, external TAEHV
+                        # decoding). Keep them off CUDA IPC so consumer/WSL2
+                        # drivers do not need to import a worker-owned CUDA
+                        # memory handle.
+                        result = _prepare_worker_output_for_parent(out_batch.output, kwargs["fastvideo_args"])
                         extra = out_batch.extra or {}
-                        extra["peak_memory_mb"] = (torch.cuda.max_memory_allocated() /
-                                                   (1024 * 1024) if torch.cuda.is_available() else 0.0)
+                        extra["peak_memory_mb"] = torch.cuda.max_memory_allocated() / (1024 * 1024)
                         payload = {
-                            "output_batch": out_tensor,
+                            "output_batch": result,
                             "logging_info": log_info,
                             "extra": extra,
                             "trajectory_latents": out_batch.trajectory_latents,
@@ -737,7 +790,9 @@ class WorkerMultiprocProc:
                         self.pipe.send(_copy_mps_tensors_to_cpu(payload) if current_platform.is_mps() else payload)
                         continue
 
-                self.pipe.send(self.worker.execute_method(method, *args, **kwargs))
+                # Stay referenced until the next RPC: the parent may import CUDA tensors in it over IPC.
+                result = self.worker.execute_method(method, *args, **kwargs)
+                self.pipe.send(result)
             except EOFError:
                 logger.info("Worker %d RPC pipe closed; exiting event loop", self.rank)
                 break
@@ -798,6 +853,7 @@ class WorkerMultiprocProc:
         if log_queue is None:
             return
         fv_logger = logging.getLogger("fastvideo")
+        # Remove initial handler if present (from worker_main) to avoid duplicates
         if self._initial_log_handler is not None:
             fv_logger.removeHandler(self._initial_log_handler)
             self._initial_log_handler = None
@@ -822,4 +878,5 @@ class WorkerMultiprocProc:
 
 
 def set_multiproc_executor_envs() -> None:
+    """Called by the parent process before worker processes are created."""
     force_spawn()

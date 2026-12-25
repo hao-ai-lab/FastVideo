@@ -23,6 +23,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         self.pynccl_comm: PyNcclCommunicator | None = (PyNcclCommunicator(group=self.cpu_group, device=self.device)
                                                        if self.world_size > 1 else None)
+        # Capability is agreed once; the persistent window arms on first use.
         self.ulysses_a2a = maybe_create_helper(self.cpu_group, self.device_group, self.world_size, self.device,
                                                self.pynccl_comm)
 
@@ -31,6 +32,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
         assert comm is not None
         result = comm.all_reduce(input_, op=op)
         if result is None:
+            # fall back to the default all-reduce using PyTorch.
+            # this usually happens during testing.
+            # when we run the model, allreduce only happens for the TP
+            # group, where we always have either custom allreduce or pynccl.
             result = input_.clone()
             dist.all_reduce(result, group=self.device_group, op=op)
         return result
@@ -43,6 +48,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         return super().all_to_all_4D(input_, scatter_dim, gather_dim)
 
     def send(self, tensor: torch.Tensor, dst: int | None = None) -> None:
+        """NOTE: `dst` is the local rank of the destination rank."""
         target = (self.rank_in_group + 1) % self.world_size if dst is None else dst
         comm = self.pynccl_comm
         if comm is not None and not comm.disabled:
@@ -51,6 +57,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             dist.send(tensor, self.ranks[target], self.device_group)
 
     def recv(self, size: torch.Size, dtype: torch.dtype, src: int | None = None) -> torch.Tensor:
+        """NOTE: `src` is the local rank of the source rank."""
         source = (self.rank_in_group - 1) % self.world_size if src is None else src
         buf = torch.empty(size, dtype=dtype, device=self.device)
         comm = self.pynccl_comm

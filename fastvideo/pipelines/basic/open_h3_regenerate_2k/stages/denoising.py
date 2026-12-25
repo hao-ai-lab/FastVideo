@@ -25,6 +25,8 @@ logger = init_logger(__name__)
 
 
 class Regenerate2KDenoisingStage(PipelineStage):
+    """Euler steps over the refine sigmas with the video clock at ``1 - sigma`` and the silent audio held clean."""
+
     performance_component_metric = "dit_time_s"
 
     def __init__(self, transformer: Any, curve: SharpCurveBranches, start_sigma: float | None) -> None:
@@ -100,6 +102,7 @@ class Regenerate2KDenoisingStage(PipelineStage):
         layout = batch.extra.get(MINIMAX_H3_LAYOUT_KEY)
         if not isinstance(layout, MiniMaxH3PackedLayout):
             raise ValueError("The MiniMax-H3 packed layout is missing before denoising.")
+        # Sol-Attn keeps the leading [text | reference | condition | audio] rows exact as sinks.
         from fastvideo.models.dits.minimax_h3_sol_attn import set_sink_tokens
 
         ref_rows = sum(int(r) for _, r, _ in getattr(layout, "reference_segments", ()))
@@ -109,6 +112,8 @@ class Regenerate2KDenoisingStage(PipelineStage):
         device = get_local_torch_device()
         sigmas = refine_sigmas(batch.num_inference_steps, self.start_sigma)
         state = batch.latents.to(device)
+        # Same VSA metadata builder and packed segments as MiniMax-H3's own denoising stage, so the refine sees the same
+        # sparse layout its t2v runs do; the refine layout is a single generated-video region (no reference rows).
         vsa = None
         if (builder := _h3_vsa_metadata_builder(transformer, fastvideo_args)) is not None:
             patch = fastvideo_args.pipeline_config.dit_config.patch_size
@@ -121,6 +126,7 @@ class Regenerate2KDenoisingStage(PipelineStage):
         full_offload = bool(
             getattr(fastvideo_args, "dit_cpu_offload",
                     False)) and not layerwise and not bool(getattr(fastvideo_args, "use_fsdp_inference", False))
+        # At 133k tokens PyTorch's default SDPA dispatch picks its flash kernel, 3x slower than cuDNN on B200.
         ctx = sdpa_kernel(SDPBackend.CUDNN_ATTENTION) if device.type == "cuda" else contextlib.nullcontext()
         try:
             if full_offload:

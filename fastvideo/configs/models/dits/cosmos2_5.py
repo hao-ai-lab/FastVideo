@@ -2,10 +2,44 @@
 from dataclasses import dataclass, field
 
 from fastvideo.configs.models.dits.base import DiTArchConfig, DiTConfig
+from fastvideo.configs.models.dits.cosmos import _cosmos_lora_param_names_mapping, is_transformer_blocks
 
 
-def is_transformer_blocks(n: str, m) -> bool:
-    return "transformer_blocks" in n and str.isdigit(n.split(".")[-1])
+def _cosmos25_param_names_mapping() -> dict[str, str]:
+    """Remove the official checkpoint's ``net.`` prefix and map its structure to FastVideo's.
+
+    Two groups of official keys are not mapped and can be safely ignored: ``net.pos_embedder.*``, which
+    Cosmos25RotaryPosEmbed.forward() computes, and ``net.accum_*`` (training metadata), skipped at load.
+    """
+    src, dst = r"^net\.blocks\.(\d+)", r"transformer_blocks.\1"
+    mapping = {
+        r"^net\.x_embedder\.proj\.1\.(.*)$": r"patch_embed.proj.\1",
+        r"^net\.t_embedder\.1\.linear_1\.(.*)$": r"time_embed.t_embedder.linear_1.\1",
+        r"^net\.t_embedder\.1\.linear_2\.(.*)$": r"time_embed.t_embedder.linear_2.\1",
+        r"^net\.t_embedding_norm\.(.*)$": r"time_embed.norm.\1",
+        r"^net\.crossattn_proj\.0\.weight$": r"crossattn_proj.0.weight",
+        r"^net\.crossattn_proj\.0\.bias$": r"crossattn_proj.0.bias",
+    }
+    for attn, target in (("self_attn", "attn1"), ("cross_attn", "attn2")):
+        for proj, name in (("q_proj", "to_q"), ("k_proj", "to_k"), ("v_proj", "to_v"), ("output_proj", "to_out")):
+            mapping[rf"{src}\.{attn}\.{proj}\.(.*)$"] = rf"{dst}.{target}.{name}.\2"
+        # _extra_state is internal PyTorch RMSNorm state, recomputed automatically.
+        for leaf in ("weight", "_extra_state"):
+            for axis in "qk":
+                mapping[rf"{src}\.{attn}\.{axis}_norm\.{leaf}$"] = rf"{dst}.{target}.norm_{axis}.{leaf}"
+    mapping[rf"{src}\.mlp\.layer1\.(.*)$"] = rf"{dst}.mlp.fc_in.\2"
+    mapping[rf"{src}\.mlp\.layer2\.(.*)$"] = rf"{dst}.mlp.fc_out.\2"
+    # The AdaLN-LoRA modulations sit at the block level, not inside the norm layers.
+    parts = ("self_attn", "cross_attn", "mlp")
+    for part in parts:
+        for i in (1, 2):
+            mapping[rf"{src}\.adaln_modulation_{part}\.{i}\.(.*)$"] = rf"{dst}.adaln_modulation_{part}.{i}.\2"
+    for i, part in enumerate(parts, start=1):
+        mapping[rf"{src}\.layer_norm_{part}\._extra_state$"] = rf"{dst}.norm{i}.norm._extra_state"
+    mapping[r"^net\.final_layer\.linear\.(.*)$"] = r"final_layer.proj_out.\1"
+    for i in (1, 2):
+        mapping[rf"^net\.final_layer\.adaln_modulation\.{i}\.(.*)$"] = rf"final_layer.linear_{i}.\1"
+    return mapping
 
 
 @dataclass
@@ -13,101 +47,9 @@ class Cosmos25ArchConfig(DiTArchConfig):
     """Configuration for Cosmos 2.5 architecture (MiniTrainDIT)."""
 
     _fsdp_shard_conditions: list = field(default_factory=lambda: [is_transformer_blocks])
+    param_names_mapping: dict = field(default_factory=_cosmos25_param_names_mapping)
+    lora_param_names_mapping: dict = field(default_factory=lambda: _cosmos_lora_param_names_mapping("mlp"))
 
-    param_names_mapping: dict = field(
-        default_factory=lambda: {
-            # Remove "net." prefix and map official structure to FastVideo
-            # Patch embedding: net.x_embedder.proj.1.weight -> patch_embed.proj.weight
-            r"^net\.x_embedder\.proj\.1\.(.*)$": r"patch_embed.proj.\1",
-
-            # Time embedding: net.t_embedder.1.linear_1.weight -> time_embed.t_embedder.linear_1.weight
-            r"^net\.t_embedder\.1\.linear_1\.(.*)$": r"time_embed.t_embedder.linear_1.\1",
-            r"^net\.t_embedder\.1\.linear_2\.(.*)$": r"time_embed.t_embedder.linear_2.\1",
-            # Time embedding norm: net.t_embedding_norm.weight -> time_embed.norm.weight
-            # Note: This also handles _extra_state if present
-            r"^net\.t_embedding_norm\.(.*)$": r"time_embed.norm.\1",
-
-            # Cross-attention projection (optional): net.crossattn_proj.0.weight -> crossattn_proj.0.weight
-            r"^net\.crossattn_proj\.0\.weight$": r"crossattn_proj.0.weight",
-            r"^net\.crossattn_proj\.0\.bias$": r"crossattn_proj.0.bias",
-
-            # Transformer blocks: net.blocks.N -> transformer_blocks.N
-            # Self-attention (self_attn -> attn1)
-            r"^net\.blocks\.(\d+)\.self_attn\.q_proj\.(.*)$": r"transformer_blocks.\1.attn1.to_q.\2",
-            r"^net\.blocks\.(\d+)\.self_attn\.k_proj\.(.*)$": r"transformer_blocks.\1.attn1.to_k.\2",
-            r"^net\.blocks\.(\d+)\.self_attn\.v_proj\.(.*)$": r"transformer_blocks.\1.attn1.to_v.\2",
-            r"^net\.blocks\.(\d+)\.self_attn\.output_proj\.(.*)$": r"transformer_blocks.\1.attn1.to_out.\2",
-            r"^net\.blocks\.(\d+)\.self_attn\.q_norm\.weight$": r"transformer_blocks.\1.attn1.norm_q.weight",
-            r"^net\.blocks\.(\d+)\.self_attn\.k_norm\.weight$": r"transformer_blocks.\1.attn1.norm_k.weight",
-            # RMSNorm _extra_state keys (internal PyTorch state, will be recomputed automatically)
-            r"^net\.blocks\.(\d+)\.self_attn\.q_norm\._extra_state$":
-            r"transformer_blocks.\1.attn1.norm_q._extra_state",
-            r"^net\.blocks\.(\d+)\.self_attn\.k_norm\._extra_state$":
-            r"transformer_blocks.\1.attn1.norm_k._extra_state",
-
-            # Cross-attention (cross_attn -> attn2)
-            r"^net\.blocks\.(\d+)\.cross_attn\.q_proj\.(.*)$": r"transformer_blocks.\1.attn2.to_q.\2",
-            r"^net\.blocks\.(\d+)\.cross_attn\.k_proj\.(.*)$": r"transformer_blocks.\1.attn2.to_k.\2",
-            r"^net\.blocks\.(\d+)\.cross_attn\.v_proj\.(.*)$": r"transformer_blocks.\1.attn2.to_v.\2",
-            r"^net\.blocks\.(\d+)\.cross_attn\.output_proj\.(.*)$": r"transformer_blocks.\1.attn2.to_out.\2",
-            r"^net\.blocks\.(\d+)\.cross_attn\.q_norm\.weight$": r"transformer_blocks.\1.attn2.norm_q.weight",
-            r"^net\.blocks\.(\d+)\.cross_attn\.k_norm\.weight$": r"transformer_blocks.\1.attn2.norm_k.weight",
-            # RMSNorm _extra_state keys for cross-attention
-            r"^net\.blocks\.(\d+)\.cross_attn\.q_norm\._extra_state$":
-            r"transformer_blocks.\1.attn2.norm_q._extra_state",
-            r"^net\.blocks\.(\d+)\.cross_attn\.k_norm\._extra_state$":
-            r"transformer_blocks.\1.attn2.norm_k._extra_state",
-
-            # MLP: net.blocks.N.mlp.layer1 -> transformer_blocks.N.mlp.fc_in
-            r"^net\.blocks\.(\d+)\.mlp\.layer1\.(.*)$": r"transformer_blocks.\1.mlp.fc_in.\2",
-            r"^net\.blocks\.(\d+)\.mlp\.layer2\.(.*)$": r"transformer_blocks.\1.mlp.fc_out.\2",
-
-            # AdaLN-LoRA modulations: net.blocks.N.adaln_modulation_* -> transformer_blocks.N.adaln_modulation_*
-            # These are now at the block level, not inside norm layers
-            r"^net\.blocks\.(\d+)\.adaln_modulation_self_attn\.1\.(.*)$":
-            r"transformer_blocks.\1.adaln_modulation_self_attn.1.\2",
-            r"^net\.blocks\.(\d+)\.adaln_modulation_self_attn\.2\.(.*)$":
-            r"transformer_blocks.\1.adaln_modulation_self_attn.2.\2",
-            r"^net\.blocks\.(\d+)\.adaln_modulation_cross_attn\.1\.(.*)$":
-            r"transformer_blocks.\1.adaln_modulation_cross_attn.1.\2",
-            r"^net\.blocks\.(\d+)\.adaln_modulation_cross_attn\.2\.(.*)$":
-            r"transformer_blocks.\1.adaln_modulation_cross_attn.2.\2",
-            r"^net\.blocks\.(\d+)\.adaln_modulation_mlp\.1\.(.*)$": r"transformer_blocks.\1.adaln_modulation_mlp.1.\2",
-            r"^net\.blocks\.(\d+)\.adaln_modulation_mlp\.2\.(.*)$": r"transformer_blocks.\1.adaln_modulation_mlp.2.\2",
-
-            # Layer norms: net.blocks.N.layer_norm_* -> transformer_blocks.N.norm*.norm
-            r"^net\.blocks\.(\d+)\.layer_norm_self_attn\._extra_state$":
-            r"transformer_blocks.\1.norm1.norm._extra_state",
-            r"^net\.blocks\.(\d+)\.layer_norm_cross_attn\._extra_state$":
-            r"transformer_blocks.\1.norm2.norm._extra_state",
-            r"^net\.blocks\.(\d+)\.layer_norm_mlp\._extra_state$": r"transformer_blocks.\1.norm3.norm._extra_state",
-
-            # Final layer: net.final_layer.linear -> final_layer.proj_out
-            r"^net\.final_layer\.linear\.(.*)$": r"final_layer.proj_out.\1",
-            # Final layer AdaLN-LoRA: net.final_layer.adaln_modulation -> final_layer.linear_*
-            r"^net\.final_layer\.adaln_modulation\.1\.(.*)$": r"final_layer.linear_1.\1",
-            r"^net\.final_layer\.adaln_modulation\.2\.(.*)$": r"final_layer.linear_2.\1",
-
-            # Note: The following keys from official checkpoint are NOT mapped and can be safely ignored:
-            # - net.pos_embedder.* (seq, dim_spatial_range, dim_temporal_range) - These are computed dynamically
-            #   in FastVideo's Cosmos25RotaryPosEmbed forward() method, so they don't need to be loaded.
-            # - net.accum_* keys (training metadata) - These are skipped during checkpoint loading.
-        })
-
-    lora_param_names_mapping: dict = field(
-        default_factory=lambda: {
-            r"^transformer_blocks\.(\d+)\.attn1\.to_q\.(.*)$": r"transformer_blocks.\1.attn1.to_q.\2",
-            r"^transformer_blocks\.(\d+)\.attn1\.to_k\.(.*)$": r"transformer_blocks.\1.attn1.to_k.\2",
-            r"^transformer_blocks\.(\d+)\.attn1\.to_v\.(.*)$": r"transformer_blocks.\1.attn1.to_v.\2",
-            r"^transformer_blocks\.(\d+)\.attn1\.to_out\.(.*)$": r"transformer_blocks.\1.attn1.to_out.\2",
-            r"^transformer_blocks\.(\d+)\.attn2\.to_q\.(.*)$": r"transformer_blocks.\1.attn2.to_q.\2",
-            r"^transformer_blocks\.(\d+)\.attn2\.to_k\.(.*)$": r"transformer_blocks.\1.attn2.to_k.\2",
-            r"^transformer_blocks\.(\d+)\.attn2\.to_v\.(.*)$": r"transformer_blocks.\1.attn2.to_v.\2",
-            r"^transformer_blocks\.(\d+)\.attn2\.to_out\.(.*)$": r"transformer_blocks.\1.attn2.to_out.\2",
-            r"^transformer_blocks\.(\d+)\.mlp\.(.*)$": r"transformer_blocks.\1.mlp.\2",
-        })
-
-    # Cosmos 2.5 specific config parameters
     in_channels: int = 16
     out_channels: int = 16
     num_attention_heads: int = 16
@@ -140,7 +82,6 @@ class Cosmos25ArchConfig(DiTArchConfig):
 
 @dataclass
 class Cosmos25_14BArchConfig(Cosmos25ArchConfig):
-    """Configuration for Cosmos 2.5 14B architecture."""
     num_attention_heads: int = 40
     attention_head_dim: int = 128  # 5120 / 40
     num_layers: int = 36
@@ -148,13 +89,11 @@ class Cosmos25_14BArchConfig(Cosmos25ArchConfig):
 
 @dataclass
 class Cosmos25VideoConfig(DiTConfig):
-    """Configuration for Cosmos 2.5 video generation model."""
     arch_config: DiTArchConfig = field(default_factory=Cosmos25ArchConfig)
     prefix: str = "Cosmos25"
 
 
 @dataclass
 class Cosmos25_14BVideoConfig(DiTConfig):
-    """Configuration for Cosmos 2.5 14B video generation model."""
     arch_config: DiTArchConfig = field(default_factory=Cosmos25_14BArchConfig)
     prefix: str = "Cosmos25"

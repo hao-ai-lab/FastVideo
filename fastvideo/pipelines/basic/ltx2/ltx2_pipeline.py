@@ -22,14 +22,10 @@ logger = init_logger(__name__)
 def _resolve_refine_path(model_path: str, value: str | None) -> str | None:
     """Resolve a refine component path, preferring paths inside the local
     model snapshot when the value is relative."""
-    if value is None:
-        return None
-    if os.path.isabs(value):
+    if value is None or os.path.isabs(value):
         return value
     candidate = os.path.join(model_path, value)
-    if os.path.exists(candidate):
-        return candidate
-    return value
+    return candidate if os.path.exists(candidate) else value
 
 
 def _resolve_refine_upsampler_path(model_path: str, model_index: dict[str, Any]) -> str | None:
@@ -52,127 +48,110 @@ def _resolve_refine_upsampler_path(model_path: str, model_index: dict[str, Any])
     return path
 
 
+def _apply_model_index_refine_defaults(model_path: str, model_index: dict[str, Any], args: FastVideoArgs) -> None:
+    """Apply the optional refine defaults that distilled checkpoints embed in model_index.json
+    so the pipeline can self-configure without explicit user kwargs."""
+
+    def apply_path(name: str) -> None:
+        if getattr(args, name) is None and getattr(args, f"ltx2_{name}") is None:
+            setattr(args, f"ltx2_{name}", _resolve_refine_path(model_path, model_index.get(f"fastvideo_{name}")))
+
+    if model_index.get("fastvideo_refine_enabled") is True and args.refine_enabled is None:
+        args.ltx2_refine_enabled = True
+    if args.refine_upsampler_path is None and args.ltx2_refine_upsampler_path is None:
+        args.ltx2_refine_upsampler_path = _resolve_refine_upsampler_path(model_path, model_index)
+    apply_path("refine_transformer_path")
+    apply_path("refine_lora_path")
+
+    # Only when the caller set neither refine_num_inference_steps nor its LTX-2-specific form, so a
+    # bundled default never overwrites explicit intent (e.g. requesting 2-step refinement).
+    steps = model_index.get("fastvideo_refine_num_inference_steps")
+    if (steps is not None and args.refine_num_inference_steps is None
+            and args.ltx2_refine_num_inference_steps == FastVideoArgs.ltx2_refine_num_inference_steps):
+        args.ltx2_refine_num_inference_steps = int(steps)
+    guidance_scale = model_index.get("fastvideo_refine_guidance_scale")
+    if guidance_scale is not None and args.refine_guidance_scale is None:
+        args.ltx2_refine_guidance_scale = float(guidance_scale)
+    add_noise = model_index.get("fastvideo_refine_add_noise")
+    if add_noise is not None and args.refine_add_noise is None:
+        args.ltx2_refine_add_noise = bool(add_noise)
+    apply_path("refine_noise_path")
+    apply_path("refine_audio_noise_path")
+
+
+def _refine_sigmas(steps: int) -> list[float]:
+    """Stage-2 sigma schedule for the two explicitly tested step counts.
+
+    3 steps is the official distilled schedule; 2 steps is a custom reduced schedule for
+    faster experimentation. Other values are intentionally rejected to avoid silent
+    quality regressions.
+    """
+    if steps == 3:
+        return STAGE_2_DISTILLED_SIGMA_VALUES
+    if steps == 2:
+        # Explicitly omits 0.725.
+        return [STAGE_2_DISTILLED_SIGMA_VALUES[i] for i in (0, 2, 3)]
+    logger.warning(
+        "For LTX-2 refinement, "
+        "ltx2_refine_num_inference_steps=%s is not a tested "
+        "setting. Using denoising steps other than 2 or 3 "
+        "may cause quality degradation.",
+        steps,
+    )
+    raise ValueError("LTX-2 refinement supports only 2 or 3 denoising steps.")
+
+
 class LTX2Pipeline(LoRAPipeline):
 
-    _required_config_modules = [
-        "text_encoder",
-        "tokenizer",
-        "transformer",
-        "vae",
-        "audio_vae",
-        "vocoder",
-    ]
+    _required_config_modules = ["text_encoder", "tokenizer", "transformer", "vae", "audio_vae", "vocoder"]
 
     def create_pipeline_stages(self, fastvideo_args: FastVideoArgs):
         refine_enabled = fastvideo_args.ltx2_refine_enabled
 
+        self.add_stage("input_validation_stage", InputValidationStage())
+        transformer, vae = self.get_module("transformer"), self.get_module("vae")
         self.add_stage(
-            stage_name="input_validation_stage",
-            stage=InputValidationStage(),
+            "prompt_encoding_stage",
+            LTX2TextEncodingStage(text_encoders=[self.get_module("text_encoder")],
+                                  tokenizers=[self.get_module("tokenizer")]),
         )
-
-        self.add_stage(
-            stage_name="prompt_encoding_stage",
-            stage=LTX2TextEncodingStage(
-                text_encoders=[self.get_module("text_encoder")],
-                tokenizers=[self.get_module("tokenizer")],
-            ),
-        )
+        if refine_enabled:
+            self.add_stage("ltx2_refine_init_stage", LTX2RefineInitStage())
+        self.add_stage("latent_preparation_stage", LTX2LatentPreparationStage(transformer=transformer, vae=vae))
+        self.add_stage("denoising_stage", LTX2DenoisingStage(transformer=transformer))
 
         if refine_enabled:
+            stage2_sigmas = _refine_sigmas(fastvideo_args.ltx2_refine_num_inference_steps)
+            transformer_refine = self.get_module("transformer_refine", transformer)
             self.add_stage(
-                stage_name="ltx2_refine_init_stage",
-                stage=LTX2RefineInitStage(),
-            )
-
-        self.add_stage(
-            stage_name="latent_preparation_stage",
-            stage=LTX2LatentPreparationStage(
-                transformer=self.get_module("transformer"),
-                vae=self.get_module("vae"),
-            ),
-        )
-
-        self.add_stage(
-            stage_name="denoising_stage",
-            stage=LTX2DenoisingStage(transformer=self.get_module("transformer"), ),
-        )
-
-        if refine_enabled:
-            stage2_steps = fastvideo_args.ltx2_refine_num_inference_steps
-            # LTX-2 refine currently supports two explicitly tested step
-            # counts:
-            # - 3 steps: official distilled schedule
-            # - 2 steps: custom reduced schedule used for faster
-            #   experimentation
-            # Other values are intentionally rejected to avoid silent
-            # quality regressions.
-            if stage2_steps == 3:
-                # Official distilled stage-2 refine schedule.
-                stage2_sigmas = STAGE_2_DISTILLED_SIGMA_VALUES
-            elif stage2_steps == 2:
-                # Reduced 2-step refine schedule (explicitly omits 0.725).
-                stage2_sigmas = [
-                    STAGE_2_DISTILLED_SIGMA_VALUES[0],
-                    STAGE_2_DISTILLED_SIGMA_VALUES[2],
-                    STAGE_2_DISTILLED_SIGMA_VALUES[3],
-                ]
-            else:
-                logger.warning(
-                    "For LTX-2 refinement, "
-                    "ltx2_refine_num_inference_steps=%s is not a tested "
-                    "setting. Using denoising steps other than 2 or 3 "
-                    "may cause quality degradation.",
-                    stage2_steps,
-                )
-                raise ValueError("LTX-2 refinement supports only 2 or 3 denoising "
-                                 "steps.")
-
-            transformer_refine = self.get_module("transformer_refine", self.get_module("transformer"))
-
-            self.add_stage(
-                stage_name="ltx2_upsample_stage",
-                stage=LTX2UpsampleStage(
+                "ltx2_upsample_stage",
+                LTX2UpsampleStage(
                     upsampler=self.get_module("spatial_upsampler"),
-                    vae=self.get_module("vae"),
+                    vae=vae,
                     transformer=transformer_refine,
                     sigmas=stage2_sigmas,
                     add_noise=fastvideo_args.ltx2_refine_add_noise,
                 ),
             )
-
             if fastvideo_args.ltx2_refine_lora_path:
-                self.add_stage(
-                    stage_name="ltx2_refine_lora_stage",
-                    stage=LTX2RefineLoRAStage(
-                        pipeline=self,
-                        lora_path=fastvideo_args.ltx2_refine_lora_path,
-                    ),
-                )
-
+                self.add_stage("ltx2_refine_lora_stage",
+                               LTX2RefineLoRAStage(pipeline=self, lora_path=fastvideo_args.ltx2_refine_lora_path))
             self.add_stage(
-                stage_name="ltx2_refine_denoising_stage",
-                stage=LTX2DenoisingStage(
+                "ltx2_refine_denoising_stage",
+                LTX2DenoisingStage(
                     transformer=transformer_refine,
                     sigmas_override=stage2_sigmas,
                     num_inference_steps_override=len(stage2_sigmas) - 1,
-                    force_guidance_scale=(fastvideo_args.ltx2_refine_guidance_scale),
+                    force_guidance_scale=fastvideo_args.ltx2_refine_guidance_scale,
                     initial_audio_latents_key="ltx2_audio_latents",
                 ),
             )
 
         self.add_stage(
-            stage_name="audio_decoding_stage",
-            stage=LTX2AudioDecodingStage(
-                audio_decoder=self.get_module("audio_vae"),
-                vocoder=self.get_module("vocoder"),
-            ),
+            "audio_decoding_stage",
+            LTX2AudioDecodingStage(audio_decoder=self.get_module("audio_vae"), vocoder=self.get_module("vocoder")),
         )
-
-        self.add_stage(
-            stage_name="decoding_stage",
-            stage=DecodingStage(vae=self.get_module("vae")),
-        )
+        self.add_stage("decoding_stage", DecodingStage(vae=vae))
 
     def initialize_pipeline(self, fastvideo_args: FastVideoArgs):
         tokenizer = self.get_module("tokenizer")
@@ -189,39 +168,7 @@ class LTX2Pipeline(LoRAPipeline):
         model_index = self._load_config(self.model_path)
         logger.info("Loading pipeline modules from config: %s", model_index)
 
-        # Apply optional FastVideo-specific refine defaults embedded in
-        # model_index.json. These are bundled with distilled checkpoints
-        # so the pipeline can self-configure without explicit user kwargs.
-        if (model_index.get("fastvideo_refine_enabled") is True and fastvideo_args.refine_enabled is None):
-            fastvideo_args.ltx2_refine_enabled = True
-        if (fastvideo_args.refine_upsampler_path is None and fastvideo_args.ltx2_refine_upsampler_path is None):
-            fastvideo_args.ltx2_refine_upsampler_path = (_resolve_refine_upsampler_path(self.model_path, model_index))
-        if (fastvideo_args.refine_transformer_path is None and fastvideo_args.ltx2_refine_transformer_path is None):
-            fastvideo_args.ltx2_refine_transformer_path = (_resolve_refine_path(
-                self.model_path, model_index.get("fastvideo_refine_transformer_path")))
-        if (fastvideo_args.refine_lora_path is None and fastvideo_args.ltx2_refine_lora_path is None):
-            fastvideo_args.ltx2_refine_lora_path = _resolve_refine_path(self.model_path,
-                                                                        model_index.get("fastvideo_refine_lora_path"))
-        if (fastvideo_args.refine_num_inference_steps is None
-                and fastvideo_args.ltx2_refine_num_inference_steps == FastVideoArgs.ltx2_refine_num_inference_steps
-                and model_index.get("fastvideo_refine_num_inference_steps") is not None):
-            # Only apply the model-index default when the caller didn't
-            # explicitly set either refine_num_inference_steps (generic)
-            # or ltx2_refine_num_inference_steps (LTX-2-specific). This
-            # prevents bundled defaults from overwriting explicit caller
-            # intent (e.g. requesting 2-step refinement).
-            fastvideo_args.ltx2_refine_num_inference_steps = int(model_index["fastvideo_refine_num_inference_steps"])
-        if (fastvideo_args.refine_guidance_scale is None
-                and model_index.get("fastvideo_refine_guidance_scale") is not None):
-            fastvideo_args.ltx2_refine_guidance_scale = float(model_index["fastvideo_refine_guidance_scale"])
-        if (fastvideo_args.refine_add_noise is None and model_index.get("fastvideo_refine_add_noise") is not None):
-            fastvideo_args.ltx2_refine_add_noise = bool(model_index["fastvideo_refine_add_noise"])
-        if (fastvideo_args.refine_noise_path is None and fastvideo_args.ltx2_refine_noise_path is None):
-            fastvideo_args.ltx2_refine_noise_path = _resolve_refine_path(self.model_path,
-                                                                         model_index.get("fastvideo_refine_noise_path"))
-        if (fastvideo_args.refine_audio_noise_path is None and fastvideo_args.ltx2_refine_audio_noise_path is None):
-            fastvideo_args.ltx2_refine_audio_noise_path = (_resolve_refine_path(
-                self.model_path, model_index.get("fastvideo_refine_audio_noise_path")))
+        _apply_model_index_refine_defaults(self.model_path, model_index, fastvideo_args)
 
         model_index.pop("_class_name")
         model_index.pop("_diffusers_version")
@@ -230,8 +177,18 @@ class LTX2Pipeline(LoRAPipeline):
         if len(model_index) <= 1:
             raise ValueError("model_index.json must contain at least one pipeline module")
 
+        def load(module_name: str, path: str, library: str) -> Any:
+            return PipelineComponentLoader.load_module(
+                module_name=module_name,
+                component_model_path=path,
+                transformers_or_diffusers=library,
+                fastvideo_args=fastvideo_args,
+            )
+
+        preloaded = loaded_modules or {}
         required_modules = self.required_config_modules
         modules: dict[str, Any] = {}
+        gemma_path = os.path.join(self.model_path, "text_encoder", "gemma")
 
         for module_name, module_spec in model_index.items():
             if not isinstance(module_spec, list) or len(module_spec) < 1:
@@ -243,32 +200,22 @@ class LTX2Pipeline(LoRAPipeline):
                 continue
             if module_name not in required_modules:
                 continue
-            if loaded_modules is not None and module_name in loaded_modules:
-                modules[module_name] = loaded_modules[module_name]
+            if module_name in preloaded:
+                modules[module_name] = preloaded[module_name]
                 continue
 
             component_model_path = os.path.join(self.model_path, module_name)
             if module_name == "tokenizer" and not os.path.isdir(component_model_path):
-                gemma_path = os.path.join(self.model_path, "text_encoder", "gemma")
-                if os.path.isdir(gemma_path):
-                    component_model_path = gemma_path
-                else:
+                if not os.path.isdir(gemma_path):
                     raise ValueError("Tokenizer directory missing and Gemma weights "
                                      "were not found.")
+                component_model_path = gemma_path
 
-            module = PipelineComponentLoader.load_module(
-                module_name=module_name,
-                component_model_path=component_model_path,
-                transformers_or_diffusers=transformers_or_diffusers,
-                fastvideo_args=fastvideo_args,
-            )
+            modules[module_name] = load(module_name, component_model_path, transformers_or_diffusers)
             logger.info("Loaded module %s from %s", module_name, component_model_path)
-            modules[module_name] = module
 
-        if "tokenizer" in required_modules and "tokenizer" not in modules:
-            gemma_path = os.path.join(self.model_path, "text_encoder", "gemma")
-            if os.path.isdir(gemma_path):
-                modules["tokenizer"] = AutoTokenizer.from_pretrained(gemma_path, local_files_only=True)
+        if "tokenizer" in required_modules and "tokenizer" not in modules and os.path.isdir(gemma_path):
+            modules["tokenizer"] = AutoTokenizer.from_pretrained(gemma_path, local_files_only=True)
 
         for module_name in required_modules:
             if module_name not in modules or modules[module_name] is None:
@@ -287,30 +234,18 @@ class LTX2Pipeline(LoRAPipeline):
             if not os.path.exists(config_path):
                 raise ValueError("ltx2_refine_upsampler_path must contain a Diffusers "
                                  f"config.json; missing {config_path}")
-            if (loaded_modules is not None and "spatial_upsampler" in loaded_modules):
-                modules["spatial_upsampler"] = loaded_modules["spatial_upsampler"]
+            if "spatial_upsampler" in preloaded:
+                modules["spatial_upsampler"] = preloaded["spatial_upsampler"]
             else:
-                modules["spatial_upsampler"] = (PipelineComponentLoader.load_module(
-                    module_name="spatial_upsampler",
-                    component_model_path=upsampler_path,
-                    transformers_or_diffusers="diffusers",
-                    fastvideo_args=fastvideo_args,
-                ))
+                modules["spatial_upsampler"] = load("spatial_upsampler", upsampler_path, "diffusers")
             logger.info("Loaded module spatial_upsampler from %s", upsampler_path)
 
-            if (loaded_modules is not None and "transformer_refine" in loaded_modules):
-                modules["transformer_refine"] = loaded_modules["transformer_refine"]
-            elif fastvideo_args.ltx2_refine_transformer_path:
-                modules["transformer_refine"] = (PipelineComponentLoader.load_module(
-                    module_name="transformer_refine",
-                    component_model_path=(fastvideo_args.ltx2_refine_transformer_path),
-                    transformers_or_diffusers="diffusers",
-                    fastvideo_args=fastvideo_args,
-                ))
-                logger.info(
-                    "Loaded module transformer_refine from %s",
-                    fastvideo_args.ltx2_refine_transformer_path,
-                )
+            transformer_path = fastvideo_args.ltx2_refine_transformer_path
+            if "transformer_refine" in preloaded:
+                modules["transformer_refine"] = preloaded["transformer_refine"]
+            elif transformer_path:
+                modules["transformer_refine"] = load("transformer_refine", transformer_path, "diffusers")
+                logger.info("Loaded module transformer_refine from %s", transformer_path)
 
         return modules
 

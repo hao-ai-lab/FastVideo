@@ -3,11 +3,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
-import hashlib
-import math
 from typing import Any
 
 import torch
@@ -17,11 +17,7 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Replicate
 
 from fastvideo.distributed import get_local_torch_device
-from fastvideo.layers.lora.linear import (
-    BaseLayerWithLoRA,
-    get_lora_layer,
-    replace_submodule,
-)
+from fastvideo.layers.lora.linear import BaseLayerWithLoRA, get_lora_layer, replace_submodule
 from fastvideo.logger import init_logger
 
 logger = init_logger(__name__)
@@ -50,9 +46,7 @@ LORA_MISSING_PARAMETER_INITIALIZER_ATTR = "_fastvideo_missing_parameter_initiali
 
 @dataclass
 class LoraConfig:
-    """Structured LoRA settings for one ``fastvideo.train`` model role.
-
-    Parsed from the nested ``models.<role>.lora`` YAML block::
+    """Structured LoRA settings for one model role, from ``models.<role>.lora``::
 
         lora:
           enable: true                       # default false
@@ -60,10 +54,8 @@ class LoraConfig:
           alpha: 32                          # defaults to rank when omitted
           target_modules: [to_q, to_k, to_v, to_out]
 
-    ``enable`` is an explicit on/off switch so a config states its intent
-    plainly: the presence of ``rank`` alone never silently flips a run into
-    LoRA-only training.  When ``enable`` is false a still-present ``rank`` is
-    ignored (with an INFO log), so a configured-but-off block is valid.
+    ``rank`` alone never silently flips a run into LoRA-only training: without
+    ``enable`` it is ignored (with an INFO log), so a configured-but-off block is valid.
     """
 
     enable: bool = False
@@ -92,22 +84,12 @@ class LoraConfig:
                 "trainable path).", self.rank)
 
     @classmethod
-    def coerce(
-        cls,
-        obj: LoraConfig | dict[str, Any] | None,
-    ) -> LoraConfig | None:
-        """Normalize a raw YAML mapping (or existing config) into a LoraConfig.
-
-        Returns ``None`` when no ``lora`` block was given, which callers treat
-        as "LoRA not configured" — identical in effect to ``enable: false``.
-        """
-        if obj is None:
-            return None
-        if isinstance(obj, LoraConfig):
+    def coerce(cls, obj: LoraConfig | dict[str, Any] | None) -> LoraConfig | None:
+        """Normalize a raw YAML mapping into a LoraConfig; ``None`` means LoRA is not configured."""
+        if obj is None or isinstance(obj, LoraConfig):
             return obj
         if not isinstance(obj, dict):
-            raise TypeError("models.<role>.lora must be a mapping or LoraConfig, got "
-                            f"{type(obj).__name__}")
+            raise TypeError(f"models.<role>.lora must be a mapping or LoraConfig, got {type(obj).__name__}")
         unknown = set(obj) - set(_LORA_CONFIG_KEYS)
         if unknown:
             logger.warning("LoraConfig: ignoring unrecognized lora keys %s "
@@ -120,20 +102,6 @@ class LoraConfig:
         )
 
 
-def _is_target_layer(
-    module_name: str,
-    target_modules: Sequence[str],
-) -> bool:
-    return any(target_name in module_name for target_name in target_modules)
-
-
-def _is_excluded_layer(
-    module_name: str,
-    excluded_modules: Sequence[str],
-) -> bool:
-    return any(excluded in module_name for excluded in excluded_modules)
-
-
 def _replicated_dims(parameter: DTensor) -> list[int]:
     return [
         mesh_dim for mesh_dim, placement in enumerate(parameter.placements)
@@ -142,7 +110,7 @@ def _replicated_dims(parameter: DTensor) -> list[int]:
 
 
 def sync_replicated_lora_gradients(transformer: torch.nn.Module) -> int:
-    """Average every replicated LoRA gradient over its mesh, on every rank.
+    """Average every replicated LoRA gradient over its mesh; return the number synchronized.
 
     A per-parameter ``register_post_accumulate_grad_hook`` is not enough: the
     hook only fires on ranks where that parameter actually received a
@@ -153,10 +121,7 @@ def sync_replicated_lora_gradients(transformer: torch.nn.Module) -> int:
     and joins the collective on every rank, zero-filling the gradient where the
     rank contributed none (a rank that skipped the layer contributes exactly
     zero to the average).
-
-    Returns the number of parameters synchronized.
     """
-
     if not dist.is_available() or not dist.is_initialized():
         return 0
 
@@ -172,104 +137,62 @@ def sync_replicated_lora_gradients(transformer: torch.nn.Module) -> int:
             grad = parameter.grad
             if grad is None:
                 local_grad = torch.zeros_like(parameter.to_local())
-                parameter.grad = DTensor.from_local(
-                    local_grad,
-                    device_mesh=parameter.device_mesh,
-                    placements=parameter.placements,
-                    run_check=False,
-                )
+                parameter.grad = DTensor.from_local(local_grad,
+                                                    device_mesh=parameter.device_mesh,
+                                                    placements=parameter.placements,
+                                                    run_check=False)
             else:
                 local_grad = grad.to_local() if isinstance(grad, DTensor) else grad
             for mesh_dim in replicated_dims:
-                dist.all_reduce(
-                    local_grad,
-                    group=parameter.device_mesh.get_group(mesh_dim),
-                )
+                dist.all_reduce(local_grad, group=parameter.device_mesh.get_group(mesh_dim))
                 local_grad.div_(parameter.device_mesh.size(mesh_dim))
             synced += 1
     return synced
 
 
-def _make_replicated_lora_parameter(
-    parameter: nn.Parameter,
-    mesh: DeviceMesh,
-) -> nn.Parameter:
+def _make_replicated_lora_parameter(parameter: nn.Parameter, mesh: DeviceMesh) -> nn.Parameter:
     """Create a synchronized replicated DTensor for a late-added LoRA weight."""
-
-    placements = [Replicate()] * mesh.ndim
-    replicated = DTensor.from_local(
-        parameter.detach(),
-        device_mesh=mesh,
-        placements=placements,
-        run_check=True,
-    )
-    replicated_parameter = nn.Parameter(
-        replicated,
-        requires_grad=parameter.requires_grad,
-    )
-    return replicated_parameter
+    # Explicit placements: DTensor would otherwise fall back to a Shard layout.
+    # ``run_check`` broadcasts the values so every replica starts identical.
+    replicated = DTensor.from_local(parameter.detach(),
+                                    device_mesh=mesh,
+                                    placements=[Replicate()] * mesh.ndim,
+                                    run_check=True)
+    return nn.Parameter(replicated, requires_grad=parameter.requires_grad)
 
 
-def _replicate_lora_parameters(transformer: torch.nn.Module, ) -> None:
+def _replicate_lora_parameters(transformer: torch.nn.Module) -> None:
     """Wrap LoRA params in replicated DTensors when distributed is active.
 
     The training loaders shard the base transformer with FSDP/HSDP before the
-    model plugin sees it. Newly-added LoRA parameters therefore need to be
-    explicit replicated DTensors so optimizers/checkpointing can treat them the
-    same way across ranks. Replicated values are broadcast during creation,
-    and their rank-local gradients are averaged before the optimizer step.
+    model plugin sees it, so newly-added LoRA parameters need to be explicit
+    replicated DTensors for optimizers/checkpointing to treat them the same way
+    across ranks.
 
     The mesh is reused from the FSDP-wrapped base_layer parameters rather than
     rebuilt via ``init_device_mesh`` — building a parallel mesh with a different
     topology than the one FSDP already registered can conflict with the
-    existing mesh init.  ``placements=[Replicate()] * mesh.ndim`` is passed
-    explicitly so the local tensor is treated as a replicated copy across all
-    mesh dimensions (instead of falling back to a default Shard layout).
+    existing mesh init. Without any DTensor params (non-FSDP runs) the LoRA
+    params stay plain tensors.
     """
-
-    if not dist.is_available() or not dist.is_initialized():
+    if not dist.is_available() or not dist.is_initialized() or get_local_torch_device().type != "cuda":
         return
 
-    device = get_local_torch_device()
-    if device.type != "cuda":
-        return
-
-    # Look up the mesh that FSDP/HSDP already attached to a base_layer
-    # parameter. Non-FSDP runs (e.g. single-GPU / non-distributed) won't have
-    # any DTensor params here; in that case we leave LoRA params as plain
-    # tensors, which is the correct local-only behavior.
-    mesh: DeviceMesh | None = None
-    for module in transformer.modules():
-        if not isinstance(module, BaseLayerWithLoRA):
-            continue
-        for p in module.base_layer.parameters():
-            if isinstance(p, DTensor):
-                mesh = p.device_mesh
-                break
-        if mesh is not None:
-            break
-
+    lora_layers = [module for module in transformer.modules() if isinstance(module, BaseLayerWithLoRA)]
+    mesh = next(
+        (p.device_mesh for layer in lora_layers for p in layer.base_layer.parameters() if isinstance(p, DTensor)), None)
     if mesh is None:
         return
 
-    for module in transformer.modules():
-        if not isinstance(module, BaseLayerWithLoRA):
-            continue
-
-        module.base_layer.requires_grad_(False)
-
+    for layer in lora_layers:
+        layer.base_layer.requires_grad_(False)
         for attr_name in ("lora_A", "lora_B"):
-            param = getattr(module, attr_name, None)
+            param = getattr(layer, attr_name, None)
             if param is None:
                 continue
             param.requires_grad_(True)
-            if isinstance(param, DTensor):
-                continue
-            setattr(
-                module,
-                attr_name,
-                _make_replicated_lora_parameter(param, mesh),
-            )
+            if not isinstance(param, DTensor):
+                setattr(layer, attr_name, _make_replicated_lora_parameter(param, mesh))
 
 
 def _initialize_lora_parameter(
@@ -289,7 +212,6 @@ def _initialize_lora_parameter(
     """
     if name not in parameter_names:
         return None
-
     if name.endswith(".lora_B"):
         return torch.zeros(tuple(shape), dtype=dtype, device="cpu")
     if not name.endswith(".lora_A") or len(shape) != 2:
@@ -332,23 +254,14 @@ def enable_lora_training(
     prepare_for_fsdp: bool = False,
     initialization_seed: int = 0,
 ) -> int:
-    """Replace supported linear layers with trainable LoRA wrappers.
-
-    Returns the number of layers converted to LoRA.
-    """
-
+    """Replace supported linear layers with trainable LoRA wrappers; return the number converted."""
     rank = int(lora_rank)
     if rank <= 0:
         raise ValueError(f"lora_rank must be > 0, got {lora_rank!r}")
-
     alpha = int(lora_alpha) if lora_alpha is not None else rank
     target_modules = list(lora_target_modules or DEFAULT_LORA_TARGET_MODULES)
-    arch_config = getattr(
-        getattr(transformer, "config", None),
-        "arch_config",
-        None,
-    )
-    excluded_modules = list(getattr(arch_config, "exclude_lora_layers", []), )
+    arch_config = getattr(getattr(transformer, "config", None), "arch_config", None)
+    excluded_modules = list(getattr(arch_config, "exclude_lora_layers", []))
 
     transformer.requires_grad_(False)
 
@@ -356,19 +269,10 @@ def enable_lora_training(
     checkpoint_key_aliases: dict[str, str] = {}
     lora_parameter_names: set[str] = set()
     for module_name, module in transformer.named_modules():
-        if not module_name:
+        if (not module_name or not any(target in module_name for target in target_modules)
+                or any(excluded in module_name for excluded in excluded_modules)):
             continue
-        if not _is_target_layer(module_name, target_modules):
-            continue
-        if _is_excluded_layer(module_name, excluded_modules):
-            continue
-
-        lora_layer = get_lora_layer(
-            module,
-            lora_rank=rank,
-            lora_alpha=alpha,
-            training_mode=True,
-        )
+        lora_layer = get_lora_layer(module, lora_rank=rank, lora_alpha=alpha, training_mode=True)
         if lora_layer is None:
             continue
         replacements.append((module_name, lora_layer))
@@ -377,9 +281,7 @@ def enable_lora_training(
         lora_parameter_names.update({f"{module_name}.lora_A", f"{module_name}.lora_B"})
 
     if not replacements:
-        raise ValueError("No LoRA-compatible layers were found for the requested "
-                         f"target modules: {target_modules}")
-
+        raise ValueError(f"No LoRA-compatible layers were found for the requested target modules: {target_modules}")
     for module_name, lora_layer in replacements:
         replace_submodule(transformer, module_name, lora_layer)
 
@@ -389,25 +291,15 @@ def enable_lora_training(
         # from the base checkpoint.  FSDP therefore owns base and adapter params
         # in the same parameter groups from the outset.
         setattr(transformer, LORA_CHECKPOINT_KEY_ALIASES_ATTR, checkpoint_key_aliases)
-        setattr(
-            transformer,
-            LORA_MISSING_PARAMETER_INITIALIZER_ATTR,
-            partial(
-                _initialize_lora_parameter,
-                parameter_names=frozenset(lora_parameter_names),
-                seed=int(initialization_seed),
-            ),
-        )
+        initializer = partial(_initialize_lora_parameter,
+                              parameter_names=frozenset(lora_parameter_names),
+                              seed=int(initialization_seed))
+        setattr(transformer, LORA_MISSING_PARAMETER_INITIALIZER_ATTR, initializer)
     else:
         # Retain the legacy post-load path for existing model plugins.  New
         # distributed integrations must use ``prepare_for_fsdp=True``.
         _replicate_lora_parameters(transformer)
         finalize_lora_training(transformer)
 
-    logger.info(
-        "Enabled LoRA training with rank=%d alpha=%d on %d layers",
-        rank,
-        alpha,
-        len(replacements),
-    )
+    logger.info("Enabled LoRA training with rank=%d alpha=%d on %d layers", rank, alpha, len(replacements))
     return len(replacements)

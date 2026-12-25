@@ -7,10 +7,11 @@ from dataclasses import dataclass, replace
 from enum import Enum
 import functools
 import math
-from typing import Any, Optional, Tuple, Callable
+from typing import Any, Callable
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from einops import rearrange, repeat
 
 from fastvideo.attention.backends.sdpa import SDPAMetadata
@@ -24,7 +25,7 @@ from fastvideo.distributed.communication_op import (
     sequence_model_parallel_shard,
 )
 from fastvideo.distributed.parallel_state import get_sp_parallel_rank, get_sp_world_size
-from fastvideo.forward_context import ForwardContext, get_forward_context, set_forward_context
+from fastvideo.forward_context import get_forward_context, set_forward_context
 from fastvideo.layers.linear import ReplicatedLinear
 from fastvideo.layers.quantization.base_config import QuantizationConfig
 from fastvideo.logger import init_logger
@@ -52,20 +53,13 @@ def _is_ltx2_refine_stage() -> bool:
     if _quack_rmsnorm is None:
         return False
     try:
-        forward_ctx = get_forward_context()
+        forward_batch = get_forward_context().forward_batch
     except AssertionError:
         return False
-    forward_batch = forward_ctx.forward_batch
-    if forward_batch is None:
-        return False
-    return forward_batch.extra.get("ltx2_fp4_stage_profile") == "refine"
+    return forward_batch is not None and forward_batch.extra.get("ltx2_fp4_stage_profile") == "refine"
 
 
-def _functional_rms_norm(
-    x: torch.Tensor,
-    eps: float,
-    weight: torch.Tensor | None = None,
-) -> torch.Tensor:
+def _functional_rms_norm(x: torch.Tensor, eps: float, weight: torch.Tensor | None = None) -> torch.Tensor:
     """Out-of-place RMSNorm equivalent to ``torch.nn.functional.rms_norm``.
 
     ``F.rms_norm`` / ``nn.RMSNorm`` decompose under AOTAutograd into an
@@ -80,8 +74,7 @@ def _functional_rms_norm(
     input_dtype = x.dtype
     hidden = x.to(torch.float32)
     variance = hidden.pow(2).mean(-1, keepdim=True)
-    hidden = hidden * torch.rsqrt(variance + eps)
-    out = hidden.to(input_dtype)
+    out = (hidden * torch.rsqrt(variance + eps)).to(input_dtype)
     if weight is not None:
         # A weight dtype differing from x (e.g. fp32 params under autocast)
         # would promote the output; keep the input-dtype guarantee.
@@ -89,19 +82,17 @@ def _functional_rms_norm(
     return out.to(input_dtype)
 
 
-def _rms_norm_dispatch(
-    x: torch.Tensor,
-    eps: float,
-    weight: torch.Tensor | None = None,
-) -> torch.Tensor:
+def _rms_norm_dispatch(x: torch.Tensor, eps: float, weight: torch.Tensor | None = None) -> torch.Tensor:
     """Use QuACK RMSNorm only for LTX-2 refine stage, else Torch RMSNorm."""
     if _is_ltx2_refine_stage():
         return _quack_rmsnorm(x, weight=weight, eps=eps)
     # Official LTX-2 runs the DiT natively in bf16 with no autocast, so its
     # rms_norm outputs stay bf16 on every torch version. torch 2.12 added
-    # rms_norm to autocast's float32 cast policy, which under our
-    # autocast(bfloat16) forward returns float32 instead. Restore the input
-    # dtype to match the official numerics (and torch <= 2.11 behavior).
+    # rms_norm to autocast's float32 cast policy (aten/src/ATen/autocast_mode.h),
+    # which under our autocast(bfloat16) forward returns float32 instead. Restore
+    # the input dtype to match the official numerics (and torch <= 2.11 behavior),
+    # so autocast-blind consumers downstream (e.g. the flash-attention custom op)
+    # don't receive upcast q/k.
     return _functional_rms_norm(x, eps, weight)
 
 
@@ -116,18 +107,7 @@ class StageAwareRMSNorm(nn.RMSNorm):
         super().__init__(hidden_size, eps=eps)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if _is_ltx2_refine_stage():
-            return _quack_rmsnorm(
-                x,
-                weight=self.weight,
-                eps=self.eps,
-            )
-        # torch 2.12 added rms_norm to autocast's float32 cast policy
-        # (aten/src/ATen/autocast_mode.h), so under autocast(bfloat16) this
-        # norm now returns float32 where torch <= 2.11 returned bfloat16.
-        # Restore the input dtype so autocast-blind consumers downstream
-        # (e.g. the flash-attention custom op) don't receive upcast q/k.
-        return _functional_rms_norm(x, self.eps, self.weight)
+        return _rms_norm_dispatch(x, self.eps, self.weight)
 
 
 def _supports_prequantized_input(linear: ReplicatedLinear) -> bool:
@@ -166,12 +146,7 @@ def _linear_project_with_optional_prequant(
     if pre_quantized is None or not _supports_prequantized_input(linear):
         return linear(x)[0]
     bias = linear.bias if not linear.skip_bias_add else None
-    return linear.quant_method.apply(  # type: ignore[union-attr]
-        linear,
-        x,
-        bias=bias,
-        pre_quantized=pre_quantized,
-    )
+    return linear.quant_method.apply(linear, x, bias=bias, pre_quantized=pre_quantized)  # type: ignore[union-attr]
 
 
 def get_timestep_embedding(
@@ -190,16 +165,12 @@ def get_timestep_embedding(
     exponent = -math.log(max_period) * torch.arange(start=0, end=half_dim, dtype=torch.float32, device=timesteps.device)
     exponent = exponent / (half_dim - downscale_freq_shift)
 
-    emb = torch.exp(exponent)
-    emb = timesteps[:, None].float() * emb[None, :]
-    emb = scale * emb
-    emb = torch.cat([torch.sin(emb), torch.cos(emb)], dim=-1)
-
-    if flip_sin_to_cos:
-        emb = torch.cat([emb[:, half_dim:], emb[:, :half_dim]], dim=-1)
+    emb = scale * (timesteps[:, None].float() * torch.exp(exponent)[None, :])
+    sin, cos = torch.sin(emb), torch.cos(emb)
+    emb = torch.cat([cos, sin] if flip_sin_to_cos else [sin, cos], dim=-1)
 
     if embedding_dim % 2 == 1:
-        emb = torch.nn.functional.pad(emb, (0, 1, 0, 0))
+        emb = F.pad(emb, (0, 1, 0, 0))
     return emb
 
 
@@ -219,20 +190,14 @@ class TimestepEmbedding(torch.nn.Module):
         self.linear_1 = torch.nn.Linear(in_channels, time_embed_dim, sample_proj_bias)
         self.cond_proj = torch.nn.Linear(cond_proj_dim, in_channels, bias=False) if cond_proj_dim is not None else None
         self.act = torch.nn.SiLU()
-        time_embed_dim_out = out_dim if out_dim is not None else time_embed_dim
-        self.linear_2 = torch.nn.Linear(time_embed_dim, time_embed_dim_out, sample_proj_bias)
-        self.post_act = None if post_act_fn is None else None
+        self.linear_2 = torch.nn.Linear(time_embed_dim, out_dim if out_dim is not None else time_embed_dim,
+                                        sample_proj_bias)
+        self.post_act = None
 
     def forward(self, sample: torch.Tensor, condition: torch.Tensor | None = None) -> torch.Tensor:
         if condition is not None:
             sample = sample + self.cond_proj(condition)
-        sample = self.linear_1(sample)
-        if self.act is not None:
-            sample = self.act(sample)
-        sample = self.linear_2(sample)
-        if self.post_act is not None:
-            sample = self.post_act(sample)
-        return sample
+        return self.linear_2(self.act(self.linear_1(sample)))
 
 
 class Timesteps(torch.nn.Module):
@@ -265,9 +230,7 @@ class PixArtAlphaCombinedTimestepSizeEmbeddings(torch.nn.Module):
         self.timestep_embedder = TimestepEmbedding(in_channels=256, time_embed_dim=embedding_dim)
 
     def forward(self, timestep: torch.Tensor, hidden_dtype: torch.dtype) -> torch.Tensor:
-        timesteps_proj = self.time_proj(timestep)
-        timesteps_emb = self.timestep_embedder(timesteps_proj.to(dtype=hidden_dtype))
-        return timesteps_emb
+        return self.timestep_embedder(self.time_proj(timestep).to(dtype=hidden_dtype))
 
 
 class AdaLayerNormSingle(torch.nn.Module):
@@ -275,18 +238,13 @@ class AdaLayerNormSingle(torch.nn.Module):
 
     def __init__(self, embedding_dim: int, embedding_coefficient: int = 6):
         super().__init__()
-        self.emb = PixArtAlphaCombinedTimestepSizeEmbeddings(
-            embedding_dim,
-            size_emb_dim=embedding_dim // 3,
-        )
+        self.emb = PixArtAlphaCombinedTimestepSizeEmbeddings(embedding_dim, size_emb_dim=embedding_dim // 3)
         self.silu = torch.nn.SiLU()
         self.linear = torch.nn.Linear(embedding_dim, embedding_coefficient * embedding_dim, bias=True)
 
-    def forward(
-        self,
-        timestep: torch.Tensor,
-        hidden_dtype: Optional[torch.dtype] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    def forward(self,
+                timestep: torch.Tensor,
+                hidden_dtype: torch.dtype | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         embedded_timestep = self.emb(timestep, hidden_dtype=hidden_dtype)
         return self.linear(self.silu(embedded_timestep)), embedded_timestep
 
@@ -319,10 +277,7 @@ class PixArtAlphaTextProjection(torch.nn.Module):
         self.linear_2 = torch.nn.Linear(in_features=hidden_size, out_features=out_features, bias=True)
 
     def forward(self, caption: torch.Tensor) -> torch.Tensor:
-        hidden_states = self.linear_1(caption)
-        hidden_states = self.act_1(hidden_states)
-        hidden_states = self.linear_2(hidden_states)
-        return hidden_states
+        return self.linear_2(self.act_1(self.linear_1(caption)))
 
 
 class GELUApprox(nn.Module):
@@ -337,13 +292,11 @@ class GELUApprox(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
-        self.proj = ReplicatedLinear(
-            in_features,
-            out_features,
-            bias=bias,
-            quant_config=quant_config,
-            prefix=f"{prefix}.fc_in",
-        )
+        self.proj = ReplicatedLinear(in_features,
+                                     out_features,
+                                     bias=bias,
+                                     quant_config=quant_config,
+                                     prefix=f"{prefix}.fc_in")
         self.act = nn.GELU(approximate="tanh")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -364,27 +317,16 @@ class FeedForward(nn.Module):
     ) -> None:
         super().__init__()
         inner_dim = int(dim * mult)
-        project_in = GELUApprox(
-            dim,
-            inner_dim,
-            bias=bias,
-            quant_config=quant_config,
-            prefix=f"{prefix}.ffn",
-        )
-        project_out = ReplicatedLinear(
-            inner_dim,
-            dim_out,
-            bias=bias,
-            quant_config=quant_config,
-            prefix=f"{prefix}.ffn.fc_out",
-        )
+        project_in = GELUApprox(dim, inner_dim, bias=bias, quant_config=quant_config, prefix=f"{prefix}.ffn")
+        project_out = ReplicatedLinear(inner_dim,
+                                       dim_out,
+                                       bias=bias,
+                                       quant_config=quant_config,
+                                       prefix=f"{prefix}.ffn.fc_out")
         self.net = nn.ModuleList([project_in, nn.Identity(), project_out])
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.net[0](x)
-        x = self.net[1](x)
-        x = self.net[2](x)[0]
-        return x
+        return self.net[2](self.net[1](self.net[0](x)))[0]
 
 
 class VideoLatentShape(tuple):
@@ -465,73 +407,38 @@ class VideoLatentPatchifier:
         self._patch_size = (1, patch_size, patch_size)
 
     @property
-    def patch_size(self) -> Tuple[int, int, int]:
+    def patch_size(self) -> tuple[int, int, int]:
         return self._patch_size
 
     def get_token_count(self, tgt_shape: VideoLatentShape) -> int:
         return math.prod(tgt_shape.to_torch_shape()[2:]) // math.prod(self._patch_size)
 
     def patchify(self, latents: torch.Tensor) -> torch.Tensor:
-        return rearrange(
-            latents,
-            "b c (f p1) (h p2) (w p3) -> b (f h w) (c p1 p2 p3)",
-            p1=self._patch_size[0],
-            p2=self._patch_size[1],
-            p3=self._patch_size[2],
-        )
+        p1, p2, p3 = self._patch_size
+        return rearrange(latents, "b c (f p1) (h p2) (w p3) -> b (f h w) (c p1 p2 p3)", p1=p1, p2=p2, p3=p3)
 
     def unpatchify(self, latents: torch.Tensor, output_shape: VideoLatentShape) -> torch.Tensor:
-        patch_grid_frames = output_shape.frames // self._patch_size[0]
-        patch_grid_height = output_shape.height // self._patch_size[1]
-        patch_grid_width = output_shape.width // self._patch_size[2]
-        return rearrange(
-            latents,
-            "b (f h w) (c p q) -> b c f (h p) (w q)",
-            f=patch_grid_frames,
-            h=patch_grid_height,
-            w=patch_grid_width,
-            p=self._patch_size[1],
-            q=self._patch_size[2],
-        )
+        p1, p2, p3 = self._patch_size
+        return rearrange(latents,
+                         "b (f h w) (c p q) -> b c f (h p) (w q)",
+                         f=output_shape.frames // p1,
+                         h=output_shape.height // p2,
+                         w=output_shape.width // p3,
+                         p=p2,
+                         q=p3)
 
-    def get_patch_grid_bounds(
-        self,
-        output_shape: VideoLatentShape,
-        device: Optional[torch.device] = None,
-    ) -> torch.Tensor:
-        """Get patch grid bounds for RoPE computation.
-
-        Args:
-            output_shape: Shape of the video latent tensor
-            device: Device to create tensors on
-        """
-        frames = output_shape.frames
-        height = output_shape.height
-        width = output_shape.width
-        batch_size = output_shape.batch
-
-        grid_coords = torch.meshgrid(
-            torch.arange(start=0, end=frames, step=self._patch_size[0], device=device),
-            torch.arange(start=0, end=height, step=self._patch_size[1], device=device),
-            torch.arange(start=0, end=width, step=self._patch_size[2], device=device),
-            indexing="ij",
-        )
-
-        patch_starts = torch.stack(grid_coords, dim=0)
-        patch_size_delta = torch.tensor(
-            self._patch_size,
-            device=patch_starts.device,
-            dtype=patch_starts.dtype,
-        ).view(3, 1, 1, 1)
-        patch_ends = patch_starts + patch_size_delta
-        latent_coords = torch.stack((patch_starts, patch_ends), dim=-1)
-        latent_coords = repeat(
-            latent_coords,
-            "c f h w bounds -> b c (f h w) bounds",
-            b=batch_size,
-            bounds=2,
-        )
-        return latent_coords
+    def get_patch_grid_bounds(self, output_shape: VideoLatentShape, device: torch.device | None = None) -> torch.Tensor:
+        """Get patch grid bounds (start, end) for RoPE computation: [B, 3, T, 2]."""
+        sizes = (output_shape.frames, output_shape.height, output_shape.width)
+        axes = [
+            torch.arange(start=0, end=size, step=step, device=device)
+            for size, step in zip(sizes, self._patch_size, strict=True)
+        ]
+        patch_starts = torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=0)
+        patch_size_delta = torch.tensor(self._patch_size, device=patch_starts.device,
+                                        dtype=patch_starts.dtype).view(3, 1, 1, 1)
+        latent_coords = torch.stack((patch_starts, patch_starts + patch_size_delta), dim=-1)
+        return repeat(latent_coords, "c f h w bounds -> b c (f h w) bounds", b=output_shape.batch, bounds=2)
 
 
 class AudioLatentPatchifier:
@@ -559,56 +466,20 @@ class AudioLatentPatchifier:
     def patchify(self, latents: torch.Tensor) -> torch.Tensor:
         return rearrange(latents, "b c t f -> b t (c f)")
 
-    def unpatchify(
-        self,
-        latents: torch.Tensor,
-        output_shape: AudioLatentShape,
-    ) -> torch.Tensor:
-        return rearrange(
-            latents,
-            "b t (c f) -> b c t f",
-            c=output_shape.channels,
-            f=output_shape.mel_bins,
-        )
+    def unpatchify(self, latents: torch.Tensor, output_shape: AudioLatentShape) -> torch.Tensor:
+        return rearrange(latents, "b t (c f) -> b c t f", c=output_shape.channels, f=output_shape.mel_bins)
 
-    def get_patch_grid_bounds(
-        self,
-        output_shape: AudioLatentShape,
-        device: Optional[torch.device] = None,
-    ) -> torch.Tensor:
-        """Get patch grid bounds for audio RoPE computation.
+    def get_patch_grid_bounds(self, output_shape: AudioLatentShape, device: torch.device | None = None) -> torch.Tensor:
+        """Get patch grid bounds (start, end) in seconds for audio RoPE computation: [B, 1, T, 2]."""
+        timings = [
+            self._get_audio_latent_time_in_sec(first, output_shape.frames + first, torch.float32, device)
+            for first in (self.shift, self.shift + 1)
+        ]
+        return torch.stack([t.unsqueeze(0).expand(output_shape.batch, -1).unsqueeze(1) for t in timings], dim=-1)
 
-        Args:
-            output_shape: Shape of the audio latent tensor
-            device: Device to create tensors on
-        """
-        start_timings = self._get_audio_latent_time_in_sec(
-            self.shift,
-            output_shape.frames + self.shift,
-            torch.float32,
-            device,
-        )
-        start_timings = start_timings.unsqueeze(0).expand(output_shape.batch, -1).unsqueeze(1)
-
-        end_timings = self._get_audio_latent_time_in_sec(
-            self.shift + 1,
-            output_shape.frames + self.shift + 1,
-            torch.float32,
-            device,
-        )
-        end_timings = end_timings.unsqueeze(0).expand(output_shape.batch, -1).unsqueeze(1)
-
-        return torch.stack([start_timings, end_timings], dim=-1)
-
-    def _get_audio_latent_time_in_sec(
-        self,
-        start_latent: int,
-        end_latent: int,
-        dtype: torch.dtype,
-        device: Optional[torch.device],
-    ) -> torch.Tensor:
-        resolved_device = device or torch.device("cpu")
-        audio_latent_frame = torch.arange(start_latent, end_latent, dtype=dtype, device=resolved_device)
+    def _get_audio_latent_time_in_sec(self, start_latent: int, end_latent: int, dtype: torch.dtype,
+                                      device: torch.device | None) -> torch.Tensor:
+        audio_latent_frame = torch.arange(start_latent, end_latent, dtype=dtype, device=device or torch.device("cpu"))
         audio_mel_frame = audio_latent_frame * self.audio_latent_downsample_factor
         if self.is_causal:
             causal_offset = 1
@@ -624,11 +495,7 @@ def _get_pixel_coords(
 ) -> torch.Tensor:
     broadcast_shape = [1] * latent_coords.ndim
     broadcast_shape[1] = -1
-    scale_tensor = torch.tensor(
-        scale_factors,
-        device=latent_coords.device,
-        dtype=torch.float32,
-    ).view(*broadcast_shape)
+    scale_tensor = torch.tensor(scale_factors, device=latent_coords.device, dtype=torch.float32).view(*broadcast_shape)
     pixel_coords = latent_coords.to(torch.float32) * scale_tensor
     if causal_fix:
         pixel_coords[:, 0, ...] = (pixel_coords[:, 0, ...] + 1 - scale_factors[0]).clamp(min=0)
@@ -685,185 +552,114 @@ def apply_ltx_rotary_emb_4d(
     rope_type: LTXRopeType = LTXRopeType.INTERLEAVED,
 ) -> torch.Tensor:
     """Apply LTX-2 rotary embeddings to a 4D tensor [B, H, T, D].
-    
+
     This is used for applying RoPE after all-to-all in distributed attention,
     where the tensor is already in [B, H, T, D] format.
     """
-    cos_freqs, sin_freqs = freqs_cis
     if rope_type == LTXRopeType.INTERLEAVED:
-        # For interleaved, cos/sin have shape [B, T, inner_dim]
-        # Need to reshape to [B, H, T, D] format
-        # Actually interleaved doesn't have per-head rotations, so we broadcast
-        t_dup = rearrange(input_tensor, "... (d r) -> ... d r", r=2)
-        t1, t2 = t_dup.unbind(dim=-1)
-        t_dup = torch.stack((-t2, t1), dim=-1)
-        input_tensor_rot = rearrange(t_dup, "... d r -> ... (d r)")
-        return input_tensor * cos_freqs + input_tensor_rot * sin_freqs
+        # Interleaved doesn't have per-head rotations, so cos/sin [B, T, inner_dim] broadcast
+        return _apply_ltx_interleaved_rotary_emb(input_tensor, *freqs_cis)
     if rope_type == LTXRopeType.SPLIT:
         # For split, cos/sin already have shape [B, H, T, D/2]
-        # input_tensor is [B, H, T, D]
-        split_input = rearrange(input_tensor, "... (d r) -> ... d r", d=2)
-        first_half_input = split_input[..., :1, :]
-        second_half_input = split_input[..., 1:, :]
-
-        output = split_input * cos_freqs.unsqueeze(-2)
-        first_half_output = output[..., :1, :]
-        second_half_output = output[..., 1:, :]
-
-        first_half_output.addcmul_(-sin_freqs.unsqueeze(-2), second_half_input)
-        second_half_output.addcmul_(sin_freqs.unsqueeze(-2), first_half_input)
-
-        return rearrange(output, "... d r -> ... (d r)")
+        return _rotate_split_halves(input_tensor, *freqs_cis)
     raise ValueError(f"Invalid rope type: {rope_type}")
 
 
 def _apply_ltx_interleaved_rotary_emb(input_tensor: torch.Tensor, cos_freqs: torch.Tensor,
                                       sin_freqs: torch.Tensor) -> torch.Tensor:
-    t_dup = rearrange(input_tensor, "... (d r) -> ... d r", r=2)
-    t1, t2 = t_dup.unbind(dim=-1)
-    t_dup = torch.stack((-t2, t1), dim=-1)
-    input_tensor_rot = rearrange(t_dup, "... d r -> ... (d r)")
+    t1, t2 = rearrange(input_tensor, "... (d r) -> ... d r", r=2).unbind(dim=-1)
+    input_tensor_rot = rearrange(torch.stack((-t2, t1), dim=-1), "... d r -> ... (d r)")
     return input_tensor * cos_freqs + input_tensor_rot * sin_freqs
+
+
+def _rotate_split_halves(input_tensor: torch.Tensor, cos_freqs: torch.Tensor, sin_freqs: torch.Tensor) -> torch.Tensor:
+    split_input = rearrange(input_tensor, "... (d r) -> ... d r", d=2)
+    output = split_input * cos_freqs.unsqueeze(-2)
+    output[..., :1, :].addcmul_(-sin_freqs.unsqueeze(-2), split_input[..., 1:, :])
+    output[..., 1:, :].addcmul_(sin_freqs.unsqueeze(-2), split_input[..., :1, :])
+    return rearrange(output, "... d r -> ... (d r)")
 
 
 def _apply_ltx_split_rotary_emb(input_tensor: torch.Tensor, cos_freqs: torch.Tensor,
                                 sin_freqs: torch.Tensor) -> torch.Tensor:
-    needs_reshape = False
     if input_tensor.ndim != 4 and cos_freqs.ndim == 4:
         b, h, t, _ = cos_freqs.shape
         input_tensor = input_tensor.reshape(b, t, h, -1).swapaxes(1, 2)
-        needs_reshape = True
-
-    split_input = rearrange(input_tensor, "... (d r) -> ... d r", d=2)
-    first_half_input = split_input[..., :1, :]
-    second_half_input = split_input[..., 1:, :]
-
-    output = split_input * cos_freqs.unsqueeze(-2)
-    first_half_output = output[..., :1, :]
-    second_half_output = output[..., 1:, :]
-
-    first_half_output.addcmul_(-sin_freqs.unsqueeze(-2), second_half_input)
-    second_half_output.addcmul_(sin_freqs.unsqueeze(-2), first_half_input)
-
-    output = rearrange(output, "... d r -> ... (d r)")
-    if needs_reshape:
-        output = output.swapaxes(1, 2).reshape(b, t, -1)
-    return output
+        return _rotate_split_halves(input_tensor, cos_freqs, sin_freqs).swapaxes(1, 2).reshape(b, t, -1)
+    return _rotate_split_halves(input_tensor, cos_freqs, sin_freqs)
 
 
-def _generate_ltx_freq_grid_float64(positional_embedding_theta: float, positional_embedding_max_pos_count: int,
-                                    inner_dim: int) -> torch.Tensor:
+def _generate_ltx_freq_grid(positional_embedding_theta: float, positional_embedding_max_pos_count: int, inner_dim: int,
+                            dtype: torch.dtype) -> torch.Tensor:
     theta = positional_embedding_theta
-    start = 1
-    end = theta
-    n_elem = 2 * positional_embedding_max_pos_count
-    pow_indices = torch.pow(
-        theta,
-        torch.linspace(
-            math.log(start) / math.log(theta),
-            math.log(end) / math.log(theta),
-            inner_dim // n_elem,
-            dtype=torch.float64,
-        ),
+    exponents = torch.linspace(
+        math.log(1, theta),
+        math.log(theta, theta),
+        inner_dim // (2 * positional_embedding_max_pos_count),
+        dtype=dtype,
     )
-    return (pow_indices * math.pi / 2).to(dtype=torch.float32)
+    return (torch.pow(theta, exponents) * math.pi / 2).to(dtype=torch.float32)
 
 
+_generate_ltx_freq_grid_float64 = functools.partial(_generate_ltx_freq_grid, dtype=torch.float64)
+_generate_ltx_freq_grid_pytorch = functools.partial(_generate_ltx_freq_grid, dtype=torch.float32)
 _cached_generate_ltx_freq_grid_float64 = functools.lru_cache(maxsize=5)(_generate_ltx_freq_grid_float64)
+_cached_generate_ltx_freq_grid_pytorch = functools.lru_cache(maxsize=5)(_generate_ltx_freq_grid_pytorch)
 
 
 def generate_ltx_freq_grid_float64(positional_embedding_theta: float, positional_embedding_max_pos_count: int,
                                    inner_dim: int) -> torch.Tensor:
     """Generate an eager-cached, compile-safe float64 LTX-2 rotary grid."""
-    if torch.compiler.is_compiling():
-        return _generate_ltx_freq_grid_float64(positional_embedding_theta, positional_embedding_max_pos_count,
-                                               inner_dim)
-    return _cached_generate_ltx_freq_grid_float64(positional_embedding_theta, positional_embedding_max_pos_count,
-                                                  inner_dim)
-
-
-def _generate_ltx_freq_grid_pytorch(positional_embedding_theta: float, positional_embedding_max_pos_count: int,
-                                    inner_dim: int) -> torch.Tensor:
-    theta = positional_embedding_theta
-    start = 1
-    end = theta
-    n_elem = 2 * positional_embedding_max_pos_count
-    indices = theta**(torch.linspace(
-        math.log(start, theta),
-        math.log(end, theta),
-        inner_dim // n_elem,
-        dtype=torch.float32,
-    ))
-    indices = indices.to(dtype=torch.float32)
-    return indices * math.pi / 2
-
-
-_cached_generate_ltx_freq_grid_pytorch = functools.lru_cache(maxsize=5)(_generate_ltx_freq_grid_pytorch)
+    generate = (_generate_ltx_freq_grid_float64
+                if torch.compiler.is_compiling() else _cached_generate_ltx_freq_grid_float64)
+    return generate(positional_embedding_theta, positional_embedding_max_pos_count, inner_dim)
 
 
 def generate_ltx_freq_grid_pytorch(positional_embedding_theta: float, positional_embedding_max_pos_count: int,
                                    inner_dim: int) -> torch.Tensor:
     """Generate an eager-cached, compile-safe float32 LTX-2 rotary grid."""
-    if torch.compiler.is_compiling():
-        return _generate_ltx_freq_grid_pytorch(positional_embedding_theta, positional_embedding_max_pos_count,
-                                               inner_dim)
-    return _cached_generate_ltx_freq_grid_pytorch(positional_embedding_theta, positional_embedding_max_pos_count,
-                                                  inner_dim)
+    generate = (_generate_ltx_freq_grid_pytorch
+                if torch.compiler.is_compiling() else _cached_generate_ltx_freq_grid_pytorch)
+    return generate(positional_embedding_theta, positional_embedding_max_pos_count, inner_dim)
 
 
 def _ltx_get_fractional_positions(indices_grid: torch.Tensor, max_pos: list[int]) -> torch.Tensor:
     n_pos_dims = indices_grid.shape[1]
     if n_pos_dims != len(max_pos):
         raise ValueError(f"Number of position dimensions ({n_pos_dims}) must match max_pos length ({len(max_pos)})")
-    return torch.stack(
-        [indices_grid[:, i] / max_pos[i] for i in range(n_pos_dims)],
-        dim=-1,
-    )
+    return torch.stack([indices_grid[:, i] / max_pos[i] for i in range(n_pos_dims)], dim=-1)
 
 
 def _ltx_generate_freqs(indices: torch.Tensor, indices_grid: torch.Tensor, max_pos: list[int],
                         use_middle_indices_grid: bool) -> torch.Tensor:
     if use_middle_indices_grid:
-        indices_grid_start, indices_grid_end = indices_grid[..., 0], indices_grid[..., 1]
-        indices_grid = (indices_grid_start + indices_grid_end) / 2.0
+        indices_grid = (indices_grid[..., 0] + indices_grid[..., 1]) / 2.0
     elif len(indices_grid.shape) == 4:
         indices_grid = indices_grid[..., 0]
 
     fractional_positions = _ltx_get_fractional_positions(indices_grid, max_pos)
     indices = indices.to(device=fractional_positions.device)
-    freqs = (indices * (fractional_positions.unsqueeze(-1) * 2 - 1)).transpose(-1, -2).flatten(2)
-    return freqs
+    return (indices * (fractional_positions.unsqueeze(-1) * 2 - 1)).transpose(-1, -2).flatten(2)
+
+
+def _ltx_pad_freqs(cos_freq: torch.Tensor, sin_freq: torch.Tensor, pad_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Left-pad with the identity rotation (cos 1, sin 0)."""
+    if pad_size != 0:
+        cos_freq = torch.cat([torch.ones_like(cos_freq[:, :, :pad_size]), cos_freq], dim=-1)
+        sin_freq = torch.cat([torch.zeros_like(sin_freq[:, :, :pad_size]), sin_freq], dim=-1)
+    return cos_freq, sin_freq
 
 
 def _ltx_split_freqs_cis(freqs: torch.Tensor, pad_size: int,
                          num_attention_heads: int) -> tuple[torch.Tensor, torch.Tensor]:
-    cos_freq = freqs.cos()
-    sin_freq = freqs.sin()
-
-    if pad_size != 0:
-        cos_padding = torch.ones_like(cos_freq[:, :, :pad_size])
-        sin_padding = torch.zeros_like(sin_freq[:, :, :pad_size])
-        cos_freq = torch.concatenate([cos_padding, cos_freq], axis=-1)
-        sin_freq = torch.concatenate([sin_padding, sin_freq], axis=-1)
-
-    b = cos_freq.shape[0]
-    t = cos_freq.shape[1]
-    cos_freq = cos_freq.reshape(b, t, num_attention_heads, -1)
-    sin_freq = sin_freq.reshape(b, t, num_attention_heads, -1)
-    cos_freq = torch.swapaxes(cos_freq, 1, 2)
-    sin_freq = torch.swapaxes(sin_freq, 1, 2)
-    return cos_freq, sin_freq
+    cos_freq, sin_freq = _ltx_pad_freqs(freqs.cos(), freqs.sin(), pad_size)
+    b, t, _ = cos_freq.shape
+    return (cos_freq.reshape(b, t, num_attention_heads, -1).swapaxes(1, 2),
+            sin_freq.reshape(b, t, num_attention_heads, -1).swapaxes(1, 2))
 
 
 def _ltx_interleaved_freqs_cis(freqs: torch.Tensor, pad_size: int) -> tuple[torch.Tensor, torch.Tensor]:
-    cos_freq = freqs.cos().repeat_interleave(2, dim=-1)
-    sin_freq = freqs.sin().repeat_interleave(2, dim=-1)
-    if pad_size != 0:
-        cos_padding = torch.ones_like(cos_freq[:, :, :pad_size])
-        sin_padding = torch.zeros_like(cos_freq[:, :, :pad_size])
-        cos_freq = torch.cat([cos_padding, cos_freq], dim=-1)
-        sin_freq = torch.cat([sin_padding, sin_freq], dim=-1)
-    return cos_freq, sin_freq
+    return _ltx_pad_freqs(freqs.cos().repeat_interleave(2, dim=-1), freqs.sin().repeat_interleave(2, dim=-1), pad_size)
 
 
 def precompute_ltx_freqs_cis(
@@ -885,13 +681,9 @@ def precompute_ltx_freqs_cis(
     freqs = _ltx_generate_freqs(indices, indices_grid, max_pos, use_middle_indices_grid)
 
     if rope_type == LTXRopeType.SPLIT:
-        expected_freqs = dim // 2
-        current_freqs = freqs.shape[-1]
-        pad_size = expected_freqs - current_freqs
-        cos_freq, sin_freq = _ltx_split_freqs_cis(freqs, pad_size, num_attention_heads)
+        cos_freq, sin_freq = _ltx_split_freqs_cis(freqs, dim // 2 - freqs.shape[-1], num_attention_heads)
     else:
-        n_elem = 2 * indices_grid.shape[1]
-        cos_freq, sin_freq = _ltx_interleaved_freqs_cis(freqs, dim % n_elem)
+        cos_freq, sin_freq = _ltx_interleaved_freqs_cis(freqs, dim % (2 * indices_grid.shape[1]))
     return cos_freq.to(out_dtype), sin_freq.to(out_dtype)
 
 
@@ -979,19 +771,16 @@ class TransformerArgsPreprocessor:
         self.prompt_adaln = prompt_adaln
         self.keyframes_embedding_provider = keyframes_embedding_provider
 
-    def _prepare_timestep(
-        self,
-        timestep: torch.Tensor,
-        batch_size: int,
-        hidden_dtype: torch.dtype,
-        adaln: AdaLayerNormSingle | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def _prepare_timestep(self,
+                          timestep: torch.Tensor,
+                          batch_size: int,
+                          hidden_dtype: torch.dtype,
+                          adaln: AdaLayerNormSingle | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         adaln = self.adaln if adaln is None else adaln
         timestep = timestep * self.timestep_scale_multiplier
         timestep, embedded_timestep = adaln(timestep.flatten(), hidden_dtype=hidden_dtype)
-        timestep = timestep.view(batch_size, -1, timestep.shape[-1])
-        embedded_timestep = embedded_timestep.view(batch_size, -1, embedded_timestep.shape[-1])
-        return timestep, embedded_timestep
+        return (timestep.view(batch_size, -1, timestep.shape[-1]),
+                embedded_timestep.view(batch_size, -1, embedded_timestep.shape[-1]))
 
     def _prepare_context(
         self,
@@ -999,18 +788,13 @@ class TransformerArgsPreprocessor:
         x: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        batch_size = x.shape[0]
-        if context.device != x.device:
-            context = context.to(x.device)
-        if context.dtype != x.dtype:
-            context = context.to(x.dtype)
-        if attention_mask is not None and attention_mask.device != x.device:
+        context = context.to(device=x.device, dtype=x.dtype)
+        if attention_mask is not None:
             attention_mask = attention_mask.to(x.device)
         # When ``caption_proj_before_connector`` is set the caption projection
         # lives in the text encoder, so it is None here and we skip it.
         if self.caption_projection is not None:
-            context = self.caption_projection(context)
-            context = context.view(batch_size, -1, x.shape[-1])
+            context = self.caption_projection(context).view(x.shape[0], -1, x.shape[-1])
         return context, attention_mask
 
     def _prepare_attention_mask(self, attention_mask: torch.Tensor | None, x_dtype: torch.dtype) -> torch.Tensor | None:
@@ -1028,10 +812,6 @@ class TransformerArgsPreprocessor:
         num_attention_heads: int,
         x_dtype: torch.dtype,
     ) -> torch.Tensor:
-        if self.double_precision_rope:
-            freq_grid_generator = generate_ltx_freq_grid_float64
-        else:
-            freq_grid_generator = generate_ltx_freq_grid_pytorch
         return precompute_ltx_freqs_cis(
             positions,
             dim=inner_dim,
@@ -1041,7 +821,8 @@ class TransformerArgsPreprocessor:
             use_middle_indices_grid=use_middle_indices_grid,
             num_attention_heads=num_attention_heads,
             rope_type=self.rope_type,
-            freq_grid_generator=freq_grid_generator,
+            freq_grid_generator=(generate_ltx_freq_grid_float64
+                                 if self.double_precision_rope else generate_ltx_freq_grid_pytorch),
         )
 
     def prepare(self, modality: Modality) -> TransformerArgs:
@@ -1052,30 +833,20 @@ class TransformerArgsPreprocessor:
         if not latent.is_contiguous():
             latent = latent.contiguous()
         x = self.patchify_proj(latent)
-        x = apply_keyframes_absolute_embedding(
-            x,
-            modality.keyframes_mask,
-            self.keyframes_embedding_provider,
-        )
-        timestep, embedded_timestep = self._prepare_timestep(modality.timesteps, x.shape[0], modality.latent.dtype,
-                                                             self.adaln)
+        x = apply_keyframes_absolute_embedding(x, modality.keyframes_mask, self.keyframes_embedding_provider)
+        timestep, embedded_timestep = self._prepare_timestep(modality.timesteps, x.shape[0], latent.dtype)
         prompt_timestep = None
         if self.prompt_adaln is not None and modality.sigma is not None:
-            prompt_timestep, _ = self._prepare_timestep(
-                modality.sigma,
-                x.shape[0],
-                modality.latent.dtype,
-                self.prompt_adaln,
-            )
+            prompt_timestep, _ = self._prepare_timestep(modality.sigma, x.shape[0], latent.dtype, self.prompt_adaln)
         context, attention_mask = self._prepare_context(modality.context, x, modality.context_mask)
-        attention_mask = self._prepare_attention_mask(attention_mask, modality.latent.dtype)
+        attention_mask = self._prepare_attention_mask(attention_mask, latent.dtype)
         pe = self._prepare_positional_embeddings(
             positions=modality.positions,
             inner_dim=self.inner_dim,
             max_pos=self.max_pos,
             use_middle_indices_grid=self.use_middle_indices_grid,
             num_attention_heads=self.num_attention_heads,
-            x_dtype=modality.latent.dtype,
+            x_dtype=latent.dtype,
         )
         return TransformerArgs(
             x=x,
@@ -1169,22 +940,13 @@ class MultiModalTransformerArgsPreprocessor:
         batch_size: int,
         hidden_dtype: torch.dtype,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        timestep = timestep * timestep_scale_multiplier
-
+        timestep = (timestep * timestep_scale_multiplier).flatten()
         av_ca_factor = self.av_ca_timestep_scale_multiplier / timestep_scale_multiplier
 
-        scale_shift_timestep, _ = self.cross_scale_shift_adaln(
-            timestep.flatten(),
-            hidden_dtype=hidden_dtype,
-        )
-        scale_shift_timestep = scale_shift_timestep.view(batch_size, -1, scale_shift_timestep.shape[-1])
-        gate_noise_timestep, _ = self.cross_gate_adaln(
-            timestep.flatten() * av_ca_factor,
-            hidden_dtype=hidden_dtype,
-        )
-        gate_noise_timestep = gate_noise_timestep.view(batch_size, -1, gate_noise_timestep.shape[-1])
-
-        return scale_shift_timestep, gate_noise_timestep
+        scale_shift_timestep, _ = self.cross_scale_shift_adaln(timestep, hidden_dtype=hidden_dtype)
+        gate_noise_timestep, _ = self.cross_gate_adaln(timestep * av_ca_factor, hidden_dtype=hidden_dtype)
+        return (scale_shift_timestep.view(batch_size, -1, scale_shift_timestep.shape[-1]),
+                gate_noise_timestep.view(batch_size, -1, gate_noise_timestep.shape[-1]))
 
 
 @dataclass
@@ -1203,28 +965,8 @@ class TransformerConfig:
 class LTXDistributedAttention(DistributedAttention):
     """LTX-2 specialized DistributedAttention that handles LTX-style RoPE internally."""
 
-    def __init__(
-        self,
-        num_heads: int,
-        head_size: int,
-        rope_type: LTXRopeType,
-        num_kv_heads: int | None = None,
-        softmax_scale: float | None = None,
-        causal: bool = False,
-        supported_attention_backends: tuple[AttentionBackendEnum, ...] | None = None,
-        prefix: str = "",
-        **extra_impl_args,
-    ) -> None:
-        super().__init__(
-            num_heads=num_heads,
-            head_size=head_size,
-            num_kv_heads=num_kv_heads,
-            softmax_scale=softmax_scale,
-            causal=causal,
-            supported_attention_backends=supported_attention_backends,
-            prefix=prefix,
-            **extra_impl_args,
-        )
+    def __init__(self, num_heads: int, head_size: int, rope_type: LTXRopeType, *args, **kwargs) -> None:
+        super().__init__(num_heads, head_size, *args, **kwargs)
         self.rope_type = rope_type
 
     def forward(
@@ -1256,131 +998,65 @@ class LTXDistributedAttention(DistributedAttention):
         """
         assert q.dim() == 4 and k.dim() == 4 and v.dim() == 4, "Expected 4D tensors"
         batch_size, _, num_heads, _ = q.shape
-        local_rank = get_sp_parallel_rank()
-        world_size = get_sp_world_size()
+        heads_per_rank = num_heads // get_sp_world_size()
+        head_start = get_sp_parallel_rank() * heads_per_rank
+        local_heads = slice(head_start, head_start + heads_per_rank)
+        ctx_attn_metadata = get_forward_context().attn_metadata
 
-        forward_context: ForwardContext = get_forward_context()
-        ctx_attn_metadata = forward_context.attn_metadata
-
+        # Stack QKV(G) along the batch dimension: [3 or 4 * batch, seq_len, num_heads, head_dim]
         use_vsa = self.backend == AttentionBackendEnum.VIDEO_SPARSE_ATTN
-
         if use_vsa:
             assert (replicated_q is None and replicated_k is None
                     and replicated_v is None), "Replicated QKV is not supported for VSA now"
             if gate_compress is None:
                 raise ValueError("gate_compress must be provided when using VIDEO_SPARSE_ATTN")
-
-            qkvg = torch.cat([q, k, v, gate_compress], dim=0)  # [4*batch, seq_len, heads, head_dim]
-            qkvg = sequence_model_parallel_all_to_all_4D(qkvg, scatter_dim=2, gather_dim=1)
-            pad_seq_len = qkvg.shape[1] - original_seq_len
-            qkvg = qkvg[:, :original_seq_len, :, :]
-
-            if ltx_freqs_cis is not None:
-                cos, sin = ltx_freqs_cis
-                heads_per_rank = num_heads // world_size
-                head_start = local_rank * heads_per_rank
-                head_end = head_start + heads_per_rank
-                cos_local = cos[:, head_start:head_end, :original_seq_len, :]
-                sin_local = sin[:, head_start:head_end, :original_seq_len, :]
-                qk_part = qkvg[:batch_size * 2].transpose(1, 2)
-                qk_part = apply_ltx_rotary_emb_4d(qk_part, (cos_local, sin_local), self.rope_type)
-                qkvg[:batch_size * 2] = qk_part.transpose(1, 2)
-
-            qkvg = self.attn_impl.preprocess_qkv(qkvg, ctx_attn_metadata)
-            q, k, v, gate_compress = qkvg.chunk(4, dim=0)
-            output = self.attn_impl.forward(  # type: ignore[call-arg]
-                q, k, v, gate_compress, ctx_attn_metadata)
-            output = self.attn_impl.postprocess_output(output, ctx_attn_metadata)
-            output = torch.nn.functional.pad(output, (0, 0, 0, 0, 0, pad_seq_len))
-
-            output = sequence_model_parallel_all_to_all_4D(output, scatter_dim=1, gather_dim=2)
-            return output, None
-
-        # Stack QKV
-        qkv = torch.cat([q, k, v], dim=0)  # [3*batch, seq_len, num_heads, head_dim]
-
-        # Redistribute heads across sequence dimension
-        qkv = sequence_model_parallel_all_to_all_4D(qkv, scatter_dim=2, gather_dim=1)
+            qkv = torch.cat([q, k, v, gate_compress], dim=0)
+        else:
+            qkv = torch.cat([q, k, v], dim=0)
 
         # After all-to-all, each rank has the full sequence but only a subset of heads
+        qkv = sequence_model_parallel_all_to_all_4D(qkv, scatter_dim=2, gather_dim=1)
         pad_seq_len = qkv.shape[1] - original_seq_len
         qkv = qkv[:, :original_seq_len, :, :]
 
         # Apply LTX-2 style RoPE after all-to-all (when we have full sequence)
         if ltx_freqs_cis is not None:
-            cos, sin = ltx_freqs_cis
-            heads_per_rank = num_heads // world_size
-            head_start = local_rank * heads_per_rank
-            head_end = head_start + heads_per_rank
             # Slice to this rank's heads: [B, H/SP, T, D]
-            cos_local = cos[:, head_start:head_end, :original_seq_len, :]
-            sin_local = sin[:, head_start:head_end, :original_seq_len, :]
-
-            # Apply RoPE to Q and K together (first 2*batch_size in dim 0)
-            qk_part = qkv[:batch_size * 2]
-            # Transpose to [2*B, H/SP, T, D] for LTX RoPE application
-            qk_part = qk_part.transpose(1, 2)
-            qk_part = apply_ltx_rotary_emb_4d(qk_part, (cos_local, sin_local), self.rope_type)
-            # Transpose back to [2*B, T, H/SP, D]
+            local_freqs = tuple(freqs[:, local_heads, :original_seq_len, :] for freqs in ltx_freqs_cis)
+            # Apply RoPE to Q and K together (first 2*batch_size in dim 0), as [2*B, H/SP, T, D]
+            qk_part = apply_ltx_rotary_emb_4d(qkv[:batch_size * 2].transpose(1, 2), local_freqs, self.rope_type)
             qkv[:batch_size * 2] = qk_part.transpose(1, 2)
 
-        # Apply backend-specific preprocess_qkv
         qkv = self.attn_impl.preprocess_qkv(qkv, ctx_attn_metadata)
 
-        # Concatenate with replicated QKV if provided
-        if replicated_q is not None:
-            assert replicated_k is not None and replicated_v is not None
-            replicated_qkv = torch.cat([replicated_q, replicated_k, replicated_v],
-                                       dim=0)  # [3, seq_len, num_heads, head_dim]
-            heads_per_rank = num_heads // world_size
-            replicated_qkv = replicated_qkv[:, :, local_rank * heads_per_rank:(local_rank + 1) * heads_per_rank]
-            qkv = torch.cat([qkv, replicated_qkv], dim=1)
-
-        q, k, v = qkv.chunk(3, dim=0)
-
-        output = self.attn_impl.forward(q, k, v, ctx_attn_metadata)
+        replicated_output = None
+        if use_vsa:
+            q, k, v, gate_compress = qkv.chunk(4, dim=0)
+            output = self.attn_impl.forward(  # type: ignore[call-arg]
+                q, k, v, gate_compress, ctx_attn_metadata)
+        else:
+            # Concatenate with replicated QKV if provided
+            if replicated_q is not None:
+                assert replicated_k is not None and replicated_v is not None
+                replicated_qkv = torch.cat([replicated_q, replicated_k, replicated_v], dim=0)
+                qkv = torch.cat([qkv, replicated_qkv[:, :, local_heads]], dim=1)
+            q, k, v = qkv.chunk(3, dim=0)
+            output = self.attn_impl.forward(q, k, v, ctx_attn_metadata)
+            if replicated_q is not None:
+                replicated_output = sequence_model_parallel_all_gather(output[:, original_seq_len:].contiguous(), dim=2)
+                output = output[:, :original_seq_len]
 
         # Redistribute back if using sequence parallelism
-        replicated_output = None
-        if replicated_q is not None:
-            split_idx = original_seq_len
-            replicated_output = output[:, split_idx:]
-            output = output[:, :split_idx]
-            replicated_output = sequence_model_parallel_all_gather(replicated_output.contiguous(), dim=2)
-
-        # Apply backend-specific postprocess_output
         output = self.attn_impl.postprocess_output(output, ctx_attn_metadata)
-
-        output = torch.nn.functional.pad(output, (0, 0, 0, 0, 0, pad_seq_len))
-
-        output = sequence_model_parallel_all_to_all_4D(output, scatter_dim=1, gather_dim=2)
-
-        return output, replicated_output
+        output = F.pad(output, (0, 0, 0, 0, 0, pad_seq_len))
+        return sequence_model_parallel_all_to_all_4D(output, scatter_dim=1, gather_dim=2), replicated_output
 
 
 class LTXLocalAttention(LocalAttention):
     """LTX-2 specialized LocalAttention that handles LTX-style RoPE internally."""
 
-    def __init__(
-        self,
-        num_heads: int,
-        head_size: int,
-        rope_type: LTXRopeType,
-        num_kv_heads: int | None = None,
-        softmax_scale: float | None = None,
-        causal: bool = False,
-        supported_attention_backends: tuple[AttentionBackendEnum, ...] | None = None,
-        **extra_impl_args,
-    ) -> None:
-        super().__init__(
-            num_heads=num_heads,
-            head_size=head_size,
-            num_kv_heads=num_kv_heads,
-            softmax_scale=softmax_scale,
-            causal=causal,
-            supported_attention_backends=supported_attention_backends,
-            **extra_impl_args,
-        )
+    def __init__(self, num_heads: int, head_size: int, rope_type: LTXRopeType, *args, **kwargs) -> None:
+        super().__init__(num_heads, head_size, *args, **kwargs)
         self.rope_type = rope_type
 
     def forward(
@@ -1406,34 +1082,25 @@ class LTXLocalAttention(LocalAttention):
         """
         assert q.dim() == 4 and k.dim() == 4 and v.dim() == 4, "Expected 4D tensors"
 
-        forward_context: ForwardContext = get_forward_context()
-        ctx_attn_metadata = forward_context.attn_metadata
+        ctx_attn_metadata = get_forward_context().attn_metadata
 
-        # Apply LTX-2 style RoPE
+        # Apply LTX-2 style RoPE on [B, H, T, D]
         if ltx_freqs_cis is not None:
             # Use separate K RoPE if provided (for cross-attention), otherwise use same as Q
             k_freqs = ltx_k_freqs_cis if ltx_k_freqs_cis is not None else ltx_freqs_cis
-            # Transpose to [B, H, T, D] for RoPE application
-            q = q.transpose(1, 2)
-            k = k.transpose(1, 2)
-            q = apply_ltx_rotary_emb_4d(q, ltx_freqs_cis, self.rope_type)
-            k = apply_ltx_rotary_emb_4d(k, k_freqs, self.rope_type)
-            # Transpose back to [B, T, H, D]
-            q = q.transpose(1, 2)
-            k = k.transpose(1, 2)
+            q = apply_ltx_rotary_emb_4d(q.transpose(1, 2), ltx_freqs_cis, self.rope_type).transpose(1, 2)
+            k = apply_ltx_rotary_emb_4d(k.transpose(1, 2), k_freqs, self.rope_type).transpose(1, 2)
 
         if self.backend == AttentionBackendEnum.VIDEO_SPARSE_ATTN:
             if gate_compress is None:
                 raise ValueError("gate_compress must be provided when using VIDEO_SPARSE_ATTN")
-            output = self.attn_impl.forward(  # type: ignore[call-arg]
+            return self.attn_impl.forward(  # type: ignore[call-arg]
                 q, k, v, gate_compress, ctx_attn_metadata)
-        else:
-            output = self.attn_impl.forward(q, k, v, ctx_attn_metadata)
-        return output
+        return self.attn_impl.forward(q, k, v, ctx_attn_metadata)
 
 
-class LTXSelfAttention(nn.Module):
-    """LTX-2 attention block with RMSNorm + FastVideo LocalAttention."""
+class _LTXAttentionBase(nn.Module):
+    """Projections, RMSNorm and output gating shared by the local and distributed LTX-2 attention blocks."""
 
     def __init__(
         self,
@@ -1456,91 +1123,31 @@ class LTXSelfAttention(nn.Module):
         self.dim_head = dim_head
         self.rope_type = rope_type
 
+        def linear(in_dim: int, out_dim: int, name: str) -> ReplicatedLinear:
+            return ReplicatedLinear(in_dim, out_dim, bias=True, quant_config=quant_config, prefix=f"{prefix}.{name}")
+
         # StageAwareRMSNorm is identical to torch.nn.RMSNorm outside the
         # LTX-2.3 refine stage, so default-off behavior matches LTX-2.0.
         self.q_norm = StageAwareRMSNorm(inner_dim, eps=norm_eps)
         self.k_norm = StageAwareRMSNorm(inner_dim, eps=norm_eps)
-        self.to_q = ReplicatedLinear(
-            query_dim,
-            inner_dim,
-            bias=True,
-            quant_config=quant_config,
-            prefix=f"{prefix}.to_q",
-        )
-        self.to_k = ReplicatedLinear(
-            context_dim,
-            inner_dim,
-            bias=True,
-            quant_config=quant_config,
-            prefix=f"{prefix}.to_k",
-        )
-        self.to_v = ReplicatedLinear(
-            context_dim,
-            inner_dim,
-            bias=True,
-            quant_config=quant_config,
-            prefix=f"{prefix}.to_v",
-        )
+        self.to_q = linear(query_dim, inner_dim, "to_q")
+        self.to_k = linear(context_dim, inner_dim, "to_k")
+        self.to_v = linear(context_dim, inner_dim, "to_v")
         # LTX-2.3 gated attention. DISTINCT from the VSA-QAT to_gate_compress
         # gate below: this gate multiplies the *self-attention output* by
         # 2*sigmoid(to_gate_logits(x)). None (default) == LTX-2.0 behavior.
-        self.to_gate_logits: ReplicatedLinear | None = None
-        if apply_gated_attention:
-            self.to_gate_logits = ReplicatedLinear(
-                query_dim,
-                heads,
-                bias=True,
-                quant_config=quant_config,
-                prefix=f"{prefix}.to_gate_logits",
-            )
-        self.to_out = nn.ModuleList([
-            ReplicatedLinear(
-                inner_dim,
-                query_dim,
-                bias=True,
-                quant_config=quant_config,
-                prefix=f"{prefix}.to_out",
-            ),
-            nn.Identity(),
-        ])
+        self.to_gate_logits = linear(query_dim, heads, "to_gate_logits") if apply_gated_attention else None
+        self.to_out = nn.ModuleList([linear(inner_dim, query_dim, "to_out"), nn.Identity()])
 
-        self.attn = LTXLocalAttention(
-            num_heads=heads,
-            head_size=dim_head,
-            rope_type=rope_type,
-            dropout_rate=0,
-            softmax_scale=None,
-            causal=False,
-            supported_attention_backends=supported_attention_backends,
-        )
-        self.to_gate_compress: ReplicatedLinear | None = None
-        if self.attn.backend == AttentionBackendEnum.VIDEO_SPARSE_ATTN:
-            self.to_gate_compress = ReplicatedLinear(
-                context_dim,
-                inner_dim,
-                bias=True,
-                quant_config=quant_config,
-                prefix=f"{prefix}.to_gate_compress",
-            )
-        self.attn_masked = LTXLocalAttention(
-            num_heads=heads,
-            head_size=dim_head,
-            rope_type=rope_type,
-            dropout_rate=0,
-            softmax_scale=None,
-            causal=False,
-            supported_attention_backends=(AttentionBackendEnum.TORCH_SDPA, ),
-            default_backend=AttentionBackendEnum.TORCH_SDPA,
-        )
+        self.attn = self._build_attn(supported_attention_backends, prefix)
+        self.to_gate_compress = (linear(context_dim, inner_dim, "to_gate_compress")
+                                 if self.attn.backend == AttentionBackendEnum.VIDEO_SPARSE_ATTN else None)
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        context: torch.Tensor | None = None,
-        mask: torch.Tensor | None = None,
-        pe: tuple[torch.Tensor, torch.Tensor] | None = None,
-        k_pe: tuple[torch.Tensor, torch.Tensor] | None = None,
-    ) -> torch.Tensor:
+    def _build_attn(self, supported_attention_backends: tuple[AttentionBackendEnum, ...], prefix: str) -> nn.Module:
+        raise NotImplementedError
+
+    def _project(self, x: torch.Tensor, context: torch.Tensor | None) -> tuple[torch.Tensor | None, ...]:
+        """Return (q, k, v, gate_compress) as [B, L, heads, dim_head] plus the raw output-gate logits."""
         context = x if context is None else context
 
         q_pre_quantized = (
@@ -1557,13 +1164,10 @@ class LTXSelfAttention(nn.Module):
         q = _linear_project_with_optional_prequant(self.to_q, x, q_pre_quantized)
         k = _linear_project_with_optional_prequant(self.to_k, context, kv_pre_quantized)
         v = _linear_project_with_optional_prequant(self.to_v, context, kv_pre_quantized)
-        gate_logits = (self.to_gate_logits(x)[0] if self.to_gate_logits is not None else None)
-        gate_compress = (self.to_gate_compress(context)[0] if self.to_gate_compress is not None else None)
+        gate_logits = self.to_gate_logits(x)[0] if self.to_gate_logits is not None else None
+        gate_compress = self.to_gate_compress(context)[0] if self.to_gate_compress is not None else None
 
-        q = self.q_norm(q)
-        k = self.k_norm(k)
-
-        # RoPE is applied inside LTXLocalAttention
+        q, k = self.q_norm(q), self.k_norm(k)
         b, q_len, _ = q.shape
         k_len = k.shape[1]
         q = q.view(b, q_len, self.heads, self.dim_head)
@@ -1571,7 +1175,50 @@ class LTXSelfAttention(nn.Module):
         v = v.view(b, k_len, self.heads, self.dim_head)
         if gate_compress is not None:
             gate_compress = gate_compress.view(b, k_len, self.heads, self.dim_head)
+        return q, k, v, gate_compress, gate_logits
 
+    def _project_out(self, out: torch.Tensor, gate_logits: torch.Tensor | None, b: int, q_len: int) -> torch.Tensor:
+        # LTX-2.3 gated attention: scale the attention output per-head by
+        # 2*sigmoid(gate_logits). No-op for LTX-2.0 (gate_logits is None).
+        if gate_logits is not None:
+            out = out.view(b, q_len, self.heads, self.dim_head)
+            gates = 2.0 * torch.sigmoid(gate_logits).to(out.dtype)
+            out = out * gates.unsqueeze(-1)
+        out = self.to_out[0](out.reshape(b, q_len, -1))[0]
+        return self.to_out[1](out)
+
+
+class LTXSelfAttention(_LTXAttentionBase):
+    """LTX-2 attention block with RMSNorm + FastVideo LocalAttention."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.attn_masked = self._build_attn((AttentionBackendEnum.TORCH_SDPA, ),
+                                            default_backend=AttentionBackendEnum.TORCH_SDPA)
+
+    def _build_attn(self,
+                    supported_attention_backends: tuple[AttentionBackendEnum, ...],
+                    prefix: str = "",
+                    **kwargs) -> LTXLocalAttention:
+        return LTXLocalAttention(num_heads=self.heads,
+                                 head_size=self.dim_head,
+                                 rope_type=self.rope_type,
+                                 dropout_rate=0,
+                                 softmax_scale=None,
+                                 causal=False,
+                                 supported_attention_backends=supported_attention_backends,
+                                 **kwargs)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        context: torch.Tensor | None = None,
+        mask: torch.Tensor | None = None,
+        pe: tuple[torch.Tensor, torch.Tensor] | None = None,
+        k_pe: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        # RoPE is applied inside LTXLocalAttention
+        q, k, v, gate_compress, gate_logits = self._project(x, context)
         if mask is not None:
             if mask.ndim == 2:
                 mask = mask.unsqueeze(0)
@@ -1584,116 +1231,28 @@ class LTXSelfAttention(nn.Module):
             except AssertionError:
                 current_timestep = 0
                 forward_batch = None
-            attn_metadata = SDPAMetadata(
-                current_timestep=current_timestep,
-                attn_mask=mask,
-            )
             with set_forward_context(
                     current_timestep=current_timestep,
-                    attn_metadata=attn_metadata,
+                    attn_metadata=SDPAMetadata(current_timestep=current_timestep, attn_mask=mask),
                     forward_batch=forward_batch,
             ):
                 out = self.attn_masked(q, k, v, ltx_freqs_cis=pe, ltx_k_freqs_cis=k_pe)
         else:
             out = self.attn(q, k, v, gate_compress=gate_compress, ltx_freqs_cis=pe, ltx_k_freqs_cis=k_pe)
-        # LTX-2.3 gated attention: scale the attention output per-head by
-        # 2*sigmoid(gate_logits). No-op for LTX-2.0 (gate_logits is None).
-        if gate_logits is not None:
-            out = out.view(b, q_len, self.heads, self.dim_head)
-            gates = 2.0 * torch.sigmoid(gate_logits).to(out.dtype)
-            out = out * gates.unsqueeze(-1)
-        out = out.reshape(b, q_len, -1)
-        out = self.to_out[0](out)[0]
-        return self.to_out[1](out)
+        return self._project_out(out, gate_logits, q.shape[0], q.shape[1])
 
 
-class LTXDistributedSelfAttention(nn.Module):
+class LTXDistributedSelfAttention(_LTXAttentionBase):
     """LTX-2 attention block with RMSNorm + LTXDistributedAttention for SP."""
 
-    def __init__(
-        self,
-        query_dim: int,
-        context_dim: int | None,
-        heads: int,
-        dim_head: int,
-        norm_eps: float,
-        rope_type: LTXRopeType,
-        supported_attention_backends: tuple[AttentionBackendEnum, ...],
-        apply_gated_attention: bool = False,
-        quant_config: QuantizationConfig | None = None,
-        prefix: str = "",
-    ) -> None:
-        super().__init__()
-        inner_dim = dim_head * heads
-        context_dim = query_dim if context_dim is None else context_dim
-
-        self.heads = heads
-        self.dim_head = dim_head
-        self.rope_type = rope_type
-
-        # StageAwareRMSNorm == torch.nn.RMSNorm outside the LTX-2.3 refine
-        # stage, preserving LTX-2.0 numerics by default.
-        self.q_norm = StageAwareRMSNorm(inner_dim, eps=norm_eps)
-        self.k_norm = StageAwareRMSNorm(inner_dim, eps=norm_eps)
-        self.to_q = ReplicatedLinear(
-            query_dim,
-            inner_dim,
-            bias=True,
-            quant_config=quant_config,
-            prefix=f"{prefix}.to_q",
-        )
-        self.to_k = ReplicatedLinear(
-            context_dim,
-            inner_dim,
-            bias=True,
-            quant_config=quant_config,
-            prefix=f"{prefix}.to_k",
-        )
-        self.to_v = ReplicatedLinear(
-            context_dim,
-            inner_dim,
-            bias=True,
-            quant_config=quant_config,
-            prefix=f"{prefix}.to_v",
-        )
-        # LTX-2.3 gated attention (distinct from VSA-QAT to_gate_compress).
-        self.to_gate_logits: ReplicatedLinear | None = None
-        if apply_gated_attention:
-            self.to_gate_logits = ReplicatedLinear(
-                query_dim,
-                heads,
-                bias=True,
-                quant_config=quant_config,
-                prefix=f"{prefix}.to_gate_logits",
-            )
-        self.to_out = nn.ModuleList([
-            ReplicatedLinear(
-                inner_dim,
-                query_dim,
-                bias=True,
-                quant_config=quant_config,
-                prefix=f"{prefix}.to_out",
-            ),
-            nn.Identity(),
-        ])
-
-        self.attn = LTXDistributedAttention(
-            num_heads=heads,
-            head_size=dim_head,
-            rope_type=rope_type,
-            causal=False,
-            supported_attention_backends=supported_attention_backends,
-            prefix=f"{prefix}.attn",
-        )
-        self.to_gate_compress: ReplicatedLinear | None = None
-        if self.attn.backend == AttentionBackendEnum.VIDEO_SPARSE_ATTN:
-            self.to_gate_compress = ReplicatedLinear(
-                context_dim,
-                inner_dim,
-                bias=True,
-                quant_config=quant_config,
-                prefix=f"{prefix}.to_gate_compress",
-            )
+    def _build_attn(self, supported_attention_backends: tuple[AttentionBackendEnum, ...],
+                    prefix: str) -> LTXDistributedAttention:
+        return LTXDistributedAttention(num_heads=self.heads,
+                                       head_size=self.dim_head,
+                                       rope_type=self.rope_type,
+                                       causal=False,
+                                       supported_attention_backends=supported_attention_backends,
+                                       prefix=f"{prefix}.attn")
 
     def forward(
         self,
@@ -1713,59 +1272,51 @@ class LTXDistributedSelfAttention(nn.Module):
             k_pe: Rotary position embeddings for K (cos, sin), or None to use pe
             original_seq_len: Original (unpadded) full sequence length
         """
-        context = x if context is None else context
-
-        q_pre_quantized = (
-            self.to_q.quant_method.quantize_input(x)  # type: ignore[union-attr]
-            if _supports_prequantized_input(self.to_q) else None)
-        kv_pre_quantized = None
-        if (_supports_prequantized_input(self.to_k) and _supports_prequantized_input(self.to_v)):
-            if context is x and q_pre_quantized is not None:
-                kv_pre_quantized = q_pre_quantized
-            else:
-                kv_pre_quantized = self.to_k.quant_method.quantize_input(  # type: ignore[union-attr]
-                    context)
-
-        q = _linear_project_with_optional_prequant(self.to_q, x, q_pre_quantized)
-        k = _linear_project_with_optional_prequant(self.to_k, context, kv_pre_quantized)
-        v = _linear_project_with_optional_prequant(self.to_v, context, kv_pre_quantized)
-        gate_logits = (self.to_gate_logits(x)[0] if self.to_gate_logits is not None else None)
-        gate_compress = (self.to_gate_compress(context)[0] if self.to_gate_compress is not None else None)
-
-        q = self.q_norm(q)
-        k = self.k_norm(k)
-
+        q, k, v, gate_compress, gate_logits = self._project(x, context)
         # RoPE is applied inside LTXDistributedAttention AFTER the all-to-all,
         # when each rank has the full sequence (but subset of heads).
-        b, q_len, _ = q.shape
-        k_len = k.shape[1]
-        q = q.view(b, q_len, self.heads, self.dim_head)
-        k = k.view(b, k_len, self.heads, self.dim_head)
-        v = v.view(b, k_len, self.heads, self.dim_head)
-        if gate_compress is not None:
-            gate_compress = gate_compress.view(b, k_len, self.heads, self.dim_head)
-
-        # Pass full RoPE to distributed attention - it will apply after all-to-all
-        # and slice to this rank's heads
         if original_seq_len is None:
             raise ValueError("original_seq_len must be provided for distributed attention")
-        out, _ = self.attn(
-            q,
-            k,
-            v,
-            original_seq_len,
-            gate_compress=gate_compress,
-            ltx_freqs_cis=pe,
-        )
+        out, _ = self.attn(q, k, v, original_seq_len, gate_compress=gate_compress, ltx_freqs_cis=pe)
+        return self._project_out(out, gate_logits, q.shape[0], q.shape[1])
 
-        # LTX-2.3 gated attention (no-op for LTX-2.0).
-        if gate_logits is not None:
-            out = out.view(b, q_len, self.heads, self.dim_head)
-            gates = 2.0 * torch.sigmoid(gate_logits).to(out.dtype)
-            out = out * gates.unsqueeze(-1)
-        out = out.reshape(b, q_len, -1)
-        out = self.to_out[0](out)[0]
-        return self.to_out[1](out)
+
+def _build_attn_keep_mask(values: torch.Tensor, skip_flag: bool | torch.Tensor) -> torch.Tensor:
+    """STG keep-mask for self-attention.
+
+    Returns a per-sample multiplier (1 keep, 0 perturb) broadcastable over
+    ``values``. Supports both the LTX-2.0 bool flag and an LTX-2.3 per-sample
+    tensor ``[B]`` (1/True == perturb). When skip_flag is False/0 the multiplier
+    is all ones, reproducing the un-skipped LTX-2.0 path.
+
+    The ``idx == stg_block_idx`` gate lives in the eager
+    ``_process_transformer_blocks`` caller, not here: reading the per-instance
+    ``self.idx`` inside the compiled block forward forces torch.compile to
+    specialize a distinct graph per block (48x), blowing the Dynamo recompile
+    limit and defeating regional compilation. The caller only passes a truthy
+    ``skip_flag`` to the configured STG block, so applying it unconditionally is
+    equivalent while keeping the graph identical across all 48 blocks.
+    """
+    bsz = values.shape[0]
+    keep = torch.ones((bsz, ), device=values.device, dtype=values.dtype)
+    if torch.is_tensor(skip_flag):
+        if skip_flag.ndim == 0:
+            perturb = skip_flag.reshape(1).expand(bsz)
+        else:
+            if skip_flag.shape[0] != bsz:
+                raise ValueError("Per-sample STG mask batch size mismatch: "
+                                 f"got {skip_flag.shape[0]}, expected {bsz}")
+            perturb = skip_flag.reshape(bsz)
+        keep = 1.0 - perturb.to(device=values.device, dtype=values.dtype)
+    elif bool(skip_flag):
+        keep.zero_()
+    return keep.view(bsz, *([1] * (values.ndim - 1)))
+
+
+def _gather_and_trim(x: torch.Tensor, pe: tuple[torch.Tensor, torch.Tensor] | None) -> torch.Tensor:
+    """All-gather a sharded sequence and drop the sharding padding (``pe`` covers the original length)."""
+    x = sequence_model_parallel_all_gather(x, dim=1)
+    return x if pe is None else x[:, :pe[0].shape[2], :]
 
 
 class BasicAVTransformerBlock(torch.nn.Module):
@@ -1796,123 +1347,59 @@ class BasicAVTransformerBlock(torch.nn.Module):
         # Text cross-attention uses LocalAttention (text embeddings are replicated)
         SelfAttnCls = LTXDistributedSelfAttention if use_distributed_attention else LTXSelfAttention
         CrossAttnCls = LTXSelfAttention  # Text cross-attention is always local
-        video_attn_backends = (
-            AttentionBackendEnum.FLASH_ATTN,
-            AttentionBackendEnum.TORCH_SDPA,
-            AttentionBackendEnum.ATTN_QAT_INFER,
-            AttentionBackendEnum.ATTN_QAT_TRAIN,
-        )
+        audio_attn_backends = (AttentionBackendEnum.FLASH_ATTN, AttentionBackendEnum.TORCH_SDPA)
+        video_attn_backends = audio_attn_backends + (AttentionBackendEnum.ATTN_QAT_INFER,
+                                                     AttentionBackendEnum.ATTN_QAT_TRAIN)
         video_self_attn_backends = video_attn_backends + (AttentionBackendEnum.VIDEO_SPARSE_ATTN, )
-        audio_attn_backends = (
-            AttentionBackendEnum.FLASH_ATTN,
-            AttentionBackendEnum.TORCH_SDPA,
-        )
+        block_prefix = f"{prefix}.blocks.{idx}"
 
+        def build_attn(name: str, attn_cls: type[_LTXAttentionBase], query: TransformerConfig, context_dim: int | None,
+                       head_config: TransformerConfig,
+                       backends: tuple[AttentionBackendEnum, ...]) -> _LTXAttentionBase:
+            return attn_cls(
+                query_dim=query.dim,
+                context_dim=context_dim,
+                heads=head_config.heads,
+                dim_head=head_config.d_head,
+                norm_eps=norm_eps,
+                rope_type=rope_type,
+                supported_attention_backends=backends,
+                apply_gated_attention=query.apply_gated_attention,
+                quant_config=quant_config,
+                prefix=f"{block_prefix}.{name}",
+            )
+
+        # 6 rows for LTX-2.0; 9 rows when cross_attention_adaln adds the
+        # text cross-attention shift/scale/gate.
+        sst_size = adaln_embedding_coefficient(cross_attention_adaln)
         if video is not None:
-            # Video self-attention - use distributed when SP > 1
-            self.attn1 = SelfAttnCls(
-                query_dim=video.dim,
-                context_dim=None,
-                heads=video.heads,
-                dim_head=video.d_head,
-                norm_eps=norm_eps,
-                rope_type=rope_type,
-                supported_attention_backends=video_self_attn_backends,
-                apply_gated_attention=video.apply_gated_attention,
-                quant_config=quant_config,
-                prefix=f"{prefix}.blocks.{idx}.attn1",
-            )
-            # Text cross-attention - always local (text is replicated)
-            self.attn2 = CrossAttnCls(
-                query_dim=video.dim,
-                context_dim=video.context_dim,
-                heads=video.heads,
-                dim_head=video.d_head,
-                norm_eps=norm_eps,
-                rope_type=rope_type,
-                supported_attention_backends=video_attn_backends,
-                apply_gated_attention=video.apply_gated_attention,
-                quant_config=quant_config,
-                prefix=f"{prefix}.blocks.{idx}.attn2",
-            )
-            self.ff = FeedForward(
-                video.dim,
-                dim_out=video.dim,
-                bias=video.ff_bias,
-                quant_config=quant_config,
-                prefix=f"{prefix}.blocks.{idx}",
-            )
-            # 6 rows for LTX-2.0; 9 rows when cross_attention_adaln adds the
-            # text cross-attention shift/scale/gate.
-            video_sst_size = adaln_embedding_coefficient(cross_attention_adaln)
-            self.scale_shift_table = torch.nn.Parameter(torch.empty(video_sst_size, video.dim))
+            self.attn1 = build_attn("attn1", SelfAttnCls, video, None, video, video_self_attn_backends)
+            self.attn2 = build_attn("attn2", CrossAttnCls, video, video.context_dim, video, video_attn_backends)
+            self.ff = FeedForward(video.dim,
+                                  dim_out=video.dim,
+                                  bias=video.ff_bias,
+                                  quant_config=quant_config,
+                                  prefix=block_prefix)
+            self.scale_shift_table = torch.nn.Parameter(torch.empty(sst_size, video.dim))
 
         if audio is not None:
-            # Audio self-attention - use distributed when SP > 1
-            self.audio_attn1 = SelfAttnCls(
-                query_dim=audio.dim,
-                context_dim=None,
-                heads=audio.heads,
-                dim_head=audio.d_head,
-                norm_eps=norm_eps,
-                rope_type=rope_type,
-                supported_attention_backends=audio_attn_backends,
-                apply_gated_attention=audio.apply_gated_attention,
-                quant_config=quant_config,
-                prefix=f"{prefix}.blocks.{idx}.audio_attn1",
-            )
-            # Text cross-attention - always local (text is replicated)
-            self.audio_attn2 = CrossAttnCls(
-                query_dim=audio.dim,
-                context_dim=audio.context_dim,
-                heads=audio.heads,
-                dim_head=audio.d_head,
-                norm_eps=norm_eps,
-                rope_type=rope_type,
-                supported_attention_backends=audio_attn_backends,
-                apply_gated_attention=audio.apply_gated_attention,
-                quant_config=quant_config,
-                prefix=f"{prefix}.blocks.{idx}.audio_attn2",
-            )
-            self.audio_ff = FeedForward(
-                audio.dim,
-                dim_out=audio.dim,
-                bias=audio.ff_bias,
-                quant_config=quant_config,
-                prefix=f"{prefix}.blocks.{idx}.audio",
-            )
-            audio_sst_size = adaln_embedding_coefficient(cross_attention_adaln)
-            self.audio_scale_shift_table = torch.nn.Parameter(torch.empty(audio_sst_size, audio.dim))
+            self.audio_attn1 = build_attn("audio_attn1", SelfAttnCls, audio, None, audio, audio_attn_backends)
+            self.audio_attn2 = build_attn("audio_attn2", CrossAttnCls, audio, audio.context_dim, audio,
+                                          audio_attn_backends)
+            self.audio_ff = FeedForward(audio.dim,
+                                        dim_out=audio.dim,
+                                        bias=audio.ff_bias,
+                                        quant_config=quant_config,
+                                        prefix=f"{block_prefix}.audio")
+            self.audio_scale_shift_table = torch.nn.Parameter(torch.empty(sst_size, audio.dim))
 
         if audio is not None and video is not None:
-            # Audio-to-video cross-attention
-            # Uses local attention - context is gathered from all SP ranks in forward()
-            self.audio_to_video_attn = LTXSelfAttention(
-                query_dim=video.dim,
-                context_dim=audio.dim,
-                heads=audio.heads,
-                dim_head=audio.d_head,
-                norm_eps=norm_eps,
-                rope_type=rope_type,
-                supported_attention_backends=audio_attn_backends,
-                apply_gated_attention=video.apply_gated_attention,
-                quant_config=quant_config,
-                prefix=f"{prefix}.blocks.{idx}.audio_to_video_attn",
-            )
-            # Video-to-audio cross-attention
-            # Uses local attention - context is gathered from all SP ranks in forward()
-            self.video_to_audio_attn = LTXSelfAttention(
-                query_dim=audio.dim,
-                context_dim=video.dim,
-                heads=audio.heads,
-                dim_head=audio.d_head,
-                norm_eps=norm_eps,
-                rope_type=rope_type,
-                supported_attention_backends=audio_attn_backends,
-                apply_gated_attention=audio.apply_gated_attention,
-                quant_config=quant_config,
-                prefix=f"{prefix}.blocks.{idx}.video_to_audio_attn",
-            )
+            # Both directions use the audio head layout and local attention - the
+            # context is gathered from all SP ranks in forward()
+            self.audio_to_video_attn = build_attn("audio_to_video_attn", LTXSelfAttention, video, audio.dim, audio,
+                                                  audio_attn_backends)
+            self.video_to_audio_attn = build_attn("video_to_audio_attn", LTXSelfAttention, audio, video.dim, audio,
+                                                  audio_attn_backends)
             self.scale_shift_table_a2v_ca_audio = torch.nn.Parameter(torch.empty(5, audio.dim))
             self.scale_shift_table_a2v_ca_video = torch.nn.Parameter(torch.empty(5, video.dim))
 
@@ -1927,33 +1414,26 @@ class BasicAVTransformerBlock(torch.nn.Module):
 
     def _register_fsdp_backward_hooks_on_output(self, vx, ax):
         """Register backward hooks on output tensors to trigger FSDP2 unshard.
-        
-        FSDP2's module-level backward hooks don't fire when the module returns 
+
+        FSDP2's module-level backward hooks don't fire when the module returns
         dataclass outputs. We must register hooks directly on the output tensors.
         """
         if not hasattr(self, 'unshard'):
             return  # Not wrapped by FSDP2
 
-        def make_unshard_hook():
+        def hook(grad):
+            self.unshard()
+            return grad
 
-            def hook(grad):
-                self.unshard()
-                return grad
-
-            return hook
-
-        if vx is not None and vx.requires_grad:
-            vx.register_hook(make_unshard_hook())
-        if ax is not None and ax.requires_grad:
-            ax.register_hook(make_unshard_hook())
+        for x in (vx, ax):
+            if x is not None and x.requires_grad:
+                x.register_hook(hook)
 
     def get_ada_values(self, scale_shift_table: torch.Tensor, batch_size: int, timestep: torch.Tensor,
                        indices: slice) -> tuple[torch.Tensor, ...]:
         num_ada_params = scale_shift_table.shape[0]
-        ada_values = (
-            scale_shift_table[indices].unsqueeze(0).unsqueeze(0).to(device=timestep.device, dtype=timestep.dtype) +
-            timestep.reshape(batch_size, timestep.shape[1], num_ada_params, -1)[:, :, indices, :]).unbind(dim=2)
-        return ada_values
+        return (scale_shift_table[indices].unsqueeze(0).unsqueeze(0).to(device=timestep.device, dtype=timestep.dtype) +
+                timestep.reshape(batch_size, timestep.shape[1], num_ada_params, -1)[:, :, indices, :]).unbind(dim=2)
 
     def get_av_ca_ada_values(
         self,
@@ -1968,10 +1448,7 @@ class BasicAVTransformerBlock(torch.nn.Module):
         gate_ada_values = self.get_ada_values(scale_shift_table[num_scale_shift_values:, :], batch_size, gate_timestep,
                                               slice(None, None))
 
-        scale_shift_chunks = [t.squeeze(2) for t in scale_shift_ada_values]
-        gate_ada_values = [t.squeeze(2) for t in gate_ada_values]
-
-        return (*scale_shift_chunks, *gate_ada_values)
+        return tuple(t.squeeze(2) for t in (*scale_shift_ada_values, *gate_ada_values))
 
     def _apply_text_cross_attention(
         self,
@@ -2004,11 +1481,44 @@ class BasicAVTransformerBlock(torch.nn.Module):
                 context_mask=context_mask,
                 norm_eps=self.norm_eps,
             )
-        return attn(
-            _rms_norm_dispatch(x, eps=self.norm_eps),
-            context=context,
-            mask=context_mask,
+        return attn(_rms_norm_dispatch(x, eps=self.norm_eps), context=context, mask=context_mask)
+
+    def _run_self_and_text_attention(
+        self,
+        args: TransformerArgs,
+        self_attn: nn.Module,
+        text_attn: nn.Module,
+        scale_shift_table: torch.Tensor,
+        prompt_scale_shift_table: torch.Tensor | None,
+        original_seq_len: int | None,
+        skip_self_attn: bool | torch.Tensor,
+    ) -> torch.Tensor:
+        """Self-attention then text cross-attention for one modality."""
+        x = args.x
+        shift, scale, gate = self.get_ada_values(scale_shift_table, x.shape[0], args.timesteps, slice(0, 3))
+        norm_x = _rms_norm_dispatch(x, eps=self.norm_eps) * (1 + scale) + shift
+        keep_mask = _build_attn_keep_mask(x, skip_self_attn)
+        sp_kwargs = {"original_seq_len": original_seq_len} if self.use_distributed_attention else {}
+        x = x + self_attn(norm_x, pe=args.positional_embeddings, **sp_kwargs) * gate * keep_mask
+        # Text cross-attention: no SP mask needed (text is replicated).
+        return x + self._apply_text_cross_attention(
+            x=x,
+            context=args.context,
+            attn=text_attn,
+            scale_shift_table=scale_shift_table,
+            prompt_scale_shift_table=prompt_scale_shift_table,
+            timestep=args.timesteps,
+            prompt_timestep=args.prompt_timestep,
+            context_mask=args.context_mask,
         )
+
+    def _run_feed_forward(self, x: torch.Tensor, timesteps: torch.Tensor, scale_shift_table: torch.Tensor,
+                          ff: nn.Module) -> torch.Tensor:
+        # slice(3, 6) selects the FFN shift/scale/gate. Identical to
+        # slice(3, None) for the 6-row LTX-2.0 table, but correct for the
+        # 9-row cross_attention_adaln table (rows 6..9 are the cross-attn).
+        shift, scale, gate = self.get_ada_values(scale_shift_table, x.shape[0], timesteps, slice(3, 6))
+        return x + ff(_rms_norm_dispatch(x, eps=self.norm_eps) * (1 + scale) + shift) * gate
 
     def forward(
         self,
@@ -2039,222 +1549,61 @@ class BasicAVTransformerBlock(torch.nn.Module):
 
         run_vx = video is not None and video.enabled and vx.numel() > 0
         run_ax = audio is not None and audio.enabled and ax.numel() > 0
-        run_a2v = run_vx and run_ax
-        run_v2a = run_ax and run_vx
-
-        def _build_attn_keep_mask(
-            values: torch.Tensor,
-            skip_flag: bool | torch.Tensor,
-        ) -> torch.Tensor:
-            """STG keep-mask for self-attention.
-
-            Returns a per-sample multiplier (1 keep, 0 perturb) broadcastable
-            over ``values``. Applied unconditionally: the eager caller
-            (``_process_transformer_blocks``) enforces that only the
-            configured ``stg_block_idx`` block receives a truthy flag.
-            Supports both the LTX-2.0 bool flag and an LTX-2.3 per-sample
-            tensor ``[B]`` (1/True == perturb). When skip_flag is False/0 the
-            multiplier is all ones, reproducing the un-skipped LTX-2.0 path.
-            """
-            bsz = values.shape[0]
-            keep = torch.ones((bsz, ), device=values.device, dtype=values.dtype)
-            # The ``idx == stg_block_idx`` gate lives in the eager
-            # ``_process_transformer_blocks`` caller, not here: reading the
-            # per-instance ``self.idx`` inside this compiled forward forces
-            # torch.compile to specialize a distinct graph per block (48x),
-            # blowing the Dynamo recompile limit and defeating regional
-            # compilation. The caller only passes a truthy ``skip_flag`` to the
-            # configured STG block, so applying it unconditionally here is
-            # equivalent while keeping the graph identical across all 48 blocks.
-            if torch.is_tensor(skip_flag):
-                if skip_flag.ndim == 0:
-                    perturb = skip_flag.reshape(1).expand(bsz)
-                else:
-                    if skip_flag.shape[0] != bsz:
-                        raise ValueError("Per-sample STG mask batch size mismatch: "
-                                         f"got {skip_flag.shape[0]}, expected {bsz}")
-                    perturb = skip_flag.reshape(bsz)
-                keep = 1.0 - perturb.to(device=values.device, dtype=values.dtype)
-            elif bool(skip_flag):
-                keep.zero_()
-            return keep.view(bsz, *([1] * (values.ndim - 1)))
 
         if run_vx:
-            vshift_msa, vscale_msa, vgate_msa = self.get_ada_values(self.scale_shift_table, vx.shape[0],
-                                                                    video.timesteps, slice(0, 3))
-            norm_vx = _rms_norm_dispatch(vx, eps=self.norm_eps) * (1 + vscale_msa) + vshift_msa
-            video_self_attn_mask = _build_attn_keep_mask(vx, skip_video_self_attn)
-            if self.use_distributed_attention:
-                vx_attn1_out = self.attn1(
-                    norm_vx,
-                    pe=video.positional_embeddings,
-                    original_seq_len=video_original_seq_len,
-                )
-            else:
-                vx_attn1_out = self.attn1(norm_vx, pe=video.positional_embeddings)
-            vx = vx + vx_attn1_out * vgate_msa * video_self_attn_mask
-            # Text cross-attention: no SP mask needed (text is replicated).
-            vx = vx + self._apply_text_cross_attention(
-                x=vx,
-                context=video.context,
-                attn=self.attn2,
-                scale_shift_table=self.scale_shift_table,
-                prompt_scale_shift_table=getattr(self, "prompt_scale_shift_table", None),
-                timestep=video.timesteps,
-                prompt_timestep=video.prompt_timestep,
-                context_mask=video.context_mask,
-            )
-
+            vx = self._run_self_and_text_attention(video, self.attn1, self.attn2, self.scale_shift_table,
+                                                   getattr(self, "prompt_scale_shift_table", None),
+                                                   video_original_seq_len, skip_video_self_attn)
         if run_ax:
-            ashift_msa, ascale_msa, agate_msa = self.get_ada_values(self.audio_scale_shift_table, ax.shape[0],
-                                                                    audio.timesteps, slice(0, 3))
-            norm_ax = _rms_norm_dispatch(ax, eps=self.norm_eps) * (1 + ascale_msa) + ashift_msa
-            audio_self_attn_mask = _build_attn_keep_mask(ax, skip_audio_self_attn)
-            if self.use_distributed_attention:
-                ax_attn1_out = self.audio_attn1(
-                    norm_ax,
-                    pe=audio.positional_embeddings,
-                    original_seq_len=audio_original_seq_len,
-                )
-            else:
-                ax_attn1_out = self.audio_attn1(norm_ax, pe=audio.positional_embeddings)
-            ax = ax + ax_attn1_out * agate_msa * audio_self_attn_mask
-            # Text cross-attention: no SP mask needed (text is replicated).
-            ax = ax + self._apply_text_cross_attention(
-                x=ax,
-                context=audio.context,
-                attn=self.audio_attn2,
-                scale_shift_table=self.audio_scale_shift_table,
-                prompt_scale_shift_table=getattr(self, "audio_prompt_scale_shift_table", None),
-                timestep=audio.timesteps,
-                prompt_timestep=audio.prompt_timestep,
-                context_mask=audio.context_mask,
-            )
+            ax = self._run_self_and_text_attention(audio, self.audio_attn1, self.audio_attn2,
+                                                   self.audio_scale_shift_table,
+                                                   getattr(self, "audio_prompt_scale_shift_table", None),
+                                                   audio_original_seq_len, skip_audio_self_attn)
 
-        if (run_a2v or run_v2a) and not skip_cross_modal_attn:
+        if run_vx and run_ax and not skip_cross_modal_attn:
             vx_norm3 = _rms_norm_dispatch(vx, eps=self.norm_eps)
             ax_norm3 = _rms_norm_dispatch(ax, eps=self.norm_eps)
 
-            (
-                scale_ca_audio_hidden_states_a2v,
-                shift_ca_audio_hidden_states_a2v,
-                scale_ca_audio_hidden_states_v2a,
-                shift_ca_audio_hidden_states_v2a,
-                gate_out_v2a,
-            ) = self.get_av_ca_ada_values(
-                self.scale_shift_table_a2v_ca_audio,
-                ax.shape[0],
-                audio.cross_scale_shift_timestep,
-                audio.cross_gate_timestep,
-            )
+            a_scale_a2v, a_shift_a2v, a_scale_v2a, a_shift_v2a, gate_v2a = self.get_av_ca_ada_values(
+                self.scale_shift_table_a2v_ca_audio, ax.shape[0], audio.cross_scale_shift_timestep,
+                audio.cross_gate_timestep)
+            v_scale_a2v, v_shift_a2v, v_scale_v2a, v_shift_v2a, gate_a2v = self.get_av_ca_ada_values(
+                self.scale_shift_table_a2v_ca_video, vx.shape[0], video.cross_scale_shift_timestep,
+                video.cross_gate_timestep)
+            video_pe, audio_pe = video.cross_positional_embeddings, audio.cross_positional_embeddings
 
-            (
-                scale_ca_video_hidden_states_a2v,
-                shift_ca_video_hidden_states_a2v,
-                scale_ca_video_hidden_states_v2a,
-                shift_ca_video_hidden_states_v2a,
-                gate_out_a2v,
-            ) = self.get_av_ca_ada_values(
-                self.scale_shift_table_a2v_ca_video,
-                vx.shape[0],
-                video.cross_scale_shift_timestep,
-                video.cross_gate_timestep,
-            )
+            # Audio-to-video cross-attention: Q from video (sharded), K/V from audio
+            vx_scaled = vx_norm3 * (1 + v_scale_a2v) + v_shift_a2v
+            ax_scaled = ax_norm3 * (1 + a_scale_a2v) + a_shift_a2v
+            video_q_pe = video_pe
+            if self.use_distributed_attention:
+                # Gathered audio context may have padding, trim to original length
+                ax_scaled = _gather_and_trim(ax_scaled, audio_pe)
+                # Video Q: video tokens divide evenly (adjusted upstream), so simple slicing works
+                if video_pe is not None:
+                    local_seq_len = vx_scaled.shape[1]
+                    start_idx = get_sp_parallel_rank() * local_seq_len
+                    video_q_pe = tuple(pe[:, :, start_idx:start_idx + local_seq_len, :] for pe in video_pe)
+            vx = vx + self.audio_to_video_attn(vx_scaled, context=ax_scaled, pe=video_q_pe, k_pe=audio_pe) * gate_a2v
 
-            if run_a2v:
-                vx_scaled = vx_norm3 * (1 + scale_ca_video_hidden_states_a2v) + shift_ca_video_hidden_states_a2v
-                ax_scaled = ax_norm3 * (1 + scale_ca_audio_hidden_states_a2v) + shift_ca_audio_hidden_states_a2v
-                # Audio-to-video cross-attention: Q from video (sharded), K/V from audio
-                # For SP, gather audio context from all ranks before cross-attention
-                if self.use_distributed_attention:
-                    # Gather audio context from all SP ranks
-                    ax_context = sequence_model_parallel_all_gather(ax_scaled, dim=1)
-                    # Video Q: video tokens divide evenly (adjusted upstream), so simple slicing works
-                    video_q_pe = None
-                    if video.cross_positional_embeddings is not None:
-                        sp_rank = get_sp_parallel_rank()
-                        local_seq_len = vx_scaled.shape[1]
-                        pe_tuple = video.cross_positional_embeddings
-                        start_idx = sp_rank * local_seq_len
-                        end_idx = start_idx + local_seq_len
-                        video_q_pe = tuple(pe[:, :, start_idx:end_idx, :] for pe in pe_tuple)
-                    # Audio K: gathered context may have padding, trim to original length
-                    audio_k_pe = audio.cross_positional_embeddings
-                    if audio_k_pe is not None:
-                        original_audio_len = audio_k_pe[0].shape[2]
-                        ax_context = ax_context[:, :original_audio_len, :]
-                    vx = vx + (self.audio_to_video_attn(
-                        vx_scaled,
-                        context=ax_context,
-                        pe=video_q_pe,
-                        k_pe=audio_k_pe,
-                    ) * gate_out_a2v)
-                else:
-                    ax_context = ax_scaled
-                    video_q_pe = video.cross_positional_embeddings
-                    audio_k_pe = audio.cross_positional_embeddings
-                    vx = vx + (self.audio_to_video_attn(
-                        vx_scaled,
-                        context=ax_context,
-                        pe=video_q_pe,
-                        k_pe=audio_k_pe,
-                    ) * gate_out_a2v)
-
-            if run_v2a:
-                ax_scaled = ax_norm3 * (1 + scale_ca_audio_hidden_states_v2a) + shift_ca_audio_hidden_states_v2a
-                vx_scaled = vx_norm3 * (1 + scale_ca_video_hidden_states_v2a) + shift_ca_video_hidden_states_v2a
-                # Video-to-audio cross-attention: Q from audio, K/V from video
+            # Video-to-audio cross-attention: Q from audio, K/V from video
+            ax_scaled = ax_norm3 * (1 + a_scale_v2a) + a_shift_v2a
+            vx_scaled = vx_norm3 * (1 + v_scale_v2a) + v_shift_v2a
+            if self.use_distributed_attention:
                 # For SP, gather both modalities and run cross-attention on full sequences
                 # (audio is short, so no need to keep it sharded for cross-attention)
-                if self.use_distributed_attention:
-                    # Gather both modalities to full sequences
-                    ax_full = sequence_model_parallel_all_gather(ax_scaled, dim=1)
-                    vx_context = sequence_model_parallel_all_gather(vx_scaled, dim=1)
-                    # Use full positional embeddings directly
-                    audio_q_pe = audio.cross_positional_embeddings
-                    video_k_pe = video.cross_positional_embeddings
-                    # Trim gathered tensors to original lengths (may have padding from sharding)
-                    if audio_q_pe is not None:
-                        original_audio_len = audio_q_pe[0].shape[2]
-                        ax_full = ax_full[:, :original_audio_len, :]
-                    if video_k_pe is not None:
-                        original_video_len = video_k_pe[0].shape[2]
-                        vx_context = vx_context[:, :original_video_len, :]
-                    # Run cross-attention on full audio
-                    v2a_out_full = self.video_to_audio_attn(
-                        ax_full,
-                        context=vx_context,
-                        pe=audio_q_pe,
-                        k_pe=video_k_pe,
-                    )
-                    # Shard the output back to match ax's sharding
-                    v2a_out, _ = sequence_model_parallel_shard(v2a_out_full, dim=1)
-                    ax = ax + v2a_out * gate_out_v2a
-                else:
-                    vx_context = vx_scaled
-                    audio_q_pe = audio.cross_positional_embeddings
-                    video_k_pe = video.cross_positional_embeddings
-                    ax = ax + (self.video_to_audio_attn(
-                        ax_scaled,
-                        context=vx_context,
-                        pe=audio_q_pe,
-                        k_pe=video_k_pe,
-                    ) * gate_out_v2a)
+                ax_scaled = _gather_and_trim(ax_scaled, audio_pe)
+                vx_scaled = _gather_and_trim(vx_scaled, video_pe)
+            v2a_out = self.video_to_audio_attn(ax_scaled, context=vx_scaled, pe=audio_pe, k_pe=video_pe)
+            if self.use_distributed_attention:
+                # Shard the output back to match ax's sharding
+                v2a_out, _ = sequence_model_parallel_shard(v2a_out, dim=1)
+            ax = ax + v2a_out * gate_v2a
 
         if run_vx:
-            # slice(3, 6) selects the FFN shift/scale/gate. Identical to
-            # slice(3, None) for the 6-row LTX-2.0 table, but correct for the
-            # 9-row cross_attention_adaln table (rows 6..9 are the cross-attn).
-            vshift_mlp, vscale_mlp, vgate_mlp = self.get_ada_values(self.scale_shift_table, vx.shape[0],
-                                                                    video.timesteps, slice(3, 6))
-            vx_scaled = _rms_norm_dispatch(vx, eps=self.norm_eps) * (1 + vscale_mlp) + vshift_mlp
-            vx = vx + self.ff(vx_scaled) * vgate_mlp
-
+            vx = self._run_feed_forward(vx, video.timesteps, self.scale_shift_table, self.ff)
         if run_ax:
-            ashift_mlp, ascale_mlp, agate_mlp = self.get_ada_values(self.audio_scale_shift_table, ax.shape[0],
-                                                                    audio.timesteps, slice(3, 6))
-            ax_scaled = _rms_norm_dispatch(ax, eps=self.norm_eps) * (1 + ascale_mlp) + ashift_mlp
-            ax = ax + self.audio_ff(ax_scaled) * agate_mlp
+            ax = self._run_feed_forward(ax, audio.timesteps, self.audio_scale_shift_table, self.audio_ff)
 
         # Register FSDP2 backward hooks on output tensors (module-level hooks don't
         # fire for dataclass outputs, so we must hook the tensors directly)
@@ -2432,23 +1781,17 @@ class LTXModel(torch.nn.Module):
     ) -> None:
         self.patchify_proj = torch.nn.Linear(in_channels, self.inner_dim, bias=True)
         self.keyframes_abs_pos_embedding = (
-            torch.nn.Parameter(torch.zeros(1, self.inner_dim)) if self.use_keyframes_abs_pos_embedding else None
-        )
+            torch.nn.Parameter(torch.zeros(1, self.inner_dim)) if self.use_keyframes_abs_pos_embedding else None)
         self.adaln_single = AdaLayerNormSingle(
-            self.inner_dim,
-            embedding_coefficient=adaln_embedding_coefficient(self.cross_attention_adaln),
-        )
+            self.inner_dim, embedding_coefficient=adaln_embedding_coefficient(self.cross_attention_adaln))
         # When caption_proj_before_connector is set the caption projection
         # lives in the text encoder, so it is omitted here (LTX-2.3 layout).
         if create_caption_projection:
-            self.caption_projection = PixArtAlphaTextProjection(
-                in_features=caption_channels,
-                hidden_size=self.inner_dim,
-            )
+            self.caption_projection = PixArtAlphaTextProjection(in_features=caption_channels,
+                                                                hidden_size=self.inner_dim)
         self.prompt_adaln_single = (
             AdaLayerNormSingle(self.inner_dim, embedding_coefficient=2)
-            if self.cross_attention_adaln and self.use_prompt_adaln_single else None
-        )
+            if self.cross_attention_adaln and self.use_prompt_adaln_single else None)
         self.scale_shift_table = torch.nn.Parameter(torch.empty(2, self.inner_dim))
         self.norm_out = torch.nn.LayerNorm(self.inner_dim, elementwise_affine=False, eps=norm_eps)
         self.proj_out = torch.nn.Linear(self.inner_dim, out_channels)
@@ -2463,111 +1806,72 @@ class LTXModel(torch.nn.Module):
     ) -> None:
         self.audio_patchify_proj = torch.nn.Linear(in_channels, self.audio_inner_dim, bias=True)
         self.audio_adaln_single = AdaLayerNormSingle(
-            self.audio_inner_dim,
-            embedding_coefficient=adaln_embedding_coefficient(self.cross_attention_adaln),
-        )
+            self.audio_inner_dim, embedding_coefficient=adaln_embedding_coefficient(self.cross_attention_adaln))
         if create_caption_projection:
-            self.audio_caption_projection = PixArtAlphaTextProjection(
-                in_features=caption_channels,
-                hidden_size=self.audio_inner_dim,
-            )
+            self.audio_caption_projection = PixArtAlphaTextProjection(in_features=caption_channels,
+                                                                      hidden_size=self.audio_inner_dim)
         self.audio_prompt_adaln_single = (
             AdaLayerNormSingle(self.audio_inner_dim, embedding_coefficient=2)
-            if self.cross_attention_adaln and self.use_prompt_adaln_single else None
-        )
+            if self.cross_attention_adaln and self.use_prompt_adaln_single else None)
         self.audio_scale_shift_table = torch.nn.Parameter(torch.empty(2, self.audio_inner_dim))
         self.audio_norm_out = torch.nn.LayerNorm(self.audio_inner_dim, elementwise_affine=False, eps=norm_eps)
         self.audio_proj_out = torch.nn.Linear(self.audio_inner_dim, out_channels)
 
     def _init_audio_video(self, num_scale_shift_values: int) -> None:
-        self.av_ca_video_scale_shift_adaln_single = AdaLayerNormSingle(
-            self.inner_dim,
-            embedding_coefficient=num_scale_shift_values,
-        )
-        self.av_ca_audio_scale_shift_adaln_single = AdaLayerNormSingle(
-            self.audio_inner_dim,
-            embedding_coefficient=num_scale_shift_values,
-        )
-        self.av_ca_a2v_gate_adaln_single = AdaLayerNormSingle(
-            self.inner_dim,
-            embedding_coefficient=1,
-        )
-        self.av_ca_v2a_gate_adaln_single = AdaLayerNormSingle(
-            self.audio_inner_dim,
-            embedding_coefficient=1,
-        )
+        self.av_ca_video_scale_shift_adaln_single = AdaLayerNormSingle(self.inner_dim,
+                                                                       embedding_coefficient=num_scale_shift_values)
+        self.av_ca_audio_scale_shift_adaln_single = AdaLayerNormSingle(self.audio_inner_dim,
+                                                                       embedding_coefficient=num_scale_shift_values)
+        self.av_ca_a2v_gate_adaln_single = AdaLayerNormSingle(self.inner_dim, embedding_coefficient=1)
+        self.av_ca_v2a_gate_adaln_single = AdaLayerNormSingle(self.audio_inner_dim, embedding_coefficient=1)
 
     def _init_preprocessors(self, cross_pe_max_pos: int | None = None) -> None:
+        common = {
+            "use_middle_indices_grid": self.use_middle_indices_grid,
+            "timestep_scale_multiplier": self.timestep_scale_multiplier,
+            "double_precision_rope": self.double_precision_rope,
+            "positional_embedding_theta": self.positional_embedding_theta,
+            "rope_type": self.rope_type,
+        }
+        preprocessor_cls = TransformerArgsPreprocessor
+        video_cross, audio_cross = {}, {}
         if self.model_type.is_video_enabled() and self.model_type.is_audio_enabled():
-            self.video_args_preprocessor = MultiModalTransformerArgsPreprocessor(
-                patchify_proj=self.patchify_proj,
-                adaln=self.adaln_single,
-                caption_projection=getattr(self, "caption_projection", None),
-                cross_scale_shift_adaln=self.av_ca_video_scale_shift_adaln_single,
-                cross_gate_adaln=self.av_ca_a2v_gate_adaln_single,
-                inner_dim=self.inner_dim,
-                max_pos=self.positional_embedding_max_pos,
-                num_attention_heads=self.num_attention_heads,
-                cross_pe_max_pos=cross_pe_max_pos,
-                use_middle_indices_grid=self.use_middle_indices_grid,
-                audio_cross_attention_dim=self.audio_cross_attention_dim,
-                timestep_scale_multiplier=self.timestep_scale_multiplier,
-                double_precision_rope=self.double_precision_rope,
-                positional_embedding_theta=self.positional_embedding_theta,
-                rope_type=self.rope_type,
-                av_ca_timestep_scale_multiplier=self.av_ca_timestep_scale_multiplier,
-                prompt_adaln=getattr(self, "prompt_adaln_single", None),
-                keyframes_embedding_provider=self._keyframes_embedding,
-            )
-            self.audio_args_preprocessor = MultiModalTransformerArgsPreprocessor(
-                patchify_proj=self.audio_patchify_proj,
-                adaln=self.audio_adaln_single,
-                caption_projection=getattr(self, "audio_caption_projection", None),
-                cross_scale_shift_adaln=self.av_ca_audio_scale_shift_adaln_single,
-                cross_gate_adaln=self.av_ca_v2a_gate_adaln_single,
-                inner_dim=self.audio_inner_dim,
-                max_pos=self.audio_positional_embedding_max_pos,
-                num_attention_heads=self.audio_num_attention_heads,
-                cross_pe_max_pos=cross_pe_max_pos,
-                use_middle_indices_grid=self.use_middle_indices_grid,
-                audio_cross_attention_dim=self.audio_cross_attention_dim,
-                timestep_scale_multiplier=self.timestep_scale_multiplier,
-                double_precision_rope=self.double_precision_rope,
-                positional_embedding_theta=self.positional_embedding_theta,
-                rope_type=self.rope_type,
-                av_ca_timestep_scale_multiplier=self.av_ca_timestep_scale_multiplier,
-                prompt_adaln=getattr(self, "audio_prompt_adaln_single", None),
-            )
-        elif self.model_type.is_video_enabled():
-            self.video_args_preprocessor = TransformerArgsPreprocessor(
+            preprocessor_cls = MultiModalTransformerArgsPreprocessor
+            common.update(cross_pe_max_pos=cross_pe_max_pos,
+                          audio_cross_attention_dim=self.audio_cross_attention_dim,
+                          av_ca_timestep_scale_multiplier=self.av_ca_timestep_scale_multiplier)
+            video_cross = {
+                "cross_scale_shift_adaln": self.av_ca_video_scale_shift_adaln_single,
+                "cross_gate_adaln": self.av_ca_a2v_gate_adaln_single,
+            }
+            audio_cross = {
+                "cross_scale_shift_adaln": self.av_ca_audio_scale_shift_adaln_single,
+                "cross_gate_adaln": self.av_ca_v2a_gate_adaln_single,
+            }
+        if self.model_type.is_video_enabled():
+            self.video_args_preprocessor = preprocessor_cls(
                 patchify_proj=self.patchify_proj,
                 adaln=self.adaln_single,
                 caption_projection=getattr(self, "caption_projection", None),
                 inner_dim=self.inner_dim,
                 max_pos=self.positional_embedding_max_pos,
                 num_attention_heads=self.num_attention_heads,
-                use_middle_indices_grid=self.use_middle_indices_grid,
-                timestep_scale_multiplier=self.timestep_scale_multiplier,
-                double_precision_rope=self.double_precision_rope,
-                positional_embedding_theta=self.positional_embedding_theta,
-                rope_type=self.rope_type,
-                prompt_adaln=getattr(self, "prompt_adaln_single", None),
+                prompt_adaln=self.prompt_adaln_single,
                 keyframes_embedding_provider=self._keyframes_embedding,
+                **video_cross,
+                **common,
             )
-        elif self.model_type.is_audio_enabled():
-            self.audio_args_preprocessor = TransformerArgsPreprocessor(
+        if self.model_type.is_audio_enabled():
+            self.audio_args_preprocessor = preprocessor_cls(
                 patchify_proj=self.audio_patchify_proj,
                 adaln=self.audio_adaln_single,
                 caption_projection=getattr(self, "audio_caption_projection", None),
                 inner_dim=self.audio_inner_dim,
                 max_pos=self.audio_positional_embedding_max_pos,
                 num_attention_heads=self.audio_num_attention_heads,
-                use_middle_indices_grid=self.use_middle_indices_grid,
-                timestep_scale_multiplier=self.timestep_scale_multiplier,
-                double_precision_rope=self.double_precision_rope,
-                positional_embedding_theta=self.positional_embedding_theta,
-                rope_type=self.rope_type,
-                prompt_adaln=getattr(self, "audio_prompt_adaln_single", None),
+                prompt_adaln=self.audio_prompt_adaln_single,
+                **audio_cross,
+                **common,
             )
 
     def _init_transformer_blocks(
@@ -2627,22 +1931,20 @@ class LTXModel(torch.nn.Module):
         skip_audio_self_attn_blocks: list[int] | None = None,
     ) -> tuple[TransformerArgs | None, TransformerArgs | None]:
         # Convert once so per-block membership checks stay O(1).
-        skip_video_self_attn_block_set = set(skip_video_self_attn_blocks or [])
-        skip_audio_self_attn_block_set = set(skip_audio_self_attn_blocks or [])
+        skip_video = set(skip_video_self_attn_blocks or [])
+        skip_audio = set(skip_audio_self_attn_blocks or [])
 
         for idx, block in enumerate(self.transformer_blocks):
             # Preserve the original STG block condition in eager code so it does not introduce a block index guard in the compiled forward
             is_stg_block = idx == block.stg_block_idx
-            skip_v_sa = is_stg_block and idx in skip_video_self_attn_block_set
-            skip_a_sa = is_stg_block and idx in skip_audio_self_attn_block_set
             video, audio = block(
                 video=video,
                 audio=audio,
                 video_original_seq_len=video_original_seq_len,
                 audio_original_seq_len=audio_original_seq_len,
                 skip_cross_modal_attn=skip_cross_modal_attn,
-                skip_video_self_attn=skip_v_sa,
-                skip_audio_self_attn=skip_a_sa,
+                skip_video_self_attn=is_stg_block and idx in skip_video,
+                skip_audio_self_attn=is_stg_block and idx in skip_audio,
             )
         return video, audio
 
@@ -2657,10 +1959,7 @@ class LTXModel(torch.nn.Module):
         scale_shift_values = (scale_shift_table[None, None].to(device=x.device, dtype=x.dtype) +
                               embedded_timestep[:, :, None])
         shift, scale = scale_shift_values[:, :, 0], scale_shift_values[:, :, 1]
-        x = norm_out(x)
-        x = x * (1 + scale) + shift
-        x = proj_out(x)
-        return x
+        return proj_out(norm_out(x) * (1 + scale) + shift)
 
     def forward(
         self,
@@ -2706,14 +2005,20 @@ class LTXModel(torch.nn.Module):
 
         vx = (self._process_output(self.scale_shift_table, self.norm_out, self.proj_out, video_out.x,
                                    video_out.embedded_timestep) if video_out is not None else None)
-        ax = (self._process_output(
-            self.audio_scale_shift_table,
-            self.audio_norm_out,
-            self.audio_proj_out,
-            audio_out.x,
-            audio_out.embedded_timestep,
-        ) if audio_out is not None else None)
+        ax = (self._process_output(self.audio_scale_shift_table, self.audio_norm_out, self.audio_proj_out, audio_out.x,
+                                   audio_out.embedded_timestep) if audio_out is not None else None)
         return vx, ax
+
+
+# Arch config fields that LTXModel takes under the same name.
+_LTX_MODEL_ARCH_FIELDS = (
+    "num_attention_heads", "attention_head_dim", "in_channels", "out_channels", "num_layers", "cross_attention_dim",
+    "norm_eps", "caption_channels", "positional_embedding_theta", "positional_embedding_max_pos",
+    "timestep_scale_multiplier", "use_middle_indices_grid", "double_precision_rope", "audio_num_attention_heads",
+    "audio_attention_head_dim", "audio_in_channels", "audio_out_channels", "audio_cross_attention_dim",
+    "audio_positional_embedding_max_pos", "av_ca_timestep_scale_multiplier", "cross_attention_adaln",
+    "use_prompt_adaln_single", "ff_bias", "audio_ff_bias", "use_keyframes_abs_pos_embedding",
+    "caption_proj_before_connector", "apply_gated_attention", "stg_block_idx")
 
 
 class LTX2Transformer3DModel(BaseDiT):
@@ -2750,41 +2055,14 @@ class LTX2Transformer3DModel(BaseDiT):
             logger.info("LTX2 VSA enabled with SP world size 1; using distributed "
                         "attention path for VSA compatibility")
 
-        model_type = LTXModelType.AudioVideo
         self.model = LTXModel(
-            model_type=model_type,
-            num_attention_heads=arch.num_attention_heads,
-            attention_head_dim=arch.attention_head_dim,
-            in_channels=arch.in_channels,
-            out_channels=arch.out_channels,
-            num_layers=arch.num_layers,
-            cross_attention_dim=arch.cross_attention_dim,
-            norm_eps=arch.norm_eps,
-            caption_channels=arch.caption_channels,
-            positional_embedding_theta=arch.positional_embedding_theta,
-            positional_embedding_max_pos=arch.positional_embedding_max_pos,
-            timestep_scale_multiplier=arch.timestep_scale_multiplier,
-            use_middle_indices_grid=arch.use_middle_indices_grid,
+            model_type=LTXModelType.AudioVideo,
             rope_type=LTXRopeType(arch.rope_type),
-            double_precision_rope=arch.double_precision_rope,
-            audio_num_attention_heads=arch.audio_num_attention_heads,
-            audio_attention_head_dim=arch.audio_attention_head_dim,
-            audio_in_channels=arch.audio_in_channels,
-            audio_out_channels=arch.audio_out_channels,
-            audio_cross_attention_dim=arch.audio_cross_attention_dim,
-            audio_positional_embedding_max_pos=arch.audio_positional_embedding_max_pos,
-            av_ca_timestep_scale_multiplier=arch.av_ca_timestep_scale_multiplier,
-            cross_attention_adaln=arch.cross_attention_adaln,
-            use_prompt_adaln_single=arch.use_prompt_adaln_single,
-            ff_bias=arch.ff_bias,
-            audio_ff_bias=arch.audio_ff_bias,
-            use_keyframes_abs_pos_embedding=arch.use_keyframes_abs_pos_embedding,
-            caption_proj_before_connector=arch.caption_proj_before_connector,
-            apply_gated_attention=arch.apply_gated_attention,
-            stg_block_idx=arch.stg_block_idx,
             use_distributed_attention=use_distributed_attention,
             quant_config=config.quant_config,
             prefix=config.prefix,
+            **{name: getattr(arch, name)
+               for name in _LTX_MODEL_ARCH_FIELDS},
         )
 
         self.patchifier = VideoLatentPatchifier(patch_size=arch.patch_size[1])
@@ -2856,14 +2134,11 @@ class LTX2Transformer3DModel(BaseDiT):
         video_timestep = timestep
         if keyframes_mask is not None:
             if keyframes_mask.ndim != 3 or keyframes_mask.shape[-1] != 1:
-                raise ValueError(
-                    "keyframes_mask must contain patchified per-token markers with shape (B, T, 1)"
-                )
+                raise ValueError("keyframes_mask must contain patchified per-token markers with shape (B, T, 1)")
             if keyframes_mask.shape[:2] != latents.shape[:2]:
                 raise ValueError(
                     "keyframes_mask batch/sequence dimensions must match the patchified video latents: "
-                    f"mask={tuple(keyframes_mask.shape)}, latents={tuple(latents.shape)}"
-                )
+                    f"mask={tuple(keyframes_mask.shape)}, latents={tuple(latents.shape)}")
             keyframes_mask = keyframes_mask.to(device=latents.device)
         if sp_world_size > 1:
             latents, video_original_seq_len = sequence_model_parallel_shard(latents, dim=1)
@@ -2871,19 +2146,13 @@ class LTX2Transformer3DModel(BaseDiT):
             video_timestep, _ = sequence_model_parallel_shard(timestep, dim=1)
             if keyframes_mask is not None:
                 keyframes_mask, _ = sequence_model_parallel_shard(keyframes_mask, dim=1)
-            current_seq_len = latents.shape[1]
-            video_padded_seq_len = current_seq_len * sp_world_size
+            video_padded_seq_len = latents.shape[1] * sp_world_size
         # Compute RoPE positions for the FULL sequence (before sharding)
         # This is necessary because sequence sharding may not align to frame boundaries.
         # The full RoPE will be passed to DistributedAttention which applies it after
         # the all-to-all (when each rank has the full sequence but subset of heads).
         positions = self.patchifier.get_patch_grid_bounds(video_shape, device=hidden_states.device)
-        positions = _get_pixel_coords(
-            positions,
-            DEFAULT_LTX2_SCALE_FACTORS,
-            fps=fps,
-            causal_fix=True,
-        )
+        positions = _get_pixel_coords(positions, DEFAULT_LTX2_SCALE_FACTORS, fps=fps, causal_fix=True)
         if video_position_offset_sec:
             positions[:, 0, ...] = positions[:, 0, ...] + float(video_position_offset_sec)
         positions = positions.to(hidden_states.dtype)
@@ -2918,11 +2187,9 @@ class LTX2Transformer3DModel(BaseDiT):
 
             # Shard audio latents and timestep across SP ranks
             audio_original_seq_len = audio_latents.shape[1]
-            sharded_audio_timestep = audio_timestep
             if sp_world_size > 1:
                 audio_latents, audio_original_seq_len = sequence_model_parallel_shard(audio_latents, dim=1)
-                # Shard audio timestep along sequence dimension
-                sharded_audio_timestep, _ = sequence_model_parallel_shard(audio_timestep, dim=1)
+                audio_timestep, _ = sequence_model_parallel_shard(audio_timestep, dim=1)
 
             # Compute audio RoPE positions for the FULL sequence (before sharding)
             # Same as video: full RoPE is applied after all-to-all in DistributedAttention
@@ -2932,7 +2199,7 @@ class LTX2Transformer3DModel(BaseDiT):
             audio_modality = Modality(
                 enabled=True,
                 latent=audio_latents,
-                timesteps=sharded_audio_timestep,
+                timesteps=audio_timestep,
                 positions=audio_positions,
                 context=audio_encoder_hidden_states,
                 context_mask=audio_encoder_attention_mask,
@@ -2951,26 +2218,15 @@ class LTX2Transformer3DModel(BaseDiT):
         )
 
         # Denoised prediction
-        if video_out is not None and video_modality is not None:
-            video_out = _to_denoised(
-                video_modality.latent,
-                video_out,
-                video_modality.timesteps,
-            )
+        video_out = _to_denoised(latents, video_out, video_timestep)
         if audio_out is not None and audio_modality is not None:
-            audio_out = _to_denoised(
-                audio_modality.latent,
-                audio_out,
-                audio_modality.timesteps,
-            )
+            audio_out = _to_denoised(audio_modality.latent, audio_out, audio_modality.timesteps)
 
-        # Gather and unpad video output
-        if sp_world_size > 1 and video_out is not None:
+        # Gather and unpad
+        if sp_world_size > 1:
             video_out = sequence_model_parallel_all_gather_with_unpad(video_out, video_original_seq_len, dim=1)
-
-        # Gather and unpad audio output
-        if sp_world_size > 1 and audio_out is not None:
-            audio_out = sequence_model_parallel_all_gather_with_unpad(audio_out, audio_original_seq_len, dim=1)
+            if audio_out is not None:
+                audio_out = sequence_model_parallel_all_gather_with_unpad(audio_out, audio_original_seq_len, dim=1)
 
         # Unpatchify
         video_out = self.patchifier.unpatchify(video_out, output_shape=video_shape)

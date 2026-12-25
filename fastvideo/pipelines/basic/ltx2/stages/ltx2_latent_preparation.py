@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""
-Latent preparation stage for LTX-2 pipelines.
-"""
+"""Latent preparation stage for LTX-2 pipelines."""
 
 import math
 from pathlib import Path
@@ -41,21 +39,11 @@ def _randn_ltx2_video_latents(
     """
     patchifier = getattr(transformer, "patchifier", None)
     if patchifier is None or not callable(getattr(patchifier, "unpatchify", None)):
-        return randn_tensor(
-            shape,
-            generator=generator,
-            device=device,
-            dtype=dtype,
-        )
+        return randn_tensor(shape, generator=generator, device=device, dtype=dtype)
 
     video_shape = VideoLatentShape.from_torch_shape(torch.Size(shape))
-
     patch_volume = math.prod(getattr(patchifier, "patch_size", (1, 1, 1)))
-    patch_shape = (
-        shape[0],
-        patchifier.get_token_count(video_shape),
-        shape[1] * patch_volume,
-    )
+    patch_shape = (shape[0], patchifier.get_token_count(video_shape), shape[1] * patch_volume)
     # `torch.randn` accepts only a single torch.Generator. Some callers
     # (e.g. InputValidationStage) hand us a one-element list when
     # num_videos_per_prompt == 1; unwrap it here. For batched sampling
@@ -63,13 +51,26 @@ def _randn_ltx2_video_latents(
     # against expected reproducibility semantics if that path is ever used.
     if isinstance(generator, list):
         generator = generator[0] if generator else None
-    patch_noise = torch.randn(
-        patch_shape,
-        generator=generator,
-        device=device,
-        dtype=dtype,
-    )
+    patch_noise = torch.randn(patch_shape, generator=generator, device=device, dtype=dtype)
     return patchifier.unpatchify(patch_noise, video_shape)
+
+
+def _generator_on_device(batch: ForwardBatch, device: torch.device):
+    """Return ``batch.generator``, reseeded on ``device`` (and stored on the batch) when it lives on another type."""
+    generator = batch.generator
+    if isinstance(generator, list):
+        if generator and generator[0].device.type != device.type:
+            seeds = batch.seeds
+            if seeds is None and batch.seed is not None:
+                seeds = [batch.seed + i for i in range(len(generator))]
+            if seeds is not None:
+                generator = [torch.Generator(device=device).manual_seed(seed) for seed in seeds]
+    elif generator is not None and generator.device.type != device.type:
+        generator = torch.Generator(device=device)
+        if batch.seed is not None:
+            generator.manual_seed(batch.seed)
+    batch.generator = generator
+    return generator
 
 
 class LTX2LatentPreparationStage(PipelineStage):
@@ -94,48 +95,22 @@ class LTX2LatentPreparationStage(PipelineStage):
             batch_size = 1
         else:
             batch_size = batch.prompt_embeds[0].shape[0]
-
         batch_size *= batch.num_videos_per_prompt
 
+        device = get_local_torch_device()
         if not batch.prompt_embeds:
             transformer_dtype = next(self.transformer.parameters()).dtype
-            device = get_local_torch_device()
-            dummy_prompt = torch.zeros(
-                batch_size,
-                0,
-                self.transformer.hidden_size,
-                device=device,
-                dtype=transformer_dtype,
-            )
-            batch.prompt_embeds = [dummy_prompt]
+            batch.prompt_embeds = [
+                torch.zeros(batch_size, 0, self.transformer.hidden_size, device=device, dtype=transformer_dtype)
+            ]
             batch.negative_prompt_embeds = []
             batch.do_classifier_free_guidance = False
 
         dtype = batch.prompt_embeds[0].dtype
-        device = get_local_torch_device()
-        generator = batch.generator
-        if generator is not None and not fastvideo_args.ltx2_legacy_native_noise_order:
-            if isinstance(generator, list):
-                if generator and generator[0].device.type != device.type:
-                    seeds = batch.seeds
-                    if seeds is None and batch.seed is not None:
-                        seeds = [batch.seed + i for i in range(len(generator))]
-                    if seeds is not None:
-                        generator = [torch.Generator(device=device).manual_seed(seed) for seed in seeds]
-                        batch.generator = generator
-            else:
-                if generator.device.type != device.type:
-                    if batch.seed is not None:
-                        generator = torch.Generator(device=device).manual_seed(batch.seed)
-                    else:
-                        generator = torch.Generator(device=device)
-                    batch.generator = generator
-        latents = batch.latents
+        legacy_noise_order = fastvideo_args.ltx2_legacy_native_noise_order
+        generator = batch.generator if legacy_noise_order else _generator_on_device(batch, device)
         num_frames = latent_num_frames if latent_num_frames is not None else batch.num_frames
-        height = batch.height
-        width = batch.width
-        latent_path = fastvideo_args.ltx2_initial_latent_path
-
+        height, width = batch.height, batch.width
         if height is None or width is None:
             raise ValueError("Height and width must be provided")
 
@@ -143,68 +118,36 @@ class LTX2LatentPreparationStage(PipelineStage):
         if height % spatial_ratio != 0 or width % spatial_ratio != 0:
             raise ValueError(f"Height and width must be divisible by {spatial_ratio} "
                              f"but are {height} and {width}.")
-        shape = (
-            batch_size,
-            self.transformer.num_channels_latents,
-            num_frames,
-            height // spatial_ratio,
-            width // spatial_ratio,
-        )
+        shape = (batch_size, self.transformer.num_channels_latents, num_frames, height // spatial_ratio,
+                 width // spatial_ratio)
 
         if isinstance(generator, list) and len(generator) != batch_size:
             raise ValueError(f"You have passed a list of generators of length {len(generator)}, "
                              f"but requested an effective batch size of {batch_size}.")
 
-        if latents is None:
-            if latent_path:
-                loaded_latents = self._load_initial_latent(latent_path, device, dtype)
-                if loaded_latents is not None:
-                    latents = loaded_latents
-                elif fastvideo_args.ltx2_legacy_native_noise_order:
-                    latents = randn_tensor(
-                        shape,
-                        generator=generator,
-                        device=device,
-                        dtype=dtype,
-                    )
-                    if fastvideo_args.is_output_rank:
-                        self._save_initial_latent(latent_path, latents)
-                else:
-                    latents = _randn_ltx2_video_latents(
-                        shape=shape,
-                        transformer=self.transformer,
-                        generator=generator,
-                        device=device,
-                        dtype=dtype,
-                    )
-                    if fastvideo_args.is_output_rank:
-                        self._save_initial_latent(latent_path, latents)
-            else:
-                if fastvideo_args.ltx2_legacy_native_noise_order:
-                    latents = randn_tensor(
-                        shape,
-                        generator=generator,
-                        device=device,
-                        dtype=dtype,
-                    )
-                else:
-                    latents = _randn_ltx2_video_latents(
-                        shape=shape,
-                        transformer=self.transformer,
-                        generator=generator,
-                        device=device,
-                        dtype=dtype,
-                    )
-        else:
+        latents = batch.latents
+        latent_path = fastvideo_args.ltx2_initial_latent_path
+        if latents is not None:
             latents = latents.to(device)
+        elif latent_path:
+            latents = self._load_initial_latent(latent_path, device, dtype)
+        if latents is None:
+            if legacy_noise_order:
+                latents = randn_tensor(shape, generator=generator, device=device, dtype=dtype)
+            else:
+                latents = _randn_ltx2_video_latents(shape=shape,
+                                                    transformer=self.transformer,
+                                                    generator=generator,
+                                                    device=device,
+                                                    dtype=dtype)
+            if latent_path and fastvideo_args.is_output_rank:
+                self._save_initial_latent(latent_path, latents)
 
-        image_conditioning = build_ltx2_image_conditioning(
-            batch=batch,
-            latents=latents,
-            vae=self.vae,
-            height=height,
-            width=width,
-        )
+        image_conditioning = build_ltx2_image_conditioning(batch=batch,
+                                                           latents=latents,
+                                                           vae=self.vae,
+                                                           height=height,
+                                                           width=width)
         if image_conditioning is None:
             batch.extra.pop(LTX2_VIDEO_CLEAN_LATENT_KEY, None)
             batch.extra.pop(LTX2_VIDEO_DENOISE_MASK_KEY, None)
@@ -215,8 +158,8 @@ class LTX2LatentPreparationStage(PipelineStage):
                 denoise_mask=image_conditioning.denoise_mask,
                 noise_scale=1.0,
             )
-            batch.extra[LTX2_VIDEO_CLEAN_LATENT_KEY] = (image_conditioning.clean_latent)
-            batch.extra[LTX2_VIDEO_DENOISE_MASK_KEY] = (image_conditioning.denoise_mask)
+            batch.extra[LTX2_VIDEO_CLEAN_LATENT_KEY] = image_conditioning.clean_latent
+            batch.extra[LTX2_VIDEO_DENOISE_MASK_KEY] = image_conditioning.denoise_mask
             logger.info(
                 "[LTX2] Applied conditioning for stage-1: images=%d latent=%s.",
                 len(image_conditioning.images),
@@ -228,31 +171,18 @@ class LTX2LatentPreparationStage(PipelineStage):
         return batch
 
     def _adjust_video_length(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> int | None:
-        if not fastvideo_args.pipeline_config.vae_config.use_temporal_scaling_frames:
+        vae_config = fastvideo_args.pipeline_config.vae_config
+        if not vae_config.use_temporal_scaling_frames:
             return None
-        temporal_scale_factor = (fastvideo_args.pipeline_config.vae_config.arch_config.temporal_compression_ratio)
-        video_length = batch.num_frames
-        return int((video_length - 1) // temporal_scale_factor + 1)
+        return int((batch.num_frames - 1) // vae_config.arch_config.temporal_compression_ratio + 1)
 
-    def _load_initial_latent(
-        self,
-        latent_path: str,
-        device: torch.device,
-        dtype: torch.dtype,
-    ) -> torch.Tensor | None:
+    def _load_initial_latent(self, latent_path: str, device: torch.device, dtype: torch.dtype) -> torch.Tensor | None:
         path = Path(latent_path)
         if not path.exists():
             return None
-        payload = torch.load(path, map_location=device)
-        if isinstance(payload, dict):
-            if "video_latent" in payload:
-                latent = payload["video_latent"]
-            elif "latent" in payload:
-                latent = payload["latent"]
-            else:
-                latent = None
-        else:
-            latent = payload
+        latent = torch.load(path, map_location=device)
+        if isinstance(latent, dict):
+            latent = latent.get("video_latent", latent.get("latent"))
         if not torch.is_tensor(latent):
             raise TypeError(f"Expected tensor for initial latent in {path}")
         logger.info("[LTX2] Loaded initial latent from %s", path)

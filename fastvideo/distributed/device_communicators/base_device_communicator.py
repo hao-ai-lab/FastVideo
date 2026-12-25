@@ -9,6 +9,7 @@ from torch.distributed import ProcessGroup, ReduceOp
 
 
 class DistributedAutograd:
+    """Differentiable collectives, one ``torch.autograd.Function`` each."""
 
     class AllReduce(torch.autograd.Function):
 
@@ -35,6 +36,7 @@ class DistributedAutograd:
             ctx.dim = dim
             ctx.input_shape = input_.shape
 
+            # NCCL all_gather_into_tensor requires contiguous tensors.
             src = input_.contiguous()
             shape = src.shape
             gathered = torch.empty((shape[0] * world_size, *shape[1:]), dtype=src.dtype, device=src.device)
@@ -54,6 +56,7 @@ class DistributedAutograd:
             return None, grad_in, None, None
 
     class Slice(torch.autograd.Function):
+        """Select this rank's chunk along ``dim``; backward all-gathers the local gradients."""
 
         @staticmethod
         def forward(ctx: Any, group: ProcessGroup, input_: Tensor, world_size: int, dim: int,
@@ -81,6 +84,7 @@ class DistributedAutograd:
             return None, full.movedim(0, ctx.dim), None, None, None
 
     class AllToAll4D(torch.autograd.Function):
+        """(scatter 2, gather 1) redistributes attention heads, (scatter 1, gather 2) the sequence."""
 
         @staticmethod
         def forward(
@@ -129,6 +133,12 @@ class DistributedAutograd:
 
 
 class DeviceCommunicatorBase:
+    """Device-specific communicator with autograd support.
+
+    It can use the `cpu_group` to initialize the communicator.
+    If the device has PyTorch integration (PyTorch can recognize its
+    communication backend), the `device_group` will also be given.
+    """
 
     def __init__(
         self,
@@ -163,6 +173,11 @@ class DeviceCommunicatorBase:
         return DistributedAutograd.AllToAll4D.apply(self.device_group, input_, self.world_size, scatter_dim, gather_dim)
 
     def gather(self, input_: torch.Tensor, dst: int = 0, dim: int = -1) -> torch.Tensor | None:
+        """
+        NOTE: We assume that the input tensor is on the same device across
+        all the ranks.
+        NOTE: `dst` is the local rank of the destination rank.
+        """
         ndim = input_.dim()
         assert -ndim <= dim < ndim, f"Invalid dim ({dim}) for input tensor with shape {input_.size()}"
         axis = dim + ndim if dim < 0 else dim
@@ -172,10 +187,12 @@ class DeviceCommunicatorBase:
         return torch.cat(bufs, dim=axis) if is_dst and bufs is not None else None
 
     def send(self, tensor: torch.Tensor, dst: int | None = None) -> None:
+        """NOTE: `dst` is the local rank of the destination rank."""
         target = (self.rank_in_group + 1) % self.world_size if dst is None else dst
         dist.send(tensor, self.ranks[target], self.device_group)
 
     def recv(self, size: torch.Size, dtype: torch.dtype, src: int | None = None) -> torch.Tensor:
+        """NOTE: `src` is the local rank of the source rank."""
         source = (self.rank_in_group - 1) % self.world_size if src is None else src
         buf = torch.empty(size, dtype=dtype, device=self.device)
         dist.recv(buf, self.ranks[source], self.device_group)

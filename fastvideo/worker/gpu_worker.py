@@ -21,6 +21,7 @@ _NON_OUTPUT_EXTRA_KEYS = frozenset({"audio", "audio_sample_rate", "decoded_audio
 
 
 def _log_cuda_device_uuid(rank: int, device: torch.device) -> None:
+    """Record an NVIDIA worker UUID when external NVTX profiling is enabled."""
     if not envs.FASTVIDEO_NVTX_PROFILE.get():
         return
     uuid = torch.cuda.get_device_properties(device).uuid
@@ -28,6 +29,8 @@ def _log_cuda_device_uuid(rank: int, device: torch.device) -> None:
 
 
 def _log_pipeline_memory(pipeline: Any) -> None:
+    """Debug (FASTVIDEO_MEMORY_REPORT=1): bytes held per pipeline component, by device and dtype, plus the
+    largest tensors, so the resident footprint can be attributed before choosing offload placements."""
     gib = 1024**3
     for comp_name, mod in getattr(pipeline, "modules", {}).items():
         if not isinstance(mod, torch.nn.Module):
@@ -65,11 +68,30 @@ class Worker:
         self.distributed_init_method = distributed_init_method
 
     def init_device(self) -> None:
+        # torch.distributed.all_reduce does not free the input tensor until
+        # the synchronization point. This causes the memory usage to grow
+        # as the number of all_reduce calls increases. This env var disables
+        # this behavior.
+        # Related issue:
+        # https://discuss.pytorch.org/t/cuda-allocation-lifetime-for-inputs-to-distributed-all-reduce/191573
         envs.set_external("TORCH_NCCL_AVOID_RECORD_STREAMS", "1")
+        # This env var set by Ray causes exceptions with graph building.
         envs.unset_external("NCCL_ASYNC_ERROR_HANDLING")
 
+        # Set environment variables BEFORE calling get_local_torch_device()
+        # so that each worker uses the correct device
+        # Both multiprocessing and Ray pass the worker-local rank explicitly.
+        # Ray deliberately excludes LOCAL_RANK from the copied driver
+        # environment. On NVIDIA GPUs the executor keeps each actor on its
+        # raylet's device list and passes the worker's ordinal in that list;
+        # on other platforms it passes the index in the node's device list.
+        # Leaving an inherited or missing value here would bind every Ray
+        # actor to device 0.
+        # The external-launcher executor passes the launcher's LOCAL_RANK too.
         envs.set_external("LOCAL_RANK", str(self.local_rank))
         if self.fastvideo_args.distributed_executor_backend != "external_launcher":
+            # torchrun/srun already assigned the possibly multi-node global
+            # identity. Keep it intact for the env:// rendezvous.
             envs.set_external("RANK", str(self.rank))
             envs.set_external("WORLD_SIZE", str(self.fastvideo_args.num_gpus))
 
@@ -77,8 +99,10 @@ class Worker:
 
         from fastvideo.platforms import current_platform
 
+        # Set the CUDA device BEFORE any CUDA calls
         if current_platform.is_cuda_alike():
             torch.cuda.set_device(self.device)
+            # Debug: FASTVIDEO_CUDA_MEMORY_CAP_GIB emulates a smaller card by capping this process's allocator.
             cap_gib = envs.FASTVIDEO_CUDA_MEMORY_CAP_GIB.get()
             if cap_gib > 0:
                 total_mem = torch.cuda.get_device_properties(self.device).total_memory
@@ -88,16 +112,26 @@ class Worker:
             if current_platform.is_cuda():
                 _log_cuda_device_uuid(self.rank, self.device)
         else:
+            # For MPS, we can't get memory info the same way
             self.init_gpu_memory = 0
 
+        # CUDA's unified-memory classification reads runtime device
+        # properties, so make this decision only after this worker has bound
+        # its own device. The worker-local args object is what every loader and
+        # pipeline stage below will consume.
         dev_idx = self.device.index if self.device.index is not None else 0
         self.fastvideo_args.finalize_device_offload_policy(dev_idx)
 
         dist_timeout = (timedelta(
             seconds=self.fastvideo_args.dist_timeout) if self.fastvideo_args.dist_timeout is not None else None)
         sp_size = self.fastvideo_args.sp_size
+        # Explicit group layouts only for the encoder split; every other run
+        # keeps the default call.
         group_kwargs: dict[str, Any] = {}
         if getattr(self.fastvideo_args, "h3_encoder_split", False):
+            # MiniMax-H3 component-level pipeline parallel: encoder ranks get
+            # singleton SP groups and never load the DiT/VAEs; the denoise
+            # ranks form the one sequence-parallel group.
             from fastvideo.pipelines.basic.minimax_h3.encoder_split import h3_prepare_split_worker_parallelism
 
             sp_size, sp_ranks, dp_ranks = h3_prepare_split_worker_parallelism(self.fastvideo_args, self.rank,
@@ -117,8 +151,7 @@ class Worker:
             _log_pipeline_memory(self.pipeline)
 
     def execute_forward(self, forward_batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
-        is_output = self.fastvideo_args.is_output_rank
-        if not is_output:
+        if not self.fastvideo_args.is_output_rank:
             forward_batch.save_video = False
             forward_batch.return_frames = False
             forward_batch.return_samples = False
@@ -131,9 +164,11 @@ class Worker:
                         or (forward_batch.save_video and fastvideo_args.output_type != "latent"
                             and not output_batch.extra.get("audio_only")))
         if output_batch.output is not None and not needs_output:
+            # Drop the decoded tensor before multiprocessing or Ray transports
+            # the worker result back to the generator.
             output_batch.output = torch.empty(0, device="cpu")
 
-        if not is_output:
+        if not self.fastvideo_args.is_output_rank:
             for key in _NON_OUTPUT_EXTRA_KEYS:
                 output_batch.extra.pop(key, None)
             output_batch.latents = None

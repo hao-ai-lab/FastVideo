@@ -13,6 +13,8 @@ import torch
 import torch.nn.functional as F
 from einops import rearrange
 
+_CACHE_DIMS = ("B", "F", "N", "V", "C", "H", "W")
+
 
 def inverse_with_conversion(mtx: torch.Tensor) -> torch.Tensor:
     """Compute matrix inverse with float32 conversion for numerical stability."""
@@ -20,19 +22,7 @@ def inverse_with_conversion(mtx: torch.Tensor) -> torch.Tensor:
 
 
 def create_grid(b: int, h: int, w: int, device: str = "cpu", dtype: torch.dtype = torch.float32) -> torch.Tensor:
-    """
-    Create a dense grid of (x, y) coordinates of shape (b, 2, h, w).
-    
-    Args:
-        b: Batch size
-        h: Height
-        w: Width
-        device: Device for tensor creation
-        dtype: Data type for tensor
-        
-    Returns:
-        Grid tensor of shape (b, 2, h, w)
-    """
+    """Create a dense grid of (x, y) coordinates of shape (b, 2, h, w)."""
     x = torch.arange(0, w, device=device, dtype=dtype).view(1, 1, 1, w).expand(b, 1, h, w)
     y = torch.arange(0, h, device=device, dtype=dtype).view(1, 1, h, 1).expand(b, 1, h, w)
     return torch.cat([x, y], dim=1)
@@ -45,62 +35,33 @@ def unproject_points(
     is_depth: bool = True,
     mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """
-    Unproject depth map to 3D world points.
-    
-    Args:
-        depth: (b, 1, h, w) depth map
-        w2c: (b, 4, 4) world-to-camera transformation matrix
-        intrinsic: (b, 3, 3) camera intrinsic matrix
-        is_depth: If True, depth is z-depth; if False, depth is distance to camera
-        mask: Optional (b, h, w) or (b, 1, h, w) mask for valid pixels
-        
-    Returns:
-        world_points: (b, h, w, 3) 3D world coordinates
+    """Unproject a (b, 1, h, w) depth map to (b, h, w, 3) world points; pixels outside ``mask`` stay zero.
+
+    ``is_depth`` selects z-depth; otherwise ``depth`` is the distance to the camera. ``mask`` is
+    (b, h, w) or (b, 1, h, w) and defaults to the positive depths.
     """
     b, _, h, w = depth.shape
-    device = depth.device
-    dtype = depth.dtype
+    device, dtype = depth.device, depth.dtype
+    out_points = torch.zeros((b, h, w, 3), device=device, dtype=dtype)
 
     if mask is None:
         mask = depth > 0
     if mask.dim() == depth.dim() and mask.shape[1] == 1:
         mask = mask[:, 0]
-
     idx = torch.nonzero(mask)
     if idx.numel() == 0:
-        return torch.zeros((b, h, w, 3), device=device, dtype=dtype)
-
+        return out_points
     b_idx, y_idx, x_idx = idx[:, 0], idx[:, 1], idx[:, 2]
 
-    intrinsic_inv = inverse_with_conversion(intrinsic)  # (b, 3, 3)
+    x, y = x_idx.to(dtype), y_idx.to(dtype)
+    pos = torch.stack([x, y, torch.ones_like(x)], dim=1).unsqueeze(-1)  # (N, 3, 1)
+    rays = torch.matmul(inverse_with_conversion(intrinsic)[b_idx], pos)  # (N, 3, 1)
+    if not is_depth:
+        rays = rays / (torch.norm(rays, dim=1, keepdim=True) + 1e-8)
+    points = depth[b_idx, 0, y_idx, x_idx].view(-1, 1, 1) * rays
 
-    x_valid = x_idx.to(dtype)
-    y_valid = y_idx.to(dtype)
-    ones = torch.ones_like(x_valid)
-    pos = torch.stack([x_valid, y_valid, ones], dim=1).unsqueeze(-1)  # (N, 3, 1)
-
-    intrinsic_inv_valid = intrinsic_inv[b_idx]  # (N, 3, 3)
-    unnormalized_pos = torch.matmul(intrinsic_inv_valid, pos)  # (N, 3, 1)
-
-    depth_valid = depth[b_idx, 0, y_idx, x_idx].view(-1, 1, 1)
-    if is_depth:
-        world_points_cam = depth_valid * unnormalized_pos
-    else:
-        norm_val = torch.norm(unnormalized_pos, dim=1, keepdim=True)
-        direction = unnormalized_pos / (norm_val + 1e-8)
-        world_points_cam = depth_valid * direction
-
-    ones_h = torch.ones((world_points_cam.shape[0], 1, 1), device=device, dtype=dtype)
-    world_points_homo = torch.cat([world_points_cam, ones_h], dim=1)  # (N, 4, 1)
-
-    trans = inverse_with_conversion(w2c)  # (b, 4, 4)
-    trans_valid = trans[b_idx]  # (N, 4, 4)
-    world_points_transformed = torch.matmul(trans_valid, world_points_homo)  # (N, 4, 1)
-    sparse_points = world_points_transformed[:, :3, 0]  # (N, 3)
-
-    out_points = torch.zeros((b, h, w, 3), device=device, dtype=dtype)
-    out_points[b_idx, y_idx, x_idx, :] = sparse_points
+    points = torch.cat([points, torch.ones((points.shape[0], 1, 1), device=device, dtype=dtype)], dim=1)  # (N, 4, 1)
+    out_points[b_idx, y_idx, x_idx, :] = torch.matmul(inverse_with_conversion(w2c)[b_idx], points)[:, :3, 0]
     return out_points
 
 
@@ -109,31 +70,12 @@ def project_points(
     w2c: torch.Tensor,
     intrinsic: torch.Tensor,
 ) -> torch.Tensor:
-    """
-    Project 3D world points to 2D pixel coordinates.
-    
-    Args:
-        world_points: (b, h, w, 3) 3D world coordinates
-        w2c: (b, 4, 4) world-to-camera transformation matrix
-        intrinsic: (b, 3, 3) camera intrinsic matrix
-        
-    Returns:
-        projected_points: (b, h, w, 3, 1) projected 2D coordinates (x, y, z)
-    """
+    """Project (b, h, w, 3) world points to (b, h, w, 3, 1) homogeneous pixel coordinates (x, y, z)."""
     world_points = world_points.unsqueeze(-1)  # (b, h, w, 3, 1)
     b, h, w, _, _ = world_points.shape
-
-    ones_4d = torch.ones((b, h, w, 1, 1), device=world_points.device, dtype=world_points.dtype)
-    world_points_homo = torch.cat([world_points, ones_4d], dim=3)  # (b, h, w, 4, 1)
-
-    trans_4d = w2c[:, None, None]  # (b, 1, 1, 4, 4)
-    camera_points_homo = torch.matmul(trans_4d, world_points_homo)  # (b, h, w, 4, 1)
-
-    camera_points = camera_points_homo[:, :, :, :3]  # (b, h, w, 3, 1)
-    intrinsic_4d = intrinsic[:, None, None]  # (b, 1, 1, 3, 3)
-    projected_points = torch.matmul(intrinsic_4d, camera_points)  # (b, h, w, 3, 1)
-
-    return projected_points
+    ones = torch.ones((b, h, w, 1, 1), device=world_points.device, dtype=world_points.dtype)
+    camera_points = torch.matmul(w2c[:, None, None], torch.cat([world_points, ones], dim=3))[:, :, :, :3]
+    return torch.matmul(intrinsic[:, None, None], camera_points)
 
 
 def bilinear_splatting(
@@ -145,9 +87,8 @@ def bilinear_splatting(
     is_image: bool = False,
     depth_weight_scale: float = 50.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    Bilinear splatting for forward warping.
-    
+    """Bilinear splatting for forward warping.
+
     Args:
         frame1: (b, c, h, w) source frame
         mask1: (b, 1, h, w) valid pixel mask (1 for known, 0 for unknown)
@@ -156,103 +97,49 @@ def bilinear_splatting(
         flow12_mask: (b, 1, h, w) flow validity mask
         is_image: If True, output will be clipped to (-1, 1) range
         depth_weight_scale: Scale factor for depth weighting
-        
-    Returns:
-        warped_frame2: (b, c, h, w) warped frame
-        mask2: (b, 1, h, w) validity mask for warped frame
+
+    Returns the (b, c, h, w) warped frame and its (b, 1, h, w) validity mask.
     """
     b, c, h, w = frame1.shape
-    device = frame1.device
-    dtype = frame1.dtype
-
+    device, dtype = frame1.device, frame1.dtype
     if mask1 is None:
         mask1 = torch.ones(size=(b, 1, h, w), device=device, dtype=dtype)
     if flow12_mask is None:
         flow12_mask = torch.ones(size=(b, 1, h, w), device=device, dtype=dtype)
 
-    grid = create_grid(b, h, w, device=device, dtype=dtype)
-    trans_pos = flow12 + grid
-
-    trans_pos_offset = trans_pos + 1
-    trans_pos_floor = torch.floor(trans_pos_offset).long()
-    trans_pos_ceil = torch.ceil(trans_pos_offset).long()
-
-    trans_pos_offset = torch.stack(
-        [torch.clamp(trans_pos_offset[:, 0], min=0, max=w + 1),
-         torch.clamp(trans_pos_offset[:, 1], min=0, max=h + 1)],
-        dim=1)
-    trans_pos_floor = torch.stack(
-        [torch.clamp(trans_pos_floor[:, 0], min=0, max=w + 1),
-         torch.clamp(trans_pos_floor[:, 1], min=0, max=h + 1)],
-        dim=1)
-    trans_pos_ceil = torch.stack(
-        [torch.clamp(trans_pos_ceil[:, 0], min=0, max=w + 1),
-         torch.clamp(trans_pos_ceil[:, 1], min=0, max=h + 1)],
-        dim=1)
-
-    # Bilinear weights
-    prox_weight_nw = (1 - (trans_pos_offset[:, 1:2] - trans_pos_floor[:, 1:2])) * \
-                     (1 - (trans_pos_offset[:, 0:1] - trans_pos_floor[:, 0:1]))
-    prox_weight_sw = (1 - (trans_pos_ceil[:, 1:2] - trans_pos_offset[:, 1:2])) * \
-                     (1 - (trans_pos_offset[:, 0:1] - trans_pos_floor[:, 0:1]))
-    prox_weight_ne = (1 - (trans_pos_offset[:, 1:2] - trans_pos_floor[:, 1:2])) * \
-                     (1 - (trans_pos_ceil[:, 0:1] - trans_pos_offset[:, 0:1]))
-    prox_weight_se = (1 - (trans_pos_ceil[:, 1:2] - trans_pos_offset[:, 1:2])) * \
-                     (1 - (trans_pos_ceil[:, 0:1] - trans_pos_offset[:, 0:1]))
+    # One pixel of padding on each side collects the splats that leave the frame.
+    pos = flow12 + create_grid(b, h, w, device=device, dtype=dtype) + 1
+    x, y = pos[:, 0].clamp(0, w + 1), pos[:, 1].clamp(0, h + 1)
+    x0, y0 = torch.floor(pos[:, 0]).long().clamp(0, w + 1), torch.floor(pos[:, 1]).long().clamp(0, h + 1)
+    x1, y1 = torch.ceil(pos[:, 0]).long().clamp(0, w + 1), torch.ceil(pos[:, 1]).long().clamp(0, h + 1)
 
     # Depth weighting for occlusion handling
-    clamped_depth1 = torch.clamp(depth1, min=0)
-    log_depth1 = torch.log1p(clamped_depth1)
+    log_depth1 = torch.log1p(torch.clamp(depth1, min=0))
     exponent = log_depth1 / (log_depth1.max() + 1e-7) * depth_weight_scale
     max_exponent = 80.0 if dtype in [torch.float32, torch.bfloat16] else 10.0
-    clamped_exponent = torch.clamp(exponent, max=max_exponent)
-    depth_weights = torch.exp(clamped_exponent) + 1e-7
-
-    weight_nw = torch.moveaxis(prox_weight_nw * mask1 * flow12_mask / depth_weights, [0, 1, 2, 3], [0, 3, 1, 2])
-    weight_sw = torch.moveaxis(prox_weight_sw * mask1 * flow12_mask / depth_weights, [0, 1, 2, 3], [0, 3, 1, 2])
-    weight_ne = torch.moveaxis(prox_weight_ne * mask1 * flow12_mask / depth_weights, [0, 1, 2, 3], [0, 3, 1, 2])
-    weight_se = torch.moveaxis(prox_weight_se * mask1 * flow12_mask / depth_weights, [0, 1, 2, 3], [0, 3, 1, 2])
+    depth_weights = torch.exp(torch.clamp(exponent, max=max_exponent)) + 1e-7
 
     warped_frame = torch.zeros(size=(b, h + 2, w + 2, c), dtype=dtype, device=device)
     warped_weights = torch.zeros(size=(b, h + 2, w + 2, 1), dtype=dtype, device=device)
-
-    frame1_cl = torch.moveaxis(frame1, [0, 1, 2, 3], [0, 3, 1, 2])
+    frame1_cl = frame1.permute(0, 2, 3, 1)
     batch_indices = torch.arange(b, device=device, dtype=torch.long)[:, None, None]
 
-    warped_frame.index_put_((batch_indices, trans_pos_floor[:, 1], trans_pos_floor[:, 0]),
-                            frame1_cl * weight_nw,
-                            accumulate=True)
-    warped_frame.index_put_((batch_indices, trans_pos_ceil[:, 1], trans_pos_floor[:, 0]),
-                            frame1_cl * weight_sw,
-                            accumulate=True)
-    warped_frame.index_put_((batch_indices, trans_pos_floor[:, 1], trans_pos_ceil[:, 0]),
-                            frame1_cl * weight_ne,
-                            accumulate=True)
-    warped_frame.index_put_((batch_indices, trans_pos_ceil[:, 1], trans_pos_ceil[:, 0]),
-                            frame1_cl * weight_se,
-                            accumulate=True)
+    north, south, west, east = 1 - (y - y0), 1 - (y1 - y), 1 - (x - x0), 1 - (x1 - x)
+    for yi, xi, prox_y, prox_x in ((y0, x0, north, west), (y1, x0, south, west), (y0, x1, north, east), (y1, x1, south,
+                                                                                                         east)):
+        prox_weight = (prox_y * prox_x).unsqueeze(1)
+        weight = (prox_weight * mask1 * flow12_mask / depth_weights).permute(0, 2, 3, 1)
+        warped_frame.index_put_((batch_indices, yi, xi), frame1_cl * weight, accumulate=True)
+        warped_weights.index_put_((batch_indices, yi, xi), weight, accumulate=True)
 
-    warped_weights.index_put_((batch_indices, trans_pos_floor[:, 1], trans_pos_floor[:, 0]), weight_nw, accumulate=True)
-    warped_weights.index_put_((batch_indices, trans_pos_ceil[:, 1], trans_pos_floor[:, 0]), weight_sw, accumulate=True)
-    warped_weights.index_put_((batch_indices, trans_pos_floor[:, 1], trans_pos_ceil[:, 0]), weight_ne, accumulate=True)
-    warped_weights.index_put_((batch_indices, trans_pos_ceil[:, 1], trans_pos_ceil[:, 0]), weight_se, accumulate=True)
-
-    warped_frame_cf = torch.moveaxis(warped_frame, [0, 1, 2, 3], [0, 2, 3, 1])
-    warped_weights_cf = torch.moveaxis(warped_weights, [0, 1, 2, 3], [0, 2, 3, 1])
-    cropped_warped_frame = warped_frame_cf[:, :, 1:-1, 1:-1]
-    cropped_weights = warped_weights_cf[:, :, 1:-1, 1:-1]
-    cropped_weights = torch.nan_to_num(cropped_weights, nan=1000.0)
-
-    mask = cropped_weights > 0
-    zero_value = -1 if is_image else 0
-    zero_tensor = torch.tensor(zero_value, dtype=frame1.dtype, device=frame1.device)
-    warped_frame2 = torch.where(mask, cropped_warped_frame / cropped_weights, zero_tensor)
-    mask2 = mask.to(frame1)
-
+    frame = warped_frame.permute(0, 3, 1, 2)[:, :, 1:-1, 1:-1]
+    weights = torch.nan_to_num(warped_weights.permute(0, 3, 1, 2)[:, :, 1:-1, 1:-1], nan=1000.0)
+    mask = weights > 0
+    empty = torch.tensor(-1 if is_image else 0, dtype=dtype, device=device)
+    warped_frame2 = torch.where(mask, frame / weights, empty)
     if is_image:
         warped_frame2 = torch.clamp(warped_frame2, min=-1, max=1)
-
-    return warped_frame2, mask2
+    return warped_frame2, mask.to(frame1)
 
 
 def forward_warp(
@@ -268,9 +155,8 @@ def forward_warp(
     render_depth: bool = False,
     world_points1: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
-    """
-    Forward warp frame1 to a new view defined by transformation2.
-    
+    """Forward warp frame1 to a new view defined by transformation2.
+
     Args:
         frame1: (b, c, h, w) source frame in range [-1, 1] for images
         mask1: (b, 1, h, w) valid pixel mask
@@ -283,17 +169,15 @@ def forward_warp(
         is_depth: If True, depth1 is z-depth; if False, it's distance
         render_depth: If True, also return the warped depth map
         world_points1: (b, h, w, 3) pre-computed world points (alternative to depth1)
-        
+
     Returns:
         warped_frame2: (b, c, h, w) warped frame
         mask2: (b, 1, h, w) validity mask
         warped_depth2: (b, h, w) warped depth (if render_depth=True)
         flow12: (b, 2, h, w) optical flow
     """
-    device = frame1.device
-    b, c, h, w = frame1.shape
-    dtype = frame1.dtype
-
+    device, dtype = frame1.device, frame1.dtype
+    b, _, h, w = frame1.shape
     if mask1 is None:
         mask1 = torch.ones(size=(b, 1, h, w), device=device, dtype=dtype)
     if intrinsic2 is None:
@@ -301,36 +185,24 @@ def forward_warp(
         intrinsic2 = intrinsic1.clone()
 
     if world_points1 is not None:
-        # Use pre-computed world points
         assert world_points1.shape == (b, h, w, 3)
-        trans_points1 = project_points(world_points1, transformation2, intrinsic2)
     else:
-        # Compute from depth
         assert depth1 is not None and transformation1 is not None
         assert depth1.shape == (b, 1, h, w)
-
-        depth1 = torch.nan_to_num(depth1, nan=1e4)
-        depth1 = torch.clamp(depth1, min=0, max=1e4)
-
-        # Unproject to world, then project to target view
+        depth1 = torch.clamp(torch.nan_to_num(depth1, nan=1e4), min=0, max=1e4)
         world_points1 = unproject_points(depth1, transformation1, intrinsic1, is_depth=is_depth)
-        trans_points1 = project_points(world_points1, transformation2, intrinsic2)
+    trans_points1 = project_points(world_points1, transformation2, intrinsic2)
 
     # Filter points behind camera
-    mask1 = mask1 * (trans_points1[:, :, :, 2, 0].unsqueeze(1) > 0)
-    trans_coordinates = trans_points1[:, :, :, :2, 0] / (trans_points1[:, :, :, 2:3, 0] + 1e-7)
-    trans_coordinates = trans_coordinates.permute(0, 3, 1, 2)  # b, 2, h, w
     trans_depth1 = trans_points1[:, :, :, 2, 0].unsqueeze(1)
-
-    grid = create_grid(b, h, w, device=device, dtype=dtype)
-    flow12 = trans_coordinates - grid
+    mask1 = mask1 * (trans_depth1 > 0)
+    trans_coordinates = trans_points1[:, :, :, :2, 0] / (trans_points1[:, :, :, 2:3, 0] + 1e-7)
+    flow12 = trans_coordinates.permute(0, 3, 1, 2) - create_grid(b, h, w, device=device, dtype=dtype)
 
     warped_frame2, mask2 = bilinear_splatting(frame1, mask1, trans_depth1, flow12, None, is_image=is_image)
-
     warped_depth2 = None
     if render_depth:
         warped_depth2 = bilinear_splatting(trans_depth1, mask1, trans_depth1, flow12, None, is_image=False)[0][:, 0]
-
     return warped_frame2, mask2, warped_depth2, flow12
 
 
@@ -340,45 +212,28 @@ def reliable_depth_mask_range_batch(
     ratio_thresh: float = 0.05,
     eps: float = 1e-6,
 ) -> torch.Tensor:
-    """
-    Compute a mask for reliable depth values based on local variation.
-    
-    Args:
-        depth: (b, h, w) or (b, 1, h, w) depth map
-        window_size: Size of the local window (must be odd)
-        ratio_thresh: Threshold for depth variation ratio
-        eps: Small epsilon for numerical stability
-        
-    Returns:
-        reliable_mask: Boolean mask where True indicates reliable depth
+    """Mark pixels of a (b, h, w) or (b, 1, h, w) depth map whose local depth range is a small share of the local mean.
+
+    ``window_size`` must be odd.
     """
     assert window_size % 2 == 1, "Window size must be odd."
-
     if depth.dim() == 3:
-        depth_unsq = depth.unsqueeze(1)
-    elif depth.dim() == 4:
-        depth_unsq = depth
-    else:
+        depth = depth.unsqueeze(1)
+    elif depth.dim() != 4:
         raise ValueError("depth tensor must be of shape (b, h, w) or (b, 1, h, w)")
 
-    local_max = F.max_pool2d(depth_unsq, kernel_size=window_size, stride=1, padding=window_size // 2)
-    local_min = -F.max_pool2d(-depth_unsq, kernel_size=window_size, stride=1, padding=window_size // 2)
-    local_mean = F.avg_pool2d(depth_unsq, kernel_size=window_size, stride=1, padding=window_size // 2)
-
-    ratio = (local_max - local_min) / (local_mean + eps)
-    reliable_mask = (ratio < ratio_thresh) & (depth_unsq > 0)
-
-    return reliable_mask
+    window = {"kernel_size": window_size, "stride": 1, "padding": window_size // 2}
+    local_max = F.max_pool2d(depth, **window)
+    local_min = -F.max_pool2d(-depth, **window)
+    ratio = (local_max - local_min) / (F.avg_pool2d(depth, **window) + eps)
+    return (ratio < ratio_thresh) & (depth > 0)
 
 
 class Cache3DBase:
-    """
-    Base class for 3D cache management.
-    
-    The cache maintains:
-    - input_image: RGB images stored in the cache
-    - input_points: 3D world coordinates for each pixel
-    - input_mask: Validity mask for each pixel
+    """Base class for 3D cache management.
+
+    The cache keeps ``input_image`` (RGB), ``input_points`` (world coordinates per pixel) and
+    ``input_mask`` (validity per pixel, or None) on the CPU in B x F x N x V x ... layout.
     """
 
     def __init__(
@@ -395,16 +250,15 @@ class Cache3DBase:
         device: str = "cuda",
         filter_points_threshold: float = 1.0,
     ):
-        """
-        Initialize the 3D cache.
-        
+        """Initialize the 3D cache.
+
         Args:
-            input_image: Input image tensor with varying dimensions
+            input_image: Input image tensor, laid out as ``input_format`` says
             input_depth: Depth map tensor
             input_w2c: World-to-camera transformation matrix
             input_intrinsics: Camera intrinsic matrix
             input_mask: Optional validity mask
-            input_format: Dimension labels for input_image (e.g., ['B', 'C', 'H', 'W'])
+            input_format: Dimension labels for input_image (default ['B', 'C', 'H', 'W'])
             input_points: Pre-computed 3D world points (alternative to depth)
             weight_dtype: Data type for computations
             is_depth: If True, input_depth is z-depth; if False, it's distance
@@ -419,69 +273,47 @@ class Cache3DBase:
         if input_format is None:
             assert input_image.dim() == 4
             input_format = ["B", "C", "H", "W"]
-
-        # Map dimension names to indices
-        format_to_indices = {dim: idx for idx, dim in enumerate(input_format)}
+        dim_index = {dim: idx for idx, dim in enumerate(input_format)}
         input_shape = input_image.shape
-
         if input_mask is not None:
-            input_image = torch.cat([input_image, input_mask], dim=format_to_indices.get("C"))
+            input_image = torch.cat([input_image, input_mask], dim=dim_index.get("C"))
 
-        # Extract dimensions
-        B = input_shape[format_to_indices.get("B", 0)] if "B" in format_to_indices else 1
-        F = input_shape[format_to_indices.get("F", 0)] if "F" in format_to_indices else 1
-        N = input_shape[format_to_indices.get("N", 0)] if "N" in format_to_indices else 1
-        V = input_shape[format_to_indices.get("V", 0)] if "V" in format_to_indices else 1
-        H = input_shape[format_to_indices.get("H", 0)] if "H" in format_to_indices else None
-        W = input_shape[format_to_indices.get("W", 0)] if "W" in format_to_indices else None
+        b, f, n, v = (input_shape[dim_index[dim]] if dim in dim_index else 1 for dim in "BFNV")
+        h, w = (input_shape[dim_index[dim]] if dim in dim_index else None for dim in "HW")
 
         # Reorder dimensions to B x F x N x V x C x H x W
-        desired_dims = ["B", "F", "N", "V", "C", "H", "W"]
-        permute_order: list[int | None] = []
-        for dim in desired_dims:
-            idx = format_to_indices.get(dim)
-            permute_order.append(idx)
-
-        permute_indices = [idx for idx in permute_order if idx is not None]
-        input_image = input_image.permute(*permute_indices)
-
-        for i, idx in enumerate(permute_order):
-            if idx is None:
+        input_image = input_image.permute(*(dim_index[dim] for dim in _CACHE_DIMS if dim in dim_index))
+        for i, dim in enumerate(_CACHE_DIMS):
+            if dim not in dim_index:
                 input_image = input_image.unsqueeze(i)
 
-        # Now input_image has shape B x F x N x V x C x H x W
+        self.input_mask = None
         if input_mask is not None:
-            self.input_image, self.input_mask = input_image[:, :, :, :, :3], input_image[:, :, :, :, 3:]
-            self.input_mask = self.input_mask.to("cpu")
-        else:
-            self.input_mask = None
-            self.input_image = input_image
-        self.input_image = self.input_image.to(weight_dtype).to("cpu")
+            self.input_mask = input_image[:, :, :, :, 3:].to("cpu")
+            input_image = input_image[:, :, :, :, :3]
+        self.input_image = input_image.to(weight_dtype).to("cpu")
 
-        # Compute 3D world points
         if input_points is not None:
-            self.input_points = input_points.reshape(B, F, N, V, H, W, 3).to("cpu")
+            self.input_points = input_points.reshape(b, f, n, v, h, w, 3).to("cpu")
             self.input_depth = None
         else:
-            input_depth = torch.nan_to_num(input_depth, nan=100)
-            input_depth = torch.clamp(input_depth, min=0, max=100)
+            input_depth = torch.clamp(torch.nan_to_num(input_depth, nan=100), min=0, max=100)
             if weight_dtype == torch.float16:
                 input_depth = torch.clamp(input_depth, max=70)
-
-            self.input_points = (unproject_points(
-                input_depth.reshape(-1, 1, H, W),
+            points = unproject_points(
+                input_depth.reshape(-1, 1, h, w),
                 input_w2c.reshape(-1, 4, 4),
                 input_intrinsics.reshape(-1, 3, 3),
                 is_depth=self.is_depth,
-            ).to(weight_dtype).reshape(B, F, N, V, H, W, 3).to("cpu"))
+            )
+            self.input_points = points.to(weight_dtype).reshape(b, f, n, v, h, w, 3).to("cpu")
             self.input_depth = input_depth
 
         # Filter unreliable depth
         if self.filter_points_threshold < 1.0 and input_depth is not None:
-            input_depth = input_depth.reshape(-1, 1, H, W)
-            depth_mask = reliable_depth_mask_range_batch(input_depth,
-                                                         ratio_thresh=self.filter_points_threshold).reshape(
-                                                             B, F, N, V, 1, H, W)
+            depth_mask = reliable_depth_mask_range_batch(input_depth.reshape(-1, 1, h, w),
+                                                         ratio_thresh=self.filter_points_threshold)
+            depth_mask = depth_mask.reshape(b, f, n, v, 1, h, w)
             if self.input_mask is None:
                 self.input_mask = depth_mask.to("cpu")
             else:
@@ -502,104 +334,68 @@ class Cache3DBase:
         render_depth: bool = False,
         start_frame_idx: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        Render the cached 3D points from new camera viewpoints.
-        
+        """Render the cached 3D points from new camera viewpoints.
+
         Args:
             target_w2cs: (b, F_target, 4, 4) target camera transformations
             target_intrinsics: (b, F_target, 3, 3) target camera intrinsics
             render_depth: If True, return depth instead of RGB
             start_frame_idx: Starting frame index in the cache
-            
+
         Returns:
-            pixels: (b, F_target, N, c, h, w) rendered images or depth
+            pixels: (b, F_target, N, c, h, w) rendered images, or (b, F_target, N, h, w) depth
             masks: (b, F_target, N, 1, h, w) validity masks
         """
-        bs, F_target, _, _ = target_w2cs.shape
-        B, F, N, V, C, H, W = self.input_image.shape
-        assert bs == B
+        bs, f, _, _ = target_w2cs.shape
+        b, _, n, v, c, h, w = self.input_image.shape
+        assert bs == b
 
-        target_w2cs = target_w2cs.reshape(B, F_target, 1, 4, 4).expand(B, F_target, N, 4, 4).reshape(-1, 4, 4)
-        target_intrinsics = target_intrinsics.reshape(B, F_target, 1, 3, 3).expand(B, F_target, N, 3,
-                                                                                   3).reshape(-1, 3, 3)
+        target_w2cs = target_w2cs.reshape(b, f, 1, 4, 4).expand(b, f, n, 4, 4).reshape(-1, 4, 4)
+        target_intrinsics = target_intrinsics.reshape(b, f, 1, 3, 3).expand(b, f, n, 3, 3).reshape(-1, 3, 3)
 
-        # Prepare inputs
-        first_images = rearrange(
-            self.input_image[:, start_frame_idx:start_frame_idx + F_target].expand(B, F_target, N, V, C, H, W),
-            "B F N V C H W -> (B F N) V C H W")
-        first_points = rearrange(
-            self.input_points[:, start_frame_idx:start_frame_idx + F_target].expand(B, F_target, N, V, H, W, 3),
-            "B F N V H W C -> (B F N) V H W C")
-        first_masks = rearrange(
-            self.input_mask[:, start_frame_idx:start_frame_idx + F_target].expand(B, F_target, N, V, 1, H, W),
-            "B F N V C H W -> (B F N) V C H W") if self.input_mask is not None else None
+        frames = slice(start_frame_idx, start_frame_idx + f)
+        images = self.input_image[:, frames].expand(b, f, n, v, c, h, w)
+        points = self.input_points[:, frames].expand(b, f, n, v, h, w, 3)
+        cached_masks = None
+        if self.input_mask is not None:
+            cached_masks = self.input_mask[:, frames].expand(b, f, n, v, 1, h, w).reshape(-1, 1, h, w)
+        if v != 1:
+            raise NotImplementedError("Multi-view rendering not yet supported")
+        images, points = images.reshape(-1, c, h, w), points.reshape(-1, h, w, 3)
 
         # Process in chunks for memory efficiency
-        if first_images.shape[1] == 1:
-            warp_chunk_size = 2
-            rendered_warp_images = []
-            rendered_warp_masks = []
-            rendered_warp_depth = []
+        warp_chunk_size = 2
+        warped_images, warped_masks, warped_depths = [], [], []
+        for i in range(0, images.shape[0], warp_chunk_size):
+            chunk = slice(i, i + warp_chunk_size)
+            with torch.no_grad():
+                image, mask, depth, _ = forward_warp(
+                    images[chunk].to(self.device, non_blocking=True),
+                    mask1=cached_masks[chunk].to(self.device, non_blocking=True) if cached_masks is not None else None,
+                    depth1=None,
+                    transformation1=None,
+                    transformation2=target_w2cs[chunk],
+                    intrinsic1=target_intrinsics[chunk],
+                    intrinsic2=target_intrinsics[chunk],
+                    render_depth=render_depth,
+                    world_points1=points[chunk].to(self.device, non_blocking=True),
+                )
+                warped_images.append(image.to("cpu"))
+                warped_masks.append(mask.to("cpu"))
+                if render_depth:
+                    warped_depths.append(depth.to("cpu"))
+                torch.cuda.empty_cache()
 
-            first_images = first_images.squeeze(1)
-            first_points = first_points.squeeze(1)
-            first_masks = first_masks.squeeze(1) if first_masks is not None else None
-
-            for i in range(0, first_images.shape[0], warp_chunk_size):
-                with torch.no_grad():
-                    imgs_chunk = first_images[i:i + warp_chunk_size].to(self.device, non_blocking=True)
-                    pts_chunk = first_points[i:i + warp_chunk_size].to(self.device, non_blocking=True)
-                    masks_chunk = (first_masks[i:i + warp_chunk_size].to(self.device, non_blocking=True)
-                                   if first_masks is not None else None)
-
-                    (
-                        rendered_warp_images_chunk,
-                        rendered_warp_masks_chunk,
-                        rendered_warp_depth_chunk,
-                        _,
-                    ) = forward_warp(
-                        imgs_chunk,
-                        mask1=masks_chunk,
-                        depth1=None,
-                        transformation1=None,
-                        transformation2=target_w2cs[i:i + warp_chunk_size],
-                        intrinsic1=target_intrinsics[i:i + warp_chunk_size],
-                        intrinsic2=target_intrinsics[i:i + warp_chunk_size],
-                        render_depth=render_depth,
-                        world_points1=pts_chunk,
-                    )
-
-                    rendered_warp_images.append(rendered_warp_images_chunk.to("cpu"))
-                    rendered_warp_masks.append(rendered_warp_masks_chunk.to("cpu"))
-                    if render_depth:
-                        rendered_warp_depth.append(rendered_warp_depth_chunk.to("cpu"))
-
-                    del imgs_chunk, pts_chunk, masks_chunk
-                    torch.cuda.empty_cache()
-
-            rendered_warp_images = torch.cat(rendered_warp_images, dim=0)
-            rendered_warp_masks = torch.cat(rendered_warp_masks, dim=0)
-            if render_depth:
-                rendered_warp_depth = torch.cat(rendered_warp_depth, dim=0)
-        else:
-            raise NotImplementedError("Multi-view rendering not yet supported")
-
-        pixels = rearrange(rendered_warp_images, "(b f n) c h w -> b f n c h w", b=bs, f=F_target, n=N)
-        masks = rearrange(rendered_warp_masks, "(b f n) c h w -> b f n c h w", b=bs, f=F_target, n=N)
-
+        masks = rearrange(torch.cat(warped_masks, dim=0), "(b f n) c h w -> b f n c h w", b=bs, f=f, n=n)
         if render_depth:
-            pixels = rearrange(rendered_warp_depth, "(b f n) h w -> b f n h w", b=bs, f=F_target, n=N)
-
+            pixels = rearrange(torch.cat(warped_depths, dim=0), "(b f n) h w -> b f n h w", b=bs, f=f, n=n)
+        else:
+            pixels = rearrange(torch.cat(warped_images, dim=0), "(b f n) c h w -> b f n c h w", b=bs, f=f, n=n)
         return pixels.to(self.device), masks.to(self.device)
 
 
 class Cache3DBuffer(Cache3DBase):
-    """
-    3D cache with frame buffer support.
-    
-    This class manages multiple frame buffers for temporal consistency
-    and supports noise augmentation for training stability.
-    """
+    """3D cache with a frame buffer for temporal consistency and optional noise augmentation."""
 
     def __init__(
         self,
@@ -608,14 +404,9 @@ class Cache3DBuffer(Cache3DBase):
         generator: torch.Generator | None = None,
         **kwargs,
     ):
-        """
-        Initialize the buffered 3D cache.
-        
-        Args:
-            frame_buffer_max: Maximum number of frames to buffer
-            noise_aug_strength: Strength of noise augmentation per buffer
-            generator: Random generator for reproducibility
-            **kwargs: Arguments passed to Cache3DBase
+        """Keep at most ``frame_buffer_max`` frames; ``noise_aug_strength`` applies per buffer.
+
+        ``kwargs`` go to Cache3DBase.
         """
         super().__init__(**kwargs)
         self.frame_buffer_max = frame_buffer_max
@@ -630,54 +421,39 @@ class Cache3DBuffer(Cache3DBase):
         new_mask: torch.Tensor | None = None,
         new_intrinsics: torch.Tensor | None = None,
     ):
-        """
-        Update the cache with a new frame.
-        
-        Args:
-            new_image: (B, C, H, W) new RGB image
-            new_depth: (B, 1, H, W) new depth map
-            new_w2c: (B, 4, 4) new world-to-camera transformation
-            new_mask: Optional (B, 1, H, W) validity mask
-            new_intrinsics: (B, 3, 3) camera intrinsics (optional)
-        """
+        """Add one frame: (B, C, H, W) RGB, (B, 1, H, W) depth and mask, (B, 4, 4) w2c, (B, 3, 3) intrinsics."""
         new_image = new_image.to(self.weight_dtype).to(self.device)
         new_depth = new_depth.to(self.weight_dtype).to(self.device)
         new_w2c = new_w2c.to(self.weight_dtype).to(self.device)
         if new_intrinsics is not None:
             new_intrinsics = new_intrinsics.to(self.weight_dtype).to(self.device)
 
-        new_depth = torch.nan_to_num(new_depth, nan=1e4)
-        new_depth = torch.clamp(new_depth, min=0, max=1e4)
-
-        B, F, N, V, C, H, W = self.input_image.shape
-
-        # Compute new 3D points
+        new_depth = torch.clamp(torch.nan_to_num(new_depth, nan=1e4), min=0, max=1e4)
+        b, _, _, _, _, h, w = self.input_image.shape
         new_points = unproject_points(new_depth, new_w2c, new_intrinsics, is_depth=self.is_depth).cpu()
         new_image = new_image.cpu()
 
         if self.filter_points_threshold < 1.0:
-            new_depth = new_depth.reshape(-1, 1, H, W)
-            depth_mask = reliable_depth_mask_range_batch(new_depth,
-                                                         ratio_thresh=self.filter_points_threshold).reshape(B, 1, H, W)
+            depth_mask = reliable_depth_mask_range_batch(new_depth.reshape(-1, 1, h, w),
+                                                         ratio_thresh=self.filter_points_threshold).reshape(b, 1, h, w)
             new_mask = depth_mask.to("cpu") if new_mask is None else new_mask * depth_mask.to(new_mask.device)
         if new_mask is not None:
             new_mask = new_mask.cpu()
 
         # Update buffer (newest frame first)
-        if self.frame_buffer_max > 1:
-            if self.input_image.shape[2] < self.frame_buffer_max:
-                self.input_image = torch.cat([new_image[:, None, None, None], self.input_image], 2)
-                self.input_points = torch.cat([new_points[:, None, None, None], self.input_points], 2)
-                if self.input_mask is not None:
-                    self.input_mask = torch.cat([new_mask[:, None, None, None], self.input_mask], 2)
-            else:
-                self.input_image[:, :, 0] = new_image[:, None, None]
-                self.input_points[:, :, 0] = new_points[:, None, None]
-                if self.input_mask is not None:
-                    self.input_mask[:, :, 0] = new_mask[:, None, None]
-        else:
+        if self.frame_buffer_max <= 1:
             self.input_image = new_image[:, None, None, None]
             self.input_points = new_points[:, None, None, None]
+        elif self.input_image.shape[2] < self.frame_buffer_max:
+            self.input_image = torch.cat([new_image[:, None, None, None], self.input_image], 2)
+            self.input_points = torch.cat([new_points[:, None, None, None], self.input_points], 2)
+            if self.input_mask is not None:
+                self.input_mask = torch.cat([new_mask[:, None, None, None], self.input_mask], 2)
+        else:
+            self.input_image[:, :, 0] = new_image[:, None, None]
+            self.input_points[:, :, 0] = new_points[:, None, None]
+            if self.input_mask is not None:
+                self.input_mask[:, :, 0] = new_mask[:, None, None]
 
     def render_cache(
         self,
@@ -686,29 +462,16 @@ class Cache3DBuffer(Cache3DBase):
         render_depth: bool = False,
         start_frame_idx: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        Render the cache with optional noise augmentation.
-        
-        Args:
-            target_w2cs: (b, F_target, 4, 4) target camera transformations
-            target_intrinsics: (b, F_target, 3, 3) target camera intrinsics
-            render_depth: If True, return depth instead of RGB
-            start_frame_idx: Starting frame index (must be 0 for this class)
-            
-        Returns:
-            pixels: (b, F_target, N, c, h, w) rendered images
-            masks: (b, F_target, N, 1, h, w) validity masks
-        """
+        """Render like Cache3DBase, on the device of ``target_w2cs``, then add the noise augmentation."""
         assert start_frame_idx == 0, "start_frame_idx must be 0 for Cache3DBuffer"
 
         output_device = target_w2cs.device
-        target_w2cs = target_w2cs.to(self.weight_dtype).to(self.device)
-        target_intrinsics = target_intrinsics.to(self.weight_dtype).to(self.device)
-
-        pixels, masks = super().render_cache(target_w2cs, target_intrinsics, render_depth)
-
-        pixels = pixels.to(output_device)
-        masks = masks.to(output_device)
+        pixels, masks = super().render_cache(
+            target_w2cs.to(self.weight_dtype).to(self.device),
+            target_intrinsics.to(self.weight_dtype).to(self.device),
+            render_depth,
+        )
+        pixels, masks = pixels.to(output_device), masks.to(output_device)
 
         # Apply noise augmentation (stronger for older buffers)
         if not render_depth and self.noise_aug_strength > 0:
@@ -716,5 +479,4 @@ class Cache3DBuffer(Cache3DBase):
             per_buffer_noise = (torch.arange(start=pixels.shape[2] - 1, end=-1, step=-1, device=pixels.device) *
                                 self.noise_aug_strength)
             pixels = pixels + noise * per_buffer_noise.reshape(1, 1, -1, 1, 1, 1)
-
         return pixels, masks

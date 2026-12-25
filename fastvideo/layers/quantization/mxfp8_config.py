@@ -13,8 +13,8 @@ from fastvideo.models.utils import set_weight_attrs
 
 logger = init_logger(__name__)
 
-_H3_FF_RE = re.compile(r"(?:^|\.)transformer_blocks\.\d+\.ff\.(?:fc_in|fc_out)$")
-_H3_ATTN_RE = re.compile(r"(?:^|\.)transformer_blocks\.\d+\.attn\.(?:to_q|to_k|to_v|to_out)$")
+_MINIMAX_H3_FF_PREFIX = re.compile(r"(?:^|\.)transformer_blocks\.\d+\.ff\.(?:fc_in|fc_out)$")
+_MINIMAX_H3_ATTN_PREFIX = re.compile(r"(?:^|\.)transformer_blocks\.\d+\.attn\.(?:to_q|to_k|to_v|to_out)$")
 
 
 class MXFP8QuantizeMethod(QuantizeMethodBase):
@@ -56,6 +56,9 @@ class MXFP8QuantizeMethod(QuantizeMethodBase):
         from fastvideo.layers.mxfp8linear import quantize_mxfp8_blockwise
 
         orig_shape = hidden_states.shape
+        # ``pre_quantized`` lets Q/K/V share one activation quantization. A producer kernel (e.g. the
+        # fused H3 RMSNorm+modulation) may also have emitted the MXFP8 image of this activation already;
+        # reuse it instead of re-quantizing from DRAM.
         cached = pre_quantized if pre_quantized is not None else getattr(hidden_states, "_mxfp8_prequantized", None)
         if cached is not None:
             act_q, act_s, _ = cached
@@ -125,9 +128,12 @@ class MXFP8Config(QuantizationConfig):
 
         if not isinstance(layer, LinearBase):
             return None
-        if _H3_FF_RE.search(prefix):
+        if _MINIMAX_H3_FF_PREFIX.search(prefix):
             return MXFP8QuantizeMethod()
-        if _H3_ATTN_RE.search(prefix):
+        if _MINIMAX_H3_ATTN_PREFIX.search(prefix):
+            # Opt-in extension to the attention projections (NVlabs' full "six big
+            # Linears"). Kept separate from the FFN set so the quality ladder can
+            # measure FFN-only and FFN+attention independently.
             import fastvideo.envs as envs
 
             if envs.FASTVIDEO_H3_MXFP8_ATTN.get():
@@ -150,7 +156,9 @@ def convert_model_to_mxfp8(model: torch.nn.Module) -> int:
             qm.process_weights_after_loading(mod)
             count += 1
             if release_bf16 and mod.weight is not None and mod.weight.numel():
-                # Keep an empty Parameter so callers reading .weight.dtype still succeed.
+                # Exact-tier memory win: the quantized buffers are the only tensors used by
+                # ``MXFP8QuantizeMethod.apply`` from here on, so hand the BF16 storage back.
+                # Keep a zero-element Parameter (not None) so ``.weight.dtype`` reads stay valid.
                 mod.weight.data = torch.empty(0, dtype=mod.weight.dtype, device=mod.weight.device)
     if count:
         logger.info("Prequantized %d MiniMax-H3 feed-forward linear weights to MXFP8", count)

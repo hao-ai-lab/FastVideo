@@ -6,7 +6,7 @@ The PAN2 reference fuses its memory-bound per-token work into Triton kernels wit
 
 - ``qk_rmsnorm_rope``: the per-head query/key RMSNorm and, for the video stream, the interleaved 3-axis RoPE, in one
   pass over the projection output (the reference's ``qkv_permute_rms`` + ``qkv_rstd_rope`` without its
-  concat/interleave permute). The eager path runs about twenty kernels with FP32 temporaries for this.
+  concat/interleave permute).
 - ``layer_norm_modulate``: the affine-free LayerNorm and its adaptive ``* (1 + scale) + shift`` (the reference's
   ``packed_modulate`` with ``ln_stats``), computed row-wise in one pass instead of from cached statistics.
 
@@ -40,17 +40,23 @@ def fusions_available(x: torch.Tensor) -> bool:
     return HAVE_TRITON and (x.is_cuda or _FORCE_TRITON)
 
 
-def _use_triton(x: torch.Tensor) -> bool:
-    return fusions_available(x)
-
-
-# --------------------------------------------------------------------------------------------------------------------
-# Query/key RMSNorm + RoPE
-# --------------------------------------------------------------------------------------------------------------------
+# ---- Query/key RMSNorm + RoPE ----
 
 _QK_BLOCK_ROWS = 16
 
 if HAVE_TRITON:
+
+    @triton.jit
+    def _load_pairs(base, pairs, keep):
+        """The even and odd elements of each row in FP32."""
+        even = tl.load(base + 2 * pairs[None, :], mask=keep, other=0.0).to(tl.float32)
+        odd = tl.load(base + 2 * pairs[None, :] + 1, mask=keep, other=0.0).to(tl.float32)
+        return even, odd
+
+    @triton.jit
+    def _load_rope(COS, SIN, rows, seq_len, stride_cs, pairs, keep):
+        offsets = (rows % seq_len).to(tl.int64)[:, None] * stride_cs + pairs[None, :]
+        return tl.load(COS + offsets, mask=keep, other=1.0), tl.load(SIN + offsets, mask=keep, other=0.0)
 
     @triton.jit
     def _qk_rmsnorm_rope_fwd_kernel(X, W, COS, SIN, OUT, RSTD, n_rows, seq_len, num_heads, stride_xr, stride_xh,
@@ -63,8 +69,7 @@ if HAVE_TRITON:
         keep = (rows < n_rows)[:, None]
         rows64 = rows.to(tl.int64)
         x_base = X + rows64[:, None] * stride_xr + head * stride_xh
-        x_even = tl.load(x_base + 2 * pairs[None, :], mask=keep, other=0.0).to(tl.float32)
-        x_odd = tl.load(x_base + 2 * pairs[None, :] + 1, mask=keep, other=0.0).to(tl.float32)
+        x_even, x_odd = _load_pairs(x_base, pairs, keep)
         mean_square = (tl.sum(x_even * x_even, axis=1) + tl.sum(x_odd * x_odd, axis=1)) / HEAD_DIM
         rstd = tl.rsqrt(mean_square + eps)
         # The eager RMSNorm rounds the normalized value, then the weighted value, to the input dtype.
@@ -75,18 +80,11 @@ if HAVE_TRITON:
         y_even = (n_even * w_even[None, :]).to(OUT.dtype.element_ty).to(tl.float32)
         y_odd = (n_odd * w_odd[None, :]).to(OUT.dtype.element_ty).to(tl.float32)
         if HAS_ROPE:
-            positions = (rows % seq_len).to(tl.int64)
-            cs_offsets = positions[:, None] * stride_cs + pairs[None, :]
-            cos = tl.load(COS + cs_offsets, mask=keep, other=1.0)
-            sin = tl.load(SIN + cs_offsets, mask=keep, other=0.0)
-            out_even = y_even * cos - y_odd * sin
-            out_odd = y_odd * cos + y_even * sin
-        else:
-            out_even = y_even
-            out_odd = y_odd
+            cos, sin = _load_rope(COS, SIN, rows, seq_len, stride_cs, pairs, keep)
+            y_even, y_odd = y_even * cos - y_odd * sin, y_odd * cos + y_even * sin
         out_base = OUT + rows64[:, None] * stride_or + head * stride_oh
-        tl.store(out_base + 2 * pairs[None, :], out_even.to(OUT.dtype.element_ty), mask=keep)
-        tl.store(out_base + 2 * pairs[None, :] + 1, out_odd.to(OUT.dtype.element_ty), mask=keep)
+        tl.store(out_base + 2 * pairs[None, :], y_even.to(OUT.dtype.element_ty), mask=keep)
+        tl.store(out_base + 2 * pairs[None, :] + 1, y_odd.to(OUT.dtype.element_ty), mask=keep)
         tl.store(RSTD + rows64 * num_heads + head, rstd, mask=rows < n_rows)
 
     @triton.jit
@@ -101,35 +99,26 @@ if HAVE_TRITON:
         keep = (rows < n_rows)[:, None]
         rows64 = rows.to(tl.int64)
         x_base = X + rows64[:, None] * stride_xr + head * stride_xh
-        x_even = tl.load(x_base + 2 * pairs[None, :], mask=keep, other=0.0).to(tl.float32)
-        x_odd = tl.load(x_base + 2 * pairs[None, :] + 1, mask=keep, other=0.0).to(tl.float32)
+        x_even, x_odd = _load_pairs(x_base, pairs, keep)
         rstd = tl.load(RSTD + rows64 * num_heads + head, mask=rows < n_rows, other=0.0)
         n_even = x_even * rstd[:, None]
         n_odd = x_odd * rstd[:, None]
         g_base = GRAD_OUT + rows64[:, None] * stride_gr + head * stride_gh
-        g_even = tl.load(g_base + 2 * pairs[None, :], mask=keep, other=0.0).to(tl.float32)
-        g_odd = tl.load(g_base + 2 * pairs[None, :] + 1, mask=keep, other=0.0).to(tl.float32)
+        g_even, g_odd = _load_pairs(g_base, pairs, keep)
         if HAS_ROPE:
-            positions = (rows % seq_len).to(tl.int64)
-            cs_offsets = positions[:, None] * stride_cs + pairs[None, :]
-            cos = tl.load(COS + cs_offsets, mask=keep, other=1.0)
-            sin = tl.load(SIN + cs_offsets, mask=keep, other=0.0)
+            cos, sin = _load_rope(COS, SIN, rows, seq_len, stride_cs, pairs, keep)
             # The transpose of each pair's rotation.
-            gy_even = g_even * cos + g_odd * sin
-            gy_odd = g_odd * cos - g_even * sin
-        else:
-            gy_even = g_even
-            gy_odd = g_odd
+            g_even, g_odd = g_even * cos + g_odd * sin, g_odd * cos - g_even * sin
         # The weight multiplies the rounded normalized value; its gradient sums over this block's rows.
         rounded_even = n_even.to(GRAD_X.dtype.element_ty).to(tl.float32)
         rounded_odd = n_odd.to(GRAD_X.dtype.element_ty).to(tl.float32)
         partial = GRAD_W_PARTIAL + (block * num_heads + head).to(tl.int64) * HEAD_DIM
-        tl.store(partial + 2 * pairs, tl.sum(gy_even * rounded_even, axis=0))
-        tl.store(partial + 2 * pairs + 1, tl.sum(gy_odd * rounded_odd, axis=0))
+        tl.store(partial + 2 * pairs, tl.sum(g_even * rounded_even, axis=0))
+        tl.store(partial + 2 * pairs + 1, tl.sum(g_odd * rounded_odd, axis=0))
         w_even = tl.load(W + 2 * pairs).to(tl.float32)
         w_odd = tl.load(W + 2 * pairs + 1).to(tl.float32)
-        gn_even = gy_even * w_even[None, :]
-        gn_odd = gy_odd * w_odd[None, :]
+        gn_even = g_even * w_even[None, :]
+        gn_odd = g_odd * w_odd[None, :]
         projection = (tl.sum(gn_even * n_even, axis=1) + tl.sum(gn_odd * n_odd, axis=1)) / HEAD_DIM
         gx_even = rstd[:, None] * (gn_even - n_even * projection[:, None])
         gx_odd = rstd[:, None] * (gn_odd - n_odd * projection[:, None])
@@ -153,45 +142,55 @@ def _check_rope(x: torch.Tensor, cos: torch.Tensor | None, sin: torch.Tensor | N
                          f"{tuple(cos.shape)} and {tuple(sin.shape)}")
 
 
+def _rope_args(cos: torch.Tensor | None, sin: torch.Tensor | None,
+               unused: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The kernels' table arguments; without RoPE they are never read, so any FP32 tensor does."""
+    return (unused, unused) if cos is None else (cos.float().contiguous(), sin.float().contiguous())
+
+
 def _qk_forward_triton(x: torch.Tensor, weight: torch.Tensor, cos: torch.Tensor | None, sin: torch.Tensor | None,
                        eps: float) -> tuple[torch.Tensor, torch.Tensor]:
     batch, seq_len, num_heads, head_dim = x.shape
-    x, stride_r, stride_h = _rows_view(x)
-    out = torch.empty((batch, seq_len, num_heads, head_dim), device=x.device, dtype=x.dtype)
-    rstd = torch.empty((batch * seq_len, num_heads), device=x.device, dtype=torch.float32)
     n_rows = batch * seq_len
-    has_rope = cos is not None
-    tables = (cos.float().contiguous(), sin.float().contiguous()) if has_rope else (rstd, rstd)
+    out = torch.empty(x.shape, device=x.device, dtype=x.dtype)
+    rstd = torch.empty((n_rows, num_heads), device=x.device, dtype=torch.float32)
+    x, stride_r, stride_h = _rows_view(x)
+    cos_table, sin_table = _rope_args(cos, sin, rstd)
     grid = (triton.cdiv(n_rows, _QK_BLOCK_ROWS), num_heads)
-    _qk_rmsnorm_rope_fwd_kernel[grid](x, weight.contiguous(), tables[0], tables[1], out, rstd, n_rows, seq_len,
+    _qk_rmsnorm_rope_fwd_kernel[grid](x, weight.contiguous(), cos_table, sin_table, out, rstd, n_rows, seq_len,
                                       num_heads, stride_r, stride_h, out.stride(1), out.stride(2),
-                                      tables[0].stride(0), eps, HEAD_DIM=head_dim, BLOCK_ROWS=_QK_BLOCK_ROWS,
-                                      HAS_ROPE=has_rope)
+                                      cos_table.stride(0), eps, HEAD_DIM=head_dim, BLOCK_ROWS=_QK_BLOCK_ROWS,
+                                      HAS_ROPE=cos is not None)
     return out, rstd
 
 
 def _qk_backward_triton(grad_out: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, cos: torch.Tensor | None,
                         sin: torch.Tensor | None, rstd: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     batch, seq_len, num_heads, head_dim = x.shape
-    x, stride_r, stride_h = _rows_view(x)
-    grad_out, stride_gr, stride_gh = _rows_view(grad_out)
     n_rows = batch * seq_len
     num_blocks = triton.cdiv(n_rows, _QK_BLOCK_ROWS)
-    grad_x = torch.empty((batch, seq_len, num_heads, head_dim), device=x.device, dtype=x.dtype)
+    grad_x = torch.empty(x.shape, device=x.device, dtype=x.dtype)
     partial = torch.empty((num_blocks * num_heads, head_dim), device=x.device, dtype=torch.float32)
-    has_rope = cos is not None
-    tables = (cos.float().contiguous(), sin.float().contiguous()) if has_rope else (rstd, rstd)
-    _qk_rmsnorm_rope_bwd_kernel[(num_blocks, num_heads)](x, weight.contiguous(), tables[0], tables[1], grad_out, rstd,
-                                                        grad_x, partial, n_rows, seq_len, num_heads, stride_r,
-                                                        stride_h, stride_gr, stride_gh, tables[0].stride(0),
-                                                        HEAD_DIM=head_dim, BLOCK_ROWS=_QK_BLOCK_ROWS,
-                                                        HAS_ROPE=has_rope)
+    x, stride_r, stride_h = _rows_view(x)
+    grad_out, stride_gr, stride_gh = _rows_view(grad_out)
+    cos_table, sin_table = _rope_args(cos, sin, rstd)
+    _qk_rmsnorm_rope_bwd_kernel[(num_blocks, num_heads)](
+        x, weight.contiguous(), cos_table, sin_table, grad_out, rstd, grad_x, partial, n_rows, seq_len, num_heads,
+        stride_r, stride_h, stride_gr, stride_gh, cos_table.stride(0), HEAD_DIM=head_dim, BLOCK_ROWS=_QK_BLOCK_ROWS,
+        HAS_ROPE=cos is not None)
     return grad_x, partial.sum(0).to(weight.dtype)
 
 
 def _compute_dtype(x: torch.Tensor) -> torch.dtype:
     """FP32, the eager kernels' arithmetic, except for FP64 inputs (gradient checks)."""
     return torch.float64 if x.dtype == torch.float64 else torch.float32
+
+
+def _rotate_pairs(y: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """RoPE of the ``(y[2i], y[2i + 1])`` pairs of ``[B, S, H, D]``; the inverse rotation with ``-sin``."""
+    cos, sin = cos[None, :, None, :], sin[None, :, None, :]
+    even, odd = y[..., ::2], y[..., 1::2]
+    return torch.stack(((even * cos - odd * sin).to(dtype), (odd * cos + even * sin).to(dtype)), dim=-1).flatten(-2)
 
 
 def _qk_forward_reference(x: torch.Tensor, weight: torch.Tensor, cos: torch.Tensor | None, sin: torch.Tensor | None,
@@ -203,11 +202,7 @@ def _qk_forward_reference(x: torch.Tensor, weight: torch.Tensor, cos: torch.Tens
     normalized = (x32 * rstd[..., None]).to(x.dtype)
     y = (normalized.to(compute) * weight.to(compute)).to(x.dtype)
     if cos is not None:
-        y_even, y_odd = y[..., ::2].to(compute), y[..., 1::2].to(compute)
-        cos, sin = cos.to(compute)[None, :, None, :], sin.to(compute)[None, :, None, :]
-        out_even = (y_even * cos - y_odd * sin).to(x.dtype)
-        out_odd = (y_odd * cos + y_even * sin).to(x.dtype)
-        y = torch.stack((out_even, out_odd), dim=-1).flatten(-2)
+        y = _rotate_pairs(y.to(compute), cos.to(compute), sin.to(compute), x.dtype)
     return y.contiguous(), rstd.reshape(-1, x.shape[2])
 
 
@@ -215,14 +210,11 @@ def _qk_backward_reference(grad_out: torch.Tensor, x: torch.Tensor, weight: torc
                            sin: torch.Tensor | None, rstd: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """FP32 formulas of the Triton backward (rounding steps count as identities, as eager autograd treats casts)."""
     compute = _compute_dtype(x)
-    x32 = x.to(compute)
     rstd = rstd.reshape(x.shape[:3])[..., None].to(compute)
-    normalized = x32 * rstd
+    normalized = x.to(compute) * rstd
     grad = grad_out.to(compute)
     if cos is not None:
-        g_even, g_odd = grad[..., ::2], grad[..., 1::2]
-        cos, sin = cos.to(compute)[None, :, None, :], sin.to(compute)[None, :, None, :]
-        grad = torch.stack((g_even * cos + g_odd * sin, g_odd * cos - g_even * sin), dim=-1).flatten(-2)
+        grad = _rotate_pairs(grad, cos.to(compute), -sin.to(compute), compute)
     grad_weight = (grad * normalized.to(x.dtype).to(compute)).sum(dim=(0, 1, 2)).to(weight.dtype)
     grad_normalized = grad * weight.to(compute)
     projection = (grad_normalized * normalized).mean(-1, keepdim=True)
@@ -234,7 +226,7 @@ def _qk_backward_reference(grad_out: torch.Tensor, x: torch.Tensor, weight: torc
 def _qk_rmsnorm_rope_op(q: torch.Tensor, k: torch.Tensor, q_weight: torch.Tensor, k_weight: torch.Tensor,
                         cos: torch.Tensor | None, sin: torch.Tensor | None,
                         eps: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    forward = _qk_forward_triton if _use_triton(q) else _qk_forward_reference
+    forward = _qk_forward_triton if fusions_available(q) else _qk_forward_reference
     q_out, q_rstd = forward(q, q_weight, cos, sin, eps)
     k_out, k_rstd = forward(k, k_weight, cos, sin, eps)
     return q_out, k_out, q_rstd, k_rstd
@@ -243,16 +235,14 @@ def _qk_rmsnorm_rope_op(q: torch.Tensor, k: torch.Tensor, q_weight: torch.Tensor
 @_qk_rmsnorm_rope_op.register_fake
 def _qk_rmsnorm_rope_fake(q, k, q_weight, k_weight, cos, sin, eps):
     del q_weight, k_weight, cos, sin, eps
-    q_rows = q.shape[0] * q.shape[1]
-    k_rows = k.shape[0] * k.shape[1]
-    return (q.new_empty(q.shape), k.new_empty(k.shape), q.new_empty((q_rows, q.shape[2]), dtype=_compute_dtype(q)),
-            k.new_empty((k_rows, k.shape[2]), dtype=_compute_dtype(k)))
+    q_rstd, k_rstd = (x.new_empty((x.shape[0] * x.shape[1], x.shape[2]), dtype=_compute_dtype(x)) for x in (q, k))
+    return q.new_empty(q.shape), k.new_empty(k.shape), q_rstd, k_rstd
 
 
 def _qk_setup_context(ctx, inputs, output) -> None:
-    q, k, q_weight, k_weight, cos, sin, _eps = inputs
+    *tensors, _eps = inputs
     _q_out, _k_out, q_rstd, k_rstd = output
-    ctx.save_for_backward(q, k, q_weight, k_weight, cos, sin, q_rstd, k_rstd)
+    ctx.save_for_backward(*tensors, q_rstd, k_rstd)
     ctx.mark_non_differentiable(q_rstd, k_rstd)
 
 
@@ -263,7 +253,7 @@ def _qk_rmsnorm_rope_backward_op(grad_q_out: torch.Tensor, grad_k_out: torch.Ten
                                  k_rstd: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """The backward as its own op: compiled graphs (AOTAutograd traces the autograd formula) hold one opaque node
     instead of tracing into the Triton launch."""
-    backward = _qk_backward_triton if _use_triton(q) else _qk_backward_reference
+    backward = _qk_backward_triton if fusions_available(q) else _qk_backward_reference
     grad_q, grad_q_weight = backward(grad_q_out, q, q_weight, cos, sin, q_rstd)
     grad_k, grad_k_weight = backward(grad_k_out, k, k_weight, cos, sin, k_rstd)
     return grad_q, grad_k, grad_q_weight, grad_k_weight
@@ -272,26 +262,17 @@ def _qk_rmsnorm_rope_backward_op(grad_q_out: torch.Tensor, grad_k_out: torch.Ten
 @_qk_rmsnorm_rope_backward_op.register_fake
 def _qk_rmsnorm_rope_backward_fake(grad_q_out, grad_k_out, q, k, q_weight, k_weight, cos, sin, q_rstd, k_rstd):
     del grad_q_out, grad_k_out, cos, sin, q_rstd, k_rstd
-    return q.new_empty(q.shape), k.new_empty(k.shape), q_weight.new_empty(q_weight.shape), k_weight.new_empty(
-        k_weight.shape)
+    return tuple(x.new_empty(x.shape) for x in (q, k, q_weight, k_weight))
 
 
 def _qk_backward(ctx, grad_q_out, grad_k_out, _grad_q_rstd, _grad_k_rstd):
-    q, k, q_weight, k_weight, cos, sin, q_rstd, k_rstd = ctx.saved_tensors
-    grad_q, grad_k, grad_q_weight, grad_k_weight = _qk_rmsnorm_rope_backward_op(grad_q_out, grad_k_out, q, k,
-                                                                                q_weight, k_weight, cos, sin, q_rstd,
-                                                                                k_rstd)
-    return grad_q, grad_k, grad_q_weight, grad_k_weight, None, None, None
+    return (*_qk_rmsnorm_rope_backward_op(grad_q_out, grad_k_out, *ctx.saved_tensors), None, None, None)
 
 
 _qk_rmsnorm_rope_op.register_autograd(_qk_backward, setup_context=_qk_setup_context)
 
 
-def qk_rmsnorm_rope(q: torch.Tensor,
-                    k: torch.Tensor,
-                    q_weight: torch.Tensor,
-                    k_weight: torch.Tensor,
-                    eps: float,
+def qk_rmsnorm_rope(q: torch.Tensor, k: torch.Tensor, q_weight: torch.Tensor, k_weight: torch.Tensor, eps: float,
                     cos: torch.Tensor | None = None,
                     sin: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-head RMSNorm of ``q`` and ``k`` (``[B, S, H, D]``, e.g. views of a fused projection), then RoPE.
@@ -307,9 +288,7 @@ def qk_rmsnorm_rope(q: torch.Tensor,
     return q_out, k_out
 
 
-# --------------------------------------------------------------------------------------------------------------------
-# LayerNorm + adaptive modulation
-# --------------------------------------------------------------------------------------------------------------------
+# ---- LayerNorm + adaptive modulation ----
 
 _LN_BWD_ROWS_PER_PROGRAM = 16
 
@@ -369,43 +348,42 @@ def _batch_rows(table: torch.Tensor, batch: int, n_cols: int) -> torch.Tensor:
     return table if table.stride(-1) == 1 else table.contiguous()
 
 
+def _token_rows(x: torch.Tensor) -> torch.Tensor:
+    """``[B, S, C]`` as ``[B * S, C]`` with a contiguous last dimension."""
+    rows = x.reshape(-1, x.shape[-1])
+    return rows if rows.stride(-1) == 1 else rows.contiguous()
+
+
+def _ln_block_args(n_cols: int) -> dict[str, int]:
+    block = triton.next_power_of_2(n_cols)
+    return dict(BLOCK_C=block, num_warps=8 if block >= 2048 else 4)
+
+
 def _ln_forward_triton(x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor,
                        eps: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     batch, seq_len, n_cols = x.shape
-    rows = x.reshape(-1, n_cols)
-    if rows.stride(-1) != 1:
-        rows = rows.contiguous()
-    out = torch.empty((batch, seq_len, n_cols), device=x.device, dtype=x.dtype)
+    out = torch.empty(x.shape, device=x.device, dtype=x.dtype)
     mean = torch.empty(batch * seq_len, device=x.device, dtype=torch.float32)
     rstd = torch.empty_like(mean)
-    scale, shift = _batch_rows(scale, batch, n_cols), _batch_rows(shift, batch, n_cols)
-    block = triton.next_power_of_2(n_cols)
+    rows, scale, shift = _token_rows(x), _batch_rows(scale, batch, n_cols), _batch_rows(shift, batch, n_cols)
     _layer_norm_modulate_fwd_kernel[(batch * seq_len, )](rows, scale, shift, out, mean, rstd, seq_len, n_cols,
                                                          rows.stride(0), n_cols, scale.stride(0), shift.stride(0), eps,
-                                                         BLOCK_C=block, num_warps=8 if block >= 2048 else 4)
+                                                         **_ln_block_args(n_cols))
     return out, mean, rstd
 
 
 def _ln_backward_triton(grad_out: torch.Tensor, x: torch.Tensor, scale: torch.Tensor, mean: torch.Tensor,
                         rstd: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     batch, seq_len, n_cols = x.shape
-    rows = x.reshape(-1, n_cols)
-    if rows.stride(-1) != 1:
-        rows = rows.contiguous()
-    grad_rows = grad_out.reshape(-1, n_cols)
-    if grad_rows.stride(-1) != 1:
-        grad_rows = grad_rows.contiguous()
-    scale_rows = _batch_rows(scale, batch, n_cols)
     num_chunks = triton.cdiv(seq_len, _LN_BWD_ROWS_PER_PROGRAM)
-    grad_x = torch.empty((batch, seq_len, n_cols), device=x.device, dtype=x.dtype)
+    grad_x = torch.empty(x.shape, device=x.device, dtype=x.dtype)
     grad_scale = torch.empty((batch, num_chunks, n_cols), device=x.device, dtype=torch.float32)
     grad_shift = torch.empty_like(grad_scale)
-    block = triton.next_power_of_2(n_cols)
-    _layer_norm_modulate_bwd_kernel[(num_chunks, batch)](rows, scale_rows, grad_rows, mean, rstd, grad_x, grad_scale,
+    rows, grad_rows, scale = _token_rows(x), _token_rows(grad_out), _batch_rows(scale, batch, n_cols)
+    _layer_norm_modulate_bwd_kernel[(num_chunks, batch)](rows, scale, grad_rows, mean, rstd, grad_x, grad_scale,
                                                          grad_shift, seq_len, n_cols, _LN_BWD_ROWS_PER_PROGRAM,
                                                          num_chunks, rows.stride(0), grad_rows.stride(0),
-                                                         scale_rows.stride(0), BLOCK_C=block,
-                                                         num_warps=8 if block >= 2048 else 4)
+                                                         scale.stride(0), **_ln_block_args(n_cols))
     return grad_x, grad_scale.sum(1), grad_shift.sum(1)
 
 
@@ -439,7 +417,7 @@ def _ln_backward_reference(grad_out: torch.Tensor, x: torch.Tensor, scale: torch
 @torch.library.custom_op("fastvideo::pan2_layer_norm_modulate", mutates_args=())
 def _layer_norm_modulate_op(x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor,
                             eps: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    forward = _ln_forward_triton if _use_triton(x) else _ln_forward_reference
+    forward = _ln_forward_triton if fusions_available(x) else _ln_forward_reference
     return forward(x, scale, shift, eps)
 
 
@@ -465,7 +443,7 @@ def _layer_norm_modulate_backward_op(grad_out: torch.Tensor, x: torch.Tensor, sc
                                      rstd: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """(grad x, grad scale, grad shift), the tables' gradients per sample ``[B, C]``; an op of its own for the same
     reason as ``_qk_rmsnorm_rope_backward_op``."""
-    backward = _ln_backward_triton if _use_triton(x) else _ln_backward_reference
+    backward = _ln_backward_triton if fusions_available(x) else _ln_backward_reference
     return backward(grad_out, x, scale, mean, rstd)
 
 

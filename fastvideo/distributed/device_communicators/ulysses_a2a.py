@@ -21,11 +21,7 @@ logger = init_logger(__name__)
 # The kernel is template-specialized on the world size, so only these dispatch.
 SUPPORTED_WORLD_SIZES = (2, 4, 6, 8)
 
-_DTYPE_CODES = {
-    torch.float16: 1,
-    torch.bfloat16: 2,
-    torch.float32: 3,
-}
+_DTYPE_CODES = {torch.float16: 1, torch.bfloat16: 2, torch.float32: 3}
 
 # Bound persistent registered memory per rank. Larger operands use NCCL instead
 # of growing the window without limit.
@@ -119,10 +115,7 @@ class UlyssesA2AHelper:
         self._contract_mismatch_logged = False
 
         if world_size not in SUPPORTED_WORLD_SIZES:
-            self._disabled_reason = (f"world size {world_size} is not one of "
-                                     f"{SUPPORTED_WORLD_SIZES}")
-
-    # -- lifecycle -----------------------------------------------------------
+            self._disabled_reason = f"world size {world_size} is not one of {SUPPORTED_WORLD_SIZES}"
 
     def _disable(self, reason: str) -> None:
         if self._disabled_reason is None:
@@ -139,7 +132,7 @@ class UlyssesA2AHelper:
             from fastvideo_kernel import comm_ops
             if not comm_ops.is_available():
                 return False, "fastvideo-kernel was built without the Ulysses a2a kernel"
-            elif not comm_ops.lsa_covers_group(self._comm_ptr(), self.world_size):
+            if not comm_ops.lsa_covers_group(self._comm_ptr(), self.world_size):
                 return False, "the group is not a load-store-accessible (NVLink) mesh"
         except Exception as e:  # noqa: BLE001
             return False, f"backend unavailable ({type(e).__name__}: {e})"
@@ -287,76 +280,57 @@ class UlyssesA2AHelper:
         values = self._gathered_tensor.tolist()
         contracts = [values[start:start + _CONTRACT_SIZE] for start in range(0, len(values), _CONTRACT_SIZE)]
         first = contracts[0]
-        use_fused = first[0] == 1 and all(contract == first for contract in contracts)
+        identical = all(contract == first for contract in contracts)
+        use_fused = first[0] == 1 and identical
         permanently_unavailable = any(contract[0] < 0 for contract in contracts)
         lifecycle_consistent = all(contract[1] == first[1] and contract[9] == first[9] for contract in contracts)
-        if (not use_fused and not permanently_unavailable and lifecycle_consistent
-                and any(contract != first for contract in contracts) and not self._contract_mismatch_logged):
+        if (not identical and not permanently_unavailable and lifecycle_consistent
+                and not self._contract_mismatch_logged):
             # A transient disagreement (a peer declined this call) recovers on a
             # later call, but a persistent one - mixed kernel builds or launch
             # capabilities - would silently keep every later call on NCCL.
             self._contract_mismatch_logged = True
-            differing = [
-                index for index in range(_CONTRACT_SIZE)
-                if any(contract[index] != first[index] for contract in contracts)
-            ]
-            details = ", ".join(f"field {index}: {sorted({contract[index] for contract in contracts})}"
-                                for index in differing)
+            fields = [set(field) for field in zip(*contracts, strict=True)]
+            details = ", ".join(f"field {index}: {sorted(field)}" for index, field in enumerate(fields)
+                                if len(field) > 1)
             logger.info(
                 "Ulysses fused all-to-all declined: ranks disagree on the call contract (%s); "
                 "this and later disagreeing calls use the NCCL path", details)
         return use_fused, permanently_unavailable, lifecycle_consistent
 
+    def _phase_agreed(self, handle: int | None, failure: str, action: str) -> bool:
+        """Vote on one setup phase; if any rank failed, clean up and disable the helper."""
+        if self._agree(handle is not None and not failure):
+            return True
+        reason = failure or f"a peer rank could not {action}"
+        if not self._dispose_after_failure(handle):
+            reason += "; partial-context cleanup failed on a peer"
+        self._disable(reason)
+        return False
+
     def _build(self, nbytes: int) -> bool:
         """Collectively register the window. Returns True if it is armed."""
         handle: int | None = None
-        allocation_reason = ""
+        failure = ""
         try:
             handle = self._allocate(nbytes)
         except Exception as e:  # noqa: BLE001 - converted to a group verdict below
-            allocation_reason = f"window allocation failed ({type(e).__name__}: {e})"
-
+            failure = f"window allocation failed ({type(e).__name__}: {e})"
         # Allocation is local, so vote before any rank enters registration.
-        if not self._agree(handle is not None):
-            cleanup_ok = self._dispose_after_failure(handle)
-            reason = allocation_reason or "a peer rank could not allocate the window"
-            if not cleanup_ok:
-                reason += "; partial-context cleanup failed on a peer"
-            self._disable(reason)
+        if not self._phase_agreed(handle, failure, "allocate the window"):
             return False
 
         assert handle is not None
-        window_registered = False
-        registration_reason = ""
-        try:
-            self._register_window(handle)
-            window_registered = True
-        except Exception as e:  # noqa: BLE001 - converted to a group verdict below
-            registration_reason = f"window registration failed ({type(e).__name__}: {e})"
-
-        if not self._agree(window_registered):
-            cleanup_ok = self._dispose_after_failure(handle)
-            reason = registration_reason or "a peer rank could not register the window"
-            if not cleanup_ok:
-                reason += "; partial-context cleanup failed on a peer"
-            self._disable(reason)
-            return False
-
-        dev_comm_created = False
-        creation_reason = ""
-        try:
-            self._create_dev_comm(handle)
-            dev_comm_created = True
-        except Exception as e:  # noqa: BLE001 - converted to a group verdict below
-            creation_reason = f"device communicator creation failed ({type(e).__name__}: {e})"
-
-        if not self._agree(dev_comm_created):
-            cleanup_ok = self._dispose_after_failure(handle)
-            reason = creation_reason or "a peer rank could not create the device communicator"
-            if not cleanup_ok:
-                reason += "; partial-context cleanup failed on a peer"
-            self._disable(reason)
-            return False
+        for phase, name, action in (
+            (self._register_window, "window registration", "register the window"),
+            (self._create_dev_comm, "device communicator creation", "create the device communicator"),
+        ):
+            try:
+                phase(handle)
+            except Exception as e:  # noqa: BLE001 - converted to a group verdict below
+                failure = f"{name} failed ({type(e).__name__}: {e})"
+            if not self._phase_agreed(handle, failure, action):
+                return False
 
         self._handle = handle
         self._nbytes = nbytes
@@ -410,8 +384,6 @@ class UlyssesA2AHelper:
             self._disable("fused-window teardown failed on a peer rank")
         return group_ok
 
-    # -- collective ----------------------------------------------------------
-
     def run_armed(self, x: torch.Tensor, mode: int, chunked: bool, blocks: int) -> torch.Tensor:
         """Run one call's collective(s) on an already-armed context."""
         assert self._handle is not None, "run_armed called on an unarmed helper"
@@ -430,15 +402,8 @@ class UlyssesA2AHelper:
             # the registered window. The full result owns its storage; saved
             # activations never alias the reusable window.
             for plane in range(B):
-                comm_ops.all_to_all(self._handle,
-                                    x[plane:plane + 1],
-                                    out[plane:plane + 1],
-                                    1,
-                                    S_local,
-                                    H,
-                                    D,
-                                    mode,
-                                    blocks=blocks)
+                source, target = x[plane:plane + 1], out[plane:plane + 1]
+                comm_ops.all_to_all(self._handle, source, target, 1, S_local, H, D, mode, blocks=blocks)
         else:
             comm_ops.all_to_all(self._handle, x, out, B, S_local, H, D, mode, blocks=blocks)
         return out
@@ -466,15 +431,12 @@ class UlyssesA2AHelper:
 
         mode = signature[2]
         nbytes = signature[8]
-        if self._handle is None:
-            if not self._build(nbytes):
-                return None
-        elif nbytes > self._nbytes:
+        if self._handle is not None and nbytes > self._nbytes:
             logger.info("Ulysses window grow: %d -> %d bytes", self._nbytes, nbytes)
             if not self.close():
                 return None
-            if not self._build(nbytes):
-                return None
+        if self._handle is None and not self._build(nbytes):
+            return None
 
         return _FusedUlyssesA2A.apply(self, x, mode, bool(signature[10]), signature[11])
 
@@ -482,9 +444,8 @@ class UlyssesA2AHelper:
 def maybe_create_helper(cpu_group: ProcessGroup | None, device_group: ProcessGroup | None, world_size: int,
                         device: torch.device | None, pynccl_comm) -> UlyssesA2AHelper | None:
     """Collectively create a helper only when every rank can use it."""
-    if (world_size <= 1 or cpu_group is None or device_group is None or device is None or device.type != "cuda"):
-        return None
-    if not dist.is_initialized():
+    if (world_size <= 1 or cpu_group is None or device_group is None or device is None or device.type != "cuda"
+            or not dist.is_initialized()):
         return None
 
     helper = None

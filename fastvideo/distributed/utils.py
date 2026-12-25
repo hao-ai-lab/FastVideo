@@ -21,8 +21,7 @@ logger = init_logger(__name__)
 
 
 def ensure_divisibility(numerator, denominator) -> None:
-    """Ensure that numerator is divisible by the denominator."""
-    assert numerator % denominator == 0, "{} is not divisible by {}".format(numerator, denominator)
+    assert numerator % denominator == 0, f"{numerator} is not divisible by {denominator}"
 
 
 def divide(numerator: int, denominator: int) -> int:
@@ -37,47 +36,22 @@ def split_tensor_along_last_dim(
     num_partitions: int,
     contiguous_split_chunks: bool = False,
 ) -> Sequence[torch.Tensor]:
-    """ Split a tensor along its last dimension.
+    """Split a tensor along its last dimension.
 
-        Arguments:
-            tensor: input tensor.
-            num_partitions: number of partitions to split the tensor
-            contiguous_split_chunks: If True, make each chunk contiguous
-                                     in memory.
-
-        Returns:
-            A list of Tensors
+    ``contiguous_split_chunks`` makes each chunk contiguous in memory, which
+    torch.split does not do by default.
     """
-    # Get the size and dimension.
     last_dim = tensor.dim() - 1
-    last_dim_size = divide(tensor.size()[last_dim], num_partitions)
-    # Split.
-    tensor_list = torch.split(tensor, last_dim_size, dim=last_dim)
-    # NOTE: torch.split does not create contiguous tensors by default.
-    if contiguous_split_chunks:
-        return tuple(chunk.contiguous() for chunk in tensor_list)
-
-    return tuple(tensor_list)
+    chunks = torch.split(tensor, divide(tensor.size()[last_dim], num_partitions), dim=last_dim)
+    return tuple(chunk.contiguous() for chunk in chunks) if contiguous_split_chunks else tuple(chunks)
 
 
 def compute_padding_for_sp(seq_len: int, sp_world_size: int) -> tuple[int, int]:
-    """
-    Compute padding needed for sequence parallel.
-    
-    Args:
-        seq_len: Original sequence length
-        sp_world_size: Sequence parallel world size
-        
-    Returns:
-        tuple: (padded_seq_len, padding_amount)
-    """
+    """Return ``(padded_seq_len, padding_amount)`` for sequence parallel."""
     if seq_len % sp_world_size == 0:
         return seq_len, 0
-
-    padding_amount = sp_world_size - (seq_len % sp_world_size)
-    padded_seq_len = seq_len + padding_amount
-
-    return padded_seq_len, padding_amount
+    padding_amount = sp_world_size - seq_len % sp_world_size
+    return seq_len + padding_amount, padding_amount
 
 
 def pad_sequence_tensor(
@@ -86,41 +60,15 @@ def pad_sequence_tensor(
     seq_dim: int = 1,
     pad_value: float = 0.0,
 ) -> torch.Tensor:
-    """
-    Pad a tensor along the sequence dimension.
-    
-    Args:
-        tensor: Input tensor to pad
-        target_seq_len: Target sequence length after padding
-        seq_dim: Dimension to pad along (default: 1)
-        pad_value: Value to use for padding (default: 0.0)
-        
-    Returns:
-        Tensor: Padded tensor
-    """
+    """Pad ``tensor`` with ``pad_value`` along ``seq_dim`` up to ``target_seq_len`` (no-op if already that long)."""
     current_seq_len = tensor.shape[seq_dim]
-
     if current_seq_len >= target_seq_len:
         return tensor
 
-    padding_amount = target_seq_len - current_seq_len
-
-    # Create padding shape
     pad_shape = list(tensor.shape)
-    pad_shape[seq_dim] = padding_amount
-
-    # Create padding tensor
-    padding = torch.full(
-        pad_shape,
-        pad_value,
-        dtype=tensor.dtype,
-        device=tensor.device,
-    )
-
-    # Concatenate along sequence dimension
-    padded_tensor = torch.cat([tensor, padding], dim=seq_dim)
-
-    return padded_tensor
+    pad_shape[seq_dim] = target_seq_len - current_seq_len
+    padding = torch.full(pad_shape, pad_value, dtype=tensor.dtype, device=tensor.device)
+    return torch.cat([tensor, padding], dim=seq_dim)
 
 
 def unpad_sequence_tensor(
@@ -128,21 +76,9 @@ def unpad_sequence_tensor(
     original_seq_len: int,
     seq_dim: int = 1,
 ) -> torch.Tensor:
-    """
-    Remove padding from a tensor along the sequence dimension.
-    
-    Args:
-        tensor: Padded tensor
-        original_seq_len: Original sequence length (before padding)
-        seq_dim: Dimension to unpad along (default: 1)
-        
-    Returns:
-        Tensor: Unpadded tensor
-    """
-    # Use slice to remove padding
+    """Drop the padding of ``tensor`` past ``original_seq_len`` along ``seq_dim``."""
     indices = [slice(None)] * tensor.dim()
     indices[seq_dim] = slice(0, original_seq_len)
-
     return tensor[tuple(indices)]
 
 
@@ -205,38 +141,23 @@ class StatelessProcessGroup:
         """
         if self.rank == src:
             self.expire_data()
-            key = (f"broadcast_from/{src}/"
-                   f"{self.broadcast_send_counter}")
+            key = f"broadcast_from/{src}/{self.broadcast_send_counter}"
             self.store.set(key, pickle.dumps(obj))
             self.broadcast_send_counter += 1
             self.entries.append((key, time.perf_counter()))
             return obj
-        else:
-            key = (f"broadcast_from/{src}/"
-                   f"{self.broadcast_recv_src_counter[src]}")
-            recv_obj = pickle.loads(self.store.get(key))
-            self.broadcast_recv_src_counter[src] += 1
-            return recv_obj
+        recv_obj = pickle.loads(self.store.get(f"broadcast_from/{src}/{self.broadcast_recv_src_counter[src]}"))
+        self.broadcast_recv_src_counter[src] += 1
+        return recv_obj
 
     def all_gather_obj(self, obj: Any) -> list[Any]:
         """All gather an object from all ranks."""
-        gathered_objs = []
-        for i in range(self.world_size):
-            if i == self.rank:
-                gathered_objs.append(obj)
-                self.broadcast_obj(obj, src=self.rank)
-            else:
-                recv_obj = self.broadcast_obj(None, src=i)
-                gathered_objs.append(recv_obj)
-        return gathered_objs
+        return [self.broadcast_obj(obj if i == self.rank else None, src=i) for i in range(self.world_size)]
 
     def barrier(self):
         """A barrier to synchronize all ranks."""
         for i in range(self.world_size):
-            if i == self.rank:
-                self.broadcast_obj(None, src=self.rank)
-            else:
-                self.broadcast_obj(None, src=i)
+            self.broadcast_obj(None, src=i)
 
     @staticmethod
     def create(
@@ -261,13 +182,7 @@ class StatelessProcessGroup:
         can call `StatelessProcessGroup.create` to form a group, and then process A, B,
         C, and D can call `StatelessProcessGroup.create` to form another group.
         """ # noqa
-        store = TCPStore(
-            host_name=host,
-            port=port,
-            world_size=world_size,
-            is_master=(rank == 0),
-        )
-
+        store = TCPStore(host_name=host, port=port, world_size=world_size, is_master=(rank == 0))
         return StatelessProcessGroup(rank=rank,
                                      world_size=world_size,
                                      store=store,

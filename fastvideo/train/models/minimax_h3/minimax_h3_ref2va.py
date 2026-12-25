@@ -27,10 +27,7 @@ from fastvideo.pipelines.basic.minimax_h3.packing import (
     unpack_audio_tokens,
     unpatchify_video_tokens,
 )
-from fastvideo.train.models.minimax_h3.minimax_h3 import (
-    MiniMaxH3LoraModel,
-    MiniMaxH3Model,
-)
+from fastvideo.train.models.minimax_h3.minimax_h3 import MiniMaxH3LoraModel, MiniMaxH3Model
 from fastvideo.pipelines.basic.minimax_h3.reference import MiniMaxH3PreparedReference
 from fastvideo.train.models.base import NoisePrediction
 
@@ -39,14 +36,8 @@ if TYPE_CHECKING:
 
 _REF_VISUAL_ANCHOR_KEY = "ref_visual_anchor"
 _REF_AUDIO_ANCHOR_KEY = "ref_audio_anchor"
-_REFERENCE_FIELDS = {
-    "media_type",
-    "has_audio",
-    "num_latent_frames",
-    "latent_height",
-    "latent_width",
-    "num_audio_latents",
-}
+_REFERENCE_INT_FIELDS = ("num_latent_frames", "latent_height", "latent_width", "num_audio_latents")
+_REFERENCE_FIELDS = {"media_type", "has_audio", *_REFERENCE_INT_FIELDS}
 
 
 def _non_negative_int(value: Any, *, field: str, index: int) -> int:
@@ -78,42 +69,26 @@ def _restore_prepared_references(infos: Any) -> list[MiniMaxH3PreparedReference]
         if not isinstance(has_audio, bool):
             raise TypeError(f"Reference {index} field 'has_audio' must be bool")
 
-        num_latent_frames = _non_negative_int(spec["num_latent_frames"], field="num_latent_frames", index=index)
-        latent_height = _non_negative_int(spec["latent_height"], field="latent_height", index=index)
-        latent_width = _non_negative_int(spec["latent_width"], field="latent_width", index=index)
-        num_audio_latents = _non_negative_int(spec["num_audio_latents"], field="num_audio_latents", index=index)
-
+        sizes = {name: _non_negative_int(spec[name], field=name, index=index) for name in _REFERENCE_INT_FIELDS}
+        geometry = (sizes["num_latent_frames"], sizes["latent_height"], sizes["latent_width"])
         if media_type == "audio":
-            if not has_audio or (num_latent_frames, latent_height, latent_width) != (0, 0, 0):
+            if not has_audio or geometry != (0, 0, 0):
                 raise ValueError(f"Standalone audio reference {index} has an invalid canonical contract")
         else:
-            if min(num_latent_frames, latent_height, latent_width) <= 0:
+            if min(geometry) <= 0:
                 raise ValueError(f"Visual reference {index} has incomplete latent geometry")
             if media_type == "image" and has_audio:
                 raise ValueError(f"Image reference {index} cannot carry audio")
-
-        if has_audio and num_audio_latents <= 0:
+        if has_audio and sizes["num_audio_latents"] <= 0:
             raise ValueError(f"Audio-bearing reference {index} has no audio latents")
-        if not has_audio and num_audio_latents != 0:
+        if not has_audio and sizes["num_audio_latents"] != 0:
             raise ValueError(f"Silent reference {index} must have zero audio latents")
-
-        references.append(
-            MiniMaxH3PreparedReference(
-                media_type=media_type,
-                has_audio=has_audio,
-                num_latent_frames=num_latent_frames,
-                latent_height=latent_height,
-                latent_width=latent_width,
-                num_audio_latents=num_audio_latents,
-            ))
+        references.append(MiniMaxH3PreparedReference(media_type=media_type, has_audio=has_audio, **sizes))
 
     media_types = [reference.media_type for reference in references]
-    if media_types.count("image") > 9:
-        raise ValueError("MiniMax H3 supports at most 9 image references")
-    if media_types.count("video") > 3:
-        raise ValueError("MiniMax H3 supports at most 3 video references")
-    if media_types.count("audio") > 3:
-        raise ValueError("MiniMax H3 supports at most 3 standalone audio references")
+    for media_type, limit, label in (("image", 9, "image"), ("video", 3, "video"), ("audio", 3, "standalone audio")):
+        if media_types.count(media_type) > limit:
+            raise ValueError(f"MiniMax H3 supports at most {limit} {label} references")
     if references and all(media_type == "audio" for media_type in media_types):
         raise ValueError("A non-empty Ref2VA batch requires at least one image or video reference")
     return references
@@ -134,12 +109,7 @@ def _valid_text_token_tags(raw_batch: dict[str, Any]) -> torch.Tensor:
     return selected.to(device="cpu", dtype=torch.long).contiguous()
 
 
-def _unbatch_anchor(
-    raw_batch: dict[str, Any],
-    key: str,
-    width: int,
-    device: torch.device,
-) -> torch.Tensor:
+def _unbatch_anchor(raw_batch: dict[str, Any], key: str, width: int, device: torch.device) -> torch.Tensor:
     value = raw_batch.get(key)
     if not isinstance(value, torch.Tensor):
         raise TypeError(f"A Ref2VA batch requires tensor {key!r}")
@@ -175,11 +145,7 @@ class MiniMaxH3Ref2VAModel(MiniMaxH3Model):
         latents_source: Literal["data", "zeros"] = "data",
     ) -> TrainingBatch:
         """Reuse target noise preparation, then install ordered Ref2VA conditions."""
-        batch = super().prepare_batch(
-            raw_batch,
-            generator=generator,
-            latents_source=latents_source,
-        )
+        batch = super().prepare_batch(raw_batch, generator=generator, latents_source=latents_source)
         references = _restore_prepared_references(batch.infos)
         text_token_tags = _valid_text_token_tags(raw_batch)
         if batch.encoder_hidden_states is None or batch.encoder_hidden_states.shape[1] != text_token_tags.numel():
@@ -190,43 +156,18 @@ class MiniMaxH3Ref2VAModel(MiniMaxH3Model):
         if batch.audio_latents is None:
             raise RuntimeError("Parent MiniMax H3 preparation did not preserve target audio latents")
         _, _, num_video_latents, latent_height, latent_width = batch.raw_latent_shape
-        num_audio_latents = int(batch.audio_latents.shape[-1])
-        patch_size = tuple(self.transformer.patch_size)
-
+        target_geometry = (num_video_latents, latent_height, latent_width, int(batch.audio_latents.shape[-1]),
+                           tuple(self.transformer.patch_size))
         if references:
-            layout = build_ref2va_packed_sequence(
-                text_token_tags,
-                references,
-                num_video_latents,
-                latent_height,
-                latent_width,
-                num_audio_latents,
-                patch_size,
-            )
+            layout = build_ref2va_packed_sequence(text_token_tags, references, *target_geometry)
         else:
             if bool((text_token_tags != MINIMAX_H3_TEXT_TAG).any()):
                 raise ValueError("A zero-reference batch cannot contain visual Qwen token tags")
-            layout = build_packed_sequence(
-                text_token_tags,
-                num_video_latents,
-                latent_height,
-                latent_width,
-                num_audio_latents,
-                patch_size,
-            )
+            layout = build_packed_sequence(text_token_tags, *target_geometry)
 
-        visual_anchor = _unbatch_anchor(
-            raw_batch,
-            _REF_VISUAL_ANCHOR_KEY,
-            MINIMAX_H3_REF2VA_VISUAL_ROW_WIDTH,
-            self.device,
-        )
-        audio_anchor = _unbatch_anchor(
-            raw_batch,
-            _REF_AUDIO_ANCHOR_KEY,
-            MINIMAX_H3_REF2VA_AUDIO_ROW_WIDTH,
-            self.device,
-        )
+        visual_anchor = _unbatch_anchor(raw_batch, _REF_VISUAL_ANCHOR_KEY, MINIMAX_H3_REF2VA_VISUAL_ROW_WIDTH,
+                                        self.device)
+        audio_anchor = _unbatch_anchor(raw_batch, _REF_AUDIO_ANCHOR_KEY, MINIMAX_H3_REF2VA_AUDIO_ROW_WIDTH, self.device)
         if visual_anchor.shape[0] != layout.num_condition_video_rows:
             raise ValueError("ref_visual_anchor row count does not match the ordered reference layout: "
                              f"{visual_anchor.shape[0]} != {layout.num_condition_video_rows}")
@@ -235,9 +176,10 @@ class MiniMaxH3Ref2VAModel(MiniMaxH3Model):
                              f"{audio_anchor.shape[0]} != {layout.num_condition_audio_rows}")
 
         batch.minimax_h3_layout = layout
-        batch.input_kwargs = dict(batch.input_kwargs or {})
-        batch.input_kwargs[_REF_VISUAL_ANCHOR_KEY] = visual_anchor
-        batch.input_kwargs[_REF_AUDIO_ANCHOR_KEY] = audio_anchor
+        batch.input_kwargs = {
+            **(batch.input_kwargs or {}), _REF_VISUAL_ANCHOR_KEY: visual_anchor,
+            _REF_AUDIO_ANCHOR_KEY: audio_anchor
+        }
         return batch
 
     def predict_noise(
@@ -273,14 +215,11 @@ class MiniMaxH3Ref2VAModel(MiniMaxH3Model):
 
         dtype = torch.bfloat16
         device = self.device
+        patch_size = tuple(self.transformer.patch_size)
         target_video_bcthw = noisy_latents.permute(0, 2, 1, 3, 4).to(device=device, dtype=dtype)
-        target_video_rows = patchify_video_latents(target_video_bcthw, tuple(self.transformer.patch_size))
+        target_video_rows = patchify_video_latents(target_video_bcthw, patch_size)
         target_audio = batch.audio_noisy_model_input.to(device=device, dtype=dtype)
-        num_target_audio_latents = int(target_audio.shape[-1])
-        target_audio_rows = target_audio.permute(0, 1, 3, 2).reshape(
-            -1,
-            MINIMAX_H3_REF2VA_AUDIO_ROW_WIDTH,
-        )
+        target_audio_rows = target_audio.permute(0, 1, 3, 2).reshape(-1, MINIMAX_H3_REF2VA_AUDIO_ROW_WIDTH)
         if target_video_rows.shape[1] != MINIMAX_H3_REF2VA_VISUAL_ROW_WIDTH:
             raise ValueError(f"Unexpected target video row width: {target_video_rows.shape[1]}")
 
@@ -301,18 +240,14 @@ class MiniMaxH3Ref2VAModel(MiniMaxH3Model):
             condition_audio_timestep=1.0,
         )
         unique_timesteps = unique_timesteps.to(device)
-        timestep_indices = timestep_indices.to(device)
-
-        with torch.autocast(device.type, dtype=dtype), set_forward_context(
-                current_timestep=unique_timesteps,
-                attn_metadata=None,
-        ):
+        with (torch.autocast(device.type,
+                             dtype=dtype), set_forward_context(current_timestep=unique_timesteps, attn_metadata=None)):
             video_velocity, audio_velocity = self.transformer(
                 hidden_states=video_rows[None],
                 audio_hidden_states=audio_rows[None],
                 encoder_hidden_states=batch.encoder_hidden_states,
                 timestep=unique_timesteps,
-                timestep_indices=timestep_indices,
+                timestep_indices=timestep_indices.to(device),
                 token_tags=layout.token_tags.to(device),
                 position_ids=layout.position_ids.to(device),
                 video_indices=layout.video_indices.to(device),
@@ -324,28 +259,17 @@ class MiniMaxH3Ref2VAModel(MiniMaxH3Model):
             raise ValueError(f"Unexpected Ref2VA video output shape: {tuple(video_velocity.shape)}")
         if audio_velocity.ndim != 3 or audio_velocity.shape[1] != audio_rows.shape[0]:
             raise ValueError(f"Unexpected Ref2VA audio output shape: {tuple(audio_velocity.shape)}")
-        target_video_velocity = video_velocity[:, layout.num_condition_video_rows:]
         target_audio_velocity = audio_velocity[:, layout.num_condition_audio_rows:]
-
         _, channels, num_video_latents, latent_height, latent_width = target_video_bcthw.shape
-        video_prediction = unpatchify_video_tokens(
-            target_video_velocity,
-            num_video_latents,
-            latent_height,
-            latent_width,
-            channels,
-            tuple(self.transformer.patch_size),
-        ).permute(0, 2, 1, 3, 4)
-        audio_prediction = unpack_audio_tokens(target_audio_velocity[0], num_target_audio_latents)[None]
+        video_prediction = unpatchify_video_tokens(video_velocity[:, layout.num_condition_video_rows:],
+                                                   num_video_latents, latent_height, latent_width, channels,
+                                                   patch_size).permute(0, 2, 1, 3, 4)
+        audio_prediction = unpack_audio_tokens(target_audio_velocity[0], int(target_audio.shape[-1]))[None]
         return -video_prediction, -audio_prediction
 
 
-class MiniMaxH3Ref2VALoraModel(
-        MiniMaxH3LoraModel,
-        MiniMaxH3Ref2VAModel,
-):
-    """Use Ref2VA data semantics with LoRA-only
-    transformer tuning."""
+class MiniMaxH3Ref2VALoraModel(MiniMaxH3LoraModel, MiniMaxH3Ref2VAModel):
+    """Use Ref2VA data semantics with LoRA-only transformer tuning."""
 
 
 __all__ = ["MiniMaxH3Ref2VALoraModel", "MiniMaxH3Ref2VAModel"]

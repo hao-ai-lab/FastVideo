@@ -34,17 +34,16 @@ from fastvideo.pipelines.basic.ltx2.stage_overrides import (
 )
 from fastvideo.utils import shallow_asdict
 
-_INPUT_FIELD_NAMES = {field.name for field in fields(InputConfig)}
-_SAMPLING_FIELD_NAMES = {field.name for field in fields(SamplingConfig)}
-_RUNTIME_FIELD_NAMES = {field.name for field in fields(RequestRuntimeConfig)}
-_OUTPUT_FIELD_NAMES = {field.name for field in fields(OutputConfig)}
-_MISSING = object()
-_LEGACY_REQUEST_ALIASES = {
-    "neg_prompt": "negative_prompt",
+# GenerationRequest section -> the flat field names it holds.
+_SECTION_FIELD_NAMES = {
+    section: {field.name
+              for field in fields(config_type)}
+    for section, config_type in (("inputs", InputConfig), ("sampling", SamplingConfig),
+                                 ("runtime", RequestRuntimeConfig), ("output", OutputConfig))
 }
-_REQUEST_PIPELINE_OVERRIDE_FIELDS = frozenset({
-    "embedded_cfg_scale",
-})
+_MISSING = object()
+_LEGACY_REQUEST_ALIASES = {"neg_prompt": "negative_prompt"}
+_REQUEST_PIPELINE_OVERRIDE_FIELDS = frozenset({"embedded_cfg_scale"})
 REQUEST_BATCH_EXTRA_PASSTHROUGH_FIELDS = (
     "ltx2_audio_latents",
     "ltx2_audio_clean_latent",
@@ -61,14 +60,63 @@ REQUEST_BATCH_EXTRA_PASSTHROUGH_FIELDS = (
 )
 # torch.compile kwargs that map to first-class CompileConfig fields.
 _COMPILE_TYPED_KEYS = ("backend", "fullgraph", "mode", "dynamic")
+# Legacy per-component torch.compile kwargs -> CompileConfig field.
+_COMPILE_COMPONENT_KWARGS = {
+    "torch_compile_kwargs_dit": "dit_kwargs",
+    "torch_compile_kwargs_text_encoder": "text_encoder_kwargs",
+    "torch_compile_kwargs_vae": "vae_kwargs",
+    "torch_compile_kwargs_audio_vae": "audio_vae_kwargs",
+}
 # LTX-2 refine flat kwargs (init + per-request) known to FastVideoArgs.
 _LTX2_REFINE_FLAT_KEYS = (refine_preset_override_fields() | refine_stage_override_fields())
 
+# Legacy ``from_pretrained`` kwarg -> (GeneratorConfig section, field), for kwargs whose value is copied unchanged.
+_LEGACY_INIT_FIELDS = {
+    "revision": ("raw", "revision"),
+    "trust_remote_code": ("raw", "trust_remote_code"),
+    "num_gpus": ("engine", "num_gpus"),
+    "distributed_executor_backend": ("engine", "execution_backend"),
+    "enable_stage_verification": ("engine", "enable_stage_verification"),
+    "use_fsdp_inference": ("engine", "use_fsdp_inference"),
+    "disable_autocast": ("engine", "disable_autocast"),
+    "tp_size": ("parallelism", "tp_size"),
+    "sp_size": ("parallelism", "sp_size"),
+    "hsdp_replicate_dim": ("parallelism", "hsdp_replicate_dim"),
+    "hsdp_shard_dim": ("parallelism", "hsdp_shard_dim"),
+    "dist_timeout": ("parallelism", "dist_timeout"),
+    "dit_cpu_offload": ("offload", "dit"),
+    "dit_layerwise_offload": ("offload", "dit_layerwise"),
+    "text_encoder_cpu_offload": ("offload", "text_encoder"),
+    "image_encoder_cpu_offload": ("offload", "image_encoder"),
+    "vae_cpu_offload": ("offload", "vae"),
+    "pin_cpu_memory": ("offload", "pin_cpu_memory"),
+    "lazy_module_load": ("offload", "lazy_module_load"),
+    "enable_torch_compile": ("compile", "enabled"),
+    "enable_torch_compile_text_encoder": ("compile", "text_encoder_enabled"),
+    "enable_torch_compile_vae": ("compile", "vae_enabled"),
+    "enable_torch_compile_audio_vae": ("compile", "audio_vae_enabled"),
+    "override_text_encoder_quant": ("quantization", "text_encoder_quant"),
+    "workload_type": ("pipeline", "workload_type"),
+    "ltx2_vae_tiling": ("pipeline", "vae_tiling"),
+    "config_model_path": ("components", "config_root"),
+    "lora_path": ("components", "lora_path"),
+    "lora_nickname": ("components", "lora_nickname"),
+    "lora_strength": ("components", "lora_strength"),
+    "override_pipeline_cls_name": ("components", "override_pipeline_cls_name"),
+    "override_transformer_cls_name": ("components", "override_transformer_cls_name"),
+    "override_text_encoder_safetensors": ("components", "text_encoder_weights"),
+    "init_weights_from_safetensors": ("components", "transformer_weights"),
+    "init_weights_from_safetensors_2": ("components", "transformer_2_weights"),
+    "h3_vae_nvfp4_decoder": ("components", "h3_vae_nvfp4_decoder"),
+    "ltx2_refine_enabled": ("refine", "enabled"),
+    "ltx2_refine_add_noise": ("refine", "add_noise"),
+    "ltx2_refine_num_inference_steps": ("refine", "num_inference_steps"),
+    "ltx2_refine_guidance_scale": ("refine", "guidance_scale"),
+}
 
-def normalize_generator_config(config: GeneratorConfig | Mapping[str, Any], ) -> GeneratorConfig:
-    if isinstance(config, GeneratorConfig):
-        return config
-    return parse_config(GeneratorConfig, config)
+
+def normalize_generator_config(config: GeneratorConfig | Mapping[str, Any]) -> GeneratorConfig:
+    return config if isinstance(config, GeneratorConfig) else parse_config(GeneratorConfig, config)
 
 
 def load_generator_config_from_file(
@@ -76,19 +124,16 @@ def load_generator_config_from_file(
     overrides: list[str] | Mapping[str, Any] | None = None,
 ) -> GeneratorConfig:
     raw = load_raw_config(path)
-    normalized_overrides = normalize_overrides(overrides)
+    overrides = normalize_overrides(overrides)
 
-    if _looks_like_run_or_serve_config(raw):
-        if normalized_overrides:
-            raw = apply_overrides(raw, normalized_overrides)
-        return parse_config(GeneratorConfig, raw["generator"])
+    # Run and serve configs nest the generator section; overrides then address the whole file.
+    if isinstance(raw.get("generator"), Mapping):
+        return parse_config(GeneratorConfig, (apply_overrides(raw, overrides) if overrides else raw)["generator"])
 
-    if normalized_overrides:
-        adjusted = normalized_overrides
-        if all(key.startswith("generator.") for key in adjusted):
-            adjusted = {key[len("generator."):]: value for key, value in adjusted.items()}
-        raw = apply_overrides(raw, adjusted)
-
+    if overrides:
+        if all(key.startswith("generator.") for key in overrides):
+            overrides = {key.removeprefix("generator."): value for key, value in overrides.items()}
+        raw = apply_overrides(raw, overrides)
     return parse_config(GeneratorConfig, raw)
 
 
@@ -96,153 +141,63 @@ def legacy_from_pretrained_to_config(
     model_path: str,
     kwargs: Mapping[str, Any],
 ) -> GeneratorConfig:
-    raw: dict[str, Any] = {"model_path": model_path}
-    engine: dict[str, Any] = {}
-    parallelism: dict[str, Any] = {}
-    offload: dict[str, Any] = {}
-    compile_config: dict[str, Any] = {}
-    pipeline: dict[str, Any] = {}
-    components: dict[str, Any] = {}
-    quantization: dict[str, Any] = {}
-    experimental: dict[str, Any] = {}
-    preset_overrides: dict[str, Any] = {}
-    preset_refine: dict[str, Any] = {}
+    sections: dict[str, dict[str, Any]] = {"raw": {"model_path": model_path}}
+
+    def section(name: str) -> dict[str, Any]:
+        return sections.setdefault(name, {})
 
     for key, value in kwargs.items():
-        if key == "revision":
-            raw["revision"] = value
-        elif key == "trust_remote_code":
-            raw["trust_remote_code"] = value
-        elif key == "num_gpus":
-            engine["num_gpus"] = value
-        elif key == "distributed_executor_backend":
-            engine["execution_backend"] = value
-        elif key in {"tp_size", "sp_size", "hsdp_replicate_dim", "hsdp_shard_dim", "dist_timeout"}:
-            parallelism[key] = value
-        elif key == "dit_cpu_offload":
-            offload["dit"] = value
-        elif key == "dit_layerwise_offload":
-            offload["dit_layerwise"] = value
-        elif key == "text_encoder_cpu_offload":
-            offload["text_encoder"] = value
-        elif key == "image_encoder_cpu_offload":
-            offload["image_encoder"] = value
-        elif key == "vae_cpu_offload":
-            offload["vae"] = value
-        elif key == "pin_cpu_memory":
-            offload["pin_cpu_memory"] = value
-        elif key == "lazy_module_load":
-            offload["lazy_module_load"] = value
-        elif key == "enable_torch_compile":
-            compile_config["enabled"] = value
-        elif key == "enable_torch_compile_text_encoder":
-            compile_config["text_encoder_enabled"] = value
-        elif key == "enable_torch_compile_vae":
-            compile_config["vae_enabled"] = value
-        elif key == "enable_torch_compile_audio_vae":
-            compile_config["audio_vae_enabled"] = value
+        if key in _LEGACY_INIT_FIELDS:
+            name, field = _LEGACY_INIT_FIELDS[key]
+            section(name)[field] = value
         elif key == "torch_compile_kwargs":
-            remaining: dict[str, Any] = (dict(deepcopy(value)) if isinstance(value, Mapping) else {})
-            for first_class in _COMPILE_TYPED_KEYS:
-                if first_class in remaining:
-                    compile_config[first_class] = remaining.pop(first_class)
-            if remaining:
-                compile_config["extras"] = remaining
-        elif key in {
-                "torch_compile_kwargs_dit",
-                "torch_compile_kwargs_text_encoder",
-                "torch_compile_kwargs_vae",
-                "torch_compile_kwargs_audio_vae",
-        }:
-            compile_config[key[len("torch_compile_kwargs_"):] +
-                           "_kwargs"] = (dict(deepcopy(value)) if isinstance(value, Mapping) else {})
-        elif key == "ltx2_vae_tiling":
-            pipeline["vae_tiling"] = value
-        elif key == "config_model_path":
-            components["config_root"] = value
-        elif key == "ltx2_refine_enabled":
-            preset_refine["enabled"] = value
+            extras = dict(deepcopy(value)) if isinstance(value, Mapping) else {}
+            for typed_key in _COMPILE_TYPED_KEYS:
+                if typed_key in extras:
+                    section("compile")[typed_key] = extras.pop(typed_key)
+            if extras:
+                section("compile")["extras"] = extras
+        elif key in _COMPILE_COMPONENT_KWARGS:
+            section("compile")[_COMPILE_COMPONENT_KWARGS[key]] = (dict(deepcopy(value))
+                                                                  if isinstance(value, Mapping) else {})
         elif key == "ltx2_refine_upsampler_path":
             # Empty string means "no upsampler"; keep typed None.
-            components["upsampler_weights"] = value or None
+            section("components")["upsampler_weights"] = value or None
         elif key == "ltx2_refine_lora_path":
             # Empty string means "no refine LoRA"; keep typed None.
-            components["lora_path"] = value or None
-        elif key == "ltx2_refine_add_noise":
-            preset_refine["add_noise"] = value
-        elif key == "ltx2_refine_num_inference_steps":
-            preset_refine["num_inference_steps"] = value
-        elif key == "ltx2_refine_guidance_scale":
-            preset_refine["guidance_scale"] = value
-        elif key in {"enable_stage_verification", "use_fsdp_inference", "disable_autocast"}:
-            engine[key] = value
-        elif key == "override_text_encoder_quant":
-            quantization["text_encoder_quant"] = value
-        elif key == "workload_type":
-            pipeline["workload_type"] = value
-        elif key == "lora_path":
-            components["lora_path"] = value
-        elif key == "lora_nickname":
-            components["lora_nickname"] = value
-        elif key == "lora_strength":
-            components["lora_strength"] = value
-        elif key == "override_pipeline_cls_name":
-            components["override_pipeline_cls_name"] = value
-        elif key == "override_transformer_cls_name":
-            components["override_transformer_cls_name"] = value
-        elif key == "pipeline_config":
-            if isinstance(value, str):
-                components["pipeline_config_path"] = value
-            else:
-                experimental[key] = deepcopy(value)
-        elif key == "override_text_encoder_safetensors":
-            components["text_encoder_weights"] = value
-        elif key == "init_weights_from_safetensors":
-            components["transformer_weights"] = value
-        elif key == "init_weights_from_safetensors_2":
-            components["transformer_2_weights"] = value
-        elif key == "h3_vae_nvfp4_decoder":
-            components["h3_vae_nvfp4_decoder"] = value
+            section("components")["lora_path"] = value or None
+        elif key == "pipeline_config" and isinstance(value, str):
+            section("components")["pipeline_config_path"] = value
         else:
-            experimental[key] = deepcopy(value)
+            section("experimental")[key] = deepcopy(value)
 
-    if parallelism:
-        engine["parallelism"] = parallelism
-    if offload:
-        engine["offload"] = offload
-    if compile_config:
-        engine["compile"] = compile_config
-    if quantization:
-        engine["quantization"] = quantization
-    if engine:
-        raw["engine"] = engine
-
-    if components:
-        pipeline["components"] = components
-    if preset_refine:
-        preset_overrides["refine"] = preset_refine
-    if preset_overrides:
-        pipeline["preset_overrides"] = preset_overrides
-    if experimental:
-        pipeline["experimental"] = experimental
-    if pipeline:
-        raw["pipeline"] = pipeline
-
-    return parse_config(GeneratorConfig, raw)
+    for name in ("parallelism", "offload", "compile", "quantization"):
+        if name in sections:
+            section("engine")[name] = sections[name]
+    if "components" in sections:
+        section("pipeline")["components"] = sections["components"]
+    if "refine" in sections:
+        section("pipeline")["preset_overrides"] = {"refine": sections["refine"]}
+    if "experimental" in sections:
+        section("pipeline")["experimental"] = sections["experimental"]
+    for name in ("engine", "pipeline"):
+        if name in sections:
+            sections["raw"][name] = sections[name]
+    return parse_config(GeneratorConfig, sections["raw"])
 
 
-def generator_config_to_fastvideo_args(config: GeneratorConfig | Mapping[str, Any], ) -> FastVideoArgs:
+def generator_config_to_fastvideo_args(config: GeneratorConfig | Mapping[str, Any]) -> FastVideoArgs:
     normalized = normalize_generator_config(config)
-    unsupported = []
-    if normalized.pipeline.preset is not None:
-        unsupported.append("pipeline.preset")
-    if normalized.pipeline.preset_version is not None:
-        unsupported.append("pipeline.preset_version")
-    if normalized.pipeline.components.vae_weights is not None:
-        unsupported.append("pipeline.components.vae_weights")
+    pipeline, components = normalized.pipeline, normalized.pipeline.components
+    unsupported = [
+        name for name, value in (
+            ("pipeline.preset", pipeline.preset),
+            ("pipeline.preset_version", pipeline.preset_version),
+            ("pipeline.components.vae_weights", components.vae_weights),
+        ) if value is not None
+    ]
     if unsupported:
-        joined = ", ".join(unsupported)
-        raise NotImplementedError(f"VideoGenerator compatibility adapter does not support {joined} yet")
+        raise NotImplementedError(f"VideoGenerator compatibility adapter does not support {', '.join(unsupported)} yet")
 
     engine = normalized.engine
     kwargs: dict[str, Any] = {
@@ -269,24 +224,30 @@ def generator_config_to_fastvideo_args(config: GeneratorConfig | Mapping[str, An
         "use_fsdp_inference": engine.use_fsdp_inference,
         "disable_autocast": engine.disable_autocast,
     }
-    if normalized.pipeline.workload_type is not None:
-        kwargs["workload_type"] = normalized.pipeline.workload_type
-    if normalized.pipeline.vae_tiling is not None:
-        kwargs["ltx2_vae_tiling"] = normalized.pipeline.vae_tiling
-    if engine.compile.text_encoder_enabled is not None:
-        kwargs["enable_torch_compile_text_encoder"] = (engine.compile.text_encoder_enabled)
-    if engine.compile.vae_enabled is not None:
-        kwargs["enable_torch_compile_vae"] = engine.compile.vae_enabled
-    if engine.compile.audio_vae_enabled is not None:
-        kwargs["enable_torch_compile_audio_vae"] = (engine.compile.audio_vae_enabled)
-    if engine.compile.dit_kwargs:
-        kwargs["torch_compile_kwargs_dit"] = deepcopy(engine.compile.dit_kwargs)
-    if engine.compile.text_encoder_kwargs:
-        kwargs["torch_compile_kwargs_text_encoder"] = deepcopy(engine.compile.text_encoder_kwargs)
-    if engine.compile.vae_kwargs:
-        kwargs["torch_compile_kwargs_vae"] = deepcopy(engine.compile.vae_kwargs)
-    if engine.compile.audio_vae_kwargs:
-        kwargs["torch_compile_kwargs_audio_vae"] = deepcopy(engine.compile.audio_vae_kwargs)
+    optional = {
+        "workload_type": pipeline.workload_type,
+        "ltx2_vae_tiling": pipeline.vae_tiling,
+        "enable_torch_compile_text_encoder": engine.compile.text_encoder_enabled,
+        "enable_torch_compile_vae": engine.compile.vae_enabled,
+        "enable_torch_compile_audio_vae": engine.compile.audio_vae_enabled,
+        "pipeline_config": components.pipeline_config_path,
+        "override_pipeline_cls_name": components.override_pipeline_cls_name,
+        "override_transformer_cls_name": components.override_transformer_cls_name,
+        "override_text_encoder_safetensors": components.text_encoder_weights,
+        "init_weights_from_safetensors": components.transformer_weights,
+        "init_weights_from_safetensors_2": components.transformer_2_weights,
+        "h3_vae_nvfp4_decoder": components.h3_vae_nvfp4_decoder,
+        "config_model_path": components.config_root,
+        "ltx2_refine_upsampler_path": components.upsampler_weights,
+    }
+    kwargs.update((key, value) for key, value in optional.items() if value is not None)
+    for key, field in _COMPILE_COMPONENT_KWARGS.items():
+        if component_kwargs := getattr(engine.compile, field):
+            kwargs[key] = deepcopy(component_kwargs)
+    if components.lora_path is not None:
+        kwargs["lora_path"] = components.lora_path
+        kwargs["lora_nickname"] = components.lora_nickname
+        kwargs["lora_strength"] = components.lora_strength
 
     quantization = engine.quantization
     if quantization is not None and quantization.text_encoder_quant is not None:
@@ -295,19 +256,15 @@ def generator_config_to_fastvideo_args(config: GeneratorConfig | Mapping[str, An
         raise ValueError("engine.quantization.layer_profile requires transformer_quant (for example NVFP4)")
     if quantization is not None and quantization.transformer_quant is not None:
         # Resolve the typed quant name to a concrete ``QuantizationConfig``
-        # instance and pin it on ``dit_config.quant_config``. The legacy
-        # path expected callers to do this themselves via
-        # ``pipeline_config.dit_config.quant_config = NVFP4Config()``; the
-        # typed surface accepts a string and does the wiring here so
-        # downstream code can rely on a single source of truth.
+        # instance here, so downstream code can rely on a single source of truth.
         from fastvideo.layers.quantization import get_quantization_config
         from fastvideo.layers.quantization.nvfp4_config import NVFP4Config
-        _resolved_quant_cls = get_quantization_config(quantization.transformer_quant)
+        quant_cls = get_quantization_config(quantization.transformer_quant)
         retain_original_weights = quantization.transformer_retain_original_weights
         if retain_original_weights is not None and quantization.transformer_quant.lower() != "nvfp4":
             raise ValueError("transformer_retain_original_weights is only supported with transformer_quant='NVFP4'")
         quant_kwargs = ({} if retain_original_weights is None else {"retain_original_weights": retain_original_weights})
-        quant_instance = _resolved_quant_cls(**quant_kwargs)
+        quant_instance = quant_cls(**quant_kwargs)
         if quantization.layer_profile is not None:
             if not isinstance(quant_instance, NVFP4Config):
                 raise ValueError("engine.quantization.layer_profile is only valid with transformer_quant NVFP4, "
@@ -318,31 +275,7 @@ def generator_config_to_fastvideo_args(config: GeneratorConfig | Mapping[str, An
             )
         kwargs["transformer_quant"] = quant_instance
 
-    components = normalized.pipeline.components
-    if components.pipeline_config_path is not None:
-        kwargs["pipeline_config"] = components.pipeline_config_path
-    if components.lora_path is not None:
-        kwargs["lora_path"] = components.lora_path
-        kwargs["lora_nickname"] = components.lora_nickname
-        kwargs["lora_strength"] = components.lora_strength
-    if components.override_pipeline_cls_name is not None:
-        kwargs["override_pipeline_cls_name"] = components.override_pipeline_cls_name
-    if components.override_transformer_cls_name is not None:
-        kwargs["override_transformer_cls_name"] = components.override_transformer_cls_name
-    if components.text_encoder_weights is not None:
-        kwargs["override_text_encoder_safetensors"] = components.text_encoder_weights
-    if components.transformer_weights is not None:
-        kwargs["init_weights_from_safetensors"] = components.transformer_weights
-    if components.transformer_2_weights is not None:
-        kwargs["init_weights_from_safetensors_2"] = components.transformer_2_weights
-    if components.h3_vae_nvfp4_decoder is not None:
-        kwargs["h3_vae_nvfp4_decoder"] = components.h3_vae_nvfp4_decoder
-    if components.config_root is not None:
-        kwargs["config_model_path"] = components.config_root
-    if components.upsampler_weights is not None:
-        kwargs["ltx2_refine_upsampler_path"] = components.upsampler_weights
-
-    preset_overrides = deepcopy(normalized.pipeline.preset_overrides)
+    preset_overrides = deepcopy(pipeline.preset_overrides)
     refine = preset_overrides.pop("refine", None)
     if isinstance(refine, Mapping):
         for key in _LTX2_REFINE_FLAT_KEYS:
@@ -351,17 +284,16 @@ def generator_config_to_fastvideo_args(config: GeneratorConfig | Mapping[str, An
         if "enabled" in refine:
             kwargs["refine_enabled"] = refine["enabled"]
     kwargs.update(preset_overrides)
-    kwargs.update(deepcopy(normalized.pipeline.experimental))
+    kwargs.update(deepcopy(pipeline.experimental))
     return FastVideoArgs.from_kwargs(**kwargs)
 
 
-def normalize_generation_request(request: GenerationRequest | Mapping[str, Any], ) -> GenerationRequest:
-    normalized = (request if isinstance(request, GenerationRequest) else parse_config(GenerationRequest, request))
-
+def normalize_generation_request(request: GenerationRequest | Mapping[str, Any]) -> GenerationRequest:
+    normalized = request if isinstance(request, GenerationRequest) else parse_config(GenerationRequest, request)
     if not hasattr(normalized, EXPLICIT_PATHS_ATTR):
         # Request wasn't bound through the parser (e.g. constructed
         # directly). Treat every currently-set field as explicit.
-        bind_generation_request_raw(normalized, _serialize_generation_request(normalized))
+        bind_generation_request_raw(normalized, deepcopy(config_to_dict(normalized)))
     return normalized
 
 
@@ -374,19 +306,18 @@ def legacy_generate_call_to_request(
     grid_sizes: Any | None = None,
     legacy_kwargs: Mapping[str, Any] | None = None,
 ) -> GenerationRequest:
-    raw = _sampling_param_to_request_raw(sampling_param)
+    raw: dict[str, Any] = {}
+    if sampling_param is not None:
+        for key, value in shallow_asdict(sampling_param).items():
+            if key != "prompt":
+                _apply_request_field(raw, key, deepcopy(value))
     if prompt is not None:
         raw["prompt"] = prompt
-
     for key, value in (legacy_kwargs or {}).items():
         _apply_request_field(raw, key, value)
-
-    if mouse_cond is not None:
-        raw.setdefault("inputs", {})["mouse_cond"] = mouse_cond
-    if keyboard_cond is not None:
-        raw.setdefault("inputs", {})["keyboard_cond"] = keyboard_cond
-    if grid_sizes is not None:
-        raw.setdefault("inputs", {})["grid_sizes"] = grid_sizes
+    for key, value in (("mouse_cond", mouse_cond), ("keyboard_cond", keyboard_cond), ("grid_sizes", grid_sizes)):
+        if value is not None:
+            raw.setdefault("inputs", {})[key] = value
 
     normalized = parse_config(GenerationRequest, raw)
     bind_generation_request_raw(normalized, raw)
@@ -435,7 +366,7 @@ def request_to_sampling_param(
     return sampling_param
 
 
-def expand_request_prompt_batch(request: GenerationRequest, ) -> list[GenerationRequest]:
+def expand_request_prompt_batch(request: GenerationRequest) -> list[GenerationRequest]:
     if not isinstance(request.prompt, list):
         return [request]
 
@@ -446,77 +377,42 @@ def expand_request_prompt_batch(request: GenerationRequest, ) -> list[Generation
         # defensively so that subsequent setattrs record on the copy.
         reset_tracking_roots(single_request)
         single_request.prompt = prompt
-        _fan_out_batched_input_value(request, single_request, "image_path", index)
-        _fan_out_batched_input_value(request, single_request, "video_path", index)
+        for field_name in ("image_path", "video_path"):
+            values = getattr(request.inputs, field_name)
+            if isinstance(values, list):
+                if len(values) != len(request.prompt):
+                    raise ValueError(
+                        f"GenerationRequest.inputs.{field_name} must have the same length as request.prompt")
+                setattr(single_request.inputs, field_name, deepcopy(values[index]))
         requests.append(single_request)
     return requests
 
 
-def _looks_like_run_or_serve_config(raw: Mapping[str, Any]) -> bool:
-    return isinstance(raw.get("generator"), Mapping)
+def _compile_config_to_torch_kwargs(compile_config: CompileConfig) -> dict[str, Any]:
+    """Flatten ``CompileConfig`` to the legacy ``torch_compile_kwargs`` dict.
 
-
-def _compile_config_to_torch_kwargs(compile_config: CompileConfig, ) -> dict[str, Any]:
-    """Flatten typed ``CompileConfig`` back to a ``torch_compile_kwargs``
-    dict that the legacy ``FastVideoArgs`` path still expects.
-
-    Typed first-class fields (:attr:`backend`, :attr:`fullgraph`,
-    :attr:`mode`, :attr:`dynamic`) are only emitted when the user set
-    them explicitly (non-``None``). ``extras`` is merged on top for any
-    uncommon kwargs.
+    Typed fields are only emitted when set (non-``None``); ``extras`` is merged on top.
     """
-    out: dict[str, Any] = {}
-    for key in _COMPILE_TYPED_KEYS:
-        value = getattr(compile_config, key)
-        if value is not None:
-            out[key] = value
+    out = {key: value for key in _COMPILE_TYPED_KEYS if (value := getattr(compile_config, key)) is not None}
     if compile_config.extras:
         out.update(deepcopy(compile_config.extras))
     return out
 
 
-def _sampling_param_to_request_raw(sampling_param: SamplingParam | None, ) -> dict[str, Any]:
-    if sampling_param is None:
-        return {}
-
-    raw: dict[str, Any] = {}
-    for key, value in shallow_asdict(sampling_param).items():
-        if key == "prompt":
-            continue
-        _apply_request_field(raw, key, deepcopy(value))
-    return raw
-
-
-def _apply_request_field(
-    raw: dict[str, Any],
-    key: str,
-    value: Any,
-) -> None:
+def _apply_request_field(raw: dict[str, Any], key: str, value: Any) -> None:
     key = _LEGACY_REQUEST_ALIASES.get(key, key)
     if key == "negative_prompt":
         raw["negative_prompt"] = value
         return
-    if key in _INPUT_FIELD_NAMES:
-        raw.setdefault("inputs", {})[key] = value
-        return
-    if key in _SAMPLING_FIELD_NAMES:
-        raw.setdefault("sampling", {})[key] = value
-        return
-    if key in _RUNTIME_FIELD_NAMES:
-        raw.setdefault("runtime", {})[key] = value
-        return
-    if key in _OUTPUT_FIELD_NAMES:
-        raw.setdefault("output", {})[key] = value
-        return
-    raw.setdefault("extensions", {})[key] = value
+    section = next((name for name, names in _SECTION_FIELD_NAMES.items() if key in names), "extensions")
+    raw.setdefault(section, {})[key] = value
 
 
 def request_to_pipeline_overrides(request: GenerationRequest) -> dict[str, Any]:
-    overrides: dict[str, Any] = {}
-    for key, value in explicit_request_updates(request).items():
-        if key in _REQUEST_PIPELINE_OVERRIDE_FIELDS:
-            overrides[key] = deepcopy(value)
-    return overrides
+    return {
+        key: deepcopy(value)
+        for key, value in explicit_request_updates(request).items() if key in _REQUEST_PIPELINE_OVERRIDE_FIELDS
+    }
 
 
 def validate_request_batch_extra(updates: Mapping[str, Any], *, model_path: str) -> None:
@@ -561,23 +457,13 @@ def explicit_request_updates(request: GenerationRequest) -> dict[str, Any]:
                    EXPLICIT_PATHS_ATTR), ("GenerationRequest reached explicit_request_updates without tracking; "
                                           "every entry point must route through normalize_generation_request "
                                           "or parse_config first")
-    paths = get_explicit_paths(request)
-    raw = _build_sparse_raw_from_paths(request, paths)
-    return _extract_request_updates(raw)
-
-
-def _build_sparse_raw_from_paths(
-    request: GenerationRequest,
-    paths: frozenset[str],
-) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for path in paths:
+    raw: dict[str, Any] = {}
+    for path in get_explicit_paths(request):
         parts = path.split(".")
         value = _read_dotted_path(request, parts)
-        if value is _MISSING:
-            continue
-        _set_dotted_path(result, parts, deepcopy(value))
-    return result
+        if value is not _MISSING:
+            _set_dotted_path(raw, parts, deepcopy(value))
+    return _extract_request_updates(raw)
 
 
 def _read_dotted_path(obj: Any, parts: list[str]) -> Any:
@@ -595,19 +481,13 @@ def _read_dotted_path(obj: Any, parts: list[str]) -> Any:
     return obj
 
 
-def _set_dotted_path(
-    target: dict[str, Any],
-    parts: list[str],
-    value: Any,
-) -> None:
-    cursor = target
+def _set_dotted_path(target: dict[str, Any], parts: list[str], value: Any) -> None:
     for part in parts[:-1]:
-        nxt = cursor.get(part)
+        nxt = target.get(part)
         if not isinstance(nxt, dict):
-            nxt = {}
-            cursor[part] = nxt
-        cursor = nxt
-    cursor[parts[-1]] = value
+            nxt = target[part] = {}
+        target = nxt
+    target[parts[-1]] = value
 
 
 def _extract_request_updates(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -617,20 +497,13 @@ def _extract_request_updates(raw: Mapping[str, Any]) -> dict[str, Any]:
 
     for section_name in ("inputs", "sampling", "runtime", "output"):
         section = raw.get(section_name)
-        if not isinstance(section, Mapping):
-            continue
-        for key, value in section.items():
-            updates[key] = deepcopy(value)
-
-    stage_overrides = raw.get("stage_overrides")
-    if stage_overrides:
+        if isinstance(section, Mapping):
+            updates.update((key, deepcopy(value)) for key, value in section.items())
+    if stage_overrides := raw.get("stage_overrides"):
         updates.update(_flatten_stage_overrides(stage_overrides))
-
     extensions = raw.get("extensions")
     if isinstance(extensions, Mapping):
-        for key, value in extensions.items():
-            updates[key] = deepcopy(value)
-
+        updates.update((key, deepcopy(value)) for key, value in extensions.items())
     return updates
 
 
@@ -647,10 +520,6 @@ def _flatten_stage_overrides(stage_overrides: Any) -> dict[str, Any]:
                 raise ValueError(f"Conflicting stage override for {key!r} across stages")
             flattened[key] = deepcopy(value)
     return flattened
-
-
-def _serialize_generation_request(request: GenerationRequest) -> dict[str, Any]:
-    return deepcopy(config_to_dict(request))
 
 
 _SCHEMA_DEFAULT_UPDATES = _extract_request_updates(config_to_dict(GenerationRequest()))
@@ -685,30 +554,6 @@ def _validate_continuation_state(state: ContinuationState) -> None:
                          f"kinds: {known}. Import the model family that owns this kind "
                          "(e.g. `import fastvideo.pipelines.basic.ltx2.continuation`) "
                          "to register it, or drop the state field.")
-
-
-def _fan_out_batched_input_value(
-    source_request: GenerationRequest,
-    target_request: GenerationRequest,
-    field_name: str,
-    index: int,
-) -> None:
-    value = getattr(source_request.inputs, field_name)
-    if not isinstance(value, list):
-        return
-    _validate_batched_input_length(source_request.prompt, value, field_name)
-    setattr(target_request.inputs, field_name, deepcopy(value[index]))
-
-
-def _validate_batched_input_length(
-    prompts: str | list[str] | None,
-    values: list[Any],
-    field_name: str,
-) -> None:
-    if not isinstance(prompts, list):
-        return
-    if len(values) != len(prompts):
-        raise ValueError(f"GenerationRequest.inputs.{field_name} must have the same length as request.prompt")
 
 
 __all__ = [

@@ -1,6 +1,8 @@
 from dataclasses import dataclass, field
 
 import torch
+from fastvideo.configs.models.dits.lingbotworld import _wan_attention_rules
+from fastvideo.configs.models.dits.matrixgame2 import MatrixGame2WanVideoArchConfig
 from fastvideo.models.wan.config import WanVideoArchConfig, WanVideoConfig
 
 
@@ -19,18 +21,8 @@ class MatrixGame3WanVideoArchConfig(WanVideoArchConfig):
             r"^time_projection\.1\.(.*)$": r"condition_embedder.time_modulation.linear.\1",
             r"^head\.head\.(.*)$": r"proj_out.\1",
             r"^head\.modulation$": r"scale_shift_table",
-            r"^blocks\.(\d+)\.self_attn\.q\.(.*)$": r"blocks.\1.to_q.\2",
-            r"^blocks\.(\d+)\.self_attn\.k\.(.*)$": r"blocks.\1.to_k.\2",
-            r"^blocks\.(\d+)\.self_attn\.v\.(.*)$": r"blocks.\1.to_v.\2",
-            r"^blocks\.(\d+)\.self_attn\.o\.(.*)$": r"blocks.\1.to_out.\2",
-            r"^blocks\.(\d+)\.self_attn\.norm_q\.(.*)$": r"blocks.\1.norm_q.\2",
-            r"^blocks\.(\d+)\.self_attn\.norm_k\.(.*)$": r"blocks.\1.norm_k.\2",
-            r"^blocks\.(\d+)\.cross_attn\.q\.(.*)$": r"blocks.\1.attn2.to_q.\2",
-            r"^blocks\.(\d+)\.cross_attn\.k\.(.*)$": r"blocks.\1.attn2.to_k.\2",
-            r"^blocks\.(\d+)\.cross_attn\.v\.(.*)$": r"blocks.\1.attn2.to_v.\2",
-            r"^blocks\.(\d+)\.cross_attn\.o\.(.*)$": r"blocks.\1.attn2.to_out.\2",
-            r"^blocks\.(\d+)\.cross_attn\.norm_q\.(.*)$": r"blocks.\1.attn2.norm_q.\2",
-            r"^blocks\.(\d+)\.cross_attn\.norm_k\.(.*)$": r"blocks.\1.attn2.norm_k.\2",
+            **_wan_attention_rules("self_attn", ""),
+            **_wan_attention_rules("cross_attn", "attn2."),
             r"^blocks\.(\d+)\.ffn\.0\.(.*)$": r"blocks.\1.ffn.fc_in.\2",
             r"^blocks\.(\d+)\.ffn\.2\.(.*)$": r"blocks.\1.ffn.fc_out.\2",
             r"^blocks\.(\d+)\.norm3\.(.*)$": r"blocks.\1.self_attn_residual_norm.norm.\2",
@@ -49,27 +41,10 @@ class MatrixGame3WanVideoArchConfig(WanVideoArchConfig):
     use_memory: bool = True
     sigma_theta: float = 0.8
     camera_embed_in_channels: int = 1536
-    action_config: dict = field(
-        default_factory=lambda: {
-            "blocks": list(range(15)),
-            "enable_mouse": True,
-            "enable_keyboard": True,
-            "heads_num": 16,
-            "hidden_size": 128,
-            "img_hidden_size": 3072,
-            "keyboard_dim_in": 6,
-            "keyboard_hidden_dim": 1024,
-            "mouse_dim_in": 2,
-            "mouse_hidden_dim": 1024,
-            "mouse_qk_dim_list": [8, 28, 28],
-            "patch_size": [1, 2, 2],
-            "qk_norm": True,
-            "qkv_bias": False,
-            "rope_dim_list": [8, 28, 28],
-            "rope_theta": 256,
-            "vae_time_compression_ratio": 4,
-            "windows_size": 3,
-        })
+    action_config: dict = field(default_factory=lambda: MatrixGame2WanVideoArchConfig().action_config | {
+        "img_hidden_size": 3072,
+        "keyboard_dim_in": 6
+    })
 
 
 @dataclass

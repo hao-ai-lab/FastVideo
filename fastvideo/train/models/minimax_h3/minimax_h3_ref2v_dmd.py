@@ -33,15 +33,22 @@ from fastvideo.pipelines.basic.minimax_h3.reference import (
     MINIMAX_H3_MAX_REFERENCES,
     MiniMaxH3PreparedReference,
 )
-from fastvideo.pipelines.basic.minimax_h3.stages.minimax_h3_denoising import (_h3_vsa_ref2va_segments,
-                                                                              _h3_vsa_single_region_segments)
-from fastvideo.platforms import AttentionBackendEnum
-from fastvideo.train.models.minimax_h3.minimax_h3 import (
-    _AUDIO_LATENT_CHANNELS,
-    _VIDEO_LATENT_CHANNELS,
-    MiniMaxH3Model,
+from fastvideo.pipelines.basic.minimax_h3.stages.minimax_h3_denoising import (
+    _h3_vsa_ref2va_segments,
+    _h3_vsa_single_region_segments,
 )
+from fastvideo.platforms import AttentionBackendEnum
+from fastvideo.train.models.minimax_h3.minimax_h3 import _AUDIO_LATENT_CHANNELS, _VIDEO_LATENT_CHANNELS, MiniMaxH3Model
 from fastvideo.train.models.minimax_h3.minimax_h3_dmd import MiniMaxH3DMDModel
+
+_GEOMETRY_FIELDS = ("reference_num_latent_frames", "reference_latent_heights", "reference_latent_widths")
+_REFERENCE_LIST_FIELDS = ("reference_media_types", "reference_has_audio", *_GEOMETRY_FIELDS,
+                          "reference_num_audio_latents")
+_MAX_REFERENCES_BY_TYPE = {
+    "image": MINIMAX_H3_MAX_REFERENCE_IMAGES,
+    "video": MINIMAX_H3_MAX_REFERENCE_VIDEOS,
+    "audio": MINIMAX_H3_MAX_REFERENCE_AUDIOS
+}
 
 
 class MiniMaxH3Ref2VDMDModel(MiniMaxH3DMDModel):
@@ -58,12 +65,13 @@ class MiniMaxH3Ref2VDMDModel(MiniMaxH3DMDModel):
     _defer_sequence_capacity = True
     ref2va_reference_aware_vsa = True
     _supported_preprocessed_data_types = ("ref2va", )
-    _supported_attention_backends = (
-        AttentionBackendEnum.TORCH_SDPA,
-        AttentionBackendEnum.FLASH_ATTN,
-        AttentionBackendEnum.VIDEO_SPARSE_ATTN_H3,
-    )
+    _supported_attention_backends = (AttentionBackendEnum.TORCH_SDPA, AttentionBackendEnum.FLASH_ATTN,
+                                     AttentionBackendEnum.VIDEO_SPARSE_ATTN_H3)
     _ref2va_vsa_gate_receipts: list[dict[str, Any]]
+
+    def _uses_vsa_h3(self) -> bool:
+        backend = getattr(self, "attention_backend_name", None) or envs.FASTVIDEO_ATTENTION_BACKEND.get()
+        return backend == "VIDEO_SPARSE_ATTN_H3"
 
     def _resolved_vsa_ref_keep_rate(self) -> float:
         """Resolve and validate the P2 reference-video keep fraction."""
@@ -84,19 +92,16 @@ class MiniMaxH3Ref2VDMDModel(MiniMaxH3DMDModel):
     def _maybe_build_vsa_metadata(self, batch: TrainingBatch) -> None:
         """Build Ref2VA P2 metadata only after the final ordered layout exists.
 
-        ``MiniMaxH3Model.prepare_batch`` first creates a temporary T2VA layout.
-        Virtual dispatch reaches this method during that call; leaving metadata
-        unset until ``prepare_batch`` installs the final Ref2VA layout prevents
-        the target-only/P1 geometry from being reused by training rollouts.
+        ``MiniMaxH3Model.prepare_batch`` also calls this with its temporary T2VA
+        layout; metadata stays unset then, so training rollouts can never reuse
+        the target-only/P1 geometry.
         """
-        backend = (getattr(self, "attention_backend_name", None) or envs.FASTVIDEO_ATTENTION_BACKEND.get())
-        if backend != "VIDEO_SPARSE_ATTN_H3":
+        if not self._uses_vsa_h3():
             return
         layout = batch.minimax_h3_layout
         if not isinstance(layout, MiniMaxH3PackedLayout):
             raise RuntimeError("prepare_batch() must set TrainingBatch.minimax_h3_layout")
         if batch.minimax_h3_condition_video_rows is None:
-            # The parent is still preparing the temporary target-only layout.
             batch.attn_metadata_vsa = None
             return
 
@@ -104,13 +109,14 @@ class MiniMaxH3Ref2VDMDModel(MiniMaxH3DMDModel):
         packed_segments = (_h3_vsa_ref2va_segments(layout, patch_size)
                            if layout.reference_segments else _h3_vsa_single_region_segments(layout, patch_size))
         ref_keep_rate = self._resolved_vsa_ref_keep_rate()
+        sparsity = float(self.training_config.vsa_sparsity)
         builder = getattr(self, "_vsa_metadata_builder", None)
         if builder is None:
             builder = self._vsa_metadata_builder = MiniMaxH3VSAMetadataBuilder()
         metadata = builder.build(
             current_timestep=0,
             patch_size=patch_size,
-            VSA_sparsity=float(self.training_config.vsa_sparsity),
+            VSA_sparsity=sparsity,
             packed_segments=packed_segments,
             device=self.device,
             tile_size=int(self.training_config.vsa_tile_size),
@@ -120,24 +126,17 @@ class MiniMaxH3Ref2VDMDModel(MiniMaxH3DMDModel):
         assert_ref2va_vsa_metadata(
             metadata,
             expected_reference_video_regions=sum(isinstance(segment, tuple) for segment in packed_segments) - 1,
-            target_sparsity=float(self.training_config.vsa_sparsity),
-            ref_keep_rate=ref_keep_rate,
-        )
+            target_sparsity=sparsity,
+            ref_keep_rate=ref_keep_rate)
         batch.attn_metadata_vsa = metadata
 
     def drain_ref2va_vsa_gate_receipts(self) -> list[dict[str, Any]]:
         """Return lightweight P2/kernel receipts collected for a capacity gate."""
         receipts = getattr(self, "_ref2va_vsa_gate_receipts", [])
         self._ref2va_vsa_gate_receipts = []
-        result = []
-        for receipt in receipts:
-            item = dict(receipt)
-            item["runtime_routes"] = sorted(receipt["runtime_routes"])
-            result.append(item)
-        return result
+        return [{**receipt, "runtime_routes": sorted(receipt["runtime_routes"])} for receipt in receipts]
 
     def init_preprocessors(self, training_config: Any) -> None:
-        """Load target latents and precomputed ordered-reference conditions."""
         from fastvideo.dataset.dataloader.schema import pyarrow_schema_ref2va
         from fastvideo.train.utils.dataloader import build_parquet_t2v_train_dataloader
 
@@ -147,16 +146,15 @@ class MiniMaxH3Ref2VDMDModel(MiniMaxH3DMDModel):
         if bool(getattr(packing, "enabled", False)):
             raise ValueError("Ref2VA supports single-document fixed_sequence_capacities, not cross-sample packing")
         self.sp_group = get_sp_group()
-        max_presentation_tokens = getattr(training_config.data, "max_presentation_tokens", None)
-        if (isinstance(max_presentation_tokens, bool) or not isinstance(max_presentation_tokens, Integral)
-                or int(max_presentation_tokens) <= 0):
+        max_tokens = getattr(training_config.data, "max_presentation_tokens", None)
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, Integral) or int(max_tokens) <= 0:
             raise ValueError("MiniMax H3 Ref2VA training requires training.data.max_presentation_tokens to be a "
                              "positive integer safety bound")
         self.dataloader = build_parquet_t2v_train_dataloader(
             training_config.data,
             text_len=None,
             parquet_schema=pyarrow_schema_ref2va,
-            max_presentation_tokens=int(max_presentation_tokens),
+            max_presentation_tokens=int(max_tokens),
         )
         self.start_step = 0
 
@@ -168,32 +166,19 @@ class MiniMaxH3Ref2VDMDModel(MiniMaxH3DMDModel):
         return value
 
     @classmethod
-    def _prepared_references(
-        cls,
-        batch: TrainingBatch,
-    ) -> tuple[list[MiniMaxH3PreparedReference], int]:
+    def _prepared_references(cls, batch: TrainingBatch) -> tuple[list[MiniMaxH3PreparedReference], int]:
         infos = batch.infos
         if not isinstance(infos, list) or len(infos) != 1 or not isinstance(infos[0], dict):
             raise ValueError("A Ref2VA batch requires exactly one info_list metadata record")
         info = infos[0]
-        fields = {
-            name: cls._metadata_list(info, name)
-            for name in (
-                "reference_media_types",
-                "reference_has_audio",
-                "reference_num_latent_frames",
-                "reference_latent_heights",
-                "reference_latent_widths",
-                "reference_num_audio_latents",
-            )
-        }
+        fields = {name: cls._metadata_list(info, name) for name in _REFERENCE_LIST_FIELDS}
         reference_count = len(fields["reference_media_types"])
         if reference_count == 0:
             raise ValueError("A Ref2VA batch requires at least one ordered reference")
         mismatched = {name: len(values) for name, values in fields.items() if len(values) != reference_count}
         if mismatched:
-            raise ValueError("Ref2VA ordered metadata lists must have equal lengths; "
-                             f"expected {reference_count}, got {mismatched}")
+            raise ValueError(
+                f"Ref2VA ordered metadata lists must have equal lengths; expected {reference_count}, got {mismatched}")
         if reference_count > MINIMAX_H3_MAX_REFERENCES:
             raise ValueError(f"MiniMax-H3 accepts at most {MINIMAX_H3_MAX_REFERENCES} references")
 
@@ -202,7 +187,7 @@ class MiniMaxH3Ref2VDMDModel(MiniMaxH3DMDModel):
             if isinstance(value, bool) or not isinstance(value, Integral):
                 raise ValueError(f"Ref2VA metadata {name}[{index}] must be an integer, got {value!r}")
             result = int(value)
-            if (positive and result <= 0) or (not positive and result < 0):
+            if result < int(positive):
                 qualifier = "positive" if positive else "non-negative"
                 raise ValueError(f"Ref2VA metadata {name}[{index}] must be {qualifier}, got {result}")
             return result
@@ -223,19 +208,12 @@ class MiniMaxH3Ref2VDMDModel(MiniMaxH3DMDModel):
             if has_audio != (num_audio_latents > 0):
                 raise ValueError(f"Reference {index} has_audio={has_audio} but num_audio_latents={num_audio_latents}")
 
-            if media_type == "audio":
-                num_frames = integer("reference_num_latent_frames", index, positive=False)
-                height = integer("reference_latent_heights", index, positive=False)
-                width = integer("reference_latent_widths", index, positive=False)
-                if (num_frames, height, width) != (0, 0, 0):
-                    raise ValueError("Audio-only references must store zero visual latent geometry")
-            else:
-                num_frames = integer("reference_num_latent_frames", index, positive=True)
-                height = integer("reference_latent_heights", index, positive=True)
-                width = integer("reference_latent_widths", index, positive=True)
-                if media_type == "image" and num_frames != 1:
-                    raise ValueError(f"Reference image {index} must contain one latent frame, got {num_frames}")
-
+            num_frames, height, width = (integer(name, index, positive=media_type != "audio")
+                                         for name in _GEOMETRY_FIELDS)
+            if media_type == "audio" and (num_frames, height, width) != (0, 0, 0):
+                raise ValueError("Audio-only references must store zero visual latent geometry")
+            if media_type == "image" and num_frames != 1:
+                raise ValueError(f"Reference image {index} must contain one latent frame, got {num_frames}")
             references.append(
                 MiniMaxH3PreparedReference(
                     media_type=cast(Literal["image", "video", "audio"], media_type),
@@ -247,12 +225,7 @@ class MiniMaxH3Ref2VDMDModel(MiniMaxH3DMDModel):
                 ))
 
         counts = Counter(reference.media_type for reference in references)
-        limits = {
-            "image": MINIMAX_H3_MAX_REFERENCE_IMAGES,
-            "video": MINIMAX_H3_MAX_REFERENCE_VIDEOS,
-            "audio": MINIMAX_H3_MAX_REFERENCE_AUDIOS,
-        }
-        for media_type, limit in limits.items():
+        for media_type, limit in _MAX_REFERENCES_BY_TYPE.items():
             if counts[media_type] > limit:
                 raise ValueError(f"MiniMax-H3 accepts at most {limit} {media_type} references")
         if counts["image"] + counts["video"] == 0:
@@ -277,14 +250,8 @@ class MiniMaxH3Ref2VDMDModel(MiniMaxH3DMDModel):
         return tags.to(torch.long)
 
     @staticmethod
-    def _latent_rows(
-        raw_batch: dict[str, Any],
-        name: str,
-        *,
-        expected_rows: int,
-        feature_dim: int,
-        device: torch.device,
-    ) -> torch.Tensor | None:
+    def _latent_rows(raw_batch: dict[str, Any], name: str, *, expected_rows: int, feature_dim: int,
+                     device: torch.device) -> torch.Tensor | None:
         rows = raw_batch.get(name)
         if not isinstance(rows, torch.Tensor):
             raise ValueError(f"A Ref2VA batch requires tensor {name!r}")
@@ -297,13 +264,9 @@ class MiniMaxH3Ref2VDMDModel(MiniMaxH3DMDModel):
             raise ValueError(f"{name} must have shape {expected_shape}, got {tuple(rows.shape)}")
         return rows[0].to(device=device, dtype=torch.float32)
 
-    def _prepare_condition_rows(
-        self,
-        raw_batch: dict[str, Any],
-        references: list[MiniMaxH3PreparedReference],
-        layout: MiniMaxH3PackedLayout,
-        noise_seed: int,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    def _prepare_condition_rows(self, raw_batch: dict[str, Any], references: list[MiniMaxH3PreparedReference],
+                                layout: MiniMaxH3PackedLayout,
+                                noise_seed: int) -> tuple[torch.Tensor, torch.Tensor | None]:
         device = self.device
         patch_volume = math.prod(self.transformer.patch_size)
         clean_video = self._latent_rows(
@@ -323,22 +286,18 @@ class MiniMaxH3Ref2VDMDModel(MiniMaxH3DMDModel):
             device=device,
         )
 
-        generator = reference_condition_generator(noise_seed, device=device)
         visual_shapes = tuple((reference.num_latent_frames, reference.latent_height, reference.latent_width)
                               for reference in references if reference.media_type != "audio")
         noise = keyframe_condition_noise(
             visual_shapes,
             self.transformer.patch_size,
             _VIDEO_LATENT_CHANNELS,
-            generator=generator,
+            generator=reference_condition_generator(noise_seed, device=device),
             device=device,
             dtype=torch.float32,
         )
-        condition_video = self.noise_scheduler.scale_noise(
-            clean_video,
-            MINIMAX_H3_KEYFRAME_NOISE_AUG,
-            noise,
-        ).to(torch.bfloat16)
+        condition_video = self.noise_scheduler.scale_noise(clean_video, MINIMAX_H3_KEYFRAME_NOISE_AUG,
+                                                           noise).to(torch.bfloat16)
         condition_audio = None if clean_audio is None else clean_audio.to(torch.bfloat16)
         return condition_video, condition_audio
 
@@ -352,12 +311,7 @@ class MiniMaxH3Ref2VDMDModel(MiniMaxH3DMDModel):
         """Prepare target-only DMD latents plus fixed ordered references."""
         # Reuse the established H3 target normalization/noise/text contract,
         # then replace its temporary T2VA layout with the Ref2VA layout.
-        batch = MiniMaxH3Model.prepare_batch(
-            self,
-            raw_batch,
-            generator=generator,
-            latents_source=latents_source,
-        )
+        batch = MiniMaxH3Model.prepare_batch(self, raw_batch, generator=generator, latents_source=latents_source)
         if batch.latents is None or batch.audio_latents is None:
             raise RuntimeError("MiniMax H3 batch preparation did not produce paired target latents")
         mask = raw_batch.get("text_attention_mask")
@@ -368,48 +322,34 @@ class MiniMaxH3Ref2VDMDModel(MiniMaxH3DMDModel):
         references, noise_seed = self._prepared_references(batch)
 
         _, video_frames, _, latent_height, latent_width = batch.latents.shape
-        layout = build_ref2va_packed_sequence(
-            text_token_tags,
-            references,
-            video_frames,
-            latent_height,
-            latent_width,
-            int(batch.audio_latents.shape[-1]),
-            self.transformer.patch_size,
-        )
-        condition_video, condition_audio = self._prepare_condition_rows(
-            raw_batch,
-            references,
-            layout,
-            noise_seed,
-        )
+        layout = build_ref2va_packed_sequence(text_token_tags, references, video_frames, latent_height, latent_width,
+                                              int(batch.audio_latents.shape[-1]), self.transformer.patch_size)
+        condition_video, condition_audio = self._prepare_condition_rows(raw_batch, references, layout, noise_seed)
         batch.minimax_h3_layout = layout
         batch.minimax_h3_condition_video_rows = condition_video
         batch.minimax_h3_condition_audio_rows = condition_audio
         self._apply_sequence_capacity(batch, raw_batch)
         self._maybe_build_dense_packed_metadata(batch)
         self._maybe_build_vsa_metadata(batch)
-
         return self._pack_dmd_batch(batch)
 
     def _assert_reference_forward_contract(self, batch: TrainingBatch, attn_kind: str) -> None:
         """Guard the common row seam, including direct widened PDD heads."""
-        backend = (getattr(self, "attention_backend_name", None) or envs.FASTVIDEO_ATTENTION_BACKEND.get())
-        if backend == "VIDEO_SPARSE_ATTN_H3":
-            if attn_kind != "vsa":
-                raise ValueError("A VSA-backed Ref2VA role must be called with attn_kind='vsa'; "
-                                 "dense metadata would bypass the trained P2 policy")
-            metadata = batch.attn_metadata_vsa
-            layout = batch.minimax_h3_layout
-            if not isinstance(metadata, MiniMaxH3VSAMetadata) or not isinstance(layout, MiniMaxH3PackedLayout):
-                raise RuntimeError("A VSA-backed Ref2VA forward requires final-layout P2 metadata")
-            assert_ref2va_vsa_metadata(
-                metadata,
-                expected_reference_video_regions=sum(kind == "video"
-                                                     for kind, _rows, _shape in layout.reference_segments),
-                target_sparsity=float(self.training_config.vsa_sparsity),
-                ref_keep_rate=self._resolved_vsa_ref_keep_rate(),
-            )
+        if not self._uses_vsa_h3():
+            return
+        if attn_kind != "vsa":
+            raise ValueError("A VSA-backed Ref2VA role must be called with attn_kind='vsa'; "
+                             "dense metadata would bypass the trained P2 policy")
+        metadata = batch.attn_metadata_vsa
+        layout = batch.minimax_h3_layout
+        if not isinstance(metadata, MiniMaxH3VSAMetadata) or not isinstance(layout, MiniMaxH3PackedLayout):
+            raise RuntimeError("A VSA-backed Ref2VA forward requires final-layout P2 metadata")
+        assert_ref2va_vsa_metadata(
+            metadata,
+            expected_reference_video_regions=sum(kind == "video" for kind, _, _ in layout.reference_segments),
+            target_sparsity=float(self.training_config.vsa_sparsity),
+            ref_keep_rate=self._resolved_vsa_ref_keep_rate(),
+        )
 
     def _joint_forward_rows(
         self,
@@ -421,13 +361,11 @@ class MiniMaxH3Ref2VDMDModel(MiniMaxH3DMDModel):
         attn_kind: Literal["dense", "vsa"] = "dense",
     ) -> Any:
         self._assert_reference_forward_contract(batch, attn_kind)
-        return super()._joint_forward_rows(
-            noisy_latents,
-            batch,
-            conditional=conditional,
-            cfg_uncond=cfg_uncond,
-            attn_kind=attn_kind,
-        )
+        return super()._joint_forward_rows(noisy_latents,
+                                           batch,
+                                           conditional=conditional,
+                                           cfg_uncond=cfg_uncond,
+                                           attn_kind=attn_kind)
 
 
 __all__ = ["MiniMaxH3Ref2VDMDModel"]

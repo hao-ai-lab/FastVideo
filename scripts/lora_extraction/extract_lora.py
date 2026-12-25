@@ -14,9 +14,9 @@ SVD remains the default for compatibility; GPU and randomized SVD are opt-in.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import asdict, dataclass
 import hashlib
 import json
 import logging
@@ -24,7 +24,7 @@ import os
 from pathlib import Path
 import re
 import shutil
-from typing import Any, Protocol
+from typing import Any
 
 # Pipeline loading imports distributed code. Keep the single-process defaults in
 # place for the legacy --load-mode pipeline fallback.
@@ -54,48 +54,18 @@ SET_WEIGHT_SUFFIX = ".set_weight"
 SET_PARAM_SUFFIX = ".set_param"
 
 _DTYPE_MAP = {
-    "float32": torch.float32,
-    "float": torch.float32,
-    "fp32": torch.float32,
-    "float16": torch.float16,
-    "half": torch.float16,
-    "fp16": torch.float16,
-    "bfloat16": torch.bfloat16,
-    "bf16": torch.bfloat16,
+    **dict.fromkeys(("float32", "float", "fp32"), torch.float32),
+    **dict.fromkeys(("float16", "half", "fp16"), torch.float16),
+    **dict.fromkeys(("bfloat16", "bf16"), torch.bfloat16),
 }
-
-
-class TensorReader(Protocol):
-    """Random access to one checkpoint's transformer tensors."""
-
-    source: str
-    fingerprint: str
-
-    @property
-    def keys(self) -> set[str]: ...
-
-    def get_tensor(self, key: str) -> torch.Tensor: ...
-
-    def get_shape(self, key: str) -> tuple[int, ...]: ...
-
-    def assert_unchanged(self) -> None: ...
-
-    def __enter__(self) -> "TensorReader": ...
-
-    def __exit__(self, *args: object) -> None: ...
 
 
 class DictTensorReader:
     """Reader wrapper for the legacy pipeline-loading path."""
 
     def __init__(self, state_dict: dict[str, torch.Tensor], source: str) -> None:
-        self.state_dict = state_dict
-        self.source = source
-        self.fingerprint = f"pipeline:{source}"
-
-    @property
-    def keys(self) -> set[str]:
-        return set(self.state_dict)
+        self.state_dict, self.source, self.fingerprint = state_dict, source, f"pipeline:{source}"
+        self.keys = set(state_dict)
 
     def get_tensor(self, key: str) -> torch.Tensor:
         return self.state_dict[key]
@@ -106,25 +76,17 @@ class DictTensorReader:
     def assert_unchanged(self) -> None:
         return None
 
-    def __enter__(self) -> "DictTensorReader":
-        return self
-
-    def __exit__(self, *args: object) -> None:
-        return None
-
 
 class IndexedSafetensorsReader:
     """Stream tensors from an indexed or unsharded transformer component."""
 
     def __init__(self, transformer_dir: Path) -> None:
-        self.transformer_dir = transformer_dir
-        self.source = str(transformer_dir.resolve())
+        self.transformer_dir, self.source = transformer_dir, str(transformer_dir.resolve())
         index_path = transformer_dir / INDEX_FILENAME
+        self.weight_map: dict[str, str] = {}
         if index_path.is_file():
-            index = json.loads(index_path.read_text(encoding="utf-8"))
-            self.weight_map: dict[str, str] = index["weight_map"]
+            self.weight_map = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
         else:
-            self.weight_map = {}
             for path in sorted(transformer_dir.glob("*.safetensors")):
                 with safe_open(path, framework="pt") as handle:
                     for key in handle.keys():
@@ -133,34 +95,22 @@ class IndexedSafetensorsReader:
                         self.weight_map[key] = path.name
         if not self.weight_map:
             raise ValueError(f"No transformer safetensors found under {transformer_dir}")
+        self.keys = set(self.weight_map)
 
-        shard_names = sorted(set(self.weight_map.values()))
-        identity_files = ([index_path] if index_path.is_file() else []) + [
-            transformer_dir / shard for shard in shard_names
-        ]
-        before = _file_stats(identity_files)
-        self.fingerprint = _fingerprint_files(identity_files, transformer_dir)
-        after = _file_stats(identity_files)
-        if before != after:
+        shards = {name: transformer_dir / name for name in sorted(set(self.weight_map.values()))}
+        self._identity_files = ([index_path] if index_path.is_file() else []) + list(shards.values())
+        before = _file_stats(self._identity_files)
+        self.fingerprint = _fingerprint_files(self._identity_files, transformer_dir)
+        self._file_stats = _file_stats(self._identity_files)
+        if before != self._file_stats:
             raise RuntimeError(f"Checkpoint files changed while fingerprinting {transformer_dir}")
-        self._identity_files = identity_files
-        self._file_stats = after
 
-        stack = ExitStack()
-        try:
-            shards = {
-                shard: stack.enter_context(safe_open(transformer_dir / shard, framework="pt", device="cpu"))
-                for shard in shard_names
+        with ExitStack() as stack:
+            self._shards = {
+                name: stack.enter_context(safe_open(path, framework="pt", device="cpu"))
+                for name, path in shards.items()
             }
-        except Exception:
-            stack.close()
-            raise
-        self._stack = stack
-        self._shards = shards
-
-    @property
-    def keys(self) -> set[str]:
-        return set(self.weight_map)
+            self._stack = stack.pop_all()
 
     def get_tensor(self, key: str) -> torch.Tensor:
         return self._shards[self.weight_map[key]].get_tensor(key)
@@ -172,42 +122,21 @@ class IndexedSafetensorsReader:
         if _file_stats(self._identity_files) != self._file_stats:
             raise RuntimeError(f"Checkpoint files changed during extraction: {self.transformer_dir}")
 
-    def __enter__(self) -> "IndexedSafetensorsReader":
+    def __enter__(self) -> IndexedSafetensorsReader:
         return self
 
     def __exit__(self, *args: object) -> None:
         self._stack.close()
 
 
-@dataclass(frozen=True)
-class ExtractionConfig:
-    base_source: str
-    finetuned_source: str
-    base_fingerprint: str
-    finetuned_fingerprint: str
-    rank: int
-    full_rank: bool
-    min_delta: float
-    device: str
-    svd_method: str
-    randomized_q: int | None
-    oversample: int
-    niter: int
-    seed: int
-    factor_dtype: str
-    dense_dtype: str
-    replacement_dtype: str
-    dense_payload: bool
-    exact_tensor_patterns: tuple[str, ...]
+TensorReader = DictTensorReader | IndexedSafetensorsReader
 
 
 def configure_logging(level: str = "INFO") -> None:
-    if LOG.handlers:
-        LOG.setLevel(level)
-        return
-    handler = logging.StreamHandler()
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
-    LOG.addHandler(handler)
+    if not LOG.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+        LOG.addHandler(handler)
     LOG.setLevel(level)
 
 
@@ -219,10 +148,8 @@ def _atomic_json_dump(data: Any, path: Path) -> None:
 
 
 def _file_stats(paths: Sequence[Path]) -> dict[str, tuple[int, int, int]]:
-    return {
-        str(path.resolve()): (path.stat().st_size, path.stat().st_mtime_ns, path.stat().st_ino)
-        for path in paths
-    }
+    stats = {str(path.resolve()): path.stat() for path in paths}
+    return {name: (stat.st_size, stat.st_mtime_ns, stat.st_ino) for name, stat in stats.items()}
 
 
 def _fingerprint_files(paths: Sequence[Path], root: Path) -> str:
@@ -264,12 +191,7 @@ def _resolve_transformer_dir(model: str, revision: str | None = None) -> Path:
             return path
         raise FileNotFoundError(f"No transformer safetensors found under {path}")
 
-    snapshot = Path(
-        snapshot_download(
-            repo_id=model,
-            revision=revision,
-            allow_patterns=["transformer/*"],
-        ))
+    snapshot = Path(snapshot_download(repo_id=model, revision=revision, allow_patterns=["transformer/*"]))
     transformer_dir = snapshot / "transformer"
     if not transformer_dir.is_dir():
         raise FileNotFoundError(f"Downloaded repository {model} has no transformer directory")
@@ -282,8 +204,7 @@ def get_pipeline_class_for_model(model_path: str):
     from fastvideo.pipelines.pipeline_registry import PipelineType, get_pipeline_registry
     from fastvideo.utils import maybe_download_model_index
 
-    config = maybe_download_model_index(model_path)
-    pipeline_name = config.get("_class_name")
+    pipeline_name = maybe_download_model_index(model_path).get("_class_name")
     if pipeline_name is None:
         raise ValueError(f"Model config for {model_path} is missing _class_name")
     registry = get_pipeline_registry(PipelineType.BASIC)
@@ -299,8 +220,7 @@ def load_transformer_state_dict_from_model(
     pin_cpu_memory: bool = True,
 ) -> dict[str, torch.Tensor]:
     """Load a transformer through FastVideo. Prefer indexed loading for extraction."""
-    pipeline_cls = get_pipeline_class_for_model(model_path)
-    pipeline = pipeline_cls.from_pretrained(
+    pipeline = get_pipeline_class_for_model(model_path).from_pretrained(
         model_path,
         num_gpus=num_gpus,
         inference_mode=True,
@@ -317,8 +237,7 @@ def load_transformer_state_dict_from_model(
         modules = getattr(pipeline, "modules", None)
         transformer = modules.get("transformer") if isinstance(modules, dict) else None
     if transformer is None:
-        nested_pipeline = getattr(pipeline, "pipeline", None)
-        transformer = getattr(nested_pipeline, "transformer", None)
+        transformer = getattr(getattr(pipeline, "pipeline", None), "transformer", None)
     if transformer is None:
         raise RuntimeError("Transformer not found in pipeline")
 
@@ -345,33 +264,27 @@ def load_transformer_state_dict_from_safetensors(model_path: str) -> dict[str, t
 
 @contextmanager
 def _open_readers(
-    base: str,
-    finetuned: str,
-    base_revision: str | None,
-    finetuned_revision: str | None,
-    load_mode: str,
+    base: str, finetuned: str, base_revision: str | None, finetuned_revision: str | None, load_mode: str
 ) -> Iterator[tuple[TensorReader, TensorReader]]:
     revisions_requested = base_revision is not None or finetuned_revision is not None
     if load_mode == "pipeline" and revisions_requested:
         raise ValueError("--base-revision/--ft-revision require indexed loading; pipeline loading cannot honor them")
     if load_mode in {"auto", "indexed"}:
-        stack = ExitStack()
         try:
-            base_reader = stack.enter_context(IndexedSafetensorsReader(_resolve_transformer_dir(base, base_revision)))
-            finetuned_reader = stack.enter_context(
-                IndexedSafetensorsReader(_resolve_transformer_dir(finetuned, finetuned_revision)))
+            with ExitStack() as stack:
+                base_reader, finetuned_reader = (
+                    stack.enter_context(IndexedSafetensorsReader(_resolve_transformer_dir(model, revision)))
+                    for model, revision in ((base, base_revision), (finetuned, finetuned_revision)))
+                readers = stack.pop_all()
         except Exception:
-            stack.close()
             if load_mode == "indexed" or revisions_requested:
                 raise
             LOG.warning("Indexed loading failed; falling back to pipeline loading", exc_info=True)
         else:
             LOG.info("Streaming indexed transformers: base=%s finetuned=%s", base_reader.source,
                      finetuned_reader.source)
-            try:
+            with readers:
                 yield base_reader, finetuned_reader
-            finally:
-                stack.close()
             return
 
     base_state = load_transformer_state_dict_from_model(base)
@@ -395,6 +308,12 @@ def dense_payload_key(param_name: str) -> str:
     return param_name + DIFF_PARAM_SUFFIX
 
 
+def _replacement_payload_key(param_name: str) -> str:
+    if param_name.endswith(".weight"):
+        return param_name.removesuffix(".weight") + SET_WEIGHT_SUFFIX
+    return param_name + SET_PARAM_SUFFIX
+
+
 def build_dense_payload(
     base_sd: dict[str, torch.Tensor],
     ft_sd: dict[str, torch.Tensor],
@@ -403,33 +322,23 @@ def build_dense_payload(
 ) -> dict[str, torch.Tensor]:
     """Compatibility helper for callers using in-memory state dictionaries."""
     payload: dict[str, torch.Tensor] = {}
-    for key in sorted(ft_sd):
-        if key in low_rank_keys:
-            continue
-        finetuned = ft_sd[key].detach().cpu()
-        base = base_sd.get(key)
+    for key in sorted(set(ft_sd) - set(low_rank_keys)):
+        finetuned, base = ft_sd[key].detach().cpu(), base_sd.get(key)
         if base is None:
-            output_key = (key.removesuffix(".weight") + SET_WEIGHT_SUFFIX
-                          if key.endswith(".weight") else key + SET_PARAM_SUFFIX)
-            payload[output_key] = finetuned.contiguous()
+            payload[_replacement_payload_key(key)] = finetuned.contiguous()
             continue
         if base.shape != finetuned.shape or torch.equal(base.cpu(), finetuned):
             continue
         delta = finetuned.float() - base.cpu().float()
         if float(delta.abs().max()) <= min_delta:
             continue
-        output_key = dense_payload_key(key)
-        payload[output_key] = delta.to(finetuned.dtype).contiguous()
+        payload[dense_payload_key(key)] = delta.to(finetuned.dtype).contiguous()
     return payload
 
 
 def _seed_for_key(seed: int, key: str) -> int:
     digest = hashlib.sha256(f"{seed}:{key}".encode()).digest()
     return int.from_bytes(digest[:8], "little") % (2**31)
-
-
-def _compile_patterns(patterns: Sequence[str]) -> tuple[re.Pattern[str], ...]:
-    return tuple(re.compile(pattern) for pattern in patterns)
 
 
 def _validate_exact_patterns(patterns: Sequence[str], keys: Iterable[str]) -> None:
@@ -475,30 +384,27 @@ def _factorize_delta(
     if chosen_rank == 0:
         raise ValueError(f"Cannot factorize empty matrix with shape {tuple(delta.shape)}")
 
-    if method == "exact":
-        u, singular_values, vh = torch.linalg.svd(delta, full_matrices=False)
-        v = vh.mT
-        method_description = "exact"
-    else:
+    q = available_rank
+    if method != "exact":
         q = randomized_q if randomized_q is not None else chosen_rank + oversample
         q = min(available_rank, max(chosen_rank, q))
-        if q == available_rank:
-            u, singular_values, vh = torch.linalg.svd(delta, full_matrices=False)
-            v = vh.mT
-            method_description = "exact-full-basis"
-        else:
-            devices = [delta.device] if delta.device.type == "cuda" else []
-            with torch.random.fork_rng(devices=devices):
-                torch.manual_seed(seed)
-                if delta.device.type == "cuda":
-                    torch.cuda.manual_seed(seed)
-                u, singular_values, v = torch.svd_lowrank(delta, q=q, niter=niter)
-            method_description = f"randomized-q{q}-niter{niter}"
+    if q == available_rank:
+        u, singular_values, vh = torch.linalg.svd(delta, full_matrices=False)
+        v = vh.mT
+        method_description = "exact" if method == "exact" else "exact-full-basis"
+    else:
+        on_cuda = delta.device.type == "cuda"
+        with torch.random.fork_rng(devices=[delta.device] if on_cuda else []):
+            torch.manual_seed(seed)
+            if on_cuda:
+                torch.cuda.manual_seed(seed)
+            u, singular_values, v = torch.svd_lowrank(delta, q=q, niter=niter)
+        method_description = f"randomized-q{q}-niter{niter}"
 
     singular_values = singular_values[:chosen_rank].float()
-    sqrt_s = singular_values.sqrt()
-    lora_b = (u[:, :chosen_rank].float() * sqrt_s.unsqueeze(0)).contiguous()
-    lora_a = (v[:, :chosen_rank].float() * sqrt_s.unsqueeze(0)).mT.contiguous()
+    sqrt_s = singular_values.sqrt().unsqueeze(0)
+    lora_b = (u[:, :chosen_rank].float() * sqrt_s).contiguous()
+    lora_a = (v[:, :chosen_rank].float() * sqrt_s).mT.contiguous()
     return lora_a, lora_b, singular_values, method_description
 
 
@@ -519,20 +425,18 @@ def _clear_work_dir(work_dir: Path) -> None:
     (work_dir / "manifest.json").unlink(missing_ok=True)
 
 
-def _prepare_work_dir(work_dir: Path, config: ExtractionConfig, resume: bool) -> tuple[Path, dict[str, Any]]:
+def _prepare_work_dir(work_dir: Path, config: dict[str, Any], resume: bool) -> tuple[Path, dict[str, Any]]:
     manifest_path = work_dir / "manifest.json"
-    expected = asdict(config)
-    expected["exact_tensor_patterns"] = list(config.exact_tensor_patterns)
     if resume and manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if manifest.get("config") != expected:
+        if manifest.get("config") != config:
             raise ValueError(f"Resume configuration does not match {manifest_path}")
         return manifest_path, manifest
     if not resume:
         _clear_work_dir(work_dir)
 
     (work_dir / "tensors").mkdir(parents=True, exist_ok=True)
-    manifest = {"format": FORMAT_VERSION, "config": expected, "layers": {}}
+    manifest = {"format": FORMAT_VERSION, "config": config, "layers": {}}
     _atomic_json_dump(manifest, manifest_path)
     return manifest_path, manifest
 
@@ -547,11 +451,83 @@ def _validate_key_sets(base: TensorReader, finetuned: TensorReader) -> None:
                 f"Shape mismatch for {key}: base={base.get_shape(key)}, finetuned={finetuned.get_shape(key)}")
 
 
-def _save_layer_payload(path: Path, payload: dict[str, torch.Tensor], source_key: str) -> None:
-    save_file(
-        {key: tensor.detach().cpu().contiguous() for key, tensor in payload.items()},
-        str(path),
-        metadata={"source_key": source_key, "format": FORMAT_VERSION},
+def _extract_tensor(
+    key: str,
+    tensor_file: Path,
+    base: TensorReader,
+    finetuned: TensorReader,
+    device: torch.device,
+    exact_patterns: Sequence[re.Pattern[str]],
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    """Write one tensor's payload, if it has one, and return its manifest entry."""
+
+    def save(kind: str, payload: dict[str, torch.Tensor], **details: Any) -> dict[str, Any]:
+        save_file(
+            {name: tensor.detach().cpu().contiguous() for name, tensor in payload.items()},
+            str(tensor_file),
+            metadata={"source_key": key, "format": FORMAT_VERSION},
+        )
+        return {"kind": kind, "shape": shape, "tensor_file": tensor_file.name, "output_keys": list(payload), **details}
+
+    finetuned_tensor = finetuned.get_tensor(key)
+    shape = list(finetuned_tensor.shape)
+    skipped = {"kind": "skipped", "shape": shape, "tensor_file": None, "reason": "dense payload disabled"}
+    if key not in base.keys:
+        if not config["dense_payload"]:
+            return skipped
+        output_dtype = _resolve_output_dtype(config["replacement_dtype"], finetuned_tensor.dtype)
+        return save("set_weight" if key.endswith(".weight") else "set_param",
+                    {_replacement_payload_key(key): finetuned_tensor.to(output_dtype)})
+
+    base_tensor = base.get_tensor(key)
+    delta = finetuned_tensor.to(device=device, dtype=torch.float32, copy=True)
+    delta.sub_(base_tensor.to(device=device, dtype=torch.float32))
+    max_abs_delta = float(delta.abs().max().item()) if delta.numel() else 0.0
+    if max_abs_delta <= config["min_delta"]:
+        return {"kind": "unchanged", "shape": shape, "tensor_file": None, "max_abs_delta": max_abs_delta}
+
+    if not _should_factor(key, tuple(shape), exact_patterns):
+        if not config["dense_payload"]:
+            return {**skipped, "max_abs_delta": max_abs_delta}
+        output_dtype = _resolve_output_dtype(config["dense_dtype"], finetuned_tensor.dtype)
+        return save("diff", {dense_payload_key(key): delta.to(output_dtype)}, max_abs_delta=max_abs_delta)
+
+    delta_fro_sq = float(delta.double().square().sum().item())
+    lora_a, lora_b, singular_values, method = _factorize_delta(
+        delta,
+        rank=config["rank"],
+        full_rank=config["full_rank"],
+        method=config["svd_method"],
+        randomized_q=config["randomized_q"],
+        oversample=config["oversample"],
+        niter=config["niter"],
+        seed=_seed_for_key(config["seed"], key),
+    )
+    factor_dtype, module_name = _torch_dtype(config["factor_dtype"]), key.removesuffix(".weight")
+    # The extracted factors use alpha == rank, which is the loader's default when
+    # no scalar is present. Emitting per-layer rank/alpha bookkeeping adds hundreds
+    # of keys, and several adapter naming schemes map those scalars differently
+    # from their A/B factors.
+    factor_a, factor_b = lora_a.to(factor_dtype), lora_b.to(factor_dtype)
+    truncation_residual = reconstruction_residual = 0.0
+    if delta_fro_sq:
+        captured = float(singular_values.double().square().sum().item())
+        truncation_residual = max(0.0, 1.0 - captured / delta_fro_sq)**0.5
+        # Reconstruction residual of the shipped factors AFTER casting to
+        # factor_dtype, so the report reflects storage precision as well as
+        # SVD truncation. `relative_residual` is the pre-cast truncation only.
+        reconstruction_residual = float(
+            (delta - factor_b.float() @ factor_a.float()).square().sum().sqrt().item()) / (delta_fro_sq**0.5)
+    return save(
+        "lora",
+        {f"{module_name}.lora_A.weight": factor_a, f"{module_name}.lora_B.weight": factor_b},
+        rank=lora_a.shape[0],
+        method=method,
+        delta_frobenius_norm=delta_fro_sq**0.5,
+        relative_residual=truncation_residual,
+        reconstruction_relative_residual=reconstruction_residual,
+        max_abs_delta=max_abs_delta,
     )
 
 
@@ -561,151 +537,31 @@ def _extract_layers(
     work_dir: Path,
     manifest_path: Path,
     manifest: dict[str, Any],
-    config: ExtractionConfig,
+    config: dict[str, Any],
 ) -> None:
-    device = torch.device(config.device)
+    device = torch.device(config["device"])
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError(f"CUDA device requested but CUDA is unavailable: {device}")
-    factor_dtype = _torch_dtype(config.factor_dtype)
-    exact_patterns = _compile_patterns(config.exact_tensor_patterns)
-    base_keys = base.keys
+    exact_patterns = [re.compile(pattern) for pattern in config["exact_tensor_patterns"]]
 
     for index, key in enumerate(tqdm(sorted(finetuned.keys), desc="extracting LoRA", unit="tensor")):
         tensor_file = work_dir / "tensors" / f"{index:05d}.safetensors"
         existing = manifest["layers"].get(key)
         if existing is not None and (existing.get("tensor_file") is None or tensor_file.is_file()):
             continue
-
-        finetuned_tensor = finetuned.get_tensor(key)
-        if key not in base_keys:
-            if not config.dense_payload:
-                manifest["layers"][key] = {
-                    "kind": "skipped",
-                    "shape": list(finetuned_tensor.shape),
-                    "tensor_file": None,
-                    "reason": "dense payload disabled",
-                }
-                _atomic_json_dump(manifest, manifest_path)
-                continue
-            is_weight = key.endswith(".weight")
-            output_key = (key.removesuffix(".weight") + SET_WEIGHT_SUFFIX if is_weight else key + SET_PARAM_SUFFIX)
-            output_dtype = _resolve_output_dtype(config.replacement_dtype, finetuned_tensor.dtype)
-            _save_layer_payload(tensor_file, {output_key: finetuned_tensor.to(output_dtype)}, key)
-            manifest["layers"][key] = {
-                "kind": "set_weight" if is_weight else "set_param",
-                "shape": list(finetuned_tensor.shape),
-                "tensor_file": tensor_file.name,
-                "output_keys": [output_key],
-            }
-            _atomic_json_dump(manifest, manifest_path)
-            continue
-
-        base_tensor = base.get_tensor(key)
-        delta = finetuned_tensor.to(device=device, dtype=torch.float32, copy=True)
-        delta.sub_(base_tensor.to(device=device, dtype=torch.float32))
-        max_abs_delta = float(delta.abs().max().item()) if delta.numel() else 0.0
-        if max_abs_delta <= config.min_delta:
-            manifest["layers"][key] = {
-                "kind": "unchanged",
-                "shape": list(delta.shape),
-                "tensor_file": None,
-                "max_abs_delta": max_abs_delta,
-            }
-            _atomic_json_dump(manifest, manifest_path)
-            del delta, base_tensor, finetuned_tensor
-            continue
-
-        shape = tuple(delta.shape)
-        if _should_factor(key, shape, exact_patterns):
-            delta_fro_sq = float(delta.double().square().sum().item())
-            lora_a, lora_b, singular_values, method = _factorize_delta(
-                delta,
-                rank=config.rank,
-                full_rank=config.full_rank,
-                method=config.svd_method,
-                randomized_q=config.randomized_q,
-                oversample=config.oversample,
-                niter=config.niter,
-                seed=_seed_for_key(config.seed, key),
-            )
-            module_name = key.removesuffix(".weight")
-            actual_rank = lora_a.shape[0]
-            output_keys = [
-                f"{module_name}.lora_A.weight",
-                f"{module_name}.lora_B.weight",
-            ]
-            # The extracted factors use alpha == rank, which is the loader's
-            # default when no scalar is present. Emitting per-layer rank/alpha
-            # bookkeeping adds hundreds of keys, and several adapter naming
-            # schemes map those scalars differently from their A/B factors.
-            factor_a = lora_a.to(factor_dtype)
-            factor_b = lora_b.to(factor_dtype)
-            payload = {
-                output_keys[0]: factor_a,
-                output_keys[1]: factor_b,
-            }
-            _save_layer_payload(tensor_file, payload, key)
-            captured = float(singular_values.double().square().sum().item())
-            truncation_residual = (max(0.0, 1.0 - captured / delta_fro_sq)**0.5) if delta_fro_sq else 0.0
-            # Reconstruction residual of the shipped factors AFTER casting to
-            # factor_dtype, so the report reflects storage precision as well as
-            # SVD truncation. `relative_residual` is the pre-cast truncation only.
-            reconstruction_residual = (
-                float((delta - factor_b.float() @ factor_a.float()).square().sum().sqrt().item()) /
-                (delta_fro_sq**0.5) if delta_fro_sq else 0.0
-            )
-            manifest["layers"][key] = {
-                "kind": "lora",
-                "shape": list(shape),
-                "tensor_file": tensor_file.name,
-                "output_keys": output_keys,
-                "rank": actual_rank,
-                "method": method,
-                "delta_frobenius_norm": delta_fro_sq**0.5,
-                "relative_residual": truncation_residual,
-                "reconstruction_relative_residual": reconstruction_residual,
-                "max_abs_delta": max_abs_delta,
-            }
-            del lora_a, lora_b, factor_a, factor_b, singular_values, payload
-        else:
-            output_key = dense_payload_key(key)
-            if config.dense_payload:
-                output_dtype = _resolve_output_dtype(config.dense_dtype, finetuned_tensor.dtype)
-                _save_layer_payload(tensor_file, {output_key: delta.to(output_dtype)}, key)
-                manifest["layers"][key] = {
-                    "kind": "diff",
-                    "shape": list(shape),
-                    "tensor_file": tensor_file.name,
-                    "output_keys": [output_key],
-                    "max_abs_delta": max_abs_delta,
-                }
-            else:
-                manifest["layers"][key] = {
-                    "kind": "skipped",
-                    "shape": list(shape),
-                    "tensor_file": None,
-                    "reason": "dense payload disabled",
-                    "max_abs_delta": max_abs_delta,
-                }
-
+        layer = _extract_tensor(key, tensor_file, base, finetuned, device, exact_patterns, config)
+        manifest["layers"][key] = layer
         _atomic_json_dump(manifest, manifest_path)
-        del delta, base_tensor, finetuned_tensor
-        if device.type == "cuda":
+        if device.type == "cuda" and layer["kind"] != "unchanged" and key in base.keys:
             torch.cuda.empty_cache()
 
 
-def _assemble_adapter(
-    out_path: Path,
-    work_dir: Path,
-    manifest: dict[str, Any],
-    metadata: dict[str, str],
-) -> None:
+def _assemble_adapter(out_path: Path, work_dir: Path, manifest: dict[str, Any], metadata: dict[str, str]) -> None:
     adapter: dict[str, torch.Tensor] = {}
     for report in tqdm(manifest["layers"].values(), desc="assembling adapter", unit="tensor"):
-        tensor_file = report.get("tensor_file")
-        if tensor_file is None:
+        if report.get("tensor_file") is None:
             continue
-        payload = load_file(str(work_dir / "tensors" / tensor_file), device="cpu")
+        payload = load_file(str(work_dir / "tensors" / report["tensor_file"]), device="cpu")
         overlap = set(adapter) & set(payload)
         if overlap:
             raise ValueError(f"Duplicate adapter keys while assembling {out_path}: {sorted(overlap)[:5]}")
@@ -718,56 +574,47 @@ def _assemble_adapter(
 
 
 def _verify_adapter(out_path: Path, manifest: dict[str, Any]) -> None:
-    expected_keys = {
-        key
-        for layer in manifest["layers"].values()
-        for key in layer.get("output_keys", [])
-    }
+    expected_keys = {key for layer in manifest["layers"].values() for key in layer.get("output_keys", [])}
     with safe_open(out_path, framework="pt") as adapter:
         actual_keys = set(adapter.keys())
         if actual_keys != expected_keys:
-            missing = sorted(expected_keys - actual_keys)
-            extra = sorted(actual_keys - expected_keys)
+            missing, extra = sorted(expected_keys - actual_keys), sorted(actual_keys - expected_keys)
             raise ValueError(f"Output key mismatch: missing={missing[:5]}, extra={extra[:5]}")
         for source_key, layer in manifest["layers"].items():
-            kind = layer["kind"]
-            shape = tuple(layer["shape"])
+            kind, shape = layer["kind"], tuple(layer["shape"])
             if kind == "lora":
-                module_name = source_key.removesuffix(".weight")
-                rank = int(layer["rank"])
+                module_name, rank = source_key.removesuffix(".weight"), int(layer["rank"])
                 a_shape = tuple(adapter.get_slice(f"{module_name}.lora_A.weight").get_shape())
                 b_shape = tuple(adapter.get_slice(f"{module_name}.lora_B.weight").get_shape())
                 if a_shape != (rank, shape[1]) or b_shape != (shape[0], rank):
                     raise ValueError(f"Invalid factor shapes for {source_key}: A={a_shape}, B={b_shape}")
             elif kind in {"diff", "set_weight", "set_param"}:
-                output_key = layer["output_keys"][0]
-                output_shape = tuple(adapter.get_slice(output_key).get_shape())
+                output_shape = tuple(adapter.get_slice(layer["output_keys"][0]).get_shape())
                 if output_shape != shape:
                     raise ValueError(f"Invalid dense payload shape for {source_key}: {output_shape} != {shape}")
 
 
+def _count_kinds(manifest: dict[str, Any]) -> Counter[str]:
+    return Counter(layer["kind"] for layer in manifest["layers"].values())
+
+
 def _build_report(manifest: dict[str, Any], out_path: Path) -> dict[str, Any]:
-    counts: dict[str, int] = {}
-    delta_energy = 0.0
-    residual_energy = 0.0
-    reconstruction_energy = 0.0
+    delta_energy = residual_energy = reconstruction_energy = 0.0
     for layer in manifest["layers"].values():
-        kind = layer["kind"]
-        counts[kind] = counts.get(kind, 0) + 1
-        if kind == "lora":
+        if layer["kind"] == "lora":
             norm = float(layer["delta_frobenius_norm"])
             residual = float(layer["relative_residual"])
             reconstruction = float(layer.get("reconstruction_relative_residual", residual))
             delta_energy += norm * norm
             residual_energy += (norm * residual)**2
             reconstruction_energy += (norm * reconstruction)**2
-    weighted_residual = (residual_energy / delta_energy)**0.5 if delta_energy else 0.0
-    weighted_reconstruction = (reconstruction_energy / delta_energy)**0.5 if delta_energy else 0.0
+    weighted_residual, weighted_reconstruction = ((energy / delta_energy)**0.5 if delta_energy else 0.0
+                                                  for energy in (residual_energy, reconstruction_energy))
     return {
         "format": FORMAT_VERSION,
         "adapter": str(out_path.resolve()),
         "adapter_size_bytes": out_path.stat().st_size,
-        "counts": counts,
+        "counts": dict(_count_kinds(manifest)),
         "factorized_weighted_relative_residual": weighted_residual,
         "factorized_weighted_reconstruction_relative_residual": weighted_reconstruction,
         "residual_note": (
@@ -834,39 +681,36 @@ def extract_lora_adapter(
         effective_work_dir = out_path.parent / f".{out_path.name}.work"
 
     with _open_readers(base, ft, base_revision, ft_revision, reader_load_mode) as (base_reader, finetuned_reader):
-        if resume and (not isinstance(base_reader, IndexedSafetensorsReader)
-                       or not isinstance(finetuned_reader, IndexedSafetensorsReader)):
+        if resume and not all(isinstance(r, IndexedSafetensorsReader) for r in (base_reader, finetuned_reader)):
             raise ValueError("--resume requires indexed safetensors so checkpoint identity can be validated")
         _validate_key_sets(base_reader, finetuned_reader)
         _validate_exact_patterns(exact_tensor_patterns, finetuned_reader.keys)
-        config = ExtractionConfig(
-            base_source=base_reader.source,
-            finetuned_source=finetuned_reader.source,
-            base_fingerprint=base_reader.fingerprint,
-            finetuned_fingerprint=finetuned_reader.fingerprint,
-            rank=rank,
-            full_rank=full_rank,
-            min_delta=min_delta,
-            device=str(torch.device(device)),
-            svd_method=svd_method,
-            randomized_q=randomized_q,
-            oversample=oversample,
-            niter=niter,
-            seed=seed,
-            factor_dtype=str(_torch_dtype(factor_dtype)).removeprefix("torch."),
-            dense_dtype=dense_dtype,
-            replacement_dtype=replacement_dtype,
-            dense_payload=dense_payload,
-            exact_tensor_patterns=tuple(exact_tensor_patterns),
-        )
+        config = {
+            "base_source": base_reader.source,
+            "finetuned_source": finetuned_reader.source,
+            "base_fingerprint": base_reader.fingerprint,
+            "finetuned_fingerprint": finetuned_reader.fingerprint,
+            "rank": rank,
+            "full_rank": full_rank,
+            "min_delta": min_delta,
+            "device": str(torch.device(device)),
+            "svd_method": svd_method,
+            "randomized_q": randomized_q,
+            "oversample": oversample,
+            "niter": niter,
+            "seed": seed,
+            "factor_dtype": str(_torch_dtype(factor_dtype)).removeprefix("torch."),
+            "dense_dtype": dense_dtype,
+            "replacement_dtype": replacement_dtype,
+            "dense_payload": dense_payload,
+            "exact_tensor_patterns": list(exact_tensor_patterns),
+        }
         manifest_path, manifest = _prepare_work_dir(effective_work_dir, config, resume)
         _extract_layers(base_reader, finetuned_reader, effective_work_dir, manifest_path, manifest, config)
         base_reader.assert_unchanged()
         finetuned_reader.assert_unchanged()
 
-    counts: dict[str, int] = {}
-    for layer in manifest["layers"].values():
-        counts[layer["kind"]] = counts.get(layer["kind"], 0) + 1
+    counts = _count_kinds(manifest)
     metadata = {
         "format": FORMAT_VERSION,
         "base_model": base,
@@ -879,30 +723,28 @@ def extract_lora_adapter(
         "randomized_q": str(randomized_q) if randomized_q is not None else "automatic",
         "niter": str(niter),
         "seed": str(seed),
-        "factor_dtype": config.factor_dtype,
+        "factor_dtype": config["factor_dtype"],
         "dense_diff_dtype": dense_dtype,
         "replacement_dtype": replacement_dtype,
-        "lora_layers": str(counts.get("lora", 0)),
-        "diff_tensors": str(counts.get("diff", 0)),
-        "set_weight_tensors": str(counts.get("set_weight", 0)),
-        "set_param_tensors": str(counts.get("set_param", 0)),
-        "dropped_unchanged": str(counts.get("unchanged", 0)),
+        "lora_layers": str(counts["lora"]),
+        "diff_tensors": str(counts["diff"]),
+        "set_weight_tensors": str(counts["set_weight"]),
+        "set_param_tensors": str(counts["set_param"]),
+        "dropped_unchanged": str(counts["unchanged"]),
         "application": "W = W_base + lora_B @ lora_A; then dense diffs added and replacements assigned",
     }
     _assemble_adapter(out_path, effective_work_dir, manifest, metadata)
     _verify_adapter(out_path, manifest)
-    report = _build_report(manifest, out_path)
     report_path = out_path.with_suffix(out_path.suffix + ".report.json")
-    _atomic_json_dump(report, report_path)
+    _atomic_json_dump(_build_report(manifest, out_path), report_path)
     LOG.info("Saved adapter to %s (%.2f GiB); report=%s", out_path, out_path.stat().st_size / 2**30, report_path)
 
     if not keep_work_dir:
         _clear_work_dir(effective_work_dir)
-        with suppress(OSError):
-            effective_work_dir.rmdir()
-        if work_root is not None:
-            with suppress(OSError):
-                work_root.rmdir()
+        for directory in (effective_work_dir, work_root):
+            if directory is not None:
+                with suppress(OSError):
+                    directory.rmdir()
     return out_path
 
 
@@ -944,34 +786,9 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
-    args = parse_args()
-    extract_lora_adapter(
-        base=args.base,
-        ft=args.ft,
-        out=args.out,
-        rank=args.rank,
-        full_rank=args.full_rank,
-        min_delta=args.min_delta,
-        checkpoint=args.checkpoint,
-        resume=args.resume,
-        log_level=args.log_level,
-        dense_payload=args.dense_payload,
-        base_revision=args.base_revision,
-        ft_revision=args.ft_revision,
-        load_mode=args.load_mode,
-        device=args.device,
-        svd_method=args.svd_method,
-        randomized_q=args.randomized_q,
-        oversample=args.oversample,
-        niter=args.niter,
-        seed=args.seed,
-        factor_dtype=args.factor_dtype,
-        dense_dtype=args.dense_dtype,
-        replacement_dtype=args.replacement_dtype,
-        exact_tensor_patterns=args.exact_tensor_pattern,
-        work_dir=args.work_dir,
-        keep_work_dir=args.keep_work_dir,
-    )
+    options = vars(parse_args())
+    options["exact_tensor_patterns"] = options.pop("exact_tensor_pattern")
+    extract_lora_adapter(**options)
 
 
 if __name__ == "__main__":

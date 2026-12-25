@@ -1,4 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
+"""FP8 (e4m3) quantization-aware *training* linear method (straight-through estimator).
+
+The weight stays a trainable bf16/fp32 master that ``_LinearFWD8BWD16Fn`` fake-quantizes
+to FP8 on every forward, with a full-precision backward, so no conversion step is needed.
+Unlike ``nvfp4_qat_train_config`` this needs no flashinfer and runs on any sm89+ GPU (and
+older ones via a bf16 fake-quant fallback), not just Blackwell.
+"""
 import logging
 from typing import Any
 

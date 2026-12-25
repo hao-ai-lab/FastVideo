@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from: https://github.com/vllm-project/vllm/blob/main/vllm/distributed/device_communicators/cpu_communicator.py
 import os
-from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -34,6 +33,11 @@ class CpuCommunicator(DeviceCommunicatorBase):
         return input_
 
     def gather(self, input_: torch.Tensor, dst: int = 0, dim: int = -1) -> torch.Tensor | None:
+        """
+        NOTE: We assume that the input tensor is on the same device across
+        all the ranks.
+        NOTE: `dst` is the local rank of the destination rank.
+        """
         ndim = input_.dim()
         assert -ndim <= dim < ndim, f"Invalid dim ({dim}) for input tensor with shape {input_.size()}"
         axis = dim + ndim if dim < 0 else dim
@@ -45,6 +49,9 @@ class CpuCommunicator(DeviceCommunicatorBase):
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         axis = dim + input_.dim() if dim < 0 else dim
         shape = input_.size()
+        # NOTE: we have to use concat-style all-gather here,
+        # stack-style all-gather has compatibility issues with
+        # torch.compile . see https://github.com/pytorch/pytorch/issues/138795
         gathered = torch.empty((shape[0] * self.world_size, *shape[1:]), dtype=input_.dtype, device=input_.device)
         self.dist_module.all_gather_into_tensor(gathered, input_, group=self.device_group)
         target_shape = (*shape[:axis], self.world_size * shape[axis], *shape[axis + 1:])
@@ -66,7 +73,7 @@ class _CPUSHMDistributed:
         dist.barrier(self.communicator.device_group)
         return int(handle)
 
-    def all_reduce(self, input: torch.Tensor, group: ProcessGroup | None = None, op: Any = None) -> None:
+    def all_reduce(self, input: torch.Tensor, group: ProcessGroup | None = None) -> None:
         torch.ops._C.shm_allreduce(self.handle, input)
 
     def gather(
@@ -76,6 +83,7 @@ class _CPUSHMDistributed:
         dst: int = -1,
         group: ProcessGroup | None = None,
     ) -> None:
+        # Note: different from the torch gather, here we use local dst rank.
         torch.ops._C.shm_gather(self.handle, input, gather_list, dist.get_group_rank(group, dst))
 
     def all_gather_into_tensor(

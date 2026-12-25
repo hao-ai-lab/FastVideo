@@ -1,4 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Generic FP8 quantization backed by ``torch._scaled_mm``.
+
+Matches linear layers by suffix (``to_q/k/v/to_out``, ``ffn.fc_in/fc_out``).
+Supports per-tensor (default, fast) and per-channel (higher accuracy) granularity.
+On sm89 the per-channel path runs the per-tensor GEMM plus a Triton scale epilogue
+(``fp8_kernels``), since torch's rowwise-scaled kernel there is slower than bf16.
+Falls back to bf16 dequant on GPUs older than sm89.
+"""
 from __future__ import annotations
 
 import gc
@@ -20,28 +28,42 @@ from fastvideo.models.utils import set_weight_attrs
 logger = logging.getLogger(__name__)
 
 FP8_DTYPE = torch.float8_e4m3fn
-FP8_MAX = float(torch.finfo(FP8_DTYPE).max)
+FP8_MAX = float(torch.finfo(FP8_DTYPE).max)  # 448.0
 FP8_MIN_SCALE = 1.0 / (FP8_MAX * 512.0)
 
+# Wan's "to_q"/"to_k"/"to_v" also substring-match Kandinsky5's "to_query"/
+# "to_key"/"to_value", so only Kandinsky5's out-projection and FFN names need
+# to be listed explicitly below.
 _FP8_SUFFIXES = (
     "ffn.fc_in",
     "ffn.fc_out",
+    # MiniMax-H3 blocks name their MLP ``ff``.
     "ff.fc_in",
     "ff.fc_out",
     "to_q",
     "to_k",
     "to_v",
     "to_out",
+    # Kandinsky5
     "self_attention.out_layer",
     "cross_attention.out_layer",
     "feed_forward.mlp.fc_in",
     "feed_forward.mlp.fc_out",
 )
-# Only CDNA4 (gfx950) exposes OCP float8_e4m3fn scaled_mm on ROCm; CDNA3 only supports fnuz.
+
+# ROCm parts whose hipBLASLt exposes an OCP ``float8_e4m3fn`` scaled GEMM. CDNA3
+# (MI300, gfx942) only has the ``fnuz`` FP8 formats, which this module does not
+# produce, so it takes the bf16 dequant fallback like a pre-sm89 CUDA GPU.
 _ROCM_FP8_ARCHES = frozenset({"gfx950"})
 
 
 def _supports_fp8_compute() -> bool:
+    """Whether the active device supports FP8 ``_scaled_mm``.
+
+    CUDA needs sm89+. On ROCm ``torch.cuda.get_device_capability`` reports the
+    GFX generation (gfx942 -> (9, 4), gfx950 -> (9, 5)), so the sm89 test would
+    admit every CDNA part; the e4m3fn ``_scaled_mm`` only runs on CDNA4.
+    """
     if not torch.cuda.is_available():
         return False
     if getattr(torch.version, "hip", None):
@@ -60,6 +82,7 @@ def _rowwise_scaled_mm_is_slow() -> bool:
 
 
 def _quantize_tensorwise(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Returns ``(x_fp8 [M, K], x_scale [1] float32)``."""
     if triton_quant_available(x_2d):
         return quantize_tensorwise_fused(x_2d)
     scale = (x_2d.abs().amax().float() / FP8_MAX).clamp(min=FP8_MIN_SCALE)
@@ -68,6 +91,9 @@ def _quantize_tensorwise(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
 
 
 def _quantize_rowwise(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Returns ``(x_fp8 [M, K], x_scale [M, 1] float32)``."""
+    # The NaN-preserving fused kernel runs on every GPU with a recent Triton; the
+    # sm89 kernel from fp8_kernels stays as the fast path where it cannot run.
     if triton_quant_available(x_2d):
         return quantize_rowwise_fused(x_2d)
     if x_2d.is_cuda and _rowwise_scaled_mm_is_slow():
@@ -80,6 +106,8 @@ def _quantize_rowwise(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 class FP8QuantizeMethod(QuantizeMethodBase):
+    """``'tensor'``: per-tensor weight and activation scales, the fast tensorwise ``_scaled_mm`` path.
+    ``'channel'``: per-output-channel weight and per-token activation scales, more accurate but slower."""
 
     def __init__(self, granularity: str = "tensor"):
         super().__init__()
@@ -194,7 +222,7 @@ class FP8Config(QuantizationConfig):
 
 
 def convert_model_to_fp8(model: torch.nn.Module) -> None:
-    from torch.distributed.tensor import DTensor
+    from torch.distributed.tensor import DTensor  # type: ignore
 
     with torch.no_grad():
         for mod in model.modules():
@@ -204,7 +232,7 @@ def convert_model_to_fp8(model: torch.nn.Module) -> None:
             weight = getattr(mod, "weight", None)
             if weight is None:
                 continue
-            local_w = weight.to_local() if isinstance(weight, DTensor) else weight
+            local_w = weight.to_local() if isinstance(weight, DTensor) else weight  # type: ignore[arg-type]
             if getattr(qm, "granularity", "tensor") == "channel":
                 peak = local_w.detach().abs().amax(dim=1).nan_to_num().float()
                 scale = (peak / FP8_MAX).clamp(min=FP8_MIN_SCALE)
@@ -218,6 +246,9 @@ def convert_model_to_fp8(model: torch.nn.Module) -> None:
             popped = mod._parameters.pop("weight", None)
             if popped is not None:
                 popped.grad = None
+            # Drop every reference now so no dense weight outlives its layer or the empty_cache below.
+            del popped, weight, local_w, peak, scale, q_w
+
     gc.collect()
     torch.cuda.empty_cache()
 

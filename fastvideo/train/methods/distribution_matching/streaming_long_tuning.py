@@ -13,12 +13,13 @@ import torch.distributed as dist
 from fastvideo.logger import init_logger
 from fastvideo.models.utils import pred_noise_to_pred_video
 from fastvideo.train.methods.base import LogScalar
-from fastvideo.train.methods.distribution_matching.self_forcing import (
-    SelfForcingMethod, )
+from fastvideo.train.methods.distribution_matching.self_forcing import SelfForcingMethod
 from fastvideo.train.models.base import CausalModelBase
 from fastvideo.train.utils.config import get_optional_float, get_optional_int
 
 logger = init_logger(__name__)
+
+_StepResult = tuple[dict[str, torch.Tensor], dict[str, Any], dict[str, LogScalar]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,169 +65,75 @@ def _as_bool(raw: Any, *, where: str) -> bool:
 
 
 def _as_int(raw: Any, *, where: str) -> int:
-    if isinstance(raw, bool):
-        raise ValueError(f"Expected int at {where}, got bool")
-    if isinstance(raw, int):
-        return int(raw)
-    if isinstance(raw, float) and raw.is_integer():
-        return int(raw)
-    if isinstance(raw, str) and raw.strip():
-        return int(raw)
-    raise ValueError(f"Expected int at {where}, got {type(raw).__name__}")
+    value = get_optional_int({"raw": raw}, "raw", where=where)
+    if value is None:
+        raise ValueError(f"Expected int at {where}, got NoneType")
+    return value
 
 
-def parse_multi_phased_distill_schedule(
-    raw: Any,
-    *,
-    default_num_latent_t: int,
-    default_streaming_chunk_size: int | None = None,
-    default_streaming_max_length: int | None = None,
-) -> list[DistillStage]:
+def parse_multi_phased_distill_schedule(raw: Any,
+                                        *,
+                                        default_num_latent_t: int,
+                                        default_streaming_chunk_size: int | None = None,
+                                        default_streaming_max_length: int | None = None) -> list[DistillStage]:
     """Parse a compact/list multi-stage schedule.
 
-    Preferred YAML form:
-
-    ``[{stage: self_forcing, end_step: 700, num_latent_t: 21}, ...]``
-
-    Compact string form accepts ``"700:21,3000:240"`` and treats the
-    first stage as non-streaming self-forcing and later stages as streaming.
+    Preferred YAML form: ``[{stage: self_forcing, end_step: 700, num_latent_t: 21}, ...]``. The compact string form
+    ``"700:21,3000:240"`` treats the first stage as non-streaming self-forcing and later stages as streaming.
     """
-
+    root = "multi_phased_distill_schedule"
     if raw is None or raw == "":
-        max_length = default_streaming_max_length or default_num_latent_t
-        return [
-            DistillStage(
-                name="streaming_long",
-                start_step=0,
-                end_step=None,
-                num_latent_t=int(max_length),
-                streaming_training=True,
-                streaming_chunk_size=default_streaming_chunk_size,
-                streaming_max_length=int(max_length),
-            )
-        ]
+        max_length = int(default_streaming_max_length or default_num_latent_t)
+        return [DistillStage("streaming_long", 0, None, max_length, True, default_streaming_chunk_size, max_length)]
 
     stages: list[DistillStage] = []
     previous_end = 0
-
+    end_step: int | None
     if isinstance(raw, str):
-        parts = [part.strip() for part in raw.split(",") if part.strip()]
-        for idx, part in enumerate(parts):
+        for idx, part in enumerate(p.strip() for p in raw.split(",") if p.strip()):
             fields = [field.strip() for field in part.split(":")]
-            end_step: int | None
-            if len(fields) == 2:
-                start_step = previous_end
-                end_step = _as_int(
-                    fields[0],
-                    where="multi_phased_distill_schedule.end_step",
-                )
-                num_latent_t = _as_int(
-                    fields[1],
-                    where="multi_phased_distill_schedule.num_latent_t",
-                )
-            elif len(fields) == 3:
-                start_step = _as_int(
-                    fields[0],
-                    where="multi_phased_distill_schedule.start_step",
-                )
-                end_step = _as_int(
-                    fields[1],
-                    where="multi_phased_distill_schedule.end_step",
-                )
-                num_latent_t = _as_int(
-                    fields[2],
-                    where="multi_phased_distill_schedule.num_latent_t",
-                )
-            else:
-                raise ValueError("multi_phased_distill_schedule string entries must be "
-                                 "'end_step:num_latent_t' or 'start:end:num_latent_t', "
-                                 f"got {part!r}")
+            if len(fields) not in (2, 3):
+                raise ValueError(f"{root} string entries must be 'end_step:num_latent_t' or "
+                                 f"'start:end:num_latent_t', got {part!r}")
+            start_step = previous_end if len(fields) == 2 else _as_int(fields[0], where=f"{root}.start_step")
+            end_step = _as_int(fields[-2], where=f"{root}.end_step")
+            num_latent_t = _as_int(fields[-1], where=f"{root}.num_latent_t")
             streaming = idx > 0
             stages.append(
-                DistillStage(
-                    name="streaming_long" if streaming else "self_forcing",
-                    start_step=start_step,
-                    end_step=end_step,
-                    num_latent_t=num_latent_t,
-                    streaming_training=streaming,
-                    streaming_chunk_size=(default_streaming_chunk_size if streaming else None),
-                    streaming_max_length=num_latent_t if streaming else None,
-                ))
+                DistillStage("streaming_long" if streaming else "self_forcing", start_step, end_step, num_latent_t,
+                             streaming, default_streaming_chunk_size if streaming else None,
+                             num_latent_t if streaming else None))
             previous_end = end_step
     elif isinstance(raw, list | tuple):
-        for idx, stage_raw in enumerate(raw):
-            if not isinstance(stage_raw, dict):
-                raise ValueError("multi_phased_distill_schedule list entries must be dicts")
-            name = str(stage_raw.get("stage", "") or stage_raw.get("name", "")).strip()
-            streaming_raw = stage_raw.get("streaming_training", None)
+        for idx, item in enumerate(raw):
+            if not isinstance(item, dict):
+                raise ValueError(f"{root} list entries must be dicts")
+            where = f"{root}[{idx}]"
+            name = str(item.get("stage", "") or item.get("name", "")).strip()
+            streaming_raw = item.get("streaming_training")
             if streaming_raw is None:
                 streaming = name in {"streaming_long", "long", "streaming"}
             else:
-                streaming = _as_bool(
-                    streaming_raw,
-                    where=f"multi_phased_distill_schedule[{idx}].streaming_training",
-                )
-            if not name:
-                name = "streaming_long" if streaming else "self_forcing"
-
-            start_step = _as_int(
-                stage_raw.get("start_step", previous_end),
-                where=f"multi_phased_distill_schedule[{idx}].start_step",
-            )
-            end_raw = stage_raw.get("end_step", None)
-            end_step = (None if end_raw is None else _as_int(
-                end_raw,
-                where=f"multi_phased_distill_schedule[{idx}].end_step",
-            ))
-            num_latent_t = _as_int(
-                stage_raw.get(
-                    "num_latent_t",
-                    stage_raw.get(
-                        "streaming_max_length",
-                        stage_raw.get("max_length", default_num_latent_t),
-                    ),
-                ),
-                where=f"multi_phased_distill_schedule[{idx}].num_latent_t",
-            )
-            streaming_max = stage_raw.get("streaming_max_length", None)
-            chunk_size = stage_raw.get("streaming_chunk_size", None)
-            min_new = stage_raw.get("streaming_min_new_frame", None)
-            fixed_overlap = stage_raw.get("streaming_fixed_overlap_latents", None)
+                streaming = _as_bool(streaming_raw, where=f"{where}.streaming_training")
+            start_step = _as_int(item.get("start_step", previous_end), where=f"{where}.start_step")
+            end_step = get_optional_int(item, "end_step", where=f"{where}.end_step")
+            num_latent_t = _as_int(item.get(
+                "num_latent_t", item.get("streaming_max_length", item.get("max_length", default_num_latent_t))),
+                                   where=f"{where}.num_latent_t")
+            optional = {
+                key: get_optional_int(item, key, where=f"{where}.{key}")
+                for key in ("streaming_chunk_size", "streaming_max_length", "streaming_min_new_frame",
+                            "streaming_fixed_overlap_latents")
+            }
             stages.append(
-                DistillStage(
-                    name=name,
-                    start_step=start_step,
-                    end_step=end_step,
-                    num_latent_t=num_latent_t,
-                    streaming_training=streaming,
-                    streaming_chunk_size=(None if chunk_size is None else _as_int(
-                        chunk_size,
-                        where=("multi_phased_distill_schedule"
-                               f"[{idx}].streaming_chunk_size"),
-                    )),
-                    streaming_max_length=(None if streaming_max is None else _as_int(
-                        streaming_max,
-                        where=("multi_phased_distill_schedule"
-                               f"[{idx}].streaming_max_length"),
-                    )),
-                    streaming_min_new_frame=(None if min_new is None else _as_int(
-                        min_new,
-                        where=("multi_phased_distill_schedule"
-                               f"[{idx}].streaming_min_new_frame"),
-                    )),
-                    streaming_fixed_overlap_latents=(None if fixed_overlap is None else _as_int(
-                        fixed_overlap,
-                        where=("multi_phased_distill_schedule"
-                               f"[{idx}].streaming_fixed_overlap_latents"),
-                    )),
-                ))
+                DistillStage(name or ("streaming_long" if streaming else "self_forcing"), start_step, end_step,
+                             num_latent_t, streaming, **optional))
             if end_step is not None:
                 previous_end = end_step
     else:
-        raise ValueError("multi_phased_distill_schedule must be a list, string, or empty")
-
+        raise ValueError(f"{root} must be a list, string, or empty")
     if not stages:
-        raise ValueError("multi_phased_distill_schedule produced no stages")
+        raise ValueError(f"{root} produced no stages")
 
     previous_end = 0
     for stage in stages:
@@ -237,435 +144,199 @@ def parse_multi_phased_distill_schedule(
         if stage.num_latent_t <= 0:
             raise ValueError("Distillation stage num_latent_t must be positive")
         if stage.streaming_training:
-            max_length = stage.streaming_max_length or stage.num_latent_t
             chunk_size = stage.streaming_chunk_size or default_streaming_chunk_size
-            if max_length <= 0:
+            overlap = stage.streaming_fixed_overlap_latents
+            if (stage.streaming_max_length or stage.num_latent_t) <= 0:
                 raise ValueError("streaming_max_length must be positive")
             if chunk_size is None or chunk_size <= 0:
                 raise ValueError("streaming_chunk_size must be positive")
-            if stage.streaming_fixed_overlap_latents is not None:
-                if stage.streaming_fixed_overlap_latents < 0:
-                    raise ValueError("streaming_fixed_overlap_latents must be non-negative")
-                if stage.streaming_fixed_overlap_latents >= chunk_size:
-                    raise ValueError("streaming_fixed_overlap_latents must be smaller than "
-                                     "streaming_chunk_size")
+            if overlap is not None and overlap < 0:
+                raise ValueError("streaming_fixed_overlap_latents must be non-negative")
+            if overlap is not None and overlap >= chunk_size:
+                raise ValueError("streaming_fixed_overlap_latents must be smaller than streaming_chunk_size")
         if stage.end_step is not None:
             previous_end = stage.end_step
     return stages
 
 
-def select_distill_stage(
-    stages: list[DistillStage],
-    iteration: int,
-) -> DistillStage:
+def select_distill_stage(stages: list[DistillStage], iteration: int) -> DistillStage:
     """Select the active stage for ``iteration``."""
-
     step = int(iteration)
     for stage in stages:
-        if stage.end_step is None:
-            if step >= stage.start_step:
-                return stage
-        elif stage.start_step <= step < stage.end_step:
+        if stage.start_step <= step and (stage.end_step is None or step < stage.end_step):
             return stage
     return stages[-1]
+
+
+def _is_main_rank() -> bool:
+    return not dist.is_initialized() or dist.get_rank() == 0
 
 
 class StreamingLongTuningMethod(SelfForcingMethod):
     """Two-stage MatrixGame/LongLive-style self-forcing method.
 
-    Stage 1 uses the existing full self-forcing rollout over a short latent
-    horizon. Stage 2 uses a persistent streaming sequence and trains on chunks
-    generated with the causal student cache.
+    Stage 1 uses the existing full self-forcing rollout over a short latent horizon. Stage 2 uses a persistent
+    streaming sequence and trains on chunks generated with the causal student cache.
     """
 
-    def __init__(
-        self,
-        *,
-        cfg: Any,
-        role_models: dict[str, Any],
-    ) -> None:
-        pipeline_config = getattr(cfg.training, "pipeline_config", None)
-        vae_config = getattr(pipeline_config, "vae_config", None)
+    def __init__(self, *, cfg: Any, role_models: dict[str, Any]) -> None:
+        vae_config = getattr(getattr(cfg.training, "pipeline_config", None), "vae_config", None)
         if vae_config is not None:
             vae_config.load_encoder = True
             vae_config.load_decoder = True
-
         super().__init__(cfg=cfg, role_models=role_models)
         if not isinstance(self.student, CausalModelBase):
             raise ValueError("StreamingLongTuningMethod requires a causal student")
 
-        mcfg = self.method_config
-        default_chunk = get_optional_int(
-            mcfg,
-            "streaming_chunk_size",
-            where="method.streaming_chunk_size",
-        )
-        default_max = get_optional_int(
-            mcfg,
-            "streaming_max_length",
-            where="method.streaming_max_length",
-        )
         default_num_latent_t = int(self.training_config.data.num_latent_t)
         self._distill_stages = parse_multi_phased_distill_schedule(
-            mcfg.get("multi_phased_distill_schedule", None),
+            self.method_config.get("multi_phased_distill_schedule"),
             default_num_latent_t=default_num_latent_t,
-            default_streaming_chunk_size=default_chunk,
-            default_streaming_max_length=default_max,
-        )
+            default_streaming_chunk_size=self._optional_int("streaming_chunk_size"),
+            default_streaming_max_length=self._optional_int("streaming_max_length"))
         self._streaming_state: _StreamingState | None = None
-        self._streaming_anchor_inject_k = int(
-            get_optional_int(
-                mcfg,
-                "streaming_anchor_inject_k",
-                where="method.streaming_anchor_inject_k",
-            ) or 1)
+        self._streaming_anchor_inject_k = int(self._optional_int("streaming_anchor_inject_k") or 1)
         if self._streaming_anchor_inject_k < 1:
             raise ValueError("method.streaming_anchor_inject_k must be >= 1")
-        reencode_anchor_raw = mcfg.get("streaming_reencode_overlap_anchor", True)
-        if reencode_anchor_raw is None:
-            reencode_anchor_raw = True
-        self._streaming_reencode_overlap_anchor = _as_bool(
-            reencode_anchor_raw,
-            where="method.streaming_reencode_overlap_anchor",
-        )
-        require_full_blocks_raw = mcfg.get("streaming_require_full_blocks", False)
-        if require_full_blocks_raw is None:
-            require_full_blocks_raw = False
-        self._streaming_require_full_blocks = _as_bool(
-            require_full_blocks_raw,
-            where="method.streaming_require_full_blocks",
-        )
-        real_score_cfg_raw = mcfg.get("real_score_cfg", True)
-        if real_score_cfg_raw is None:
-            real_score_cfg_raw = True
-        self._real_score_cfg = _as_bool(
-            real_score_cfg_raw,
-            where="method.real_score_cfg",
-        )
+        self._streaming_reencode_overlap_anchor = self._bool_option("streaming_reencode_overlap_anchor", True)
+        self._streaming_require_full_blocks = self._bool_option("streaming_require_full_blocks", False)
+        self._real_score_cfg = self._bool_option("real_score_cfg", True)
         self._score_min_timestep = self._score_timestep_from_ratio("min_timestep_ratio")
         self._score_max_timestep = self._score_timestep_from_ratio("max_timestep_ratio")
 
         max_stage_latents = max(s.num_latent_t for s in self._distill_stages)
         if max_stage_latents > default_num_latent_t:
-            raise ValueError("training.data.num_latent_t must be at least the largest "
-                             "multi-stage horizon so prepared conditioning is not trimmed "
-                             "before streaming: "
-                             f"num_latent_t={default_num_latent_t}, "
-                             f"max_stage_latents={max_stage_latents}")
+            raise ValueError("training.data.num_latent_t must be at least the largest multi-stage horizon so prepared "
+                             "conditioning is not trimmed before streaming: "
+                             f"num_latent_t={default_num_latent_t}, max_stage_latents={max_stage_latents}")
 
-    def single_train_step(
-        self,
-        batch: dict[str, Any],
-        iteration: int,
-    ) -> tuple[
-            dict[str, torch.Tensor],
-            dict[str, Any],
-            dict[str, LogScalar],
-    ]:
+    def _optional_int(self, key: str) -> int | None:
+        return get_optional_int(self.method_config, key, where=f"method.{key}")
+
+    def _bool_option(self, key: str, default: bool) -> bool:
+        raw = self.method_config.get(key)
+        return default if raw is None else _as_bool(raw, where=f"method.{key}")
+
+    def single_train_step(self, batch: dict[str, Any], iteration: int) -> _StepResult:
         stage = select_distill_stage(self._distill_stages, iteration)
         if not stage.streaming_training:
             self._streaming_state = None
             return self._single_train_step_short(batch, iteration, stage)
         return self._single_train_step_streaming(batch, iteration, stage)
 
-    def _single_train_step_short(
-        self,
-        batch: dict[str, Any],
-        iteration: int,
-        stage: DistillStage,
-    ) -> tuple[
-            dict[str, torch.Tensor],
-            dict[str, Any],
-            dict[str, LogScalar],
-    ]:
-        batch = self._with_padded_first_frame_latent(
-            batch,
-            target_latent_frames=int(self.training_config.data.num_latent_t),
-        )
-        training_batch = self.student.prepare_batch(
-            batch,
-            generator=self.cuda_generator,
-            latents_source="zeros",
-        )
-        self._truncate_batch_latents(training_batch, stage.num_latent_t)
-        return self._losses_for_batch(
-            training_batch,
-            iteration,
-            stage=stage,
-            chunk_mask=None,
-        )
+    def _prepare_stage_batch(self, raw_batch: dict[str, Any], num_latent_t: int) -> Any:
+        raw_batch = self._with_padded_first_frame_latent(raw_batch,
+                                                         target_latent_frames=int(
+                                                             self.training_config.data.num_latent_t))
+        training_batch = self.student.prepare_batch(raw_batch, generator=self.cuda_generator, latents_source="zeros")
+        self._truncate_batch_latents(training_batch, num_latent_t)
+        return training_batch
 
-    def _single_train_step_streaming(
-        self,
-        batch: dict[str, Any],
-        iteration: int,
-        stage: DistillStage,
-    ) -> tuple[
-            dict[str, torch.Tensor],
-            dict[str, Any],
-            dict[str, LogScalar],
-    ]:
+    def _single_train_step_short(self, batch: dict[str, Any], iteration: int, stage: DistillStage) -> _StepResult:
+        training_batch = self._prepare_stage_batch(batch, stage.num_latent_t)
+        update_student = self._should_update_student(iteration)
+        latents = training_batch.latents
+        generator_loss = torch.zeros((), device=latents.device, dtype=latents.dtype)
+        if update_student:
+            generator_loss = self._backward_student(self._student_rollout(training_batch, with_grad=True),
+                                                    training_batch, None)
+        with torch.no_grad():
+            generator_pred_x0 = self._student_rollout(training_batch, with_grad=False)
+
+        horizon = int(stage.num_latent_t)
+        return self._finish_step(generator_pred_x0, training_batch, None, generator_loss, {},
+                                 {"active_num_latent_t": float(horizon)}, iteration, stage, update_student,
+                                 _StreamingChunkInfo(0, horizon - 1, 0, horizon - 1, horizon, 0, horizon, horizon))
+
+    def _single_train_step_streaming(self, batch: dict[str, Any], iteration: int, stage: DistillStage) -> _StepResult:
         state = self._ensure_streaming_state(batch, stage)
         update_student = self._should_update_student(iteration)
-
-        generator_loss = torch.zeros(
-            (),
-            device=state.batch.latents.device,
-            dtype=state.batch.latents.dtype,
-        )
-        student_ctx = None
+        latents = state.batch.latents
+        generator_loss = torch.zeros((), device=latents.device, dtype=latents.dtype)
         generator_outputs: dict[str, Any] = {}
-        pred_x0, chunk_mask, chunk_info = self._generate_streaming_chunk(
-            state,
-            with_grad=update_student,
-        )
+        pred_x0, chunk_mask, chunk_info = self._generate_streaming_chunk(state, with_grad=update_student)
         if update_student:
-            student_ctx = (
-                state.batch.timesteps,
-                state.batch.attn_metadata_vsa,
-            )
-            generator_loss = self._dmd_loss_masked(
-                pred_x0,
-                state.batch,
-                chunk_mask=chunk_mask,
-            )
+            generator_loss = self._backward_student(pred_x0, state.batch, chunk_mask)
             generator_outputs["dmd_latent_vis_dict"] = {
                 "generator_pred_video": pred_x0.detach(),
                 "streaming_chunk_mask": chunk_mask.detach(),
             }
-            self.student.backward(
-                generator_loss,
-                student_ctx,
-                grad_accum_rounds=self._gradient_accumulation_steps(),
-            )
-            generator_loss = generator_loss.detach()
-            student_ctx = None
-
-        fake_score_loss, critic_ctx, critic_outputs = (self._critic_flow_matching_loss_for_x0(
-            pred_x0.detach(),
-            state.batch,
-            chunk_mask=chunk_mask,
-        ))
-        self._log_train_chunk(
-            iteration=iteration,
-            stage=stage,
-            update_student=update_student,
-            chunk_info=chunk_info,
-        )
-
-        total_loss = generator_loss + fake_score_loss
-        outputs: dict[str, Any] = dict(generator_outputs)
-        outputs.update(critic_outputs)
-        outputs["_fv_backward"] = {
-            "update_student": False,
-            "student_ctx": student_ctx,
-            "critic_ctx": critic_ctx,
-        }
         metrics: dict[str, LogScalar] = {
-            "update_student": float(update_student),
-            "distill_stage_index": float(self._distill_stages.index(stage)),
             "streaming_current_length": float(state.current_length),
             "streaming_max_length": float(self._stage_max_length(stage)),
         }
-        return (
-            {
-                "total_loss": total_loss,
-                "generator_loss": generator_loss,
-                "fake_score_loss": fake_score_loss,
-            },
-            outputs,
-            metrics,
-        )
+        return self._finish_step(pred_x0.detach(), state.batch, chunk_mask, generator_loss, generator_outputs, metrics,
+                                 iteration, stage, update_student, chunk_info)
 
-    def _losses_for_batch(
-        self,
-        training_batch: Any,
-        iteration: int,
-        *,
-        stage: DistillStage,
-        chunk_mask: torch.Tensor | None,
-    ) -> tuple[
-            dict[str, torch.Tensor],
-            dict[str, Any],
-            dict[str, LogScalar],
-    ]:
-        update_student = self._should_update_student(iteration)
+    def _backward_student(self, pred_x0: torch.Tensor, batch: Any, chunk_mask: torch.Tensor | None) -> torch.Tensor:
+        """Backpropagate the DMD loss at once (its context is taken before the score forwards); returns it detached."""
+        student_ctx = (batch.timesteps, batch.attn_metadata_vsa)
+        loss = self._dmd_loss_masked(pred_x0, batch, chunk_mask=chunk_mask)
+        accum = getattr(getattr(self.training_config, "loop", None), "gradient_accumulation_steps", 1)
+        self.student.backward(loss, student_ctx, grad_accum_rounds=max(1, int(accum or 1)))
+        return loss.detach()
 
-        generator_loss = torch.zeros(
-            (),
-            device=training_batch.latents.device,
-            dtype=training_batch.latents.dtype,
-        )
-        student_ctx = None
-        if update_student:
-            generator_pred_x0 = self._student_rollout(
-                training_batch,
-                with_grad=True,
-            )
-            student_ctx = (
-                training_batch.timesteps,
-                training_batch.attn_metadata_vsa,
-            )
-            generator_loss = self._dmd_loss_masked(
-                generator_pred_x0,
-                training_batch,
-                chunk_mask=chunk_mask,
-            )
-            self.student.backward(
-                generator_loss,
-                student_ctx,
-                grad_accum_rounds=self._gradient_accumulation_steps(),
-            )
-            generator_loss = generator_loss.detach()
-            student_ctx = None
-
-        with torch.no_grad():
-            generator_pred_x0 = self._student_rollout(
-                training_batch,
-                with_grad=False,
-            )
-
-        fake_score_loss, critic_ctx, critic_outputs = (self._critic_flow_matching_loss_for_x0(
-            generator_pred_x0,
-            training_batch,
-            chunk_mask=chunk_mask,
-        ))
-
-        total_loss = generator_loss + fake_score_loss
-        outputs: dict[str, Any] = dict(critic_outputs)
-        outputs["_fv_backward"] = {
-            "update_student": False,
-            "student_ctx": student_ctx,
-            "critic_ctx": critic_ctx,
+    def _finish_step(self, critic_x0: torch.Tensor, batch: Any, chunk_mask: torch.Tensor | None,
+                     generator_loss: torch.Tensor, outputs: dict, stage_metrics: dict, iteration: int,
+                     stage: DistillStage, update_student: bool, info: _StreamingChunkInfo) -> _StepResult:
+        """Critic loss, logging and the step's return value; the student was already backpropagated."""
+        fake_score_loss, critic_ctx, critic_outputs = self._critic_flow_matching_loss_for_x0(critic_x0,
+                                                                                             batch,
+                                                                                             chunk_mask=chunk_mask)
+        if _is_main_rank():
+            logger.info(
+                "[StreamingLong] step=%s stage=%s chunk_latents=%s-%s "
+                "train_latents=%s-%s new=%s overlap=%s current_length=%s/%s "
+                "train=%s generator=%s critic=on", iteration, stage.name, info.chunk_start, info.chunk_end,
+                info.train_start, info.train_end, info.new_frames, info.overlap, info.current_length, info.max_length,
+                "generator+critic" if update_student else "critic", "on" if update_student else "off")
+        loss_map = {
+            "total_loss": generator_loss + fake_score_loss,
+            "generator_loss": generator_loss,
+            "fake_score_loss": fake_score_loss,
         }
+        backward_ctx = {"update_student": False, "student_ctx": None, "critic_ctx": critic_ctx}
         metrics: dict[str, LogScalar] = {
             "update_student": float(update_student),
             "distill_stage_index": float(self._distill_stages.index(stage)),
-            "active_num_latent_t": float(stage.num_latent_t),
+            **stage_metrics,
         }
-        self._log_train_chunk(
-            iteration=iteration,
-            stage=stage,
-            update_student=update_student,
-            chunk_info=_StreamingChunkInfo(
-                chunk_start=0,
-                chunk_end=int(stage.num_latent_t) - 1,
-                train_start=0,
-                train_end=int(stage.num_latent_t) - 1,
-                new_frames=int(stage.num_latent_t),
-                overlap=0,
-                current_length=int(stage.num_latent_t),
-                max_length=int(stage.num_latent_t),
-            ),
-        )
-        return (
-            {
-                "total_loss": total_loss,
-                "generator_loss": generator_loss,
-                "fake_score_loss": fake_score_loss,
-            },
-            outputs,
-            metrics,
-        )
+        return loss_map, {**outputs, **critic_outputs, "_fv_backward": backward_ctx}, metrics
 
-    def _gradient_accumulation_steps(self) -> int:
-        loop_config = getattr(self.training_config, "loop", None)
-        return max(1, int(getattr(loop_config, "gradient_accumulation_steps", 1) or 1))
-
-    def _student_rollout_streaming(
-        self,
-        batch: Any,
-        *,
-        with_grad: bool,
-    ) -> torch.Tensor:
-        # Short-stage rollout should respect the truncated batch length above.
-        return super()._student_rollout_streaming(batch, with_grad=with_grad)
-
-    def _ensure_streaming_state(
-        self,
-        raw_batch: dict[str, Any],
-        stage: DistillStage,
-    ) -> _StreamingState:
+    def _ensure_streaming_state(self, raw_batch: dict[str, Any], stage: DistillStage) -> _StreamingState:
         state = self._streaming_state
-        if (state is None or state.stage != stage or not self._can_generate_more(state)):
+        if state is None or state.stage != stage or state.current_length >= self._stage_max_length(state.stage):
             if state is not None:
                 self.student.clear_caches(cache_tag=state.cache_tag)
-            raw_batch = self._with_padded_first_frame_latent(
-                raw_batch,
-                target_latent_frames=int(self.training_config.data.num_latent_t),
-            )
-            training_batch = self.student.prepare_batch(
-                raw_batch,
-                generator=self.cuda_generator,
-                latents_source="zeros",
-            )
-            self._truncate_batch_latents(
-                training_batch,
-                self._stage_max_length(stage),
-            )
+            training_batch = self._prepare_stage_batch(raw_batch, self._stage_max_length(stage))
             cache_tag = f"streaming_long_{id(training_batch)}"
             self.student.clear_caches(cache_tag=cache_tag)
-            state = _StreamingState(
-                stage=stage,
-                batch=training_batch,
-                current_length=0,
-                previous_latents=None,
-                cache_tag=cache_tag,
-            )
+            state = _StreamingState(stage=stage, batch=training_batch, cache_tag=cache_tag)
             self._streaming_state = state
         return state
 
-    def _with_padded_first_frame_latent(
-        self,
-        raw_batch: dict[str, Any],
-        *,
-        target_latent_frames: int,
-    ) -> dict[str, Any]:
-        first_frame_latent = raw_batch.get("first_frame_latent")
-        if first_frame_latent is None:
+    def _with_padded_first_frame_latent(self, raw_batch: dict[str, Any], *,
+                                        target_latent_frames: int) -> dict[str, Any]:
+        first = raw_batch.get("first_frame_latent")
+        if first is None:
             return raw_batch
-        if first_frame_latent.ndim != 5:
-            raise ValueError("first_frame_latent must have shape [B, C, T, H, W], "
-                             f"got {tuple(first_frame_latent.shape)}")
-        target_latent_frames = int(target_latent_frames)
-        if first_frame_latent.shape[2] >= target_latent_frames:
+        if first.ndim != 5:
+            raise ValueError(f"first_frame_latent must have shape [B, C, T, H, W], got {tuple(first.shape)}")
+        pad_frames = int(target_latent_frames) - int(first.shape[2])
+        if pad_frames <= 0:
             return raw_batch
-
         # Long tuning passes first-frame-only MatrixGame I2V condition as a full-length latent tensor.
-        pad_frames = target_latent_frames - int(first_frame_latent.shape[2])
-        pad = torch.zeros(
-            first_frame_latent.shape[0],
-            first_frame_latent.shape[1],
-            pad_frames,
-            first_frame_latent.shape[3],
-            first_frame_latent.shape[4],
-            device=first_frame_latent.device,
-            dtype=first_frame_latent.dtype,
-        )
-        batch = dict(raw_batch)
-        batch["first_frame_latent"] = torch.cat([first_frame_latent, pad], dim=2)
-        return batch
+        pad = torch.zeros(*first.shape[:2], pad_frames, *first.shape[3:], device=first.device, dtype=first.dtype)
+        return {**raw_batch, "first_frame_latent": torch.cat([first, pad], dim=2)}
 
-    def _can_generate_more(self, state: _StreamingState) -> bool:
-        max_length = self._stage_max_length(state.stage)
-        return state.current_length < max_length
-
-    def _generate_streaming_chunk(
-        self,
-        state: _StreamingState,
-        *,
-        with_grad: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor, _StreamingChunkInfo]:
+    def _generate_streaming_chunk(self, state: _StreamingState, *,
+                                  with_grad: bool) -> tuple[torch.Tensor, torch.Tensor, _StreamingChunkInfo]:
         assert isinstance(self.student, CausalModelBase)
-
         batch = state.batch
         latents = batch.latents
         if latents is None:
             raise RuntimeError("TrainingBatch.latents is required")
-
-        device = latents.device
-        dtype = latents.dtype
-        batch_size = int(latents.shape[0])
+        device, dtype, batch_size = latents.device, latents.dtype, int(latents.shape[0])
         max_length = self._stage_max_length(state.stage)
         chunk_size = self._stage_chunk_size(state.stage)
         current = int(state.current_length)
@@ -674,585 +345,259 @@ class StreamingLongTuningMethod(SelfForcingMethod):
             raise RuntimeError("Streaming sequence has no remaining frames")
 
         if state.previous_latents is None:
-            new_frames = min(chunk_size, remaining)
-            overlap = 0
+            new_frames, overlap = min(chunk_size, remaining), 0
         else:
-            new_frames = self._select_new_frame_count(
-                state.stage,
-                remaining=remaining,
-                device=device,
-            )
-            overlap = min(
-                chunk_size - new_frames,
-                int(state.previous_latents.shape[1]),
-            )
-
+            new_frames = self._select_new_frame_count(state.stage, remaining=remaining, device=device)
+            overlap = min(chunk_size - new_frames, int(state.previous_latents.shape[1]))
         if new_frames <= 0:
             raise RuntimeError("Streaming new frame count must be positive")
         if current + new_frames > max_length:
             raise RuntimeError("Streaming chunk would exceed max length")
-
-        rollout_block_size = int(self._chunk_size)
-        if rollout_block_size <= 0:
+        block_size = int(self._chunk_size)
+        if block_size <= 0:
             raise ValueError("method.chunk_size must be positive")
-        if self._streaming_require_full_blocks and new_frames % rollout_block_size != 0:
-            raise ValueError("Streaming new-frame count must be divisible by "
-                             "method.chunk_size: "
-                             f"new_frames={new_frames}, "
-                             f"chunk_size={rollout_block_size}")
+        if self._streaming_require_full_blocks and new_frames % block_size != 0:
+            raise ValueError("Streaming new-frame count must be divisible by method.chunk_size: "
+                             f"new_frames={new_frames}, chunk_size={block_size}")
 
         denoising_steps = self._get_denoising_step_list(device)
-        num_steps = int(denoising_steps.numel())
-        noise_full = torch.randn(
-            (
-                batch_size,
-                new_frames,
-                int(latents.shape[2]),
-                int(latents.shape[3]),
-                int(latents.shape[4]),
-            ),
-            device=device,
-            dtype=dtype,
-            generator=self.cuda_generator,
-        )
-
-        block_lengths: list[int] = []
-        remaining_block_frames = int(new_frames)
-        while remaining_block_frames > 0:
-            current_block = min(rollout_block_size, remaining_block_frames)
-            block_lengths.append(current_block)
-            remaining_block_frames -= current_block
-
-        exit_indices = self._sample_exit_indices(
-            num_blocks=len(block_lengths),
-            num_steps=num_steps,
-            device=device,
-        )
-        block0_exit_idx = int(exit_indices[0])
-        denoised_from, denoised_to = self._get_self_forcing_timestep_bounds(
-            denoising_steps,
-            block0_exit_idx,
-        )
-
-        denoised_blocks: list[torch.Tensor] = []
+        noise_full = self._randn((batch_size, new_frames, *latents.shape[2:]), device, dtype)
+        block_lengths = [min(block_size, new_frames - start) for start in range(0, new_frames, block_size)]
+        exit_indices = self._sample_exit_indices(num_blocks=len(block_lengths),
+                                                 num_steps=int(denoising_steps.numel()),
+                                                 device=device)
+        timestep_bounds = self._get_self_forcing_timestep_bounds(denoising_steps, int(exit_indices[0]))
+        enable_grad = bool(with_grad) and bool(self._enable_gradient_in_rollout) and torch.is_grad_enabled()
+        blocks: list[torch.Tensor] = []
         local_start = 0
-        for block_idx, block_frames in enumerate(block_lengths):
-            block_start = current + local_start
+        for exit_idx, block_frames in zip(exit_indices, block_lengths, strict=True):
             noisy_block = noise_full[:, local_start:local_start + block_frames]
-            exit_idx = int(exit_indices[block_idx])
-            pred_x0_block: torch.Tensor | None = None
-
-            for step_idx, current_timestep in enumerate(denoising_steps):
-                timestep_block = current_timestep * torch.ones(
-                    (batch_size, block_frames),
-                    device=device,
-                    dtype=torch.float32,
-                )
-                exit_flag = step_idx == exit_idx
-                enable_grad = (bool(with_grad) and bool(self._enable_gradient_in_rollout) and torch.is_grad_enabled())
-
-                if not exit_flag:
-                    with torch.no_grad():
-                        pred_noise = self.student.predict_noise_streaming(
-                            noisy_block,
-                            timestep_block,
-                            batch,
-                            conditional=True,
-                            cache_tag=state.cache_tag,
-                            store_kv=False,
-                            cur_start_frame=block_start,
-                            cfg_uncond=self._cfg_uncond,
-                            attn_kind="vsa",
-                        )
-                        if pred_noise is None:
-                            raise RuntimeError("predict_noise_streaming returned None")
-                        pred_x0_block = pred_noise_to_pred_video(
-                            pred_noise=pred_noise.flatten(0, 1),
-                            noise_input_latent=noisy_block.flatten(0, 1),
-                            timestep=timestep_block,
-                            scheduler=self._sf_scheduler,
-                        ).unflatten(0, pred_noise.shape[:2])
-
-                    if step_idx + 1 >= num_steps:
-                        break
-                    next_timestep = denoising_steps[step_idx + 1]
-                    if self._student_sample_type == "sde":
-                        noisy_block = self._sf_add_noise(
-                            pred_x0_block,
-                            torch.randn(
-                                pred_x0_block.shape,
-                                device=device,
-                                dtype=pred_x0_block.dtype,
-                                generator=self.cuda_generator,
-                            ),
-                            next_timestep * torch.ones(
-                                (batch_size, block_frames),
-                                device=device,
-                                dtype=torch.float32,
-                            ),
-                        )
-                    else:
-                        next_timestep_block = next_timestep * torch.ones(
-                            (batch_size, block_frames),
-                            device=device,
-                            dtype=torch.float32,
-                        )
-                        sigma_cur = self._timestep_to_sigma(timestep_block).view(
-                            batch_size,
-                            block_frames,
-                            1,
-                            1,
-                            1,
-                        )
-                        sigma_next = self._timestep_to_sigma(next_timestep_block).view(
-                            batch_size,
-                            block_frames,
-                            1,
-                            1,
-                            1,
-                        )
-                        eps = (noisy_block - (1 - sigma_cur) * pred_x0_block) / sigma_cur.clamp_min(1e-8)
-                        noisy_block = (1 - sigma_next) * pred_x0_block + sigma_next * eps
-                    continue
-
-                with torch.set_grad_enabled(enable_grad):
-                    pred_noise = self.student.predict_noise_streaming(
-                        noisy_block,
-                        timestep_block,
-                        batch,
-                        conditional=True,
-                        cache_tag=state.cache_tag,
-                        store_kv=False,
-                        cur_start_frame=block_start,
-                        cfg_uncond=self._cfg_uncond,
-                        attn_kind="vsa",
-                    )
-                    if pred_noise is None:
-                        raise RuntimeError("predict_noise_streaming returned None")
-                    pred_x0_block = pred_noise_to_pred_video(
-                        pred_noise=pred_noise.flatten(0, 1),
-                        noise_input_latent=noisy_block.flatten(0, 1),
-                        timestep=timestep_block,
-                        scheduler=self._sf_scheduler,
-                    ).unflatten(0, pred_noise.shape[:2])
-                break
-
-            if pred_x0_block is None:
-                raise RuntimeError("Streaming rollout produced no block")
-            denoised_blocks.append(pred_x0_block)
-
-            with torch.no_grad():
-                context_timestep = torch.ones(
-                    (batch_size, block_frames),
-                    device=device,
-                    dtype=torch.float32,
-                ) * float(self._context_noise)
-                context_latents = self._sf_add_noise(
-                    pred_x0_block.detach(),
-                    torch.randn(
-                        pred_x0_block.shape,
-                        device=device,
-                        dtype=pred_x0_block.dtype,
-                        generator=self.cuda_generator,
-                    ),
-                    context_timestep,
-                )
-
-                _ = self.student.predict_noise_streaming(
-                    context_latents,
-                    context_timestep,
-                    batch,
-                    conditional=True,
-                    cache_tag=state.cache_tag,
-                    store_kv=True,
-                    cur_start_frame=block_start,
-                    cfg_uncond=self._cfg_uncond,
-                    attn_kind="vsa",
-                )
-
+            blocks.append(
+                self._rollout_streaming_block(noisy_block, state, denoising_steps, int(exit_idx), current + local_start,
+                                              enable_grad))
             local_start += block_frames
-
-        if not denoised_blocks:
-            raise RuntimeError("Streaming rollout produced no chunk")
-        pred_x0_chunk = torch.cat(denoised_blocks, dim=1)
-        batch.denoised_timestep_from = denoised_from
-        batch.denoised_timestep_to = denoised_to
+        pred_x0_chunk = torch.cat(blocks, dim=1)
+        batch.denoised_timestep_from, batch.denoised_timestep_to = timestep_bounds
 
         if overlap > 0 and state.previous_latents is not None:
-            overlap_latents = state.previous_latents[:, -overlap:].detach()
+            previous = state.previous_latents.detach()
             if self._streaming_reencode_overlap_anchor:
-                anchor_source = torch.cat(
-                    [state.previous_latents.detach(), pred_x0_chunk],
-                    dim=1,
-                )
-                full_chunk = self._process_first_frame_anchor(
-                    anchor_source,
-                    target_latents=chunk_size,
-                )
+                full_chunk = self._process_first_frame_anchor(torch.cat([previous, pred_x0_chunk], dim=1),
+                                                              target_latents=chunk_size)
             else:
-                full_chunk = torch.cat([overlap_latents, pred_x0_chunk], dim=1)
-            chunk_mask = torch.zeros(
-                (batch_size, chunk_size, 1, 1, 1),
-                device=device,
-                dtype=torch.bool,
-            )
+                full_chunk = torch.cat([previous[:, -overlap:], pred_x0_chunk], dim=1)
+            chunk_mask = torch.zeros((batch_size, chunk_size, 1, 1, 1), device=device, dtype=torch.bool)
             chunk_mask[:, overlap:] = True
         else:
             full_chunk = pred_x0_chunk
-            chunk_mask = torch.ones(
-                (batch_size, new_frames, 1, 1, 1),
-                device=device,
-                dtype=torch.bool,
-            )
+            chunk_mask = torch.ones((batch_size, new_frames, 1, 1, 1), device=device, dtype=torch.bool)
 
-        state.current_length = current + new_frames
-        temporal_compression_ratio = int(self.training_config.pipeline_config.vae_config.arch_config.
-                                         temporal_compression_ratio  # type: ignore[union-attr]
-                                         )
-        chunk_info = _StreamingChunkInfo(
-            chunk_start=current - overlap,
-            chunk_end=current + new_frames - 1,
-            train_start=current,
-            train_end=current + new_frames - 1,
-            new_frames=new_frames,
-            overlap=overlap,
-            current_length=state.current_length,
-            max_length=max_length,
-        )
-        score_frame_start = max(0, current - overlap)
+        end = current + new_frames
+        state.current_length = end
+        arch_config = self.training_config.pipeline_config.vae_config.arch_config  # type: ignore[union-attr]
+        frame_start = max(0, current - overlap)
+        frame_end = frame_start + int(full_chunk.shape[1])
         batch.matrixgame_streaming_chunk_info = {
-            "frame_start": score_frame_start,
-            "frame_end": score_frame_start + int(full_chunk.shape[1]),
-            "new_frame_start": int(overlap),
-            "new_frames": int(new_frames),
+            "frame_start": frame_start,
+            "frame_end": frame_end,
+            "new_frame_start": overlap,
+            "new_frames": new_frames,
             "gradient_mask": chunk_mask,
             "condition_image_latents": None,
             "condition_image_embeds": None,
-            "generator_chunk_start": int(current),
-            "generator_chunk_end": int(current + new_frames),
-            "generator_action_frame_end": int((current + new_frames - 1) * temporal_compression_ratio + 1),
-            "window_label": f"window_{score_frame_start}_{score_frame_start + int(full_chunk.shape[1])}",
+            "generator_chunk_start": current,
+            "generator_chunk_end": end,
+            "generator_action_frame_end": (end - 1) * int(arch_config.temporal_compression_ratio) + 1,
+            "window_label": f"window_{frame_start}_{frame_end}",
         }
         state.previous_latents = full_chunk.detach()[:, -chunk_size:]
+        if _is_main_rank():
+            logger.info("[StreamingLong] stage=%s start=%s new=%s overlap=%s "
+                        "blocks=%s current_length=%s/%s", state.stage.name, current, new_frames, overlap, block_lengths,
+                        end, max_length)
+        return full_chunk, chunk_mask, _StreamingChunkInfo(current - overlap, end - 1, current, end - 1, new_frames,
+                                                           overlap, end, max_length)
 
-        if not dist.is_initialized() or dist.get_rank() == 0:
-            logger.info(
-                "[StreamingLong] stage=%s start=%s new=%s overlap=%s "
-                "blocks=%s current_length=%s/%s",
-                state.stage.name,
-                current,
-                new_frames,
-                overlap,
-                block_lengths,
-                state.current_length,
-                max_length,
-            )
+    def _randn(self, shape: Any, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        return torch.randn(shape, device=device, dtype=dtype, generator=self.cuda_generator)
 
-        return full_chunk, chunk_mask, chunk_info
+    def _rollout_streaming_block(self, noisy_block: torch.Tensor, state: _StreamingState, denoising_steps: torch.Tensor,
+                                 exit_idx: int, start_frame: int, enable_grad: bool) -> torch.Tensor:
+        """Denoise one block to its exit step, then store its re-noised prediction in the KV cache."""
+        ones = torch.ones(noisy_block.shape[:2], device=noisy_block.device, dtype=torch.float32)
 
-    def _get_self_forcing_timestep_bounds(
-        self,
-        step_list: torch.Tensor,
-        exit_idx: int,
-    ) -> tuple[int | None, int | None]:
-        scheduler_timesteps = self._sf_scheduler.timesteps.to(
-            device=step_list.device,
-            dtype=torch.float32,
-        )
-        exit_idx = min(int(exit_idx), int(step_list.numel()) - 1)
-        denoising_timestep = step_list[exit_idx].to(dtype=scheduler_timesteps.dtype)
-        denoised_timestep_from = int(self.student.num_train_timesteps) - int(
-            torch.argmin(
-                (scheduler_timesteps - denoising_timestep).abs(),
-                dim=0,
-            ).item())
-        if exit_idx == int(step_list.numel()) - 1:
-            return denoised_timestep_from, 0
+        def predict(noisy: torch.Tensor, timestep: torch.Tensor, store_kv: bool) -> torch.Tensor | None:
+            return self.student.predict_noise_streaming(noisy,
+                                                        timestep,
+                                                        state.batch,
+                                                        conditional=True,
+                                                        cache_tag=state.cache_tag,
+                                                        store_kv=store_kv,
+                                                        cur_start_frame=start_frame,
+                                                        cfg_uncond=self._cfg_uncond,
+                                                        attn_kind="vsa")
 
-        next_denoising_timestep = step_list[exit_idx + 1].to(dtype=scheduler_timesteps.dtype)
-        denoised_timestep_to = int(self.student.num_train_timesteps) - int(
-            torch.argmin(
-                (scheduler_timesteps - next_denoising_timestep).abs(),
-                dim=0,
-            ).item())
-        return denoised_timestep_from, denoised_timestep_to
+        pred_x0: torch.Tensor | None = None
+        for step_idx, current_timestep in enumerate(denoising_steps):
+            timestep = current_timestep * ones
+            with torch.set_grad_enabled(enable_grad and step_idx == exit_idx):
+                pred_noise = predict(noisy_block, timestep, False)
+                if pred_noise is None:
+                    raise RuntimeError("predict_noise_streaming returned None")
+                pred_x0 = pred_noise_to_pred_video(pred_noise=pred_noise.flatten(0, 1),
+                                                   noise_input_latent=noisy_block.flatten(0, 1),
+                                                   timestep=timestep,
+                                                   scheduler=self._sf_scheduler).unflatten(0, pred_noise.shape[:2])
+            if step_idx == exit_idx or step_idx + 1 >= int(denoising_steps.numel()):
+                break
+            next_timestep = denoising_steps[step_idx + 1] * ones
+            if self._student_sample_type == "sde":
+                noise = self._randn(pred_x0.shape, pred_x0.device, pred_x0.dtype)
+                noisy_block = self._sf_add_noise(pred_x0, noise, next_timestep)
+            else:
+                sigma_cur = self._timestep_to_sigma(timestep).view(*ones.shape, 1, 1, 1)
+                sigma_next = self._timestep_to_sigma(next_timestep).view(*ones.shape, 1, 1, 1)
+                eps = (noisy_block - (1 - sigma_cur) * pred_x0) / sigma_cur.clamp_min(1e-8)
+                noisy_block = (1 - sigma_next) * pred_x0 + sigma_next * eps
+        if pred_x0 is None:
+            raise RuntimeError("Streaming rollout produced no block")
 
-    def _process_first_frame_anchor(
-        self,
-        frames: torch.Tensor,
-        *,
-        target_latents: int,
-    ) -> torch.Tensor:
+        with torch.no_grad():
+            context_timestep = ones * float(self._context_noise)
+            noise = self._randn(pred_x0.shape, pred_x0.device, pred_x0.dtype)
+            predict(self._sf_add_noise(pred_x0.detach(), noise, context_timestep), context_timestep, True)
+        return pred_x0
+
+    def _get_self_forcing_timestep_bounds(self, step_list: torch.Tensor, exit_idx: int) -> tuple[int, int]:
+        schedule = self._sf_scheduler.timesteps.to(device=step_list.device, dtype=torch.float32)
+
+        def bound(idx: int) -> int:
+            nearest = torch.argmin((schedule - step_list[idx].to(dtype=schedule.dtype)).abs(), dim=0)
+            return int(self.student.num_train_timesteps) - int(nearest.item())
+
+        last = int(step_list.numel()) - 1
+        exit_idx = min(int(exit_idx), last)
+        return bound(exit_idx), 0 if exit_idx == last else bound(exit_idx + 1)
+
+    def _process_first_frame_anchor(self, frames: torch.Tensor, *, target_latents: int) -> torch.Tensor:
         if frames.shape[1] <= 1:
             return frames
-
         process_latents = min(int(target_latents), int(frames.shape[1]))
         if process_latents <= 1:
             return frames[:, -process_latents:]
-
         vae = getattr(self.student, "vae", None)
         if vae is None:
             raise RuntimeError("Streaming first-frame anchor requires student.vae")
         self._require_vae_encoder(vae)
 
         inject_k = min(int(self._streaming_anchor_inject_k), process_latents)
-        if inject_k == 1:
-            with torch.no_grad():
-                latents_to_decode = frames[:, :-(process_latents - 1), ...]
-                decode_latents = self._denormalize_wan_latents(
-                    latents_to_decode,
-                    vae=vae,
-                )
-                pixels = vae.decode(decode_latents)
-                last_frame_pixel = pixels[:, :, -1:, :, :].float()
-                image_latent = self._encode_wan_latent(
-                    vae,
-                    last_frame_pixel,
-                    like=frames,
-                )
-
-            remaining = frames[:, -(process_latents - 1):, ...]
-            return torch.cat([image_latent, remaining], dim=1)
-
-        out_slice = frames[:, -process_latents:, ...]
+        window = frames[:, -process_latents:]
         with torch.no_grad():
-            first_k = out_slice[:, :inject_k, ...]
-            decode_latents = self._denormalize_wan_latents(
-                first_k,
-                vae=vae,
-            )
-            pixels = vae.decode(decode_latents).float()
-            new_first_k = self._encode_wan_latent(
-                vae,
-                pixels,
-                like=frames,
-            )
+            if inject_k == 1:
+                # Decode the whole history up to the anchor and re-encode only its last pixel frame as an image.
+                history = frames[:, :-(process_latents - 1)]
+                pixels = vae.decode(self._denormalize_wan_latents(history, vae=vae))[:, :, -1:]
+            else:
+                pixels = vae.decode(self._denormalize_wan_latents(window[:, :inject_k], vae=vae))
+            anchor = self._encode_wan_latent(vae, pixels.float(), like=frames)
+        return torch.cat([anchor, window[:, inject_k:]], dim=1)
 
-        remaining = out_slice[:, inject_k:, ...]
-        return torch.cat([new_first_k, remaining], dim=1)
+    def _wan_mean_std(self, vae: Any, like: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
+        cfg = getattr(vae, "config", None)
+        if cfg is None or not hasattr(cfg, "latents_mean") or not hasattr(cfg, "latents_std"):
+            return None
+        mean, std = (torch.tensor(v, device=like.device, dtype=like.dtype).view(1, -1, 1, 1, 1)
+                     for v in (cfg.latents_mean, cfg.latents_std))
+        return mean, std
 
-    def _denormalize_wan_latents(
-        self,
-        frames: torch.Tensor,
-        *,
-        vae: Any,
-    ) -> torch.Tensor:
+    def _denormalize_wan_latents(self, frames: torch.Tensor, *, vae: Any) -> torch.Tensor:
         latents = frames.permute(0, 2, 1, 3, 4).float()
-        cfg = getattr(vae, "config", None)
-        if (cfg is not None and hasattr(cfg, "latents_mean") and hasattr(cfg, "latents_std")):
-            latents_mean = torch.tensor(
-                cfg.latents_mean,
-                device=latents.device,
-                dtype=latents.dtype,
-            ).view(1, -1, 1, 1, 1)
-            latents_std = torch.tensor(
-                cfg.latents_std,
-                device=latents.device,
-                dtype=latents.dtype,
-            ).view(1, -1, 1, 1, 1)
-            return latents * latents_std + latents_mean
-
+        stats = self._wan_mean_std(vae, latents)
+        if stats is not None:
+            return latents * stats[1] + stats[0]
         if hasattr(vae, "scaling_factor"):
-            scaling_factor = self._vae_tensor_attr(
-                vae,
-                "scaling_factor",
-                like=latents,
-                default=1.0,
-            )
-            latents = latents / scaling_factor
-        shift_factor = self._vae_tensor_attr(
-            vae,
-            "shift_factor",
-            like=latents,
-            default=0.0,
-        )
-        return latents + shift_factor
+            latents = latents / self._vae_tensor_attr(vae, "scaling_factor", like=latents, default=1.0)
+        return latents + self._vae_tensor_attr(vae, "shift_factor", like=latents, default=0.0)
 
-    def _normalize_wan_latents(
-        self,
-        latents: torch.Tensor,
-        *,
-        vae: Any,
-    ) -> torch.Tensor:
-        cfg = getattr(vae, "config", None)
-        if (cfg is not None and hasattr(cfg, "latents_mean") and hasattr(cfg, "latents_std")):
-            latents_mean = torch.tensor(
-                cfg.latents_mean,
-                device=latents.device,
-                dtype=latents.dtype,
-            ).view(1, -1, 1, 1, 1)
-            latents_std = torch.tensor(
-                cfg.latents_std,
-                device=latents.device,
-                dtype=latents.dtype,
-            ).view(1, -1, 1, 1, 1)
-            return (latents - latents_mean) / latents_std
-
-        shift_factor = self._vae_tensor_attr(
-            vae,
-            "shift_factor",
-            like=latents,
-            default=0.0,
-        )
-        latents = latents - shift_factor
+    def _normalize_wan_latents(self, latents: torch.Tensor, *, vae: Any) -> torch.Tensor:
+        stats = self._wan_mean_std(vae, latents)
+        if stats is not None:
+            return (latents - stats[0]) / stats[1]
+        latents = latents - self._vae_tensor_attr(vae, "shift_factor", like=latents, default=0.0)
         if hasattr(vae, "scaling_factor"):
-            scaling_factor = self._vae_tensor_attr(
-                vae,
-                "scaling_factor",
-                like=latents,
-                default=1.0,
-            )
-            latents = latents * scaling_factor
+            latents = latents * self._vae_tensor_attr(vae, "scaling_factor", like=latents, default=1.0)
         return latents
 
-    def _encode_wan_latent(
-        self,
-        vae: Any,
-        pixels: torch.Tensor,
-        *,
-        like: torch.Tensor,
-    ) -> torch.Tensor:
+    def _encode_wan_latent(self, vae: Any, pixels: torch.Tensor, *, like: torch.Tensor) -> torch.Tensor:
         encoded = vae.encode(pixels)
+        latent_dist = getattr(encoded, "latent_dist", None)
         if isinstance(encoded, torch.Tensor):
             raw_latent = encoded
         elif hasattr(encoded, "mode"):
             raw_latent = encoded.mode()
+        elif latent_dist is not None:
+            raw_latent = latent_dist.mode() if hasattr(latent_dist, "mode") else latent_dist.mean
         else:
-            latent_dist = getattr(encoded, "latent_dist", None)
-            if latent_dist is not None:
-                raw_latent = (latent_dist.mode() if hasattr(latent_dist, "mode") else latent_dist.mean)
-            else:
-                mean = getattr(encoded, "mean", None)
-                if not isinstance(mean, torch.Tensor):
-                    raise RuntimeError("Unsupported VAE encode output")
-                raw_latent = mean
-
+            raw_latent = getattr(encoded, "mean", None)
+            if not isinstance(raw_latent, torch.Tensor):
+                raise RuntimeError("Unsupported VAE encode output")
         raw_latent = raw_latent.to(device=like.device, dtype=torch.float32)
-        normalized = self._normalize_wan_latents(
-            raw_latent,
-            vae=vae,
-        )
-        return normalized.permute(0, 2, 1, 3, 4).to(dtype=like.dtype)
+        return self._normalize_wan_latents(raw_latent, vae=vae).permute(0, 2, 1, 3, 4).to(dtype=like.dtype)
 
     def _require_vae_encoder(self, vae: Any) -> None:
         target = getattr(vae, "module", vae)
-        encoder = getattr(target, "encoder", None)
-        if encoder is None:
-            raise RuntimeError("Streaming first-frame anchor requires a VAE "
-                               "loaded with encoder weights")
-        if (getattr(target, "use_feature_cache", False) and not hasattr(target, "_enc_feat_map")):
+        if getattr(target, "encoder", None) is None:
+            raise RuntimeError("Streaming first-frame anchor requires a VAE loaded with encoder weights")
+
+        def missing_cache() -> bool:
+            return getattr(target, "use_feature_cache", False) and not hasattr(target, "_enc_feat_map")
+
+        if missing_cache():
             config = getattr(target, "config", None)
             if config is not None:
                 config.load_encoder = True
             clear_cache = getattr(target, "clear_cache", None)
             if callable(clear_cache):
                 clear_cache()
-        if (getattr(target, "use_feature_cache", False) and not hasattr(target, "_enc_feat_map")):
-            raise RuntimeError("Streaming first-frame anchor requires VAE "
-                               "encoder feature-cache buffers")
+        if missing_cache():
+            raise RuntimeError("Streaming first-frame anchor requires VAE encoder feature-cache buffers")
 
-    def _vae_tensor_attr(
-        self,
-        vae: Any,
-        name: str,
-        *,
-        like: torch.Tensor,
-        default: float,
-    ) -> torch.Tensor:
+    def _vae_tensor_attr(self, vae: Any, name: str, *, like: torch.Tensor, default: float) -> torch.Tensor:
         value = getattr(vae, name, None)
         if value is None and hasattr(vae, "module"):
             value = getattr(vae.module, name, None)
-        if value is None:
-            value = default
-        if isinstance(value, torch.Tensor):
-            return value.to(device=like.device, dtype=like.dtype)
-        return torch.tensor(value, device=like.device, dtype=like.dtype)
+        return torch.as_tensor(default if value is None else value, device=like.device, dtype=like.dtype)
 
-    def _log_train_chunk(
-        self,
-        *,
-        iteration: int,
-        stage: DistillStage,
-        update_student: bool,
-        chunk_info: _StreamingChunkInfo,
-    ) -> None:
-        if dist.is_initialized() and dist.get_rank() != 0:
-            return
-
-        generator_state = "on" if update_student else "off"
-        train_target = "generator+critic" if update_student else "critic"
-        logger.info(
-            "[StreamingLong] step=%s stage=%s chunk_latents=%s-%s "
-            "train_latents=%s-%s new=%s overlap=%s current_length=%s/%s "
-            "train=%s generator=%s critic=on",
-            iteration,
-            stage.name,
-            chunk_info.chunk_start,
-            chunk_info.chunk_end,
-            chunk_info.train_start,
-            chunk_info.train_end,
-            chunk_info.new_frames,
-            chunk_info.overlap,
-            chunk_info.current_length,
-            chunk_info.max_length,
-            train_target,
-            generator_state,
-        )
-
-    def _select_new_frame_count(
-        self,
-        stage: DistillStage,
-        *,
-        remaining: int,
-        device: torch.device,
-    ) -> int:
+    def _select_new_frame_count(self, stage: DistillStage, *, remaining: int, device: torch.device) -> int:
         chunk_size = self._stage_chunk_size(stage)
         fixed_overlap = stage.streaming_fixed_overlap_latents
         if fixed_overlap is None:
-            fixed_overlap = get_optional_int(
-                self.method_config,
-                "streaming_fixed_overlap_latents",
-                where="method.streaming_fixed_overlap_latents",
-            )
+            fixed_overlap = self._optional_int("streaming_fixed_overlap_latents")
         if fixed_overlap is not None:
-            return min(chunk_size - int(fixed_overlap), remaining)
+            return min(chunk_size - fixed_overlap, remaining)
 
         min_new = stage.streaming_min_new_frame
         if min_new is None:
-            min_new = get_optional_int(
-                self.method_config,
-                "streaming_min_new_frame",
-                where="method.streaming_min_new_frame",
-            )
-        if min_new is None:
-            min_new = chunk_size
-        min_new = max(1, int(min_new))
-
+            min_new = self._optional_int("streaming_min_new_frame")
+        min_new = max(1, chunk_size if min_new is None else min_new)
         max_new = min(chunk_size, remaining)
         if max_new <= min_new:
             return max_new
-
         # Match LongLive's step-by-num_frame_per_block selection. With the
         # official 21/18 setting this chooses 18 until the final short chunk.
-        block = int(self._chunk_size)
-        choices = list(range(min_new, max_new, block))
-        if not choices:
-            choices = [max_new]
-
-        if not dist.is_initialized() or dist.get_rank() == 0:
-            idx = torch.randint(
-                low=0,
-                high=len(choices),
-                size=(1, ),
-                device=device,
-                dtype=torch.long,
-                generator=self.cuda_generator,
-            )
+        choices = range(min_new, max_new, int(self._chunk_size))
+        if _is_main_rank():
+            idx = torch.randint(low=0,
+                                high=len(choices),
+                                size=(1, ),
+                                device=device,
+                                dtype=torch.long,
+                                generator=self.cuda_generator)
         else:
             idx = torch.empty((1, ), device=device, dtype=torch.long)
         if dist.is_initialized():
             dist.broadcast(idx, src=0)
-        return int(choices[int(idx.item())])
+        return choices[int(idx.item())]
 
     def _stage_max_length(self, stage: DistillStage) -> int:
         return int(stage.streaming_max_length or stage.num_latent_t)
@@ -1260,212 +605,111 @@ class StreamingLongTuningMethod(SelfForcingMethod):
     def _stage_chunk_size(self, stage: DistillStage) -> int:
         chunk_size = stage.streaming_chunk_size
         if chunk_size is None:
-            chunk_size = get_optional_int(
-                self.method_config,
-                "streaming_chunk_size",
-                where="method.streaming_chunk_size",
-            )
-        if chunk_size is None:
-            chunk_size = self._chunk_size
-        if int(chunk_size) <= 0:
+            chunk_size = self._optional_int("streaming_chunk_size")
+        chunk_size = int(self._chunk_size if chunk_size is None else chunk_size)
+        if chunk_size <= 0:
             raise ValueError("streaming_chunk_size must be positive")
-        return int(chunk_size)
+        return chunk_size
 
     def _truncate_batch_latents(self, batch: Any, num_latent_t: int) -> None:
         num_latent_t = int(num_latent_t)
+        for name in ("latents", "noise_latents", "noisy_model_input", "noise"):
+            value = getattr(batch, name)
+            if value is not None:
+                setattr(batch, name, value[:, :num_latent_t])
         if batch.latents is not None:
-            batch.latents = batch.latents[:, :num_latent_t]
-            batch.raw_latent_shape = (
-                int(batch.latents.shape[0]),
-                int(batch.latents.shape[2]),
-                int(batch.latents.shape[1]),
-                int(batch.latents.shape[3]),
-                int(batch.latents.shape[4]),
-            )
-        if batch.noise_latents is not None:
-            batch.noise_latents = batch.noise_latents[:, :num_latent_t]
-        if batch.noisy_model_input is not None:
-            batch.noisy_model_input = batch.noisy_model_input[:, :num_latent_t]
-        if batch.noise is not None:
-            batch.noise = batch.noise[:, :num_latent_t]
+            b, t, c, h, w = (int(n) for n in batch.latents.shape)
+            batch.raw_latent_shape = (b, c, t, h, w)
         if batch.timesteps is not None and batch.timesteps.ndim == 2:
             batch.timesteps = batch.timesteps[:, :num_latent_t]
         if batch.sigmas is not None and batch.sigmas.ndim >= 1:
-            if batch.sigmas.ndim == 1:
-                batch.sigmas = batch.sigmas[:num_latent_t]
-            else:
-                batch.sigmas = batch.sigmas[:, :num_latent_t]
-        self._rebuild_attention_metadata(batch)
+            batch.sigmas = batch.sigmas[:num_latent_t] if batch.sigmas.ndim == 1 else batch.sigmas[:, :num_latent_t]
 
-    def _rebuild_attention_metadata(self, batch: Any) -> None:
         build_metadata = getattr(self.student, "_build_attention_metadata", None)
-        if not callable(build_metadata):
-            return
-        batch.attn_metadata = None
-        batch.attn_metadata_vsa = None
-        build_metadata(batch)
-        batch.attn_metadata_vsa = copy.copy(batch.attn_metadata)
-        if batch.attn_metadata is not None:
-            batch.attn_metadata.VSA_sparsity = 0.0
+        if callable(build_metadata):
+            batch.attn_metadata = batch.attn_metadata_vsa = None
+            build_metadata(batch)
+            batch.attn_metadata_vsa = copy.copy(batch.attn_metadata)
+            if batch.attn_metadata is not None:
+                batch.attn_metadata.VSA_sparsity = 0.0
 
-    def _critic_flow_matching_loss_for_x0(
-        self,
-        generator_pred_x0: torch.Tensor,
-        batch: Any,
-        *,
-        chunk_mask: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, Any, dict[str, Any]]:
-        device = generator_pred_x0.device
-        batch_size = int(generator_pred_x0.shape[0])
-        fake_score_timestep = self._sample_score_timestep(
-            batch_size,
-            device=device,
-        )
+    def _noised_for_score(self, x0: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``(timestep, noise, noisy x0)``; the timestep is drawn before the noise."""
+        timestep = self._sample_score_timestep(int(x0.shape[0]), device=x0.device)
+        noise = self._randn(x0.shape, x0.device, x0.dtype)
+        return timestep, noise, self._sf_add_noise(x0, noise, timestep)
 
-        noise = torch.randn(
-            generator_pred_x0.shape,
-            device=device,
-            dtype=generator_pred_x0.dtype,
-            generator=self.cuda_generator,
-        )
-        noisy_x0 = self._sf_add_noise(generator_pred_x0, noise, fake_score_timestep)
-
-        pred_noise = self.critic.predict_noise(
-            noisy_x0,
-            fake_score_timestep,
-            batch,
-            conditional=True,
-            cfg_uncond=self._cfg_uncond,
-            attn_kind="dense",
-        )
-        target = noise - generator_pred_x0
-        flow_matching_loss = self._masked_mean(
-            (pred_noise - target)**2,
-            chunk_mask,
-        )
-
+    def _critic_flow_matching_loss_for_x0(self, generator_pred_x0: torch.Tensor, batch: Any, *,
+                                          chunk_mask: torch.Tensor | None) -> tuple[torch.Tensor, Any, dict[str, Any]]:
+        timestep, noise, noisy_x0 = self._noised_for_score(generator_pred_x0)
+        pred_noise = self.critic.predict_noise(noisy_x0,
+                                               timestep,
+                                               batch,
+                                               conditional=True,
+                                               cfg_uncond=self._cfg_uncond,
+                                               attn_kind="dense")
+        loss = self._masked_mean((pred_noise - (noise - generator_pred_x0))**2, chunk_mask)
         batch.fake_score_latent_vis_dict = {
             "generator_pred_video": generator_pred_x0,
-            "fake_score_timestep": fake_score_timestep,
+            "fake_score_timestep": timestep,
         }
-        outputs = {"fake_score_latent_vis_dict": batch.fake_score_latent_vis_dict}
-        return (
-            flow_matching_loss,
-            (batch.timesteps, batch.attn_metadata),
-            outputs,
-        )
+        return loss, (batch.timesteps, batch.attn_metadata), {
+            "fake_score_latent_vis_dict": batch.fake_score_latent_vis_dict
+        }
 
-    def _dmd_loss_masked(
-        self,
-        generator_pred_x0: torch.Tensor,
-        batch: Any,
-        *,
-        chunk_mask: torch.Tensor | None,
-    ) -> torch.Tensor:
-        guidance_scale = get_optional_float(
-            self.method_config,
-            "real_score_guidance_scale",
-            where="method.real_score_guidance_scale",
-        )
+    def _dmd_loss_masked(self, generator_pred_x0: torch.Tensor, batch: Any, *,
+                         chunk_mask: torch.Tensor | None) -> torch.Tensor:
+        guidance_scale = get_optional_float(self.method_config,
+                                            "real_score_guidance_scale",
+                                            where="method.real_score_guidance_scale")
         if guidance_scale is None:
             guidance_scale = 1.0
-        device = generator_pred_x0.device
-        batch_size = int(generator_pred_x0.shape[0])
-
         with torch.no_grad():
-            timestep = self._sample_score_timestep(
-                batch_size,
-                device=device,
-            )
-            noise = torch.randn(
-                generator_pred_x0.shape,
-                device=device,
-                dtype=generator_pred_x0.dtype,
-                generator=self.cuda_generator,
-            )
-            noisy_latents = self._sf_add_noise(generator_pred_x0, noise, timestep)
+            timestep, _, noisy = self._noised_for_score(generator_pred_x0)
 
-            faker_x0 = self._predict_x0_with_scheduler(
-                self.critic,
-                noisy_latents,
-                timestep,
-                batch,
-                conditional=True,
-                attn_kind="dense",
-            )
-            real_cond_x0 = self._predict_x0_with_scheduler(
-                self.teacher,
-                noisy_latents,
-                timestep,
-                batch,
-                conditional=True,
-                attn_kind="dense",
-            )
+            def predict_x0(model: Any, conditional: bool) -> torch.Tensor:
+                return self._predict_x0_with_scheduler(model,
+                                                       noisy,
+                                                       timestep,
+                                                       batch,
+                                                       conditional=conditional,
+                                                       attn_kind="dense")
+
+            fake_x0 = predict_x0(self.critic, True)
+            real_x0 = predict_x0(self.teacher, True)
             if self._real_score_cfg:
-                real_uncond_x0 = self._predict_x0_with_scheduler(
-                    self.teacher,
-                    noisy_latents,
-                    timestep,
-                    batch,
-                    conditional=False,
-                    attn_kind="dense",
-                )
-                real_cfg_x0 = real_uncond_x0 + (real_cond_x0 - real_uncond_x0) * guidance_scale
-            else:
-                real_cfg_x0 = real_cond_x0
-            denom = torch.abs(generator_pred_x0.float() - real_cfg_x0.float(), ).mean(dim=[1, 2, 3, 4],
-                                                                                      keepdim=True).clamp_min(1e-6)
-            grad = (faker_x0 - real_cfg_x0) / denom
-            grad = torch.nan_to_num(grad)
-
-        loss = 0.5 * (generator_pred_x0.float() - (generator_pred_x0.float() - grad.float()).detach())**2
-        return self._masked_mean(loss, chunk_mask)
+                uncond_x0 = predict_x0(self.teacher, False)
+                real_x0 = uncond_x0 + (real_x0 - uncond_x0) * guidance_scale
+            denom = torch.abs(generator_pred_x0.float() - real_x0.float()).mean(dim=[1, 2, 3, 4], keepdim=True)
+            grad = torch.nan_to_num((fake_x0 - real_x0) / denom.clamp_min(1e-6))
+        x0 = generator_pred_x0.float()
+        return self._masked_mean(0.5 * (x0 - (x0 - grad.float()).detach())**2, chunk_mask)
 
     def _score_timestep_from_ratio(self, key: str) -> int | None:
-        ratio = get_optional_float(
-            self.method_config,
-            key,
-            where=f"method.{key}",
-        )
+        ratio = get_optional_float(self.method_config, key, where=f"method.{key}")
         if ratio is None:
             return None
         if not 0.0 <= ratio <= 1.0:
             raise ValueError(f"method.{key} must be in [0, 1], got {ratio}")
-        return int(round(float(ratio) * int(self.student.num_train_timesteps)))
+        return int(round(ratio * int(self.student.num_train_timesteps)))
 
-    def _sample_score_timestep(
-        self,
-        batch_size: int,
-        *,
-        device: torch.device,
-    ) -> torch.Tensor:
-        timestep = torch.randint(
-            0,
-            int(self.student.num_train_timesteps),
-            [batch_size],
-            device=device,
-            dtype=torch.long,
-            generator=self.cuda_generator,
-        )
+    def _sample_score_timestep(self, batch_size: int, *, device: torch.device) -> torch.Tensor:
+        num_train = int(self.student.num_train_timesteps)
+        timestep = torch.randint(0,
+                                 num_train, [batch_size],
+                                 device=device,
+                                 dtype=torch.long,
+                                 generator=self.cuda_generator)
         timestep = self.student.shift_and_clamp_timestep(timestep)
-        min_timestep = self._score_min_timestep
-        max_timestep = self._score_max_timestep
-        if min_timestep is not None or max_timestep is not None:
-            timestep = timestep.clamp(
-                min=0 if min_timestep is None else int(min_timestep),
-                max=(int(self.student.num_train_timesteps) if max_timestep is None else int(max_timestep)),
-            )
+        low, high = self._score_min_timestep, self._score_max_timestep
+        if low is not None or high is not None:
+            timestep = timestep.clamp(min=low or 0, max=num_train if high is None else high)
         return timestep
 
-    def _masked_mean(
-        self,
-        values: torch.Tensor,
-        mask: torch.Tensor | None,
-    ) -> torch.Tensor:
+    def _masked_mean(self, values: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
         if mask is None:
             return values.mean()
         mask_f = mask.to(device=values.device, dtype=values.dtype)
         while mask_f.ndim < values.ndim:
             mask_f = mask_f.unsqueeze(-1)
-        denom = mask_f.expand_as(values).sum().clamp_min(1.0)
-        return (values * mask_f).sum() / denom
+        return (values * mask_f).sum() / mask_f.expand_as(values).sum().clamp_min(1.0)

@@ -34,7 +34,6 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -93,21 +92,22 @@ DEFAULT_FPS = 24
 DEFAULT_BASE_STEPS = 8
 DEFAULT_REFINE_STEPS = 3
 
+# Pin the LTX-2-specific sampling knobs explicitly so both internal and public
+# runs use identical denoising mechanics — otherwise the public LTX2_BASE
+# preset's modality/rescale/stg defaults (3.0 / 0.7 / 1.0) would diverge from
+# internal's ForwardBatch defaults (1.0 / 0.0 / 0.0).
+LTX2_SAMPLING_KNOBS = {
+    "ltx2_cfg_scale_video": 1.0,
+    "ltx2_cfg_scale_audio": 1.0,
+    "ltx2_modality_scale_video": 1.0,
+    "ltx2_modality_scale_audio": 1.0,
+    "ltx2_rescale_scale": 0.0,
+    "ltx2_stg_scale_video": 0.0,
+    "ltx2_stg_scale_audio": 0.0,
+}
 
-@dataclass
-class RunResult:
-    label: str
-    fastvideo_repo: str
-    output_frames: torch.Tensor
-    metadata: dict[str, Any]
 
-
-def _detect_fastvideo_repo() -> str:
-    import fastvideo  # noqa: PLC0415
-    return os.path.realpath(os.path.dirname(fastvideo.__file__))
-
-
-def _run_legacy(args: argparse.Namespace) -> RunResult:
+def _run_legacy(args: argparse.Namespace) -> Any:
     """Legacy ``VideoGenerator.from_pretrained(**flat_kwargs)`` path —
     used by the internal reference run because the internal API is
     still flat-kwarg-shaped."""
@@ -129,12 +129,6 @@ def _run_legacy(args: argparse.Namespace) -> RunResult:
         enable_torch_compile=False,
         ltx2_vae_tiling=False,
     )
-
-    # Pin the LTX-2-specific sampling knobs explicitly so both
-    # internal and public runs use identical denoising mechanics —
-    # otherwise the public LTX2_BASE preset's modality/rescale/stg
-    # defaults (3.0 / 0.7 / 1.0) would diverge from internal's
-    # ForwardBatch defaults (1.0 / 0.0 / 0.0).
     result = generator.generate_video(
         prompt=PROMPT,
         output_path=str(args.output) + ".legacy.mp4",
@@ -147,35 +141,13 @@ def _run_legacy(args: argparse.Namespace) -> RunResult:
         height=args.height,
         width=args.width,
         num_frames=args.frames,
-        ltx2_cfg_scale_video=1.0,
-        ltx2_cfg_scale_audio=1.0,
-        ltx2_modality_scale_video=1.0,
-        ltx2_modality_scale_audio=1.0,
-        ltx2_rescale_scale=0.0,
-        ltx2_stg_scale_video=0.0,
-        ltx2_stg_scale_audio=0.0,
+        **LTX2_SAMPLING_KNOBS,
     )
     generator.shutdown()
-    frames = _result_frames(result)
-    return RunResult(
-        label=args.label,
-        fastvideo_repo=_detect_fastvideo_repo(),
-        output_frames=frames,
-        metadata={
-            "api": "legacy_from_pretrained",
-            "prompt": PROMPT,
-            "seed": args.seed,
-            "height": args.height,
-            "width": args.width,
-            "num_frames": args.frames,
-            "fps": args.fps,
-            "base_steps": args.base_steps,
-            "refine_steps": args.refine_steps,
-        },
-    )
+    return result
 
 
-def _run_typed(args: argparse.Namespace) -> RunResult:
+def _run_typed(args: argparse.Namespace) -> Any:
     """New typed public API: GeneratorConfig + GenerationRequest with
     pipeline.preset_overrides["refine"] driving the SR path."""
     from fastvideo import VideoGenerator  # noqa: PLC0415
@@ -183,29 +155,14 @@ def _run_typed(args: argparse.Namespace) -> RunResult:
         ComponentConfig, EngineConfig, GenerationRequest, GeneratorConfig, InputConfig, OutputConfig, PipelineSelection,
         SamplingConfig)
 
+    refine = {"enabled": True, "add_noise": True, "num_inference_steps": args.refine_steps, "guidance_scale": 1.0}
     config = GeneratorConfig(
         model_path=args.model,
-        engine=EngineConfig(num_gpus=1, ),
-        pipeline=PipelineSelection(
-            components=ComponentConfig(),
-            preset_overrides={
-                "refine": {
-                    "enabled": True,
-                    "add_noise": True,
-                    "num_inference_steps": args.refine_steps,
-                    "guidance_scale": 1.0,
-                },
-            },
-        ),
+        engine=EngineConfig(num_gpus=1),
+        pipeline=PipelineSelection(components=ComponentConfig(), preset_overrides={"refine": refine}),
     )
-
     generator = VideoGenerator.from_pretrained(config=config)
 
-    # The typed SamplingConfig doesn't expose the LTX-2-specific
-    # modality/rescale/stg knobs, so route them through experimental
-    # so the legacy pipeline batch builder picks them up. This keeps
-    # the typed run's denoising mechanics identical to the legacy
-    # run's (and therefore to the internal reference).
     request = GenerationRequest(
         prompt=PROMPT,
         sampling=SamplingConfig(
@@ -218,45 +175,18 @@ def _run_typed(args: argparse.Namespace) -> RunResult:
             seed=args.seed,
         ),
         inputs=InputConfig(),
-        output=OutputConfig(
-            save_video=False,
-            return_frames=True,
-        ),
+        output=OutputConfig(save_video=False, return_frames=True),
     )
-    # Set the LTX-2 sampling overrides on the request via attribute so
-    # the legacy SamplingParam translation picks them up alongside the
-    # typed fields. (Until the typed SamplingConfig grows these
-    # fields, this is the canonical override path on the public side.)
-    for attr, value in {
-            "ltx2_cfg_scale_video": 1.0,
-            "ltx2_cfg_scale_audio": 1.0,
-            "ltx2_modality_scale_video": 1.0,
-            "ltx2_modality_scale_audio": 1.0,
-            "ltx2_rescale_scale": 0.0,
-            "ltx2_stg_scale_video": 0.0,
-            "ltx2_stg_scale_audio": 0.0,
-    }.items():
+    # The typed SamplingConfig doesn't expose the LTX-2-specific knobs, so set
+    # them on the request via attribute; the legacy SamplingParam translation
+    # picks them up alongside the typed fields. (Until SamplingConfig grows
+    # these fields, this is the canonical override path on the public side.)
+    for attr, value in LTX2_SAMPLING_KNOBS.items():
         setattr(request, attr, value)
 
     result = generator.generate(request)
     generator.shutdown()
-    frames = _result_frames(result)
-    return RunResult(
-        label=args.label,
-        fastvideo_repo=_detect_fastvideo_repo(),
-        output_frames=frames,
-        metadata={
-            "api": "typed",
-            "prompt": PROMPT,
-            "seed": args.seed,
-            "height": args.height,
-            "width": args.width,
-            "num_frames": args.frames,
-            "fps": args.fps,
-            "base_steps": args.base_steps,
-            "refine_steps": args.refine_steps,
-        },
-    )
+    return result
 
 
 def _result_frames(result: Any) -> torch.Tensor:
@@ -276,60 +206,54 @@ def _result_frames(result: Any) -> torch.Tensor:
 
 
 def _run(args: argparse.Namespace) -> None:
-    if args.use_typed_api:
-        result = _run_typed(args)
-    else:
-        result = _run_legacy(args)
+    api, run = ("typed", _run_typed) if args.use_typed_api else ("legacy_from_pretrained", _run_legacy)
+    frames = _result_frames(run(args))
+    import fastvideo  # noqa: PLC0415
+    fastvideo_repo = os.path.realpath(os.path.dirname(fastvideo.__file__))
 
     output_path = Path(args.output)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
-            "frames": result.output_frames,
-            "metadata": result.metadata,
-            "label": result.label,
-            "fastvideo_repo": result.fastvideo_repo,
+            "frames": frames,
+            "metadata": {
+                "api": api,
+                "prompt": PROMPT,
+                "seed": args.seed,
+                "height": args.height,
+                "width": args.width,
+                "num_frames": args.frames,
+                "fps": args.fps,
+                "base_steps": args.base_steps,
+                "refine_steps": args.refine_steps,
+            },
+            "label": args.label,
+            "fastvideo_repo": fastvideo_repo,
         },
         output_path,
     )
-    print(
-        f"[align] saved {result.output_frames.shape} frames "
-        f"({result.fastvideo_repo}) -> {output_path}",
-        flush=True,
-    )
+    print(f"[align] saved {frames.shape} frames ({fastvideo_repo}) -> {output_path}", flush=True)
 
 
 def _diff(args: argparse.Namespace) -> None:
-    ref_path = Path(args.reference)
-    cand_path = Path(args.candidate)
+    ref_path, cand_path = Path(args.reference), Path(args.candidate)
     if not ref_path.is_file() or not cand_path.is_file():
-        raise FileNotFoundError(f"Need both --reference and --candidate to exist: {ref_path}, "
-                                f"{cand_path}")
-    ref = torch.load(ref_path, map_location="cpu")
-    cand = torch.load(cand_path, map_location="cpu")
+        raise FileNotFoundError(f"Need both --reference and --candidate to exist: {ref_path}, {cand_path}")
+    ref, cand = torch.load(ref_path, map_location="cpu"), torch.load(cand_path, map_location="cpu")
 
-    ref_frames = ref["frames"]
-    cand_frames = cand["frames"]
-    print(f"[align] reference: {ref['label']} {ref_frames.shape} from "
-          f"{ref['fastvideo_repo']}")
-    print(f"[align] candidate: {cand['label']} {cand_frames.shape} from "
-          f"{cand['fastvideo_repo']}")
+    ref_frames, cand_frames = ref["frames"], cand["frames"]
+    print(f"[align] reference: {ref['label']} {ref_frames.shape} from {ref['fastvideo_repo']}")
+    print(f"[align] candidate: {cand['label']} {cand_frames.shape} from {cand['fastvideo_repo']}")
 
     if ref_frames.shape != cand_frames.shape:
-        print(f"[align] shape MISMATCH: ref={tuple(ref_frames.shape)} "
-              f"vs cand={tuple(cand_frames.shape)}")
+        print(f"[align] shape MISMATCH: ref={tuple(ref_frames.shape)} vs cand={tuple(cand_frames.shape)}")
         return
 
     diff = (ref_frames.float() - cand_frames.float()).abs()
-    max_abs = float(diff.max().item())
-    mean_abs = float(diff.mean().item())
-    rms = float(torch.sqrt((diff**2).mean()).item())
-
+    max_abs, mean_abs = diff.max().item(), diff.mean().item()
+    rms = torch.sqrt((diff**2).mean()).item()
     # PSNR over uint8 [0,255] data range.
-    if rms == 0.0:
-        psnr = float("inf")
-    else:
-        psnr = 20.0 * float(torch.log10(torch.tensor(255.0 / rms)).item())
+    psnr = float("inf") if rms == 0.0 else 20.0 * torch.log10(torch.tensor(255.0 / rms)).item()
 
     print("[align] frame-level uint8 metrics (per-pixel):")
     print(f"        max_abs_diff = {max_abs:.4f}")
@@ -338,40 +262,32 @@ def _diff(args: argparse.Namespace) -> None:
     print(f"        psnr_db = {psnr:.2f}")
 
     # Bucket pixels by exactness so we have a sense of how close we are.
-    eq = (diff == 0).float().mean().item()
-    within_1 = (diff <= 1).float().mean().item()
-    within_2 = (diff <= 2).float().mean().item()
-    within_4 = (diff <= 4).float().mean().item()
+    limits = {"exact": 0, "within 1": 1, "within 2": 2, "within 4": 4}
+    buckets = {name: (diff <= limit).float().mean().item() for name, limit in limits.items()}
     print("[align] pixel buckets:")
-    print(f"        exact = {eq * 100:.2f}%")
-    print(f"        within 1 = {within_1 * 100:.2f}%")
-    print(f"        within 2 = {within_2 * 100:.2f}%")
-    print(f"        within 4 = {within_4 * 100:.2f}%")
+    for name, fraction in buckets.items():
+        print(f"        {name} = {fraction * 100:.2f}%")
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = parser.add_subparsers(dest="mode", required=False)
+    parser.add_subparsers(dest="mode", required=False)
 
-    run = parser
-    run.add_argument("--label", default="run", help="Identifier saved alongside the output (e.g. internal/public).")
-    run.add_argument("--output", default="/tmp/ltx2_sr_alignment.pt", help="Destination .pt file.")
-    run.add_argument("--use-typed-api",
-                     action="store_true",
-                     help="Use the new typed GeneratorConfig API "
-                     "(public side); otherwise use legacy from_pretrained.")
-    run.add_argument("--model", default=DEFAULT_MODEL)
-    run.add_argument("--seed", type=int, default=DEFAULT_SEED)
-    run.add_argument("--height", type=int, default=DEFAULT_HEIGHT)
-    run.add_argument("--width", type=int, default=DEFAULT_WIDTH)
-    run.add_argument("--frames", type=int, default=DEFAULT_FRAMES)
-    run.add_argument("--fps", type=int, default=DEFAULT_FPS)
-    run.add_argument("--base-steps", type=int, default=DEFAULT_BASE_STEPS)
-    run.add_argument("--refine-steps", type=int, default=DEFAULT_REFINE_STEPS)
+    parser.add_argument("--label", default="run", help="Identifier saved alongside the output (e.g. internal/public).")
+    parser.add_argument("--output", default="/tmp/ltx2_sr_alignment.pt", help="Destination .pt file.")
+    parser.add_argument("--use-typed-api",
+                        action="store_true",
+                        help="Use the new typed GeneratorConfig API "
+                        "(public side); otherwise use legacy from_pretrained.")
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    for flag, default in (("--seed", DEFAULT_SEED), ("--height", DEFAULT_HEIGHT), ("--width", DEFAULT_WIDTH),
+                          ("--frames", DEFAULT_FRAMES), ("--fps", DEFAULT_FPS), ("--base-steps", DEFAULT_BASE_STEPS),
+                          ("--refine-steps", DEFAULT_REFINE_STEPS)):
+        parser.add_argument(flag, type=int, default=default)
 
-    run.add_argument("--diff", action="store_true", help="Diff two .pt outputs instead of running.")
-    run.add_argument("--reference")
-    run.add_argument("--candidate")
+    parser.add_argument("--diff", action="store_true", help="Diff two .pt outputs instead of running.")
+    parser.add_argument("--reference")
+    parser.add_argument("--candidate")
     return parser
 
 
@@ -382,8 +298,8 @@ def main(argv: list[str] | None = None) -> int:
         if not (args.reference and args.candidate):
             parser.error("--diff requires --reference and --candidate")
         _diff(args)
-        return 0
-    _run(args)
+    else:
+        _run(args)
     return 0
 
 

@@ -62,9 +62,7 @@ class LingBotVideoLinear(ReplicatedLinear):
     """Replicated FastVideo linear with the tensor-only official call contract."""
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Return the projected tensor while preserving the normal weight surface."""
-        output, _ = super().forward(hidden_states)
-        return output
+        return super().forward(hidden_states)[0]
 
 
 class LingBotVideoRMSNorm(nn.Module):
@@ -88,8 +86,7 @@ def _apply_rotary_emb(x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
     """Apply complex 3D rotary embeddings to `(B, S, H, D)` tensors."""
     with torch.amp.autocast("cuda", enabled=False):
         x_complex = torch.view_as_complex(x.float().reshape(*x.shape[:-1], -1, 2))
-        output = torch.view_as_real(x_complex * freqs_cis.unsqueeze(2)).flatten(3)
-        return output.type_as(x)
+        return torch.view_as_real(x_complex * freqs_cis.unsqueeze(2)).flatten(3).type_as(x)
 
 
 class LingBotVideoRotaryEmbedding(nn.Module):
@@ -108,34 +105,25 @@ class LingBotVideoRotaryEmbedding(nn.Module):
         tables: list[torch.Tensor] = []
         for dim, length in zip(dims, lengths, strict=True):
             frequencies = 1.0 / (theta**(torch.arange(0, dim, 2, dtype=torch.float64, device="cpu") / dim))
-            positions = torch.arange(length, device=frequencies.device, dtype=torch.float64)
+            positions = torch.arange(length, dtype=torch.float64, device="cpu")
             phases = torch.outer(positions, frequencies).float()
             tables.append(torch.polar(torch.ones_like(phases), phases).to(torch.complex64))
         return tables
 
-    def forward(
-        self,
-        position_ids: torch.Tensor,
-        maxima: tuple[int, ...] | None = None,
-    ) -> torch.Tensor:
-        """Gather and concatenate rotary frequencies for `(S, 3)` positions."""
-        device = position_ids.device
+    def forward(self, position_ids: torch.Tensor, maxima: tuple[int, ...] | None = None) -> torch.Tensor:
+        """Gather and concatenate rotary frequencies for `(S, 3)` positions, growing the tables when needed."""
         if maxima is None:
             maxima = tuple(int(value) for value in position_ids.max(dim=0).values.tolist())
-        rebuild = self.freqs_cis is None or any(maximum >= length
-                                                for maximum, length in zip(maxima, self.axes_lens, strict=True))
-        if rebuild:
+        if self.freqs_cis is None or any(maximum >= length
+                                         for maximum, length in zip(maxima, self.axes_lens, strict=True)):
             for index, maximum in enumerate(maxima):
                 if maximum >= self.axes_lens[index]:
                     self.axes_lens[index] = int(maximum * 1.5) + 1
             self.freqs_cis = self._precompute(self.axes_dims, tuple(self.axes_lens), self.theta)
-            self.freqs_cis = [table.to(device) for table in self.freqs_cis]
-        elif self.freqs_cis[0].device != device:
-            self.freqs_cis = [table.to(device) for table in self.freqs_cis]
-        return torch.cat(
-            [self.freqs_cis[index][position_ids[:, index]] for index in range(len(self.axes_dims))],
-            dim=-1,
-        )
+        if self.freqs_cis[0].device != position_ids.device:
+            self.freqs_cis = [table.to(position_ids.device) for table in self.freqs_cis]
+        return torch.cat([self.freqs_cis[index][position_ids[:, index]] for index in range(len(self.axes_dims))],
+                         dim=-1)
 
 
 def _make_joint_position_ids(
@@ -150,10 +138,8 @@ def _make_joint_position_ids(
     height = torch.arange(grid_h, device=device, dtype=torch.int32)
     width = torch.arange(grid_w, device=device, dtype=torch.int32)
     video_positions = torch.stack(torch.meshgrid(temporal, height, width, indexing="ij"), dim=-1).flatten(0, 2)
-    text_temporal = torch.arange(text_len, device=device, dtype=torch.int32) + 1
-    text_positions = torch.stack(
-        [text_temporal, torch.zeros_like(text_temporal),
-         torch.zeros_like(text_temporal)], dim=-1)
+    text_positions = torch.zeros(text_len, 3, device=device, dtype=torch.int32)
+    text_positions[:, 0] = torch.arange(1, text_len + 1, device=device)
     return torch.cat([video_positions, text_positions], dim=0)
 
 
@@ -167,23 +153,13 @@ class LingBotVideoTextEmbedder(nn.Module):
         self.linear_2 = LingBotVideoLinear(hidden_size, hidden_size, bias=True)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Apply RMSNorm followed by the released two-layer SiLU projection."""
-        hidden_states = self.norm(hidden_states)
-        return self.linear_2(F.silu(self.linear_1(hidden_states)))
+        return self.linear_2(F.silu(self.linear_1(self.norm(hidden_states))))
 
 
 class LingBotVideoAttention(nn.Module):
     """Joint video-text attention shared by the Dense and MoE variants."""
 
-    def __init__(
-        self,
-        hidden_size: int,
-        num_heads: int,
-        norm_eps: float,
-        qkv_bias: bool,
-        out_bias: bool,
-    ) -> None:
-        """Create released QKV projections, per-head norms, and output projection."""
+    def __init__(self, hidden_size: int, num_heads: int, norm_eps: float, qkv_bias: bool, out_bias: bool) -> None:
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = hidden_size // num_heads
@@ -201,13 +177,11 @@ class LingBotVideoAttention(nn.Module):
         attention_mask: torch.Tensor | None = None,
         original_seq_len: int | None = None,
     ) -> torch.Tensor:
-        """Project QKV, apply rotary embeddings, and run non-causal SDPA."""
-        batch, sequence, _ = hidden_states.shape
-        query = self.to_q(hidden_states).unflatten(2, (self.num_heads, self.head_dim))
-        key = self.to_k(hidden_states).unflatten(2, (self.num_heads, self.head_dim))
-        value = self.to_v(hidden_states).unflatten(2, (self.num_heads, self.head_dim))
-        query = _apply_rotary_emb(self.norm_q(query), rotary_emb)
-        key = _apply_rotary_emb(self.norm_k(key), rotary_emb)
+        """Run non-causal SDPA. `original_seq_len` is set when the tokens are sharded across ranks."""
+        heads = (self.num_heads, self.head_dim)
+        query = _apply_rotary_emb(self.norm_q(self.to_q(hidden_states).unflatten(2, heads)), rotary_emb)
+        key = _apply_rotary_emb(self.norm_k(self.to_k(hidden_states).unflatten(2, heads)), rotary_emb)
+        value = self.to_v(hidden_states).unflatten(2, heads)
 
         if original_seq_len is not None:
             # Attention needs the full unpadded joint sequence while projections
@@ -227,7 +201,7 @@ class LingBotVideoAttention(nn.Module):
         if original_seq_len is not None:
             output = F.pad(output, (0, 0, 0, 0, 0, padded_seq_len - original_seq_len))
             output = sequence_model_parallel_all_to_all_4D(output, scatter_dim=1, gather_dim=2)
-        return self.to_out(output.reshape(batch, sequence, -1).type_as(hidden_states))
+        return self.to_out(output.reshape(*hidden_states.shape[:2], -1).type_as(hidden_states))
 
 
 class LingBotVideoMLP(nn.Module):
@@ -240,7 +214,6 @@ class LingBotVideoMLP(nn.Module):
         self.down_proj = LingBotVideoLinear(intermediate_size, hidden_size, bias=False)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Apply the released SiLU-gated MLP ordering."""
         return self.down_proj(F.silu(self.gate_proj(hidden_states)) * self.up_proj(hidden_states))
 
 
@@ -258,7 +231,6 @@ class LingBotVideoRouter(nn.Module):
         topk_group: int | None,
         route_scale: float,
     ) -> None:
-        """Create fp32-routed expert scores with the released persistent bias."""
         super().__init__()
         self.num_experts = num_experts
         self.top_k = top_k
@@ -271,17 +243,12 @@ class LingBotVideoRouter(nn.Module):
         self.register_buffer("e_score_correction_bias", torch.zeros(num_experts), persistent=True)
 
     def _group_limited_topk(self, scores_for_choice: torch.Tensor) -> torch.Tensor:
-        """Restrict token choices to groups with the two strongest expert scores."""
-        sequence_length = scores_for_choice.shape[0]
-        experts_per_group = self.num_experts // self.n_group
-        grouped = scores_for_choice.view(sequence_length, self.n_group, experts_per_group)
+        """Restrict token choices to the `topk_group` groups with the strongest top-two expert scores."""
+        grouped = scores_for_choice.view(scores_for_choice.shape[0], self.n_group, self.num_experts // self.n_group)
         group_scores = grouped.topk(2, dim=-1)[0].sum(dim=-1)
         group_indices = torch.topk(group_scores, k=self.topk_group, dim=-1, sorted=False)[1]
-        group_mask = torch.zeros_like(group_scores)
-        group_mask.scatter_(1, group_indices, 1)
-        score_mask = (group_mask.unsqueeze(-1).expand(sequence_length, self.n_group,
-                                                      experts_per_group).reshape(sequence_length, -1))
-        masked_scores = scores_for_choice.masked_fill(~score_mask.bool(), float("-inf"))
+        group_mask = torch.zeros_like(group_scores, dtype=torch.bool).scatter_(1, group_indices, True)
+        masked_scores = grouped.masked_fill(~group_mask.unsqueeze(-1), float("-inf")).flatten(1)
         return torch.topk(masked_scores, k=self.top_k, dim=-1, sorted=False)[1]
 
     def forward(self,
@@ -313,8 +280,8 @@ class LingBotVideoGroupedExperts(nn.Module):
         self.w3 = nn.Parameter(torch.empty(num_experts, intermediate_size, hidden_size))
 
 
-def _round_up_to_multiple(value: int, multiple: int) -> int:
-    """Round an integer up to the next multiple."""
+def _round_up_to_multiple(value: Any, multiple: int) -> Any:
+    """Round an integer or integer tensor up to the next multiple."""
     return ((value + multiple - 1) // multiple) * multiple
 
 
@@ -335,21 +302,12 @@ class LingBotVideoSparseMoeBlock(nn.Module):
         routed_scaling_factor: float,
         n_shared_experts: int | None,
     ) -> None:
-        """Create routed and optional shared experts with released parameter names."""
         super().__init__()
         del intermediate_size
         self.hidden_size = hidden_size
         self.num_experts = num_experts
-        self.router = LingBotVideoRouter(
-            hidden_size,
-            num_experts,
-            top_k,
-            score_func,
-            norm_topk_prob,
-            n_group,
-            topk_group,
-            routed_scaling_factor,
-        )
+        self.router = LingBotVideoRouter(hidden_size, num_experts, top_k, score_func, norm_topk_prob, n_group,
+                                         topk_group, routed_scaling_factor)
         self.experts = LingBotVideoGroupedExperts(num_experts, hidden_size, moe_intermediate_size)
         self.shared_experts = None
         if n_shared_experts is not None and n_shared_experts > 0:
@@ -363,20 +321,15 @@ class LingBotVideoSparseMoeBlock(nn.Module):
         num_experts: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
         """Pack active token choices into stable expert-major order."""
-        num_tokens = tokens.shape[0]
-        top_k = top_indices.shape[1]
+        num_tokens, top_k = top_indices.shape
         flat_scores = top_scores.reshape(-1)
-        flat_indices = top_indices.reshape(-1)
         active_positions = torch.where(flat_scores != 0)[0]
-        active_experts = flat_indices[active_positions]
+        active_experts = top_indices.reshape(-1)[active_positions]
         counts = torch.zeros(num_experts, device=tokens.device, dtype=torch.int64)
-        counts.scatter_add_(0, active_experts, torch.ones_like(active_experts, dtype=torch.int64))
-        sort_order = torch.argsort(active_experts, stable=True)
-        sorted_positions = active_positions[sort_order]
-        sorted_scores = flat_scores[sorted_positions]
-        original_token_indices = sorted_positions // top_k
-        permuted_tokens = tokens[original_token_indices]
-        return permuted_tokens, counts, sorted_positions, sorted_scores, num_tokens, top_k
+        counts.scatter_add_(0, active_experts, torch.ones_like(active_experts))
+        sorted_positions = active_positions[torch.argsort(active_experts, stable=True)]
+        permuted_tokens = tokens[sorted_positions // top_k]
+        return permuted_tokens, counts, sorted_positions, flat_scores[sorted_positions], num_tokens, top_k
 
     @staticmethod
     def _pad_grouped_tokens(tokens: torch.Tensor,
@@ -384,31 +337,23 @@ class LingBotVideoSparseMoeBlock(nn.Module):
                             align: int = 8) -> tuple[torch.Size, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Align each expert segment for `torch._grouped_mm` and retain unpad indices."""
         num_tokens = tokens.shape[0]
-        num_experts = int(counts.shape[0])
-        max_length = _round_up_to_multiple(num_tokens + num_experts * align, align)
+        max_length = _round_up_to_multiple(num_tokens + counts.shape[0] * align, align)
         # Build the small padding index on CPU after one synchronization instead
         # of reading three CUDA scalars for every expert.
         counts_cpu = counts.to(device="cpu", dtype=torch.int64)
-        total_per_expert = torch.clamp_min(counts_cpu, align)
-        aligned_counts_cpu = ((total_per_expert + align - 1) // align * align).to(torch.int32)
+        aligned_counts_cpu = _round_up_to_multiple(torch.clamp_min(counts_cpu, align), align).to(torch.int32)
         write_offsets = torch.cumsum(aligned_counts_cpu, dim=0) - aligned_counts_cpu
-        start_indices = torch.cumsum(counts_cpu, dim=0) - counts_cpu
-        permuted_indices_cpu = torch.full((max_length, ), num_tokens, dtype=torch.int64, device="cpu")
-        for expert_index in range(num_experts):
-            length = int(counts_cpu[expert_index])
-            if length == 0:
-                continue
-            write_start = int(write_offsets[expert_index])
-            start = int(start_indices[expert_index])
-            permuted_indices_cpu[write_start:write_start + length] = torch.arange(start,
-                                                                                  start + length,
-                                                                                  device="cpu",
-                                                                                  dtype=torch.int64)
-        permuted_indices = permuted_indices_cpu.to(tokens.device)
-        aligned_counts = aligned_counts_cpu.to(tokens.device)
+        # Every slot not written below points at the shared zero row appended to the tokens.
+        permuted_indices = torch.full((max_length, ), num_tokens, dtype=torch.int64, device="cpu")
+        start = 0
+        for expert_index in range(counts_cpu.shape[0]):
+            length, write_start = int(counts_cpu[expert_index]), int(write_offsets[expert_index])
+            permuted_indices[write_start:write_start + length] = torch.arange(start, start + length, device="cpu")
+            start += length
+        permuted_indices = permuted_indices.to(tokens.device)
         tokens_with_pad = torch.vstack((tokens, tokens.new_zeros((tokens.shape[-1], ))))
-        input_shape = tokens_with_pad.shape
-        return input_shape, tokens_with_pad[permuted_indices], permuted_indices, aligned_counts
+        return (tokens_with_pad.shape, tokens_with_pad[permuted_indices], permuted_indices,
+                aligned_counts_cpu.to(tokens.device))
 
     @staticmethod
     def _unpad_grouped_tokens(output: torch.Tensor, input_shape: torch.Size,
@@ -424,37 +369,25 @@ class LingBotVideoSparseMoeBlock(nn.Module):
             return self._run_experts_for_loop(tokens, counts)
         input_shape, padded_tokens, permuted_indices, aligned_counts = self._pad_grouped_tokens(tokens, counts)
         offsets = torch.cumsum(aligned_counts, dim=0, dtype=torch.int32)
-        hidden = F.silu(
-            torch._grouped_mm(
-                padded_tokens.bfloat16(),
-                self.experts.w1.bfloat16().transpose(-2, -1),
-                offs=offsets,
-            ))
-        hidden = hidden * torch._grouped_mm(
-            padded_tokens.bfloat16(),
-            self.experts.w3.bfloat16().transpose(-2, -1),
-            offs=offsets,
-        )
-        output = torch._grouped_mm(
-            hidden,
-            self.experts.w2.bfloat16().transpose(-2, -1),
-            offs=offsets,
-        ).type_as(padded_tokens)
+
+        def grouped_mm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+            # Cast per call: sharing one bf16 copy would sum the token gradients of w1 and w3 in bf16
+            return torch._grouped_mm(x.bfloat16(), weight.bfloat16().transpose(-2, -1), offs=offsets)
+
+        hidden = F.silu(grouped_mm(padded_tokens, self.experts.w1)) * grouped_mm(padded_tokens, self.experts.w3)
+        output = grouped_mm(hidden, self.experts.w2).type_as(padded_tokens)
         return self._unpad_grouped_tokens(output, input_shape, permuted_indices)
 
     def _run_experts_for_loop(self, tokens: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
         """Evaluate contiguous expert segments eagerly for CPU correctness tests."""
-        splits = torch.split(tokens, counts.tolist(), dim=0)
         outputs: list[torch.Tensor] = []
-        for expert_index, expert_tokens in enumerate(splits):
+        for expert_index, expert_tokens in enumerate(torch.split(tokens, counts.tolist(), dim=0)):
             if expert_tokens.numel() == 0:
                 continue
             hidden = F.silu(expert_tokens @ self.experts.w1[expert_index].transpose(-2, -1))
             hidden = hidden * (expert_tokens @ self.experts.w3[expert_index].transpose(-2, -1))
             outputs.append(hidden @ self.experts.w2[expert_index].transpose(-2, -1))
-        if not outputs:
-            return tokens.new_zeros(tokens.shape)
-        return torch.cat(outputs, dim=0)
+        return torch.cat(outputs, dim=0) if outputs else torch.zeros_like(tokens)
 
     @staticmethod
     def _restore_tokens(
@@ -466,21 +399,12 @@ class LingBotVideoSparseMoeBlock(nn.Module):
     ) -> torch.Tensor:
         """Restore token order and combine expert outputs with fp32 weighted sums."""
         hidden_size = expert_output.shape[-1]
-        unsorted = torch.zeros(
-            (num_tokens * top_k, hidden_size),
-            dtype=expert_output.dtype,
-            device=expert_output.device,
-        )
+        unsorted = expert_output.new_zeros(num_tokens * top_k, hidden_size)
         unsorted[sorted_positions] = expert_output
-        unsorted = unsorted.reshape(num_tokens, top_k, hidden_size)
-        scores_unsorted = torch.zeros(
-            num_tokens * top_k,
-            dtype=sorted_scores.dtype,
-            device=sorted_scores.device,
-        )
-        scores_unsorted[sorted_positions] = sorted_scores
-        scores_unsorted = scores_unsorted.reshape(num_tokens, top_k, 1)
-        return (unsorted.float() * scores_unsorted).sum(dim=1).to(expert_output.dtype)
+        scores = sorted_scores.new_zeros(num_tokens * top_k, 1)
+        scores[sorted_positions, 0] = sorted_scores
+        weighted = unsorted.view(num_tokens, top_k, hidden_size).float() * scores.view(num_tokens, top_k, 1)
+        return weighted.sum(dim=1).to(expert_output.dtype)
 
     def _run_selected_experts(
         self,
@@ -489,24 +413,20 @@ class LingBotVideoSparseMoeBlock(nn.Module):
         top_indices: torch.Tensor,
     ) -> torch.Tensor:
         """Dispatch routed choices, execute experts, and restore token-major order."""
-        permuted_tokens, counts, sorted_positions, sorted_scores, num_tokens, top_k = self._reorder_tokens(
-            tokens, top_scores, top_indices, self.router.num_experts)
-        expert_output = self._run_grouped_experts(permuted_tokens, counts)
-        return self._restore_tokens(expert_output, sorted_positions, sorted_scores, num_tokens, top_k)
+        permuted_tokens, counts, *routing = self._reorder_tokens(tokens, top_scores, top_indices,
+                                                                 self.router.num_experts)
+        return self._restore_tokens(self._run_grouped_experts(permuted_tokens, counts), *routing)
 
     def forward(self, hidden_states: torch.Tensor, padding_mask: torch.Tensor | None = None) -> torch.Tensor:
         """Route token choices, zero padded routes, and add optional shared experts."""
-        batch = hidden_states.shape[0]
         tokens = hidden_states.view(-1, self.hidden_size)
-        top_indices, top_scores, logits, scores, scores_for_choice = self.router(tokens)
-        del logits, scores, scores_for_choice
+        top_indices, top_scores = self.router(tokens)[:2]
         if padding_mask is not None:
-            mask = padding_mask.unsqueeze(-1).to(top_scores.dtype)
-            top_scores = top_scores * mask
+            top_scores = top_scores * padding_mask.unsqueeze(-1).to(top_scores.dtype)
             top_scores = top_scores / (top_scores.sum(dim=-1, keepdim=True) + 1e-9)
             top_scores = top_scores * self.router.route_scale
         output = self._run_selected_experts(tokens, top_scores, top_indices)
-        output = output.view(batch, -1, self.hidden_size)
+        output = output.view(hidden_states.shape[0], -1, self.hidden_size)
         if self.shared_experts is not None:
             output = output + self.shared_experts(hidden_states)
         return output
@@ -536,7 +456,6 @@ class LingBotVideoBlock(nn.Module):
         routed_scaling_factor: float,
         layer_idx: int,
     ) -> None:
-        """Select the released Dense or sparse feed-forward structure for one layer."""
         super().__init__()
         self.layer_idx = layer_idx
         self.scale_shift_table = nn.Parameter(torch.zeros(1, 6 * hidden_size))
@@ -545,19 +464,9 @@ class LingBotVideoBlock(nn.Module):
         self.norm_post_attn = LingBotVideoRMSNorm(hidden_size, norm_eps)
         self.norm2 = LingBotVideoRMSNorm(hidden_size, norm_eps)
         if layer_idx not in mlp_only_layers and (num_experts > 0 and (layer_idx + 1) % decoder_sparse_step == 0):
-            self.ffn = LingBotVideoSparseMoeBlock(
-                hidden_size,
-                intermediate_size,
-                num_experts,
-                num_experts_per_tok,
-                moe_intermediate_size,
-                score_func,
-                norm_topk_prob,
-                n_group,
-                topk_group,
-                routed_scaling_factor,
-                n_shared_experts,
-            )
+            self.ffn = LingBotVideoSparseMoeBlock(hidden_size, intermediate_size, num_experts, num_experts_per_tok,
+                                                  moe_intermediate_size, score_func, norm_topk_prob, n_group,
+                                                  topk_group, routed_scaling_factor, n_shared_experts)
         else:
             self.ffn = LingBotVideoMLP(hidden_size, intermediate_size)
         self.norm_post_ffn = LingBotVideoRMSNorm(hidden_size, norm_eps)
@@ -585,13 +494,13 @@ class LingBotVideoBlock(nn.Module):
         attention_input = (self.norm1(hidden_states) * scale_msa + shift_msa).to(bulk_dtype)
         attention_output = self.attn(attention_input, rotary_emb, attention_mask, original_seq_len)
         hidden_states = hidden_states + (gate_msa * self.norm_post_attn(attention_output)).to(hidden_states.dtype)
+
         mlp_input = (self.norm2(hidden_states) * scale_mlp + shift_mlp).to(bulk_dtype)
         if isinstance(self.ffn, LingBotVideoSparseMoeBlock):
             mlp_output = self.ffn(mlp_input, padding_mask=moe_padding_mask)
         else:
             mlp_output = self.ffn(mlp_input)
-        mlp_output = self.norm_post_ffn(mlp_output)
-        return hidden_states + (gate_mlp * mlp_output).to(hidden_states.dtype)
+        return hidden_states + (gate_mlp * self.norm_post_ffn(mlp_output)).to(hidden_states.dtype)
 
 
 class LingBotVideoTimestepEmbedding(nn.Module):
@@ -603,7 +512,6 @@ class LingBotVideoTimestepEmbedding(nn.Module):
         self.linear_2 = LingBotVideoLinear(hidden_size, hidden_size, bias=bias)
 
     def forward(self, sample: torch.Tensor) -> torch.Tensor:
-        """Apply the official linear-SiLU-linear timestep projection."""
         return self.linear_2(F.silu(self.linear_1(sample)))
 
 
@@ -637,11 +545,10 @@ class LingBotVideoTransformer3DModel(BaseDiT):
         self.hidden_size = config.hidden_size
         self.num_attention_heads = config.num_attention_heads
         self.num_channels_latents = config.in_channels
-        self.patch_embedder = LingBotVideoLinear(
-            config.in_channels * math.prod(config.patch_size),
-            config.hidden_size,
-            bias=config.patch_embed_bias,
-        )
+        patch_volume = math.prod(config.patch_size)
+        self.patch_embedder = LingBotVideoLinear(config.in_channels * patch_volume,
+                                                 config.hidden_size,
+                                                 bias=config.patch_embed_bias)
         self.time_proj = Timesteps(config.freq_dim, flip_sin_to_cos=True, downscale_freq_shift=0)
         self.time_embedder = LingBotVideoTimestepEmbedding(config.freq_dim, config.hidden_size,
                                                            config.timestep_mlp_bias)
@@ -673,28 +580,22 @@ class LingBotVideoTransformer3DModel(BaseDiT):
         self.norm_out = nn.LayerNorm(config.hidden_size, elementwise_affine=False, eps=config.norm_eps)
         self.norm_out_modulation = nn.Sequential(nn.SiLU(),
                                                  LingBotVideoLinear(config.hidden_size, 2 * config.hidden_size))
-        self.proj_out = LingBotVideoLinear(config.hidden_size, math.prod(config.patch_size) * config.out_channels)
+        self.proj_out = LingBotVideoLinear(config.hidden_size, patch_volume * config.out_channels)
         self.__post_init__()
 
     def to(self, *args: Any, **kwargs: Any) -> LingBotVideoTransformer3DModel:
         """Cast bulk weights while retaining the released fp32-sensitive modules."""
         device, dtype, non_blocking, _ = torch._C._nn._parse_to(*args, **kwargs)
-        if dtype is None or dtype == torch.float32:
-            return super().to(*args, **kwargs)
-        if not torch.is_floating_point(torch.empty((), dtype=dtype)):
+        if dtype is None or dtype == torch.float32 or not dtype.is_floating_point:
             return super().to(*args, **kwargs)
         if device is not None:
             super().to(device=device, non_blocking=non_blocking)
-        for name, parameter in self.named_parameters():
-            if torch.is_floating_point(parameter):
-                target_dtype = torch.float32 if _keep_in_fp32(name) else dtype
-                parameter.data = parameter.data.to(target_dtype, non_blocking=non_blocking)
-                if parameter.grad is not None:
-                    parameter.grad.data = parameter.grad.data.to(target_dtype, non_blocking=non_blocking)
-        for name, buffer in self.named_buffers():
-            if torch.is_floating_point(buffer):
-                target_dtype = torch.float32 if _keep_in_fp32(name) else dtype
-                buffer.data = buffer.data.to(target_dtype, non_blocking=non_blocking)
+        for name, tensor in [*self.named_parameters(), *self.named_buffers()]:
+            if torch.is_floating_point(tensor):
+                target_dtype = self._get_parameter_dtype(name, dtype)
+                tensor.data = tensor.data.to(target_dtype, non_blocking=non_blocking)
+                if tensor.grad is not None:
+                    tensor.grad.data = tensor.grad.data.to(target_dtype, non_blocking=non_blocking)
         return self
 
     def forward(
@@ -727,82 +628,54 @@ class LingBotVideoTransformer3DModel(BaseDiT):
         patches = hidden_states.reshape(batch, channels, grid_t, patch_t, grid_h, patch_h, grid_w, patch_w)
         patches = patches.permute(0, 2, 4, 6, 3, 5, 7, 1).reshape(batch, video_tokens,
                                                                   patch_t * patch_h * patch_w * channels)
-        video_hidden = self.patch_embedder(patches)
-        text_hidden = self.text_embedder(encoder_hidden_states)
-        joint = torch.cat([video_hidden, text_hidden], dim=1)
+        joint = torch.cat([self.patch_embedder(patches), self.text_embedder(encoder_hidden_states)], dim=1)
 
         rotary_parts: list[torch.Tensor] = []
         for index in range(batch):
-            real_text_length = int(text_lengths[index].item())
-            positions = _make_joint_position_ids(real_text_length, grid_t, grid_h, grid_w, device)
-            maxima = (real_text_length + grid_t, grid_h - 1, grid_w - 1)
-            rotary = self.rope(positions, maxima=maxima)
-            if real_text_length < text_tokens:
-                padding = torch.zeros(
-                    text_tokens - real_text_length,
-                    rotary.shape[-1],
-                    device=device,
-                    dtype=rotary.dtype,
-                )
-                rotary = torch.cat([rotary, padding], dim=0)
+            text_length = int(text_lengths[index].item())
+            positions = _make_joint_position_ids(text_length, grid_t, grid_h, grid_w, device)
+            rotary = self.rope(positions, maxima=(text_length + grid_t, grid_h - 1, grid_w - 1))
+            if text_length < text_tokens:
+                rotary = torch.cat([rotary, rotary.new_zeros(text_tokens - text_length, rotary.shape[-1])], dim=0)
             rotary_parts.append(rotary)
         rotary_emb = torch.stack(rotary_parts, dim=0)
 
         attention_mask = None
         moe_padding_mask = None
         if bool((text_lengths < text_tokens).any()):
-            key_mask = torch.cat(
-                [
-                    torch.ones(batch, video_tokens, dtype=torch.bool, device=device),
-                    encoder_attention_mask.bool(),
-                ],
-                dim=1,
-            )
-            attention_mask = key_mask[:, None, None, :]
-            moe_padding_mask = key_mask
-        timestep_projection = self.time_proj(timestep.float())
-        timestep_embedding = self.time_embedder(timestep_projection)
+            video_mask = torch.ones(batch, video_tokens, dtype=torch.bool, device=device)
+            moe_padding_mask = torch.cat([video_mask, encoder_attention_mask.bool()], dim=1)
+            attention_mask = moe_padding_mask[:, None, None, :]
+
+        timestep_embedding = self.time_embedder(self.time_proj(timestep.float()))
         token_embedding = timestep_embedding.unsqueeze(1).expand(batch, joint.shape[1], -1)
+        # Match the official CP order: project token modulation before
+        # placing every token-aligned tensor on the same padded shard.
+        temb6 = self.time_modulation(token_embedding.reshape(-1, self.hidden_size))
         original_joint_length: int | None = None
         if _sequence_parallel_world_size() > 1:
-            # Match the official CP order: project token modulation before
-            # placing every token-aligned tensor on the same padded shard.
-            temb6 = self.time_modulation(token_embedding.reshape(-1,
-                                                                 self.hidden_size)).reshape(batch, joint.shape[1], -1)
+            temb6 = temb6.reshape(batch, joint.shape[1], -1)
             joint, original_joint_length = sequence_model_parallel_shard(joint, dim=1)
             rotary_emb, _ = sequence_model_parallel_shard(rotary_emb, dim=1)
             token_embedding, _ = sequence_model_parallel_shard(token_embedding, dim=1)
             temb6, _ = sequence_model_parallel_shard(temb6, dim=1)
+            temb6 = temb6.reshape(-1, 6 * self.hidden_size)
             if moe_padding_mask is None:
                 moe_padding_mask = torch.ones(batch, original_joint_length, dtype=torch.bool, device=device)
             moe_padding_mask, _ = sequence_model_parallel_shard(moe_padding_mask, dim=1)
+        if moe_padding_mask is not None:
             moe_padding_mask = moe_padding_mask.reshape(-1)
-            temb6 = temb6.reshape(-1, 6 * self.hidden_size)
-        else:
-            temb6 = self.time_modulation(token_embedding.reshape(-1, self.hidden_size))
-            if moe_padding_mask is not None:
-                moe_padding_mask = moe_padding_mask.reshape(-1)
 
         for block in self.blocks:
-            joint = block(
-                joint,
-                temb6,
-                rotary_emb,
-                attention_mask,
-                moe_padding_mask,
-                original_joint_length,
-            )
+            joint = block(joint, temb6, rotary_emb, attention_mask, moe_padding_mask, original_joint_length)
 
         final_modulation = self.norm_out_modulation(token_embedding.reshape(-1, self.hidden_size))
         shift, scale = final_modulation.reshape(*joint.shape[:2], -1).chunk(2, dim=-1)
-        final_hidden = self.norm_out(joint) * (1.0 + scale) + shift
-        projected = self.proj_out(final_hidden.to(self.proj_out.weight.dtype))
+        projected = self.proj_out((self.norm_out(joint) * (1.0 + scale) + shift).to(self.proj_out.weight.dtype))
         if original_joint_length is not None:
             projected = sequence_model_parallel_all_gather_with_unpad(projected, original_joint_length, dim=1)
-        projected = projected[:, :video_tokens]
-        output_channels = self.config.out_channels
-        output = projected.reshape(batch, grid_t, grid_h, grid_w, patch_t, patch_h, patch_w, output_channels)
-        output = output.permute(0, 7, 1, 4, 2, 5, 3, 6).reshape(batch, output_channels, frames, height, width)
+        output = projected[:, :video_tokens].reshape(batch, grid_t, grid_h, grid_w, patch_t, patch_h, patch_w, -1)
+        output = output.permute(0, 7, 1, 4, 2, 5, 3, 6).reshape(batch, -1, frames, height, width)
         if not return_dict:
             return (output, )
         return LingBotVideoTransformerOutput(sample=output)

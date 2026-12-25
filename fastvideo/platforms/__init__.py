@@ -6,6 +6,7 @@ import traceback
 from typing import TYPE_CHECKING
 
 from fastvideo.logger import init_logger
+# AttentionBackendEnum is imported by other files, do not remove
 from fastvideo.platforms.interface import AttentionBackendEnum, Platform, PlatformEnum  # noqa: F401
 from fastvideo.utils import resolve_obj_by_qualname
 
@@ -17,15 +18,22 @@ def cuda_platform_plugin() -> str | None:
     try:
         from fastvideo.utils import import_pynvml
 
-        nvml = import_pynvml()
+        nvml = import_pynvml()  # type: ignore[no-untyped-call]
         nvml.nvmlInit()
         try:
+            # NOTE: Edge case: fastvideo cpu build on a GPU machine.
+            # Third-party pynvml can be imported in cpu build,
+            # we need to check if fastvideo is built with cpu too.
+            # Otherwise, fastvideo will always activate cuda plugin
+            # on a GPU machine, even if in a cpu build.
             detected = nvml.nvmlDeviceGetCount() > 0
         finally:
             nvml.nvmlShutdown()
     except Exception as exc:
         if "nvml" not in type(exc).__name__.lower():
+            # If the error is not related to NVML, re-raise it.
             raise
+        # CUDA is supported on Jetson, but NVML may not be.
         if os.path.isfile("/etc/nv_tegra_release") or os.path.exists("/sys/class/tegra-firmware"):
             detected = True
     if detected:
@@ -49,6 +57,7 @@ def mps_platform_plugin() -> str | None:
 def npu_platform_plugin() -> str | None:
     try:
         import torch
+        # Importing torch_npu initializes the NPU backend.
         import torch_npu  # noqa: F401
 
         if torch.npu.is_available():
@@ -68,10 +77,21 @@ def cpu_platform_plugin() -> str | None:
 
 
 def _rocm_device_node_accessible() -> bool:
+    """True when this process has read/write permission on the AMD compute
+    device node and on at least one GPU render node.
+
+    The ROCm runtime opens both: /dev/kfd for compute and a DRM render node
+    under /dev/dri for each GPU, so a container given /dev/kfd but no render
+    node has no usable GPU. Looking at the nodes rather than querying the GPU
+    runtime keeps platform detection from initializing ROCm when fastvideo is
+    imported. Permission bits are not proof that an open() succeeds, so this
+    stays a heuristic.
+    """
     rw = os.R_OK | os.W_OK
     if not os.access("/dev/kfd", rw):
         return False
-    return any(os.access(path, rw) for path in sorted(glob.glob("/dev/dri/renderD*")))  # codespell:ignore renderd
+    render_nodes = sorted(glob.glob("/dev/dri/renderD*"))  # codespell:ignore renderd
+    return any(os.access(node, rw) for node in render_nodes)
 
 
 def rocm_platform_plugin() -> str | None:
@@ -90,6 +110,11 @@ def rocm_platform_plugin() -> str | None:
         logger.debug("ROCm platform is unavailable: %s", exc)
 
     if not detected:
+        # Images built on rocm/pytorch ship a ROCm (HIP) torch but no amdsmi
+        # Python package, and the PyPI amdsmi wheel cannot load its library
+        # there, so the amdsmi check above finds no device and the CPU
+        # platform wins. A HIP torch build plus the AMD compute and render
+        # device nodes is a ROCm GPU.
         try:
             import torch
 
@@ -111,17 +136,16 @@ builtin_platform_plugins = {
     "npu": npu_platform_plugin,
 }
 
-_PLUGIN_ORDER = (
-    mps_platform_plugin,
-    rocm_platform_plugin,
-    cuda_platform_plugin,
-    npu_platform_plugin,
-    cpu_platform_plugin,
-)
-
 
 def resolve_current_platform_cls_qualname() -> str:
-    for probe in _PLUGIN_ORDER:
+    # Looked up at call time, so a patched module attribute is honoured. CPU is the last resort.
+    for probe in (
+            mps_platform_plugin,
+            rocm_platform_plugin,
+            cuda_platform_plugin,
+            npu_platform_plugin,
+            cpu_platform_plugin,
+    ):
         qualname = probe()
         if qualname is not None:
             return qualname
@@ -137,6 +161,17 @@ if TYPE_CHECKING:
 
 def __getattr__(name: str):
     if name == "current_platform":
+        # lazy init current_platform.
+        # 1. out-of-tree platform plugins need `from fastvideo.platforms import
+        #    Platform` so that they can inherit `Platform` class. Therefore,
+        #    we cannot resolve `current_platform` during the import of
+        #    `fastvideo.platforms`.
+        # 2. when users use out-of-tree platform plugins, they might run
+        #    `import fastvideo`, some fastvideo internal code might access
+        #    `current_platform` during the import, and we need to make sure
+        #    `current_platform` is only resolved after the plugins are loaded
+        #    (we have tests for this, if any developer violate this, they will
+        #    see the test failures).
         global _current_platform, _init_trace
         if _current_platform is None:
             _current_platform = resolve_obj_by_qualname(resolve_current_platform_cls_qualname())()

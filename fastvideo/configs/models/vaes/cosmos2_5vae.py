@@ -8,6 +8,39 @@ from dataclasses import dataclass, field
 import torch
 
 from fastvideo.configs.models.vaes.base import VAEArchConfig, VAEConfig
+from fastvideo.configs.models.vaes.cosmosvae import CosmosVAEArchConfig
+
+
+def _layer_keys(gammas: dict[str, str], layers: dict[str, str]) -> dict[str, str]:
+    """Official -> FastVideo keys inside one block: norms hold a ``gamma``, layers a ``weight`` and a ``bias``."""
+    return {
+        f"{src}.gamma": f"{dst}.gamma"
+        for src, dst in gammas.items()
+    } | {
+        f"{src}.{leaf}": f"{dst}.{leaf}"
+        for src, dst in layers.items()
+        for leaf in ("weight", "bias")
+    }
+
+
+_QUANT_KEYS = _layer_keys({}, {"conv1": "quant_conv", "conv2": "post_quant_conv"})
+# The keys below follow an ``encoder.`` or ``decoder.`` prefix.
+_SIDE_KEYS = _layer_keys({"head.0": "norm_out"}, {"conv1": "conv_in", "head.2": "conv_out"})
+_RESIDUAL_KEYS = _layer_keys({
+    "residual.0": "norm1",
+    "residual.3": "norm2"
+}, {
+    "residual.2": "conv1",
+    "residual.6": "conv2",
+    "shortcut": "conv_shortcut"
+})
+_ATTENTION_KEYS = _layer_keys({"norm": "norm"}, {"to_qkv": "to_qkv", "proj": "proj"})
+_RESAMPLE_KEYS = _layer_keys({}, {"resample.1": "resample.1", "time_conv": "time_conv"})
+_MIDDLE_BLOCKS = {
+    "0": ("resnets.0", _RESIDUAL_KEYS),
+    "1": ("attentions.0", _ATTENTION_KEYS),
+    "2": ("resnets.1", _RESIDUAL_KEYS)
+}
 
 
 @dataclass
@@ -28,43 +61,8 @@ class Cosmos25VAEArchConfig(VAEArchConfig):
     scale_factor_temporal: int = 4
     scale_factor_spatial: int = 8
     clip_output: bool = True
-
-    latents_mean: tuple[float, ...] = (
-        -0.7571,
-        -0.7089,
-        -0.9113,
-        0.1075,
-        -0.1745,
-        0.9653,
-        -0.1517,
-        1.5508,
-        0.4134,
-        -0.0715,
-        0.5517,
-        -0.3632,
-        -0.1922,
-        -0.9497,
-        0.2503,
-        -0.2921,
-    )
-    latents_std: tuple[float, ...] = (
-        2.8184,
-        1.4541,
-        2.3275,
-        2.6558,
-        1.2196,
-        1.7708,
-        2.6052,
-        2.0743,
-        3.2687,
-        2.1526,
-        2.8652,
-        1.5579,
-        1.6382,
-        1.1253,
-        2.8251,
-        1.9160,
-    )
+    latents_mean: tuple[float, ...] = CosmosVAEArchConfig.latents_mean
+    latents_std: tuple[float, ...] = CosmosVAEArchConfig.latents_std
 
     # Simple 1:1 renames. More complex decoder remapping is handled by
     # `map_official_key()`.
@@ -82,117 +80,32 @@ class Cosmos25VAEArchConfig(VAEArchConfig):
 
     @staticmethod
     def map_official_key(key: str) -> str | None:
-        """Map a single official checkpoint key into FastVideo key space."""
-
-        def map_residual_subkey(prefix: str, sub: str) -> str | None:
-            if re.match(r"^residual\.0\.gamma$", sub):
-                return f"{prefix}.norm1.gamma"
-            m = re.match(r"^residual\.2\.(weight|bias)$", sub)
-            if m:
-                return f"{prefix}.conv1.{m.group(1)}"
-            if re.match(r"^residual\.3\.gamma$", sub):
-                return f"{prefix}.norm2.gamma"
-            m = re.match(r"^residual\.6\.(weight|bias)$", sub)
-            if m:
-                return f"{prefix}.conv2.{m.group(1)}"
-            m = re.match(r"^shortcut\.(weight|bias)$", sub)
-            if m:
-                return f"{prefix}.conv_shortcut.{m.group(1)}"
+        """Map a single official checkpoint key into FastVideo key space; None for a key it does not have."""
+        if key in _QUANT_KEYS:
+            return _QUANT_KEYS[key]
+        side, _, rest = key.partition(".")
+        if side not in ("encoder", "decoder"):
             return None
-
-        def map_attn_subkey(prefix: str, sub: str) -> str | None:
-            if re.match(r"^norm\.gamma$", sub):
-                return f"{prefix}.norm.gamma"
-            m = re.match(r"^to_qkv\.(weight|bias)$", sub)
-            if m:
-                return f"{prefix}.to_qkv.{m.group(1)}"
-            m = re.match(r"^proj\.(weight|bias)$", sub)
-            if m:
-                return f"{prefix}.proj.{m.group(1)}"
+        if rest in _SIDE_KEYS:
+            return f"{side}.{_SIDE_KEYS[rest]}"
+        match = re.match(r"^(middle|downsamples|upsamples)\.(\d+)\.(.*)$", rest)
+        if match is None:
             return None
+        group, index, sub = match.groups()
 
-        def map_resample_subkey(prefix: str, sub: str) -> str | None:
-            m = re.match(r"^resample\.1\.(weight|bias)$", sub)
-            if m:
-                return f"{prefix}.resample.1.{m.group(1)}"
-            m = re.match(r"^time_conv\.(weight|bias)$", sub)
-            if m:
-                return f"{prefix}.time_conv.{m.group(1)}"
+        if group == "middle" and index in _MIDDLE_BLOCKS:
+            name, keys = _MIDDLE_BLOCKS[index]
+            block = f"mid_block.{name}"
+        elif (side, group) == ("encoder", "downsamples"):
+            block, keys = f"down_blocks.{int(index)}", _RESIDUAL_KEYS | _RESAMPLE_KEYS
+        elif (side, group) == ("decoder", "upsamples") and int(index) < 15:
+            # Each up block is three resnets followed by an upsampler, which the last block lacks.
+            up_block, layer = divmod(int(index), 4)
+            name, keys = ("upsamplers.0", _RESAMPLE_KEYS) if layer == 3 else (f"resnets.{layer}", _RESIDUAL_KEYS)
+            block = f"up_blocks.{up_block}.{name}"
+        else:
             return None
-
-        m = re.match(r"^conv1\.(weight|bias)$", key)
-        if m:
-            return f"quant_conv.{m.group(1)}"
-        m = re.match(r"^conv2\.(weight|bias)$", key)
-        if m:
-            return f"post_quant_conv.{m.group(1)}"
-        m = re.match(r"^(encoder|decoder)\.conv1\.(weight|bias)$", key)
-        if m:
-            return f"{m.group(1)}.conv_in.{m.group(2)}"
-        m = re.match(r"^(encoder|decoder)\.head\.0\.gamma$", key)
-        if m:
-            return f"{m.group(1)}.norm_out.gamma"
-        m = re.match(r"^(encoder|decoder)\.head\.2\.(weight|bias)$", key)
-        if m:
-            return f"{m.group(1)}.conv_out.{m.group(2)}"
-
-        m = re.match(r"^(encoder|decoder)\.middle\.0\.(.*)$", key)
-        if m:
-            return map_residual_subkey(f"{m.group(1)}.mid_block.resnets.0", m.group(2))
-        m = re.match(r"^(encoder|decoder)\.middle\.1\.(.*)$", key)
-        if m:
-            return map_attn_subkey(f"{m.group(1)}.mid_block.attentions.0", m.group(2))
-        m = re.match(r"^(encoder|decoder)\.middle\.2\.(.*)$", key)
-        if m:
-            return map_residual_subkey(f"{m.group(1)}.mid_block.resnets.1", m.group(2))
-
-        m = re.match(r"^encoder\.downsamples\.(\d+)\.(.*)$", key)
-        if m:
-            idx = int(m.group(1))
-            sub = m.group(2)
-            if sub.startswith("residual.") or sub.startswith("shortcut."):
-                return map_residual_subkey(f"encoder.down_blocks.{idx}", sub)
-            if sub.startswith("resample.") or sub.startswith("time_conv."):
-                return map_resample_subkey(f"encoder.down_blocks.{idx}", sub)
-            return None
-
-        m = re.match(r"^decoder\.upsamples\.(\d+)\.(.*)$", key)
-        if m:
-            uidx = int(m.group(1))
-            sub = m.group(2)
-
-            if uidx in (0, 1, 2):
-                block_i, res_i = 0, uidx
-            elif uidx == 3:
-                block_i, res_i = 0, None
-            elif uidx in (4, 5, 6):
-                block_i, res_i = 1, uidx - 4
-            elif uidx == 7:
-                block_i, res_i = 1, None
-            elif uidx in (8, 9, 10):
-                block_i, res_i = 2, uidx - 8
-            elif uidx == 11:
-                block_i, res_i = 2, None
-            elif uidx in (12, 13, 14):
-                block_i, res_i = 3, uidx - 12
-            else:
-                return None
-
-            if res_i is None:
-                return map_resample_subkey(
-                    f"decoder.up_blocks.{block_i}.upsamplers.0",
-                    sub,
-                )
-
-            return map_residual_subkey(
-                f"decoder.up_blocks.{block_i}.resnets.{res_i}",
-                sub,
-            )
-
-        return None
-
-    temporal_compression_ratio: int = 4
-    spatial_compression_ratio: int = 8
+        return f"{side}.{block}.{keys[sub]}" if sub in keys else None
 
     def __post_init__(self):
         self.scaling_factor: torch.Tensor = 1.0 / torch.tensor(self.latents_std).view(1, self.z_dim, 1, 1, 1)
@@ -206,7 +119,6 @@ class Cosmos25VAEConfig(VAEConfig):
     """Cosmos2.5 VAE config."""
 
     arch_config: Cosmos25VAEArchConfig = field(default_factory=Cosmos25VAEArchConfig)
-
     use_feature_cache: bool = True
     use_tiling: bool = False
     use_temporal_tiling: bool = False

@@ -259,7 +259,7 @@ class DenoisingStage(PipelineStage):
 
         cast_embeds = getattr(dit_cfg, "cast_prompt_embeds_to_dit_dtype", False)
 
-        def cast_fn(embeds):
+        def cast_fn(embeds: list[torch.Tensor]) -> list[torch.Tensor]:
             if not cast_embeds:
                 return embeds
             return [e.to(device=dev, dtype=target_dtype) if torch.is_tensor(e) else e for e in embeds]
@@ -756,7 +756,7 @@ class Cosmos25DenoisingStage(CosmosDenoisingStage):
             fps_t = torch.tensor([batch.fps], device=latents.device, dtype=target_dtype)
 
         lat_4d = latents[0]
-        cond_lat = getattr(batch, "conditioning_latents", None)
+        cond_lat: Any = getattr(batch, "conditioning_latents", None)
         cond_ind = getattr(batch, "cond_indicator", None)
         is_cond = cond_lat is not None
 

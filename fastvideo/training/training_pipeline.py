@@ -89,6 +89,32 @@ class TrainingPipeline(LoRAPipeline, ABC):
     def set_schemas(self) -> None:
         self.train_dataset_schema = pyarrow_schema_t2v
 
+    @staticmethod
+    def _build_adamw(
+        model: torch.nn.Module,
+        training_args: TrainingArgs,
+        betas: tuple[float, ...],
+    ) -> torch.optim.AdamW:
+        return torch.optim.AdamW(
+            [p for p in model.parameters() if p.requires_grad],
+            lr=training_args.learning_rate,
+            betas=betas,
+            weight_decay=training_args.weight_decay,
+            eps=1e-8,
+        )
+
+    def _build_lr_scheduler(self, optimizer: torch.optim.Optimizer, training_args: TrainingArgs):
+        return get_scheduler(
+            training_args.lr_scheduler,
+            optimizer=optimizer,
+            num_warmup_steps=training_args.lr_warmup_steps,
+            num_training_steps=training_args.max_train_steps,
+            num_cycles=training_args.lr_num_cycles,
+            power=training_args.lr_power,
+            min_lr_ratio=training_args.min_lr_ratio,
+            last_epoch=self.init_steps - 1,
+        )
+
     def initialize_training_pipeline(self, training_args: TrainingArgs):
         logger.info("Initializing training pipeline...")
         self.device = get_local_torch_device()
@@ -109,63 +135,24 @@ class TrainingPipeline(LoRAPipeline, ABC):
         assert self.seed is not None, "seed must be set"
         set_random_seed(self.seed + self.global_rank)
         self.transformer.train()
-        if training_args.enable_gradient_checkpointing_type is not None:
-            self.transformer = apply_activation_checkpointing(
-                self.transformer, checkpointing_type=training_args.enable_gradient_checkpointing_type)
+        checkpointing_type = training_args.enable_gradient_checkpointing_type
+        if checkpointing_type is not None:
+            self.transformer = apply_activation_checkpointing(self.transformer, checkpointing_type=checkpointing_type)
             if self.transformer_2 is not None:
-                self.transformer_2 = apply_activation_checkpointing(
-                    self.transformer_2, checkpointing_type=training_args.enable_gradient_checkpointing_type)
+                self.transformer_2 = apply_activation_checkpointing(self.transformer_2,
+                                                                    checkpointing_type=checkpointing_type)
 
         noise_scheduler = self.modules["scheduler"]
         self.set_trainable()
-        params_to_optimize = self.transformer.parameters()
-        params_to_optimize = list(filter(lambda p: p.requires_grad, params_to_optimize))
         # Parse betas from string format "beta1,beta2"
-        betas_str = training_args.betas
-        betas = tuple(float(x.strip()) for x in betas_str.split(","))
-
-        self.optimizer = torch.optim.AdamW(
-            params_to_optimize,
-            lr=training_args.learning_rate,
-            betas=betas,
-            weight_decay=training_args.weight_decay,
-            eps=1e-8,
-        )
-
+        betas = tuple(float(x.strip()) for x in training_args.betas.split(","))
+        self.optimizer = self._build_adamw(self.transformer, training_args, betas)
         self.init_steps = 0
         logger.info("optimizer: %s", self.optimizer)
-
-        self.lr_scheduler = get_scheduler(
-            training_args.lr_scheduler,
-            optimizer=self.optimizer,
-            num_warmup_steps=training_args.lr_warmup_steps,
-            num_training_steps=training_args.max_train_steps,
-            num_cycles=training_args.lr_num_cycles,
-            power=training_args.lr_power,
-            min_lr_ratio=training_args.min_lr_ratio,
-            last_epoch=self.init_steps - 1,
-        )
+        self.lr_scheduler = self._build_lr_scheduler(self.optimizer, training_args)
         if self.transformer_2 is not None:
-            # Ensure transformer_2 has trainable parameters before creating optimizer
-            params_to_optimize_2 = self.transformer_2.parameters()
-            params_to_optimize_2 = list(filter(lambda p: p.requires_grad, params_to_optimize_2))
-            self.optimizer_2 = torch.optim.AdamW(
-                params_to_optimize_2,
-                lr=training_args.learning_rate,
-                betas=(0.9, 0.999),
-                weight_decay=training_args.weight_decay,
-                eps=1e-8,
-            )
-            self.lr_scheduler_2 = get_scheduler(
-                training_args.lr_scheduler,
-                optimizer=self.optimizer_2,
-                num_warmup_steps=training_args.lr_warmup_steps,
-                num_training_steps=training_args.max_train_steps,
-                num_cycles=training_args.lr_num_cycles,
-                power=training_args.lr_power,
-                min_lr_ratio=training_args.min_lr_ratio,
-                last_epoch=self.init_steps - 1,
-            )
+            self.optimizer_2 = self._build_adamw(self.transformer_2, training_args, betas=(0.9, 0.999))
+            self.lr_scheduler_2 = self._build_lr_scheduler(self.optimizer_2, training_args)
 
         self.train_dataset, self.train_dataloader = build_parquet_map_style_dataloader(
             training_args.data_path,
@@ -179,10 +166,9 @@ class TrainingPipeline(LoRAPipeline, ABC):
             seed=self.seed)
 
         self.noise_scheduler = noise_scheduler
-        if self.training_args.boundary_ratio is not None:
-            self.boundary_timestep = self.training_args.boundary_ratio * self.noise_scheduler.num_train_timesteps
-        else:
-            self.boundary_timestep = None
+        self.boundary_timestep = None
+        if training_args.boundary_ratio is not None:
+            self.boundary_timestep = training_args.boundary_ratio * self.noise_scheduler.num_train_timesteps
 
         logger.info("train_dataloader length: %s", len(self.train_dataloader))
         logger.info("train_sp_batch_size: %s", training_args.train_sp_batch_size)
@@ -202,20 +188,13 @@ class TrainingPipeline(LoRAPipeline, ABC):
             trackers.append(Trackers.WANDB.value)
         if self.global_rank != 0:
             trackers = []
-
-        tracker_log_dir = training_args.output_dir or os.getcwd()
-        if trackers:
-            tracker_log_dir = os.path.join(tracker_log_dir, "tracker")
-
-        tracker_config = asdict(training_args) if trackers else None
-        tracker_run_name = training_args.wandb_run_name or None
-        project = training_args.tracker_project_name or "fastvideo"
+        log_dir = training_args.output_dir or os.getcwd()
         self.tracker = initialize_trackers(
             trackers,
-            experiment_name=project,
-            config=tracker_config,
-            log_dir=tracker_log_dir,
-            run_name=tracker_run_name,
+            experiment_name=training_args.tracker_project_name or "fastvideo",
+            config=asdict(training_args) if trackers else None,
+            log_dir=os.path.join(log_dir, "tracker") if trackers else log_dir,
+            run_name=training_args.wandb_run_name or None,
         )
 
     @abstractmethod
@@ -229,99 +208,73 @@ class TrainingPipeline(LoRAPipeline, ABC):
         training_batch.total_loss = 0.0
         return training_batch
 
+    def _next_dataloader_batch(self) -> dict[str, Any]:
+        """Next raw batch, starting a new epoch when the dataloader is exhausted."""
+        batch = next(self.train_loader_iter, None)  # type: ignore
+        if batch is None:
+            self.current_epoch += 1
+            logger.info("Starting epoch %s", self.current_epoch)
+            self.train_loader_iter = iter(self.train_dataloader)
+            batch = next(self.train_loader_iter)
+        return batch
+
     def _get_next_batch(self, training_batch: TrainingBatch) -> TrainingBatch:
         with self.tracker.timed("timing/get_next_batch"):
-            batch = next(self.train_loader_iter, None)  # type: ignore
-            if batch is None:
-                self.current_epoch += 1
-                logger.info("Starting epoch %s", self.current_epoch)
-                # Reset iterator for next epoch
-                self.train_loader_iter = iter(self.train_dataloader)
-                # Get first batch of new epoch
-                batch = next(self.train_loader_iter)
-
-            latents = batch['vae_latent']
-            latents = latents[:, :, :self.training_args.num_latent_t]
+            batch = self._next_dataloader_batch()
+            latents = batch['vae_latent'][:, :, :self.training_args.num_latent_t]
             encoder_hidden_states = batch['text_embedding']
             encoder_attention_mask = batch['text_attention_mask']
             infos = batch['info_list']
 
-            training_batch.latents = latents.to(
-                get_local_torch_device(),
-                dtype=torch.bfloat16,
-                non_blocking=True,
-            )
-            training_batch.encoder_hidden_states = (encoder_hidden_states.to(
-                get_local_torch_device(),
-                dtype=torch.bfloat16,
-                non_blocking=True,
-            ))
-            training_batch.encoder_attention_mask = (encoder_attention_mask.to(
-                get_local_torch_device(),
-                dtype=torch.bfloat16,
-                non_blocking=True,
-            ))
+            to_device = {"device": get_local_torch_device(), "dtype": torch.bfloat16, "non_blocking": True}
+            training_batch.latents = latents.to(**to_device)
+            training_batch.encoder_hidden_states = encoder_hidden_states.to(**to_device)
+            training_batch.encoder_attention_mask = encoder_attention_mask.to(**to_device)
             training_batch.infos = infos
-
         return training_batch
 
     def _normalize_dit_input(self, training_batch: TrainingBatch) -> TrainingBatch:
         # TODO(will): support other models
         with self.tracker.timed("timing/normalize_input"):
-            training_batch.latents = normalize_dit_input(
-                'wan',
-                training_batch.latents,
-                self.get_module("vae"),
-            )
+            training_batch.latents = normalize_dit_input('wan', training_batch.latents, self.get_module("vae"))
         return training_batch
 
     def _prepare_dit_inputs(self, training_batch: TrainingBatch) -> TrainingBatch:
         assert self.training_args is not None, "training_args must be set"
         with self.tracker.timed("timing/prepare_dit_inputs"):
             latents = training_batch.latents
-            batch_size = latents.shape[0]
             noise = torch.randn(latents.shape,
                                 generator=self.noise_gen_cuda,
                                 device=latents.device,
                                 dtype=latents.dtype)
-            timesteps = self._sample_timesteps(batch_size, latents.device)
-
+            timesteps = self._sample_timesteps(latents.shape[0], latents.device)
             if self.training_args.sp_size > 1:
                 # Make sure that the timesteps are the same across all sp processes.
                 sp_group = get_sp_group()
                 sp_group.broadcast(timesteps, src=0)
                 sp_group.broadcast(noise, src=0)
-            sigmas = get_sigmas(
-                self.noise_scheduler,
-                latents.device,
-                timesteps,
-                n_dim=latents.ndim,
-                dtype=latents.dtype,
-            )
-            noisy_model_input = (1.0 - sigmas) * training_batch.latents + sigmas * noise
+            sigmas = get_sigmas(self.noise_scheduler,
+                                latents.device,
+                                timesteps,
+                                n_dim=latents.ndim,
+                                dtype=latents.dtype)
 
-            training_batch.noisy_model_input = noisy_model_input
+            training_batch.noisy_model_input = (1.0 - sigmas) * latents + sigmas * noise
             training_batch.timesteps = timesteps
             training_batch.sigmas = sigmas
             training_batch.noise = noise
-            training_batch.raw_latent_shape = training_batch.latents.shape
-
+            training_batch.raw_latent_shape = latents.shape
         return training_batch
 
     def _sample_timesteps(self, batch_size: int, device: torch.device) -> torch.Tensor:
-        # Determine which model to train based on the boundary timestep
-        if (self.transformer_2 is not None and self.boundary_timestep is not None
-                and torch.rand(1, generator=self.noise_random_generator).item() <= self.training_args.boundary_ratio):
-            self.train_transformer_2 = True
-        else:
-            self.train_transformer_2 = False
-
-        # Broadcast the decision to all processes
+        # Determine which model to train based on the boundary timestep; rank 0 decides for all processes
+        boundary_ratio = self.training_args.boundary_ratio
+        self.train_transformer_2 = (self.transformer_2 is not None and self.boundary_timestep is not None
+                                    and torch.rand(1, generator=self.noise_random_generator).item() <= boundary_ratio)
         decision = torch.tensor(1.0 if self.train_transformer_2 else 0.0, device=self.device)
         dist.broadcast(decision, src=0)
         self.train_transformer_2 = decision.item() == 1.0
 
-        # Sample u from the appropriate range
         u = compute_density_for_timestep_sampling(
             weighting_scheme=self.training_args.weighting_scheme,
             batch_size=batch_size,
@@ -330,14 +283,9 @@ class TrainingPipeline(LoRAPipeline, ABC):
             logit_std=self.training_args.logit_std,
             mode_scale=self.training_args.mode_scale,
         )
-
-        boundary_ratio = self.training_args.boundary_ratio
+        # transformer samples the full range (not only up to 1 - boundary_ratio) to align with non-MoE timestep logic
         if self.train_transformer_2:
             u = (1 - boundary_ratio) + u * boundary_ratio  # min: 1 - boundary_ratio, max: 1
-        # elif self.transformer_2 is not None:
-        #     u = u * (1 - boundary_ratio)  # min: 0, max: 1 - boundary_ratio
-        # else:  # patch for now to align with non-MoE timestep logic
-        #     pass
 
         indices = (u * self.noise_scheduler.config.num_train_timesteps).long()
         return self.noise_scheduler.timesteps[indices].to(device=device)
@@ -345,37 +293,35 @@ class TrainingPipeline(LoRAPipeline, ABC):
     def _build_attention_metadata(self, training_batch: TrainingBatch) -> TrainingBatch:
         latents_shape = training_batch.raw_latent_shape
         patch_size = self.training_args.pipeline_config.dit_config.patch_size
-        current_vsa_sparsity = training_batch.current_vsa_sparsity
         assert latents_shape is not None
         assert training_batch.timesteps is not None
-        if envs.FASTVIDEO_ATTENTION_BACKEND.get() == "VIDEO_SPARSE_ATTN":
+        attention_backend = envs.FASTVIDEO_ATTENTION_BACKEND.get()
+        if attention_backend == "VIDEO_SPARSE_ATTN":
             if not vsa_available:
                 raise ImportError("FASTVIDEO_ATTENTION_BACKEND is set to VIDEO_SPARSE_ATTN, "
                                   "but fastvideo_kernel is not correctly installed or detected. "
                                   "Please ensure fastvideo-kernel is installed.")
-            training_batch.attn_metadata = VideoSparseAttentionMetadataBuilder(  # type: ignore
-            ).build(  # type: ignore
+            training_batch.attn_metadata = VideoSparseAttentionMetadataBuilder().build(  # type: ignore
                 raw_latent_shape=latents_shape[2:5],
                 current_timestep=training_batch.timesteps,
                 patch_size=patch_size,
-                VSA_sparsity=current_vsa_sparsity,
+                VSA_sparsity=training_batch.current_vsa_sparsity,
                 device=get_local_torch_device(),
                 cache_tile_buf=self.training_args.VSA_cache_tile_buf)
-        elif envs.FASTVIDEO_ATTENTION_BACKEND.get() == "VMOBA_ATTN":
+        elif attention_backend == "VMOBA_ATTN":
             if not vmoba_available:
                 raise ImportError("FASTVIDEO_ATTENTION_BACKEND is set to VMOBA_ATTN, "
                                   "but fastvideo_kernel (or flash_attn>=2.7.4) is not correctly installed.")
-            moba_params = self.training_args.moba_config.copy()
-            moba_params.update({
+            moba_params = {
+                **self.training_args.moba_config,
                 "current_timestep": training_batch.timesteps,
-                "raw_latent_shape": training_batch.raw_latent_shape[2:5],
-                "patch_size": self.training_args.pipeline_config.dit_config.patch_size,
+                "raw_latent_shape": latents_shape[2:5],
+                "patch_size": patch_size,
                 "device": get_local_torch_device(),
-            })
+            }
             training_batch.attn_metadata = VideoMobaAttentionMetadataBuilder().build(**moba_params)
         else:
             training_batch.attn_metadata = None
-
         return training_batch
 
     def _build_input_kwargs(self, training_batch: TrainingBatch) -> TrainingBatch:
@@ -389,23 +335,16 @@ class TrainingPipeline(LoRAPipeline, ABC):
         return training_batch
 
     def _transformer_forward_and_compute_loss(self, training_batch: TrainingBatch) -> TrainingBatch:
-        if vsa_available and envs.FASTVIDEO_ATTENTION_BACKEND.get(
-        ) == "VIDEO_SPARSE_ATTN" or vmoba_available and envs.FASTVIDEO_ATTENTION_BACKEND.get() == "VMOBA_ATTN":
+        backend = envs.FASTVIDEO_ATTENTION_BACKEND.get()
+        if (vsa_available and backend == "VIDEO_SPARSE_ATTN") or (vmoba_available and backend == "VMOBA_ATTN"):
             assert training_batch.attn_metadata is not None
         else:
             assert training_batch.attn_metadata is None
-        input_kwargs = training_batch.input_kwargs
-
-        # if 'hunyuan' in self.training_args.model_type:
-        #     input_kwargs["guidance"] = torch.tensor(
-        #         [1000.0],
-        #         device=training_batch.noisy_model_input.device,
-        #         dtype=torch.bfloat16)
         current_model = self.transformer_2 if self.train_transformer_2 else self.transformer
 
         with self.tracker.timed("timing/forward_backward"), set_forward_context(
                 current_timestep=training_batch.current_timestep, attn_metadata=training_batch.attn_metadata):
-            model_pred = current_model(**input_kwargs)
+            model_pred = current_model(**training_batch.input_kwargs)
             if self.training_args.precondition_outputs:
                 assert training_batch.sigmas is not None
                 model_pred = training_batch.noisy_model_input - model_pred * training_batch.sigmas
@@ -418,47 +357,34 @@ class TrainingPipeline(LoRAPipeline, ABC):
 
             loss = (torch.mean(
                 (model_pred.float() - target.float())**2) / self.training_args.gradient_accumulation_steps)
-
             loss.backward()
-
             avg_loss = loss.detach().clone()
 
         # Reduce across ranks without forcing a CPU sync
         with self.tracker.timed("timing/reduce_loss"):
-            world_group = get_world_group()
-            avg_loss = world_group.all_reduce(avg_loss, op=dist.ReduceOp.AVG)
+            avg_loss = get_world_group().all_reduce(avg_loss, op=dist.ReduceOp.AVG)
         # Accumulate on GPU; materialize to CPU only once after
         # all gradient-accumulation iterations (see train_one_step).
         training_batch.total_loss += avg_loss
-
         return training_batch
 
     def _clip_grad_norm(self, training_batch: TrainingBatch) -> TrainingBatch:
         max_grad_norm = self.training_args.max_grad_norm
-
+        grad_norm = 0.0
         # TODO(will): perhaps move this into transformer api so that we can do
         # the following:
         # grad_norm = transformer.clip_grad_norm_(max_grad_norm)
         if max_grad_norm is not None:
             with self.tracker.timed("timing/clip_grad_norm"):
                 # Only clip gradients for the model that is currently training
-                if self.train_transformer_2 and self.transformer_2 is not None:
-                    model_parts = [self.transformer_2]
-                else:
-                    model_parts = [self.transformer]
-
-                grad_norm = clip_grad_norm_while_handling_failing_dtensor_cases(
-                    [p for m in model_parts for p in m.parameters()],
-                    max_grad_norm,
-                    foreach=None,
-                )
-                if grad_norm is not None:
-                    assert torch.isfinite(grad_norm), (f"grad_norm is not finite: {grad_norm}")
-                    grad_norm = grad_norm.item()
-                else:
-                    grad_norm = 0.0
-        else:
-            grad_norm = 0.0
+                train_2 = self.train_transformer_2 and self.transformer_2 is not None
+                model = self.transformer_2 if train_2 else self.transformer
+                total_norm = clip_grad_norm_while_handling_failing_dtensor_cases(list(model.parameters()),
+                                                                                 max_grad_norm,
+                                                                                 foreach=None)
+                if total_norm is not None:
+                    assert torch.isfinite(total_norm), (f"grad_norm is not finite: {total_norm}")
+                    grad_norm = total_norm.item()
         training_batch.grad_norm = grad_norm
         return training_batch
 
@@ -468,23 +394,17 @@ class TrainingPipeline(LoRAPipeline, ABC):
 
         for _ in range(self.training_args.gradient_accumulation_steps):
             training_batch = self._get_next_batch(training_batch)
-
-            # Normalize DIT input
             training_batch = self._normalize_dit_input(training_batch)
-            # Create noisy model input
             training_batch = self._prepare_dit_inputs(training_batch)
 
             # old sharding code, need to shard latents and noise but not input
-            # Shard latents across sp groups
-            training_batch.latents = training_batch.latents[:, :, :self.training_args.num_latent_t]
-            # shard noisy_model_input to match
-            training_batch.noisy_model_input = training_batch.noisy_model_input[:, :, :self.training_args.num_latent_t]
-            # shard noise to match latents
-            training_batch.noise = training_batch.noise[:, :, :self.training_args.num_latent_t]
+            num_latent_t = self.training_args.num_latent_t
+            training_batch.latents = training_batch.latents[:, :, :num_latent_t]
+            training_batch.noisy_model_input = training_batch.noisy_model_input[:, :, :num_latent_t]
+            training_batch.noise = training_batch.noise[:, :, :num_latent_t]
 
             training_batch = self._build_attention_metadata(training_batch)
             training_batch = self._build_input_kwargs(training_batch)
-
             training_batch = self._transformer_forward_and_compute_loss(training_batch)
 
         training_batch = self._clip_grad_norm(training_batch)
@@ -520,31 +440,26 @@ class TrainingPipeline(LoRAPipeline, ABC):
         logger.info('rank: %s: start training', self.global_rank, local_main_process_only=False)
         if not self.post_init_called:
             self.post_init()
-        num_trainable_params = count_trainable(self.transformer)
-        logger.info("Starting training with %s B trainable parameters", round(num_trainable_params / 1e9, 3))
-
+        logger.info("Starting training with %s B trainable parameters",
+                    round(count_trainable(self.transformer) / 1e9, 3))
         if getattr(self, "transformer_2", None) is not None:
-            num_trainable_params = count_trainable(self.transformer_2)
             logger.info("Transformer 2: Starting training with %s B trainable parameters",
-                        round(num_trainable_params / 1e9, 3))
+                        round(count_trainable(self.transformer_2) / 1e9, 3))
 
         # Set random seeds for deterministic training
-        self.noise_random_generator = torch.Generator(device="cpu").manual_seed(self.seed + self.global_rank)
-        self.noise_gen_cuda = torch.Generator(device=current_platform.device_name).manual_seed(self.seed +
-                                                                                               self.global_rank)
-        self.validation_random_generator = torch.Generator(device="cpu").manual_seed(self.seed + self.global_rank)
-        logger.info("Initialized random seeds with seed: %s", self.seed + self.global_rank)
+        seed = self.seed + self.global_rank
+        self.noise_random_generator = torch.Generator(device="cpu").manual_seed(seed)
+        self.noise_gen_cuda = torch.Generator(device=current_platform.device_name).manual_seed(seed)
+        self.validation_random_generator = torch.Generator(device="cpu").manual_seed(seed)
+        logger.info("Initialized random seeds with seed: %s", seed)
         self.noise_scheduler = FlowMatchEulerDiscreteScheduler()
 
         if self.training_args.resume_from_checkpoint:
             self._resume_from_checkpoint()
 
         self.train_loader_iter = iter(self.train_dataloader)
-
         step_times: deque[float] = deque(maxlen=100)
-
         self._log_training_info()
-
         self._log_validation(self.transformer, self.training_args, self.init_steps)
 
         # Train!
@@ -557,17 +472,13 @@ class TrainingPipeline(LoRAPipeline, ABC):
         )
         for step in range(self.init_steps + 1, self.training_args.max_train_steps + 1):
             start_time = time.perf_counter()
+            #TODO: add vmoba sparsity scheduling here
+            current_vsa_sparsity = 0.0
             if vsa_available:
-                vsa_sparsity = self.training_args.VSA_sparsity
                 vsa_decay_rate = self.training_args.VSA_decay_rate
-                vsa_decay_interval_steps = self.training_args.VSA_decay_interval_steps
-                current_decay_times = min(step // vsa_decay_interval_steps, vsa_sparsity // vsa_decay_rate)
+                current_decay_times = min(step // self.training_args.VSA_decay_interval_steps,
+                                          self.training_args.VSA_sparsity // vsa_decay_rate)
                 current_vsa_sparsity = current_decay_times * vsa_decay_rate
-            elif vmoba_available:
-                #TODO: add vmoba sparsity scheduling here
-                current_vsa_sparsity = 0.0
-            else:
-                current_vsa_sparsity = 0.0
 
             training_batch = TrainingBatch()
             training_batch.current_timestep = step
@@ -579,7 +490,6 @@ class TrainingPipeline(LoRAPipeline, ABC):
 
             step_time = time.perf_counter() - start_time
             step_times.append(step_time)
-            avg_step_time = sum(step_times) / len(step_times)
 
             progress_bar.set_postfix({
                 "loss": f"{loss:.4f}",
@@ -592,29 +502,26 @@ class TrainingPipeline(LoRAPipeline, ABC):
                     "train_loss": loss,
                     "learning_rate": self.lr_scheduler.get_last_lr()[0],
                     "step_time": step_time,
-                    "avg_step_time": avg_step_time,
+                    "avg_step_time": sum(step_times) / len(step_times),
                     "grad_norm": grad_norm,
                     "vsa_sparsity": current_vsa_sparsity,
                 }
+                # Keep whatever was collected before the first value a model does not provide.
                 try:
-                    metrics["batch_size"] = int(training_batch.raw_latent_shape[0])
+                    latent_shape = training_batch.raw_latent_shape
+                    metrics["batch_size"] = int(latent_shape[0])
 
-                    patch_t, patch_h, patch_w = self.training_args.pipeline_config.dit_config.patch_size
-                    seq_len = (training_batch.raw_latent_shape[2] // patch_t) * (
-                        training_batch.raw_latent_shape[3] // patch_h) * (training_batch.raw_latent_shape[4] // patch_w)
-                    if training_batch.encoder_hidden_states is not None:
-                        context_len = int(training_batch.encoder_hidden_states.shape[1])
-                    else:
-                        context_len = 0
-
+                    dit_config = self.training_args.pipeline_config.dit_config
+                    patch_t, patch_h, patch_w = dit_config.patch_size
+                    seq_len = (latent_shape[2] // patch_t) * (latent_shape[3] // patch_h) * (latent_shape[4] // patch_w)
+                    text_states = training_batch.encoder_hidden_states
+                    context_len = int(text_states.shape[1]) if text_states is not None else 0
                     metrics["dit_seq_len"] = int(seq_len)
                     metrics["context_len"] = context_len
 
-                    arch_config = self.training_args.pipeline_config.dit_config.arch_config
-
-                    metrics["hidden_dim"] = arch_config.hidden_size
-                    metrics["num_layers"] = arch_config.num_layers
-                    metrics["ffn_dim"] = arch_config.ffn_dim
+                    metrics["hidden_dim"] = dit_config.arch_config.hidden_size
+                    metrics["num_layers"] = dit_config.arch_config.num_layers
+                    metrics["ffn_dim"] = dit_config.arch_config.ffn_dim
                 except Exception:
                     pass
 
@@ -653,25 +560,25 @@ class TrainingPipeline(LoRAPipeline, ABC):
 
     def _log_training_info(self) -> None:
         assert self.training_args is not None, "training_args must be set"
-        total_batch_size = (self.world_size * self.training_args.gradient_accumulation_steps /
-                            self.training_args.sp_size * self.training_args.train_sp_batch_size)
+        args = self.training_args
+        total_batch_size = (self.world_size * args.gradient_accumulation_steps / args.sp_size *
+                            args.train_sp_batch_size)
         logger.info("***** Running training *****")
         logger.info("  Num examples = %s", len(self.train_dataset))
         logger.info("  Dataloader size = %s", len(self.train_dataloader))
         logger.info("  Num Epochs = %s", self.num_train_epochs)
         logger.info("  Resume training from step %s", self.init_steps)  # type: ignore
-        logger.info("  Instantaneous batch size per device = %s", self.training_args.train_batch_size)
+        logger.info("  Instantaneous batch size per device = %s", args.train_batch_size)
         logger.info("  Total train batch size (w. data & sequence parallel, accumulation) = %s", total_batch_size)
-        logger.info("  Gradient Accumulation steps = %s", self.training_args.gradient_accumulation_steps)
-        logger.info("  Total optimization steps = %s", self.training_args.max_train_steps)
+        logger.info("  Gradient Accumulation steps = %s", args.gradient_accumulation_steps)
+        logger.info("  Total optimization steps = %s", args.max_train_steps)
         logger.info("  Total training parameters per FSDP shard = %s B",
                     round(count_trainable(self.transformer) / 1e9, 3))
-        # print dtype
-        logger.info("  Master weight dtype: %s", self.transformer.parameters().__next__().dtype)
+        logger.info("  Master weight dtype: %s", next(self.transformer.parameters()).dtype)
 
         gpu_memory_usage = current_platform.get_torch_device().memory_allocated() / 1024**2
         logger.info("GPU memory usage before train_one_step: %s MB", gpu_memory_usage)
-        logger.info("VSA validation sparsity: %s", self.training_args.VSA_sparsity)
+        logger.info("VSA validation sparsity: %s", args.VSA_sparsity)
 
     def _prepare_validation_batch(self, sampling_param: SamplingParam, training_args: TrainingArgs,
                                   validation_batch: dict[str, Any], num_inference_steps: int) -> ForwardBatch:
@@ -685,20 +592,18 @@ class TrainingPipeline(LoRAPipeline, ABC):
         assert self.seed is not None
         sampling_param.seed = self.seed
 
-        latents_size = [(sampling_param.num_frames - 1) // 4 + 1, sampling_param.height // 8, sampling_param.width // 8]
-        n_tokens = latents_size[0] * latents_size[1] * latents_size[2]
+        # n_tokens uses the preset num_frames, before it is replaced by the training length.
+        n_tokens = (
+            (sampling_param.num_frames - 1) // 4 + 1) * (sampling_param.height // 8) * (sampling_param.width // 8)
         temporal_compression_factor = training_args.pipeline_config.vae_config.arch_config.temporal_compression_ratio
-        num_frames = (training_args.num_latent_t - 1) * temporal_compression_factor + 1
-        sampling_param.num_frames = num_frames
-        batch = ForwardBatch(
+        sampling_param.num_frames = (training_args.num_latent_t - 1) * temporal_compression_factor + 1
+        return ForwardBatch(
             **shallow_asdict(sampling_param),
             generator=self.validation_random_generator,
             n_tokens=n_tokens,
             eta=0.0,
             VSA_sparsity=training_args.VSA_sparsity,
         )
-
-        return batch
 
     @torch.no_grad()
     def _log_validation(self, transformer, training_args, global_step) -> None:
@@ -729,25 +634,23 @@ class TrainingPipeline(LoRAPipeline, ABC):
         if getattr(self, "transformer_2", None) is not None:
             self.transformer_2.eval()
 
-        validation_steps = training_args.validation_sampling_steps.split(",")
-        validation_steps = [int(step) for step in validation_steps]
-        validation_steps = [step for step in validation_steps if step > 0]
-        # Log validation results for this step
+        validation_steps = [int(step) for step in training_args.validation_sampling_steps.split(",")]
         world_group = get_world_group()
         num_sp_groups = world_group.world_size // self.sp_group.world_size
 
         # Process each validation prompt for each validation step
         for num_inference_steps in validation_steps:
+            if num_inference_steps <= 0:
+                continue
             logger.info("rank: %s: num_inference_steps: %s",
                         self.global_rank,
                         num_inference_steps,
                         local_main_process_only=False)
-            step_videos: list[np.ndarray] = []
-            step_captions: list[str] = []
-            step_ref_videos: list[str | None] = []
-
-            step_audio: list[np.ndarray | None] = []
-            step_sample_rates: list[int | None] = []
+            videos: list[list[np.ndarray]] = []
+            captions: list[str] = []
+            ref_videos: list[str | None] = []
+            audios: list[np.ndarray | None] = []
+            sample_rates: list[int | None] = []
 
             for validation_batch in validation_dataloader:
                 batch = self._prepare_validation_batch(sampling_param, training_args, validation_batch,
@@ -759,105 +662,69 @@ class TrainingPipeline(LoRAPipeline, ABC):
                             local_main_process_only=False)
 
                 assert batch.prompt is not None and isinstance(batch.prompt, str)
-                step_captions.append(batch.prompt)
-                step_ref_videos.append(validation_batch.get("ref_video"))
+                captions.append(batch.prompt)
+                ref_videos.append(validation_batch.get("ref_video"))
 
-                # Run validation inference
                 output_batch = self.validation_pipeline.forward(batch, training_args)
                 samples = output_batch.output.cpu()
-
-                # Capture audio if available
                 audio = output_batch.extra.get("audio")
-                sample_rate = output_batch.extra.get("audio_sample_rate")
-
                 if audio is not None and torch.is_tensor(audio):
                     audio = audio.detach().cpu().float().numpy()
+                audios.append(audio)
+                sample_rates.append(output_batch.extra.get("audio_sample_rate"))
 
-                step_audio.append(audio)
-                step_sample_rates.append(sample_rate)
-
-                if self.rank_in_sp_group != 0:
-                    continue
-
-                # Process outputs
-                video = rearrange(samples, "b c t h w -> t b c h w")
-                frames = []
-                for x in video:
-                    x = torchvision.utils.make_grid(x, nrow=6)
-                    x = x.transpose(0, 1).transpose(1, 2).squeeze(-1)
-                    frames.append(pixels_to_uint8(x).numpy())
-                step_videos.append(frames)
+                if self.rank_in_sp_group == 0:
+                    grids = (torchvision.utils.make_grid(x, nrow=6)
+                             for x in rearrange(samples, "b c t h w -> t b c h w"))
+                    videos.append([pixels_to_uint8(grid.permute(1, 2, 0).squeeze(-1)).numpy() for grid in grids])
 
             # Only sp_group leaders (rank_in_sp_group == 0) need to send their
-            # results to global rank 0
-            if self.rank_in_sp_group == 0 and self.global_rank == 0:
-                # Global rank 0 collects results from all sp_group leaders
-                all_videos = step_videos  # Start with own results
-                all_captions = step_captions
-                all_ref_videos = step_ref_videos
-                all_audios = step_audio
-                all_sample_rates = step_sample_rates
+            # results to global rank 0. Both sides use the order of this tuple.
+            results: tuple[list[Any], ...] = (videos, captions, ref_videos, audios, sample_rates)
+            if self.rank_in_sp_group != 0:
+                continue
+            if self.global_rank != 0:
+                for result in results:
+                    world_group.send_object(result, dst=0)
+                continue
+            for sp_group_idx in range(1, num_sp_groups):
+                for result in results:
+                    result.extend(world_group.recv_object(src=sp_group_idx * self.sp_world_size))
 
-                # Receive from other sp_group leaders
-                for sp_group_idx in range(1, num_sp_groups):
-                    src_rank = sp_group_idx * self.sp_world_size  # Global rank of other sp_group leaders
-                    recv_videos = world_group.recv_object(src=src_rank)
-                    recv_captions = world_group.recv_object(src=src_rank)
-                    recv_ref_videos = world_group.recv_object(src=src_rank)
-                    recv_audios = world_group.recv_object(src=src_rank)
-                    recv_sample_rates = world_group.recv_object(src=src_rank)
+            video_filenames = []
+            for i, (video, _, audio, sample_rate) in enumerate(zip(videos, captions, audios, sample_rates,
+                                                                   strict=True)):
+                os.makedirs(training_args.output_dir, exist_ok=True)
+                filename = os.path.join(
+                    training_args.output_dir,
+                    f"validation_step_{global_step}_inference_steps_{num_inference_steps}_video_{i}.mp4")
+                imageio.mimsave(filename, video, fps=sampling_param.fps)
+                if (audio is not None and sample_rate is not None
+                        and not self._mux_audio(filename, audio, sample_rate)):
+                    logger.warning("Audio mux failed for validation video %s; saved video without audio.", filename)
+                video_filenames.append(filename)
 
-                    all_videos.extend(recv_videos)
-                    all_captions.extend(recv_captions)
-                    all_ref_videos.extend(recv_ref_videos)
-                    all_audios.extend(recv_audios)
-                    all_sample_rates.extend(recv_sample_rates)
+            artifacts = []
+            for filename, caption in zip(video_filenames, captions, strict=True):
+                video_artifact = self.tracker.video(filename, caption=caption, fps=sampling_param.fps)
+                if video_artifact is not None:
+                    artifacts.append(video_artifact)
+            if artifacts:
+                self.tracker.log_artifacts({f"validation_videos_{num_inference_steps}_steps": artifacts}, global_step)
 
-                video_filenames = []
-                for i, (video, caption, audio, sample_rate) in enumerate(
-                        zip(all_videos, all_captions, all_audios, all_sample_rates, strict=True)):
-                    os.makedirs(training_args.output_dir, exist_ok=True)
-                    filename = os.path.join(
-                        training_args.output_dir,
-                        f"validation_step_{global_step}_inference_steps_{num_inference_steps}_video_{i}.mp4")
-                    imageio.mimsave(filename, video, fps=sampling_param.fps)
-                    # Mux audio if available
-                    if (audio is not None and sample_rate is not None and not self._mux_audio(
-                            filename,
-                            audio,
-                            sample_rate,
-                    )):
-                        logger.warning("Audio mux failed for validation video %s; saved video without audio.", filename)
-                    video_filenames.append(filename)
-
-                artifacts = []
-                for filename, caption in zip(video_filenames, all_captions, strict=True):
-                    video_artifact = self.tracker.video(filename, caption=caption, fps=sampling_param.fps)
+            if not self.validation_ref_videos_logged:
+                ref_artifacts = []
+                for ref_filename, caption in zip(ref_videos, captions, strict=True):
+                    if ref_filename is None:
+                        continue
+                    ref_frames = np.stack([np.asarray(frame) for frame in load_video(ref_filename)], axis=0)
+                    ref_frames = np.ascontiguousarray(ref_frames.transpose(0, 3, 1, 2))
+                    video_artifact = self.tracker.video(ref_frames, caption=caption, fps=sampling_param.fps)
                     if video_artifact is not None:
-                        artifacts.append(video_artifact)
-                if artifacts:
-                    logs = {f"validation_videos_{num_inference_steps}_steps": artifacts}
-                    self.tracker.log_artifacts(logs, global_step)
-                if not self.validation_ref_videos_logged:
-                    ref_artifacts = []
-                    for ref_filename, caption in zip(all_ref_videos, all_captions, strict=True):
-                        if ref_filename is None:
-                            continue
-                        ref_frames = np.stack([np.asarray(frame) for frame in load_video(ref_filename)], axis=0)
-                        ref_frames = np.ascontiguousarray(ref_frames.transpose(0, 3, 1, 2))
-                        video_artifact = self.tracker.video(ref_frames, caption=caption, fps=sampling_param.fps)
-                        if video_artifact is not None:
-                            ref_artifacts.append(video_artifact)
-                    if ref_artifacts:
-                        self.tracker.log_artifacts({"validation_ref_videos": ref_artifacts}, global_step)
-                        self.validation_ref_videos_logged = True
-            elif self.rank_in_sp_group == 0:
-                # Other sp_group leaders send their results to global rank 0
-                world_group.send_object(step_videos, dst=0)
-                world_group.send_object(step_captions, dst=0)
-                world_group.send_object(step_ref_videos, dst=0)
-                world_group.send_object(step_audio, dst=0)
-                world_group.send_object(step_sample_rates, dst=0)
+                        ref_artifacts.append(video_artifact)
+                if ref_artifacts:
+                    self.tracker.log_artifacts({"validation_ref_videos": ref_artifacts}, global_step)
+                    self.validation_ref_videos_logged = True
 
         # Re-enable gradients for training
         training_args.inference_mode = False
@@ -866,11 +733,7 @@ class TrainingPipeline(LoRAPipeline, ABC):
             self.transformer_2.train()
 
     @staticmethod
-    def _mux_audio(
-        video_path: str,
-        audio: torch.Tensor | np.ndarray,
-        sample_rate: int,
-    ) -> bool:
+    def _mux_audio(video_path: str, audio: torch.Tensor | np.ndarray, sample_rate: int) -> bool:
         """Mux audio into video using PyAV."""
         try:
             import av
@@ -883,7 +746,6 @@ class TrainingPipeline(LoRAPipeline, ABC):
             audio_np = audio.detach().cpu().float().numpy()
         else:
             audio_np = np.asarray(audio, dtype=np.float32)
-
         if audio_np.ndim == 1:
             audio_np = audio_np[:, None]
         elif audio_np.ndim == 2:
@@ -892,33 +754,24 @@ class TrainingPipeline(LoRAPipeline, ABC):
         else:
             logger.warning("Unexpected audio shape %s; skipping mux.", audio_np.shape)
             return False
-
-        audio_np = np.clip(audio_np, -1.0, 1.0)
-        audio_int16 = (audio_np * 32767.0).astype(np.int16)
+        audio_int16 = (np.clip(audio_np, -1.0, 1.0) * 32767.0).astype(np.int16)
         num_channels = audio_int16.shape[1]
-        layout = "stereo" if num_channels == 2 else "mono"
 
         try:
             import wave
             with tempfile.TemporaryDirectory() as tmpdir:
                 out_path = os.path.join(tmpdir, "muxed.mp4")
                 wav_path = os.path.join(tmpdir, "audio.wav")
-
-                # Write audio to WAV file
                 with wave.open(wav_path, "wb") as wav_file:
                     wav_file.setnchannels(num_channels)
                     wav_file.setsampwidth(2)
                     wav_file.setframerate(sample_rate)
                     wav_file.writeframes(audio_int16.tobytes())
 
-                # Open input video and audio
                 input_video = av.open(video_path)
                 input_audio = av.open(wav_path)
-
-                # Create output with both streams
                 output = av.open(out_path, mode="w")
 
-                # Add video stream (copy codec from input)
                 in_video_stream = input_video.streams.video[0]
                 out_video_stream = output.add_stream(
                     codec_name=in_video_stream.codec_context.name,
@@ -927,10 +780,8 @@ class TrainingPipeline(LoRAPipeline, ABC):
                 out_video_stream.width = in_video_stream.width
                 out_video_stream.height = in_video_stream.height
                 out_video_stream.pix_fmt = in_video_stream.pix_fmt
-
-                # Add audio stream (AAC)
                 out_audio_stream = output.add_stream("aac", rate=sample_rate)
-                out_audio_stream.layout = layout
+                out_audio_stream.layout = "stereo" if num_channels == 2 else "mono"
 
                 # Remux video (decode and re-encode to be safe)
                 for frame in input_video.decode(video=0):

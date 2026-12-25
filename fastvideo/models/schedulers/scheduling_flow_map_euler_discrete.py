@@ -1,4 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Flow-map any-step Euler scheduler for AnyFlow.
+
+The model predicts the *average* velocity ``u_θ(x_t, t, r)`` from time
+``t`` back to time ``r``, so one Euler step is
+
+    x_r = x_t - ((t - r) / num_train_timesteps) * u_θ(x_t, t, r)
+
+regardless of how far apart ``t`` and ``r`` are. The scheduler also
+provides the AnyFlow training-time helpers ``apply_shift`` (flow-matching
+shift transform) and ``get_train_weight`` (per-timestep loss weight,
+including ``beta08``).
+
+Standalone — does not depend on diffusers' ConfigMixin/SchedulerMixin.
+"""
+
 from __future__ import annotations
 
 from typing import Literal
@@ -11,6 +26,17 @@ WeightType = Literal["uniform", "gaussian", "beta08"]
 
 
 class FlowMapEulerDiscreteScheduler(BaseScheduler):
+    """Minimal flow-map scheduler.
+
+    Parameters
+    ----------
+    num_train_timesteps:
+        Discretization granularity for training. ``t`` is expressed in
+        absolute units in ``[0, num_train_timesteps]``.
+    shift:
+        Flow-matching shift parameter (Wan video default: ``5.0``). Set
+        to ``1.0`` for an identity shift.
+    """
     order: int = 1
 
     def __init__(
@@ -33,7 +59,7 @@ class FlowMapEulerDiscreteScheduler(BaseScheduler):
         sample: torch.Tensor,
         timestep: int | None = None,
     ) -> torch.Tensor:
-        _ = timestep
+        # Flow-matching has no per-step input scaling; pass through.
         return sample
 
     def apply_shift(
@@ -42,6 +68,12 @@ class FlowMapEulerDiscreteScheduler(BaseScheduler):
         *,
         shift: float | None = None,
     ) -> torch.Tensor:
+        """Apply the flow-matching shift: ``t' = s * t / (1 + (s - 1) * t)``.
+
+        Operates in the normalized ``[0, 1]`` domain — callers should pass
+        ``t / num_train_timesteps`` (or sample ``t`` directly from
+        ``[0, 1]``).
+        """
         s = self.shift if shift is None else float(shift)
         return t if s == 1.0 else (s * t / (1.0 + (s - 1.0) * t))
 
@@ -51,6 +83,13 @@ class FlowMapEulerDiscreteScheduler(BaseScheduler):
         *,
         weight_type: WeightType = "beta08",
     ) -> torch.Tensor:
+        """Per-timestep training weight, renormalized so the total weight
+        mass equals ``num_train_timesteps`` (matching AnyFlow reference's
+        ``scheduling_flowmap_euler_discrete.py``).
+
+        ``beta08``: ``w(t) = t * sqrt(1 - t)`` (in normalized t-space).
+        """
+        # Auto-detect domain: if t was given in absolute units, normalize.
         tf = t.float()
         if tf.numel() > 0 and tf.max() > 1.0 + 1e-6:
             tf = tf / self.num_train_timesteps
@@ -61,7 +100,7 @@ class FlowMapEulerDiscreteScheduler(BaseScheduler):
         elif weight_type == "gaussian":
             weights = torch.exp(-0.5 * ((t_norm - 0.5) / 0.2) ** 2)
         elif weight_type == "beta08":
-            weights = t_norm * (1.0 - t_norm).clamp_min(0.0).sqrt()
+            weights = t_norm.pow(1.0) * (1.0 - t_norm).clamp_min(0.0).pow(0.5)
         else:
             raise ValueError(f"Unknown weight_type: {weight_type!r}")
 
@@ -74,6 +113,15 @@ class FlowMapEulerDiscreteScheduler(BaseScheduler):
         device: torch.device | str = "cpu",
         custom_timesteps: list[float] | torch.Tensor | None = None,
     ) -> None:
+        """Build a descending timestep schedule ending at 0.
+
+        With ``num_inference_steps=N`` the schedule has ``N + 1`` entries
+        ``[T_max, ..., 0]`` so a rollout consumes ``N`` Euler steps.
+
+        ``custom_timesteps`` overrides the linspace+shift schedule with
+        a pinned list (in absolute train-timestep units), useful for the
+        AnyFlow paper's hand-tuned ``[999, 937, 833, 624, 0]`` schedule.
+        """
         if num_inference_steps <= 0:
             raise ValueError(f"num_inference_steps must be positive, got {num_inference_steps}")
         dev = torch.device(device)
@@ -97,9 +145,15 @@ class FlowMapEulerDiscreteScheduler(BaseScheduler):
         timestep: torch.Tensor,
         r_timestep: torch.Tensor,
     ) -> torch.Tensor:
-        dt = (timestep.to(sample.device, dtype=sample.dtype) - r_timestep.to(sample.device, dtype=sample.dtype)) / float(
-            self.num_train_timesteps
-        )
+        """One Euler step from ``t`` to ``r``.
+
+        ``model_output`` is the average-velocity prediction
+        ``u_θ(x_t, t, r)``. Both ``timestep`` and ``r_timestep`` are in
+        absolute train-timestep units (``[0, num_train_timesteps]``).
+        """
+        t = timestep.to(sample.device, dtype=sample.dtype)
+        r = r_timestep.to(sample.device, dtype=sample.dtype)
+        dt = (t - r) / float(self.num_train_timesteps)
         return sample - dt.view(-1, *([1] * (sample.ndim - 1))) * model_output
 
     def add_noise(
@@ -108,6 +162,9 @@ class FlowMapEulerDiscreteScheduler(BaseScheduler):
         noise: torch.Tensor,
         timestep: torch.Tensor,
     ) -> torch.Tensor:
+        """Linear flow-matching interpolation: ``x_t = (1 - σ) * x_0 + σ * ε``,
+        where ``σ = t / num_train_timesteps``.
+        """
         sig = (
             timestep.to(original_samples.device, dtype=original_samples.dtype) / float(self.num_train_timesteps)
         ).view(-1, *([1] * (original_samples.ndim - 1)))

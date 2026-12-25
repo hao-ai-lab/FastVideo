@@ -31,8 +31,6 @@ _TRAINING_DIT_ARCH_OVERRIDE_KEYS = ("local_attn_size", "sink_size")
 
 @dataclass(slots=True)
 class RunConfig:
-    """Parsed run config loaded from YAML."""
-
     models: dict[str, dict[str, Any]]
     method: dict[str, Any]
     training: TrainingConfig
@@ -40,11 +38,7 @@ class RunConfig:
     raw: dict[str, Any]
 
     def resolved_config(self) -> dict[str, Any]:
-        """Return a fully-resolved config dict with defaults.
-
-        Suitable for logging to W&B so that every parameter
-        (including defaults) is visible.
-        """
+        """Return a fully-resolved config dict, defaults included, for logging."""
         import dataclasses
 
         def _safe_asdict(obj: Any) -> Any:
@@ -59,22 +53,18 @@ class RunConfig:
                 return type(obj)(_safe_asdict(v) for v in obj)
             return obj
 
-        resolved: dict[str, Any] = {}
-        resolved["models"] = dict(self.models)
-        resolved["method"] = dict(self.method)
-        resolved["training"] = _safe_asdict(self.training)
-        resolved["callbacks"] = dict(self.callbacks)
-        return resolved
-
-
-# ---- parsing helpers (kept for use by methods) ----
+        return {
+            "models": dict(self.models),
+            "method": dict(self.method),
+            "training": _safe_asdict(self.training),
+            "callbacks": dict(self.callbacks)
+        }
 
 
 def _resolve_existing_file(path: str) -> str:
     if not path:
         return path
-    expanded = os.path.expanduser(path)
-    resolved = Path(expanded).resolve()
+    resolved = Path(os.path.expanduser(path)).resolve()
     if not resolved.exists():
         raise FileNotFoundError(f"Config file not found: {resolved}")
     if not resolved.is_file():
@@ -84,8 +74,7 @@ def _resolve_existing_file(path: str) -> str:
 
 def _require_mapping(raw: Any, *, where: str) -> dict[str, Any]:
     if not isinstance(raw, dict):
-        raise ValueError(f"Expected mapping at {where}, "
-                         f"got {type(raw).__name__}")
+        raise ValueError(f"Expected mapping at {where}, got {type(raw).__name__}")
     return raw
 
 
@@ -107,8 +96,7 @@ def get_optional_int(mapping: dict[str, Any], key: str, *, where: str) -> int | 
         return int(raw)
     if isinstance(raw, str) and raw.strip():
         return int(raw)
-    raise ValueError(f"Expected int at {where}, "
-                     f"got {type(raw).__name__}")
+    raise ValueError(f"Expected int at {where}, got {type(raw).__name__}")
 
 
 def get_optional_float(mapping: dict[str, Any], key: str, *, where: str) -> float | None:
@@ -121,8 +109,7 @@ def get_optional_float(mapping: dict[str, Any], key: str, *, where: str) -> floa
         return float(raw)
     if isinstance(raw, str) and raw.strip():
         return float(raw)
-    raise ValueError(f"Expected float at {where}, "
-                     f"got {type(raw).__name__}")
+    raise ValueError(f"Expected float at {where}, got {type(raw).__name__}")
 
 
 def parse_betas(raw: Any, *, where: str) -> tuple[float, float]:
@@ -133,76 +120,47 @@ def parse_betas(raw: Any, *, where: str) -> tuple[float, float]:
     if isinstance(raw, str):
         parts = [p.strip() for p in raw.split(",") if p.strip()]
         if len(parts) != 2:
-            raise ValueError(f"Expected betas as 'b1,b2' at {where}, "
-                             f"got {raw!r}")
+            raise ValueError(f"Expected betas as 'b1,b2' at {where}, got {raw!r}")
         return float(parts[0]), float(parts[1])
-    raise ValueError(f"Expected betas as 'b1,b2' at {where}, "
-                     f"got {type(raw).__name__}")
+    raise ValueError(f"Expected betas as 'b1,b2' at {where}, got {type(raw).__name__}")
 
 
-# ---- config convenience helpers ----
-
-
-def require_positive_int(
-    mapping: dict[str, Any],
-    key: str,
-    *,
-    default: int | None = None,
-    where: str | None = None,
-) -> int:
-    """Read an int that must be > 0."""
+def _require_number(mapping: dict[str, Any], key: str, default: Any, where: str | None, parse: Any, invalid: Any,
+                    expected: str) -> Any:
     loc = where or key
     raw = mapping.get(key)
     if raw is None:
         if default is not None:
             return default
         raise ValueError(f"Missing required key {loc!r}")
-    val = get_optional_int(mapping, key, where=loc)
-    if val is None or val <= 0:
-        raise ValueError(f"{loc} must be a positive integer, got {raw!r}")
+    val = parse(mapping, key, where=loc)
+    if val is None or invalid(val):
+        raise ValueError(f"{loc} must be a {expected}, got {raw!r}")
     return val
 
 
-def require_non_negative_int(
-    mapping: dict[str, Any],
-    key: str,
-    *,
-    default: int | None = None,
-    where: str | None = None,
-) -> int:
-    """Read an int that must be >= 0."""
-    loc = where or key
-    raw = mapping.get(key)
-    if raw is None:
-        if default is not None:
-            return default
-        raise ValueError(f"Missing required key {loc!r}")
-    val = get_optional_int(mapping, key, where=loc)
-    if val is None or val < 0:
-        raise ValueError(f"{loc} must be a non-negative integer, "
-                         f"got {raw!r}")
-    return val
+def require_positive_int(mapping: dict[str, Any],
+                         key: str,
+                         *,
+                         default: int | None = None,
+                         where: str | None = None) -> int:
+    return _require_number(mapping, key, default, where, get_optional_int, lambda v: v <= 0, "positive integer")
 
 
-def require_non_negative_float(
-    mapping: dict[str, Any],
-    key: str,
-    *,
-    default: float | None = None,
-    where: str | None = None,
-) -> float:
-    """Read a float that must be >= 0."""
-    loc = where or key
-    raw = mapping.get(key)
-    if raw is None:
-        if default is not None:
-            return default
-        raise ValueError(f"Missing required key {loc!r}")
-    val = get_optional_float(mapping, key, where=loc)
-    if val is None or val < 0.0:
-        raise ValueError(f"{loc} must be a non-negative float, "
-                         f"got {raw!r}")
-    return val
+def require_non_negative_int(mapping: dict[str, Any],
+                             key: str,
+                             *,
+                             default: int | None = None,
+                             where: str | None = None) -> int:
+    return _require_number(mapping, key, default, where, get_optional_int, lambda v: v < 0, "non-negative integer")
+
+
+def require_non_negative_float(mapping: dict[str, Any],
+                               key: str,
+                               *,
+                               default: float | None = None,
+                               where: str | None = None) -> float:
+    return _require_number(mapping, key, default, where, get_optional_float, lambda v: v < 0.0, "non-negative float")
 
 
 def require_choice(
@@ -213,7 +171,6 @@ def require_choice(
     default: str | None = None,
     where: str | None = None,
 ) -> str:
-    """Read a string that must be one of *choices*."""
     loc = where or key
     raw = mapping.get(key)
     if raw is None:
@@ -223,23 +180,14 @@ def require_choice(
             return default
         raise ValueError(f"Missing required key {loc!r}")
     if not isinstance(raw, str) or not raw.strip():
-        raise ValueError(f"{loc} must be a non-empty string, "
-                         f"got {type(raw).__name__}")
+        raise ValueError(f"{loc} must be a non-empty string, got {type(raw).__name__}")
     val = raw.strip().lower()
     if val not in choices:
-        raise ValueError(f"{loc} must be one of {sorted(choices)}, "
-                         f"got {raw!r}")
+        raise ValueError(f"{loc} must be one of {sorted(choices)}, got {raw!r}")
     return val
 
 
-def require_bool(
-    mapping: dict[str, Any],
-    key: str,
-    *,
-    default: bool | None = None,
-    where: str | None = None,
-) -> bool:
-    """Read a bool value."""
+def require_bool(mapping: dict[str, Any], key: str, *, default: bool | None = None, where: str | None = None) -> bool:
     loc = where or key
     raw = mapping.get(key)
     if raw is None:
@@ -247,17 +195,16 @@ def require_bool(
             return default
         raise ValueError(f"Missing required key {loc!r}")
     if not isinstance(raw, bool):
-        raise ValueError(f"{loc} must be a bool, "
-                         f"got {type(raw).__name__}")
+        raise ValueError(f"{loc} must be a bool, got {type(raw).__name__}")
     return raw
 
 
-def _parse_pipeline_config(
-    cfg: dict[str, Any],
-    *,
-    models: dict[str, dict[str, Any]],
-) -> Any:
-    """Resolve PipelineConfig from the ``pipeline:`` YAML key."""
+def _student_init_from(models: dict[str, dict[str, Any]]) -> Any:
+    student_cfg = models.get("student")
+    return None if student_cfg is None else student_cfg.get("init_from")
+
+
+def _parse_pipeline_config(cfg: dict[str, Any], *, models: dict[str, dict[str, Any]]) -> Any:
     from fastvideo.configs.pipelines.base import PipelineConfig
 
     pipeline_raw = cfg.get("pipeline")
@@ -266,18 +213,11 @@ def _parse_pipeline_config(
 
     pipeline_raw, dit_arch_overrides = _split_training_dit_arch_overrides(pipeline_raw)
 
-    # Derive model_path from models.student.init_from —
-    # needed by PipelineConfig.from_kwargs.
-    model_path: str | None = None
-    student_cfg = models.get("student")
-    if student_cfg is not None:
-        init_from = student_cfg.get("init_from")
-        if init_from is not None:
-            model_path = str(init_from)
-
     kwargs: dict[str, Any] = {"pipeline_config": pipeline_raw}
-    if model_path is not None:
-        kwargs["model_path"] = model_path
+    # PipelineConfig.from_kwargs needs model_path; derive it from models.student.init_from.
+    init_from = _student_init_from(models)
+    if init_from is not None:
+        kwargs["model_path"] = str(init_from)
 
     if isinstance(pipeline_raw, str):
         kwargs["pipeline_config"] = _resolve_existing_file(pipeline_raw)
@@ -301,13 +241,12 @@ def _resolve_dit_quant_config(pipeline_config: Any) -> None:
     dit_config = getattr(pipeline_config, "dit_config", None)
     quant = getattr(dit_config, "quant_config", None)
     if isinstance(quant, str):
-        from fastvideo.layers.quantization import (
-            get_quantization_config, )
+        from fastvideo.layers.quantization import get_quantization_config
+
         dit_config.quant_config = get_quantization_config(quant)()
 
 
 def _split_training_dit_arch_overrides(pipeline_raw: Any) -> tuple[Any, dict[str, Any]]:
-    """Remove train-only DiT arch overrides before generic config parsing."""
     if not isinstance(pipeline_raw, dict) or not isinstance(pipeline_raw.get("dit_config"), dict):
         return pipeline_raw, {}
 
@@ -322,10 +261,8 @@ def _split_training_dit_arch_overrides(pipeline_raw: Any) -> tuple[Any, dict[str
 
 
 def _apply_training_dit_arch_overrides(pipeline_config: Any, overrides: dict[str, Any]) -> None:
-    """Apply train-only DiT arch overrides after PipelineConfig construction."""
     if not overrides:
         return
-
     arch_config = pipeline_config.dit_config.arch_config
     for key, value in overrides.items():
         if not hasattr(arch_config, key):
@@ -335,41 +272,20 @@ def _apply_training_dit_arch_overrides(pipeline_config: Any, overrides: dict[str
         arch_config.__post_init__()
 
 
-def _build_training_config(
-    t: dict[str, Any],
-    *,
-    models: dict[str, dict[str, Any]],
-    pipeline_config: Any,
-) -> TrainingConfig:
-    """Build ``TrainingConfig`` from the nested ``training`` YAML mapping.
-
-    ``preprocessed_data_type`` selects the dataloader's tensor contract:
-    ``t2v`` carries video and text, ``t2va`` carries synchronized video,
-    audio, and text, ``text_only`` carries prompt conditioning, and
-    ``mmaudio_features`` carries cached MMAudio V2A features.
-    """
-    d = dict(t.get("distributed", {}) or {})
-    da = dict(t.get("data", {}) or {})
-    o = dict(t.get("optimizer", {}) or {})
-    lo = dict(t.get("loop", {}) or {})
-    ck = dict(t.get("checkpoint", {}) or {})
-    tr = dict(t.get("tracker", {}) or {})
-    perf = dict(t.get("performance", {}) or {})
-    vs = dict(t.get("vsa", {}) or {})
-    m = dict(t.get("model", {}) or {})
+def _build_training_config(t: dict[str, Any], *, models: dict[str, dict[str, Any]],
+                           pipeline_config: Any) -> TrainingConfig:
+    d, da, o, lo, ck, tr, perf, vs, m = (dict(t.get(name) or {})
+                                         for name in ("distributed", "data", "optimizer", "loop", "checkpoint",
+                                                      "tracker", "performance", "vsa", "model"))
 
     num_gpus = int(d.get("num_gpus", 1) or 1)
-
-    betas_raw = o.get("betas", "0.9,0.999")
-    betas = parse_betas(betas_raw, where="training.optimizer.betas")
+    betas = parse_betas(o.get("betas", "0.9,0.999"), where="training.optimizer.betas")
 
     model_path = str(t.get("model_path", "") or "")
     if not model_path:
-        student_cfg = models.get("student")
-        if student_cfg is not None:
-            init_from = student_cfg.get("init_from")
-            if init_from is not None:
-                model_path = str(init_from)
+        init_from = _student_init_from(models)
+        if init_from is not None:
+            model_path = str(init_from)
 
     raw_data_path = da.get("data_path", "") or ""
     data_path: str | list[str] | dict[str, int]
@@ -386,57 +302,40 @@ def _build_training_config(
                          "{'t2v', 't2va', 'ref2va', 'text_only', 'mmaudio_features'}, got "
                          f"{preprocessed_data_type!r}")
 
-    raw_max_presentation_tokens = da.get("max_presentation_tokens")
-    if raw_max_presentation_tokens is None:
-        max_presentation_tokens = None
-    elif isinstance(raw_max_presentation_tokens,
-                    bool) or not isinstance(raw_max_presentation_tokens, int) or raw_max_presentation_tokens <= 0:
-        raise ValueError("training.data.max_presentation_tokens must be a positive integer, got "
-                         f"{raw_max_presentation_tokens!r}")
-    else:
-        max_presentation_tokens = raw_max_presentation_tokens
+    max_presentation_tokens = da.get("max_presentation_tokens")
+    if max_presentation_tokens is not None and (isinstance(max_presentation_tokens, bool)
+                                                or not isinstance(max_presentation_tokens, int)
+                                                or max_presentation_tokens <= 0):
+        raise ValueError(
+            f"training.data.max_presentation_tokens must be a positive integer, got {max_presentation_tokens!r}")
 
     packing_where = "training.data.cross_sample_sequence_packing"
-    packing_raw_value = da.get("cross_sample_sequence_packing", {})
-    packing_raw = _require_mapping(packing_raw_value, where=packing_where)
-    unknown_packing_keys = set(packing_raw) - {
-        "enabled",
-        "max_joint_tokens",
-        "max_samples_per_pack",
-    }
+    packing_raw = _require_mapping(da.get("cross_sample_sequence_packing", {}), where=packing_where)
+    unknown_packing_keys = set(packing_raw) - {"enabled", "max_joint_tokens", "max_samples_per_pack"}
     if unknown_packing_keys:
         raise ValueError(f"Unknown key(s) at {packing_where}: {sorted(unknown_packing_keys)}")
-    packing_enabled = require_bool(
-        packing_raw,
-        "enabled",
-        default=False,
-        where=f"{packing_where}.enabled",
-    )
+    packing_enabled = require_bool(packing_raw, "enabled", default=False, where=f"{packing_where}.enabled")
 
-    def _strict_optional_positive_packing_int(key: str) -> int | None:
+    def _packing_int(key: str) -> int | None:
         value = packing_raw.get(key)
-        if value is None:
-            return None
-        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value <= 0):
             raise ValueError(f"{packing_where}.{key} must be a positive YAML integer, got {value!r}")
         return value
 
-    packing_max_joint_tokens = _strict_optional_positive_packing_int("max_joint_tokens")
-    packing_max_samples_per_pack = _strict_optional_positive_packing_int("max_samples_per_pack")
-    native_shape_bucketing = require_bool(
-        da,
-        "native_shape_bucketing",
-        default=False,
-        where="training.data.native_shape_bucketing",
-    )
-    train_batch_size = int(da.get("train_batch_size", 1) or 1)
+    packing_max_joint_tokens = _packing_int("max_joint_tokens")
+    packing_max_samples_per_pack = _packing_int("max_samples_per_pack")
+    native_shape_bucketing = require_bool(da,
+                                          "native_shape_bucketing",
+                                          default=False,
+                                          where="training.data.native_shape_bucketing")
+    raw_train_batch_size = da.get("train_batch_size", 1)
+    train_batch_size = int(raw_train_batch_size or 1)
     from fastvideo.dataset.sequence_capacity import validate_fixed_sequence_capacities
 
     capacities = validate_fixed_sequence_capacities(da.get("fixed_sequence_capacities"))
     if capacities:
         if not native_shape_bucketing:
             raise ValueError("training.data.fixed_sequence_capacities requires native_shape_bucketing: true")
-        raw_train_batch_size = da.get("train_batch_size", 1)
         if (isinstance(raw_train_batch_size, bool) or not isinstance(raw_train_batch_size, int)
                 or raw_train_batch_size != 1):
             raise ValueError(
@@ -444,36 +343,33 @@ def _build_training_config(
         if preprocessed_data_type not in {"text_only", "t2va", "ref2va"}:
             raise ValueError("training.data.fixed_sequence_capacities supports only text_only, t2va and ref2va")
         if packing_enabled and packing_max_joint_tokens is not None and packing_max_joint_tokens > capacities[-1]:
-            raise ValueError("cross_sample_sequence_packing.max_joint_tokens exceeds largest fixed_sequence_capacities "
-                             "value")
+            raise ValueError(
+                "cross_sample_sequence_packing.max_joint_tokens exceeds largest fixed_sequence_capacities value")
     if packing_enabled:
         if packing_max_joint_tokens is None:
             raise ValueError(f"{packing_where}.max_joint_tokens is required when packing is enabled")
         if not native_shape_bucketing:
             raise ValueError(f"{packing_where} requires training.data.native_shape_bucketing: true")
-        raw_train_batch_size = da.get("train_batch_size", 1)
         if isinstance(raw_train_batch_size, bool) or not isinstance(raw_train_batch_size, int):
             raise ValueError(f"{packing_where} requires training.data.train_batch_size to be the YAML integer 1")
         if train_batch_size != 1:
             raise ValueError(f"{packing_where} requires training.data.train_batch_size: 1")
         if preprocessed_data_type not in {"text_only", "t2va"}:
-            raise ValueError(f"{packing_where} currently supports only text_only and t2va data, got "
-                             f"{preprocessed_data_type!r}")
+            raise ValueError(
+                f"{packing_where} currently supports only text_only and t2va data, got {preprocessed_data_type!r}")
 
     vsa_tile_size = int(vs.get("tile_size", 256) or 256)
     if vsa_tile_size not in (64, 128, 256):
         raise ValueError(f"training.vsa.tile_size must be 64, 128 or 256, got {vsa_tile_size!r}")
     vsa_ref_keep_rate = get_optional_float(vs, "ref_keep_rate", where="training.vsa.ref_keep_rate")
     if vsa_ref_keep_rate is not None and not 0.0 < vsa_ref_keep_rate <= 1.0:
-        raise ValueError("training.vsa.ref_keep_rate must be in (0, 1], got "
-                         f"{vsa_ref_keep_rate!r}")
+        raise ValueError(f"training.vsa.ref_keep_rate must be in (0, 1], got {vsa_ref_keep_rate!r}")
 
     save_inference_checkpoint_on_validation = require_bool(
         ck,
         "save_inference_checkpoint_on_validation",
         default=False,
-        where="training.checkpoint.save_inference_checkpoint_on_validation",
-    )
+        where="training.checkpoint.save_inference_checkpoint_on_validation")
     inference_checkpoint_role = str(ck.get("inference_checkpoint_role", "student") or "").strip()
     if save_inference_checkpoint_on_validation and not inference_checkpoint_role:
         raise ValueError("training.checkpoint.inference_checkpoint_role must be non-empty "
@@ -486,25 +382,19 @@ def _build_training_config(
     inference_base_model_revision = ck.get("inference_base_model_revision")
     if inference_base_model_revision is not None:
         from fastvideo.configs.pipelines.minimax_h3 import parse_base_model_revision
+
         parse_base_model_revision(inference_base_model_revision)
     require_complete_training_checkpoint = require_bool(
         ck,
         "require_complete_training_checkpoint",
         default=False,
-        where="training.checkpoint.require_complete_training_checkpoint",
-    )
+        where="training.checkpoint.require_complete_training_checkpoint")
 
-    peak_tflops = get_optional_float(
-        perf,
-        "peak_tflops_per_gpu",
-        where="training.performance.peak_tflops_per_gpu",
-    )
+    peak_tflops = get_optional_float(perf, "peak_tflops_per_gpu", where="training.performance.peak_tflops_per_gpu")
     if peak_tflops is not None and peak_tflops <= 0.0:
-        raise ValueError("training.performance.peak_tflops_per_gpu must be "
-                         f"> 0, got {peak_tflops}")
+        raise ValueError(f"training.performance.peak_tflops_per_gpu must be > 0, got {peak_tflops}")
 
-    from fastvideo.train.utils.distributed_strategy import (
-        normalize_distributed_strategy, )
+    from fastvideo.train.utils.distributed_strategy import normalize_distributed_strategy
 
     return TrainingConfig(
         distributed=DistributedConfig(
@@ -519,7 +409,7 @@ def _build_training_config(
         data=DataConfig(
             data_path=data_path,
             preprocessed_data_type=preprocessed_data_type,
-            train_batch_size=int(da.get("train_batch_size", 1) or 1),
+            train_batch_size=train_batch_size,
             dataloader_num_workers=int(da.get("dataloader_num_workers", 0) or 0),
             training_cfg_rate=float(da.get("training_cfg_rate", 0.0) or 0.0),
             seed=int(da.get("seed", 0) or 0),
@@ -534,8 +424,7 @@ def _build_training_config(
             cross_sample_sequence_packing=CrossSampleSequencePackingConfig(
                 enabled=packing_enabled,
                 max_joint_tokens=packing_max_joint_tokens,
-                max_samples_per_pack=packing_max_samples_per_pack,
-            ),
+                max_samples_per_pack=packing_max_samples_per_pack),
         ),
         optimizer=OptimizerConfig(
             learning_rate=float(o.get("learning_rate", 0.0) or 0.0),
@@ -547,19 +436,17 @@ def _build_training_config(
             lr_num_cycles=int(o.get("lr_num_cycles", 0) or 0),
             lr_power=float(o.get("lr_power", 0.0) or 0.0),
             min_lr_ratio=float(o.get("min_lr_ratio", 0.5) or 0.5),
-            lr_milestones=tuple(int(step) for step in (o.get("lr_milestones", []) or [])),
+            lr_milestones=tuple(int(step) for step in (o.get("lr_milestones") or [])),
             lr_gamma=float(o.get("lr_gamma", 0.1) or 0.1),
             fused=bool(o.get("fused", False)),
         ),
         loop=TrainingLoopConfig(
             max_train_steps=int(lo.get("max_train_steps", 0) or 0),
             gradient_accumulation_steps=int(lo.get("gradient_accumulation_steps", 1) or 1),
-            fsdp_defer_backward_finalize=require_bool(
-                lo,
-                "fsdp_defer_backward_finalize",
-                default=False,
-                where="training.loop.fsdp_defer_backward_finalize",
-            ),
+            fsdp_defer_backward_finalize=require_bool(lo,
+                                                      "fsdp_defer_backward_finalize",
+                                                      default=False,
+                                                      where="training.loop.fsdp_defer_backward_finalize"),
         ),
         checkpoint=CheckpointConfig(
             output_dir=str(ck.get("output_dir", "") or ""),
@@ -576,15 +463,12 @@ def _build_training_config(
             reset_lr_on_resume=bool(ck.get("reset_lr_on_resume", False)),
         ),
         tracker=TrackerConfig(
-            trackers=list(tr.get("trackers", []) or []),
+            trackers=list(tr.get("trackers") or []),
             entity=str(tr.get("entity", "") or ""),
             project_name=str(tr.get("project_name", "fastvideo") or "fastvideo"),
             run_name=str(tr.get("run_name", "") or ""),
         ),
-        performance=PerformanceConfig(
-            enabled=bool(perf.get("enabled", True)),
-            peak_tflops_per_gpu=peak_tflops,
-        ),
+        performance=PerformanceConfig(enabled=bool(perf.get("enabled", True)), peak_tflops_per_gpu=peak_tflops),
         vsa_sparsity=float(vs.get("sparsity", 0.0) or 0.0),
         vsa_ref_keep_rate=vsa_ref_keep_rate,
         vsa_tile_size=vsa_tile_size,
@@ -595,7 +479,7 @@ def _build_training_config(
             logit_std=float(m.get("logit_std", 1.0) or 1.0),
             mode_scale=float(m.get("mode_scale", 1.0) or 1.0),
             precondition_outputs=bool(m.get("precondition_outputs", False)),
-            moba_config=dict(m.get("moba_config", {}) or {}),
+            moba_config=dict(m.get("moba_config") or {}),
             enable_gradient_checkpointing_type=(m.get("enable_gradient_checkpointing_type")),
             allow_low_precision_master_weights=bool(m.get("allow_low_precision_master_weights", False)),
             minimax_h3_activation_offload_min_tokens=int(m.get("minimax_h3_activation_offload_min_tokens", 0)),
@@ -604,29 +488,22 @@ def _build_training_config(
             minimax_h3_accumulated_recompile_limit=m.get("minimax_h3_accumulated_recompile_limit", 1024),
             enable_torch_compile=bool(m.get("enable_torch_compile", False)),
             compile_train_fn=bool(m.get("compile_train_fn", False)),
-            torch_compile_kwargs=dict(m.get("torch_compile_kwargs", {}) or {}),
+            torch_compile_kwargs=dict(m.get("torch_compile_kwargs") or {}),
         ),
         pipeline_config=pipeline_config,
         model_path=model_path,
-        dit_precision=str(t.get("dit_precision", "fp32") or "fp32"),
-    )
+        dit_precision=str(t.get("dit_precision", "fp32") or "fp32"))
 
 
-def _parse_cli_overrides(overrides: list[str], ) -> dict[str, Any]:
-    """Parse ``--dotted.key value`` CLI overrides.
-
-    Returns a flat dict mapping dotted keys to parsed
-    values.  Values are auto-cast: ``true``/``false`` to
-    bool, integers/floats to numbers, and YAML list
-    literals (``[a, b]``) to lists.
-    """
+def _parse_cli_overrides(overrides: list[str]) -> dict[str, Any]:
+    """Parse ``--dotted.key value`` / ``--dotted.key=value`` into a flat dict of auto-cast values."""
     result: dict[str, Any] = {}
     i = 0
     while i < len(overrides):
         arg = overrides[i]
         if not arg.startswith("--"):
             raise ValueError(f"Expected --dotted.key, got {arg!r}")
-        key = arg[2:]  # strip leading --
+        key = arg[2:]
         if "=" in key:
             key, raw_val = key.split("=", 1)
         else:
@@ -640,24 +517,15 @@ def _parse_cli_overrides(overrides: list[str], ) -> dict[str, Any]:
 
 
 def _cast_value(raw: str) -> Any:
-    """Best-effort cast a CLI string to a Python value."""
-    if raw.lower() == "true":
-        return True
-    if raw.lower() == "false":
-        return False
-    if raw.lower() in ("none", "null"):
-        return None
-    # Try int
-    try:
-        return int(raw)
-    except ValueError:
-        pass
-    # Try float
-    try:
-        return float(raw)
-    except ValueError:
-        pass
-    # Try YAML list literal like [1, 2]
+    literals = {"true": True, "false": False, "none": None, "null": None}
+    if raw.lower() in literals:
+        return literals[raw.lower()]
+    for cast in (int, float):
+        try:
+            return cast(raw)
+        except ValueError:
+            pass
+    # YAML list literal like [1, 2]
     if raw.startswith("[") and raw.endswith("]"):
         try:
             return yaml.safe_load(raw)
@@ -666,138 +534,92 @@ def _cast_value(raw: str) -> Any:
     return raw
 
 
-def _apply_overrides(
-    cfg: dict[str, Any],
-    overrides: dict[str, Any],
-) -> None:
-    """Apply dotted-key overrides to a nested dict."""
+def _apply_overrides(cfg: dict[str, Any], overrides: dict[str, Any]) -> None:
     for dotted_key, value in overrides.items():
         parts = dotted_key.split(".")
         d = cfg
         for part in parts[:-1]:
-            if part not in d or not isinstance(d[part], dict):
+            if not isinstance(d.get(part), dict):
                 d[part] = {}
             d = d[part]
         d[parts[-1]] = value
 
 
-def load_run_config(
-    path: str,
-    overrides: list[str] | None = None,
-) -> RunConfig:
+def load_run_config(path: str, overrides: list[str] | None = None) -> RunConfig:
     """Load a run config from YAML.
 
-    Expected top-level keys: ``models``, ``method``,
-    ``training`` (nested), and optionally ``callbacks``
-    and ``pipeline``.
-
-    Args:
-        path: Path to the YAML config file.
-        overrides: Optional list of CLI override tokens,
-            e.g. ``["--training.distributed.num_gpus", "4"]``.
-            Dotted keys map to nested YAML paths.
+    ``overrides`` are CLI tokens whose dotted keys map to nested YAML paths,
+    e.g. ``["--training.distributed.num_gpus", "4"]``.
     """
     path = _resolve_existing_file(path)
     with open(path, encoding="utf-8") as f:
-        raw = yaml.safe_load(f)
-    cfg = _require_mapping(raw, where=path)
+        cfg = _require_mapping(yaml.safe_load(f), where=path)
 
-    # Apply CLI overrides before building typed config.
     if overrides:
         parsed = _parse_cli_overrides(overrides)
         _apply_overrides(cfg, parsed)
         logger.info("Applied CLI overrides: %s", parsed)
 
-    # --- models ---
     models_raw = _require_mapping(cfg.get("models"), where="models")
     models: dict[str, dict[str, Any]] = {}
     for role, model_cfg_raw in models_raw.items():
         role_str = _require_str(role, where="models.<role>")
         model_cfg = _require_mapping(model_cfg_raw, where=f"models.{role_str}")
         if "_target_" not in model_cfg:
-            raise ValueError(f"models.{role_str} must have a "
-                             "'_target_' key")
+            raise ValueError(f"models.{role_str} must have a '_target_' key")
         models[role_str] = dict(model_cfg)
 
-    # --- method ---
     method_raw = _require_mapping(cfg.get("method"), where="method")
     if "_target_" not in method_raw:
         raise ValueError("method must have a '_target_' key")
     method = dict(method_raw)
 
-    # --- callbacks ---
-    callbacks_raw = cfg.get("callbacks", None)
-    if callbacks_raw is None:
-        callbacks: dict[str, dict[str, Any]] = {}
-    else:
-        callbacks = _require_mapping(callbacks_raw, where="callbacks")
+    callbacks_raw = cfg.get("callbacks")
+    callbacks = {} if callbacks_raw is None else _require_mapping(callbacks_raw, where="callbacks")
 
-    # --- pipeline config ---
     pipeline_config = _parse_pipeline_config(cfg, models=models)
 
-    # --- training config ---
     training_raw = _require_mapping(cfg.get("training"), where="training")
-    t = dict(training_raw)
-    training = _build_training_config(t, models=models, pipeline_config=pipeline_config)
+    training = _build_training_config(dict(training_raw), models=models, pipeline_config=pipeline_config)
 
-    return RunConfig(
-        models=models,
-        method=method,
-        training=training,
-        callbacks=callbacks,
-        raw=cfg,
-    )
+    return RunConfig(models=models, method=method, training=training, callbacks=callbacks, raw=cfg)
 
 
 def parse_cfg_uncond(method_config: dict[str, Any]) -> dict[str, Any] | None:
     """Validate ``method.cfg_uncond``, the unconditional-branch policy per channel.
 
-    Shared by DMD2 and the PDD family, whose teachers apply the same
-    classifier-free guidance contract (``{"text": "zero"}`` for MiniMax-H3).
     ``None`` (unset) means the model's default negative-prompt conditioning.
     """
     raw = method_config.get("cfg_uncond")
     if raw is None:
         return None
     if not isinstance(raw, dict):
-        raise ValueError("method_config.cfg_uncond must be a dict "
-                         f"when set, got {type(raw).__name__}")
+        raise ValueError(f"method_config.cfg_uncond must be a dict when set, got {type(raw).__name__}")
 
     cfg: dict[str, Any] = dict(raw)
 
-    on_missing_raw = cfg.get("on_missing", "error")
+    on_missing_raw = cfg.get("on_missing")
     if on_missing_raw is None:
         on_missing_raw = "error"
     if not isinstance(on_missing_raw, str):
-        raise ValueError("method_config.cfg_uncond.on_missing must "
-                         "be a string, got "
-                         f"{type(on_missing_raw).__name__}")
+        raise ValueError(f"method_config.cfg_uncond.on_missing must be a string, got {type(on_missing_raw).__name__}")
     on_missing = on_missing_raw.strip().lower()
     if on_missing not in {"error", "ignore"}:
-        raise ValueError("method_config.cfg_uncond.on_missing must "
-                         "be one of {error, ignore}, got "
-                         f"{on_missing_raw!r}")
+        raise ValueError(
+            f"method_config.cfg_uncond.on_missing must be one of {{error, ignore}}, got {on_missing_raw!r}")
     cfg["on_missing"] = on_missing
 
     for channel, policy_raw in list(cfg.items()):
-        if channel == "on_missing":
-            continue
-        if policy_raw is None:
+        if channel == "on_missing" or policy_raw is None:
             continue
         if not isinstance(policy_raw, str):
-            raise ValueError("method_config.cfg_uncond values must "
-                             "be strings, got "
-                             f"{channel}="
-                             f"{type(policy_raw).__name__}")
+            raise ValueError(
+                f"method_config.cfg_uncond values must be strings, got {channel}={type(policy_raw).__name__}")
         policy = policy_raw.strip().lower()
-        allowed = {"keep", "zero", "drop"}
-        if channel == "text":
-            allowed = {*allowed, "negative_prompt"}
+        allowed = {"keep", "zero", "drop"} | ({"negative_prompt"} if channel == "text" else set())
         if policy not in allowed:
-            raise ValueError("method_config.cfg_uncond values must "
-                             "be one of "
-                             f"{sorted(allowed)}, got "
-                             f"{channel}={policy_raw!r}")
+            raise ValueError(
+                f"method_config.cfg_uncond values must be one of {sorted(allowed)}, got {channel}={policy_raw!r}")
         cfg[channel] = policy
 
     return cfg
@@ -833,21 +655,11 @@ def validate_text_only_rollout(preprocessed_data_type: Any, rollout_mode: str) -
 
 def uses_negative_prompt_conditioning(cfg_uncond: dict[str, Any] | None) -> bool:
     """Whether the unconditional branch needs an encoded negative prompt."""
-    if cfg_uncond is None:
-        return True
-    text_policy = cfg_uncond.get("text", None)
-    if text_policy is None:
-        return True
-    return str(text_policy).strip().lower() == "negative_prompt"
+    text_policy = None if cfg_uncond is None else cfg_uncond.get("text")
+    return text_policy is None or str(text_policy).strip().lower() == "negative_prompt"
 
 
-def parse_torch_dtype(
-    mapping: dict[str, Any],
-    key: str,
-    *,
-    default: str,
-    where: str | None = None,
-) -> Any:
+def parse_torch_dtype(mapping: dict[str, Any], key: str, *, default: str, where: str | None = None) -> Any:
     """Read a floating-point torch dtype by short (``fp32``/``bf16``) or torch name."""
     import torch
 
@@ -855,14 +667,12 @@ def parse_torch_dtype(
 
     loc = where or key
     raw = mapping.get(key, default)
-    if isinstance(raw, torch.dtype):
-        dtype = raw
-    else:
+    dtype = raw
+    if not isinstance(raw, torch.dtype):
         if not isinstance(raw, str) or not raw.strip():
             raise ValueError(f"{loc} must name a torch dtype, got {raw!r}")
         name = raw.strip().lower().removeprefix("torch.")
         dtype = PRECISION_TO_TYPE.get(name) or getattr(torch, name, None)
     if not isinstance(dtype, torch.dtype) or not dtype.is_floating_point:
-        raise ValueError(f"{loc} must name a floating-point torch dtype (fp32, bf16, fp16, float64, ...), "
-                         f"got {raw!r}")
+        raise ValueError(f"{loc} must name a floating-point torch dtype (fp32, bf16, fp16, float64, ...), got {raw!r}")
     return dtype

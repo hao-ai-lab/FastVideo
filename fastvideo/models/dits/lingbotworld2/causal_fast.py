@@ -46,10 +46,8 @@ def sinusoidal_embedding_1d(dim: int, position: torch.Tensor) -> torch.Tensor:
     assert dim % 2 == 0
     half = dim // 2
     position = position.type(torch.float64)
-    sinusoid = torch.outer(
-        position,
-        torch.pow(10000, -torch.arange(half, device=position.device).to(position).div(half)),
-    )
+    freqs = torch.pow(10000, -torch.arange(half, device=position.device).to(position).div(half))
+    sinusoid = torch.outer(position, freqs)
     return torch.cat([torch.cos(sinusoid), torch.sin(sinusoid)], dim=1)
 
 
@@ -57,12 +55,15 @@ def sinusoidal_embedding_1d(dim: int, position: torch.Tensor) -> torch.Tensor:
 def rope_params(max_seq_len: int, dim: int, theta: int = 10000) -> torch.Tensor:
     """Return complex RoPE frequencies used by the released LingBot World 2 model."""
     assert dim % 2 == 0
-    freqs = torch.outer(
-        torch.arange(max_seq_len),
-        1.0 / torch.pow(theta,
-                        torch.arange(0, dim, 2).to(torch.float64).div(dim)),
-    )
+    inv_freqs = 1.0 / torch.pow(theta, torch.arange(0, dim, 2).to(torch.float64).div(dim))
+    freqs = torch.outer(torch.arange(max_seq_len), inv_freqs)
     return torch.polar(torch.ones_like(freqs), freqs)
+
+
+def _pack_varlen(x: torch.Tensor, lens: torch.Tensor | None, dtype: torch.dtype) -> torch.Tensor:
+    """Concatenate the valid tokens of a batch, cast to `dtype` unless already a half dtype."""
+    x = x.flatten(0, 1) if lens is None else torch.cat([u[:n] for u, n in zip(x, lens, strict=True)])
+    return x if x.dtype in (torch.float16, torch.bfloat16) else x.to(dtype)
 
 
 def flash_attention(
@@ -81,72 +82,42 @@ def flash_attention(
     version: int | None = None,
 ) -> torch.Tensor:
     """Run LingBot World 2-compatible FlashAttention on packed varlen inputs."""
-    half_dtypes = (torch.float16, torch.bfloat16)
-    assert dtype in half_dtypes
+    assert dtype in (torch.float16, torch.bfloat16)
     assert q.device.type == "cuda" and q.size(-1) <= 256
 
     b, lq, lk, out_dtype = q.size(0), q.size(1), k.size(1), q.dtype
-
-    def half(x: torch.Tensor) -> torch.Tensor:
-        return x if x.dtype in half_dtypes else x.to(dtype)
-
+    q, k, v = _pack_varlen(q, q_lens, dtype), _pack_varlen(k, k_lens, dtype), _pack_varlen(v, k_lens, dtype)
     if q_lens is None:
-        q = half(q.flatten(0, 1))
         q_lens = torch.tensor([lq] * b, dtype=torch.int32, device=q.device)
-    else:
-        q = half(torch.cat([u[:v] for u, v in zip(q, q_lens, strict=True)]))
-
     if k_lens is None:
-        k = half(k.flatten(0, 1))
-        v = half(v.flatten(0, 1))
         k_lens = torch.tensor([lk] * b, dtype=torch.int32, device=k.device)
-    else:
-        k = half(torch.cat([u[:v] for u, v in zip(k, k_lens, strict=True)]))
-        v = half(torch.cat([u[:v] for u, v in zip(v, k_lens, strict=True)]))
-
-    q = q.to(v.dtype)
-    k = k.to(v.dtype)
+    q, k = q.to(v.dtype), k.to(v.dtype)
     if q_scale is not None:
         q = q * q_scale
 
     if version == 3 and not FLASH_ATTN_3_AVAILABLE:
         warnings.warn("FlashAttention 3 is not available; using FlashAttention 2.")
 
-    cu_q = torch.cat([q_lens.new_zeros([1]), q_lens]).cumsum(0, dtype=torch.int32).to(q.device, non_blocking=True)
-    cu_k = torch.cat([k_lens.new_zeros([1]), k_lens]).cumsum(0, dtype=torch.int32).to(k.device, non_blocking=True)
-
+    kwargs = dict(
+        q=q,
+        k=k,
+        v=v,
+        cu_seqlens_q=torch.cat([q_lens.new_zeros([1]), q_lens]).cumsum(0, dtype=torch.int32).to(q.device,
+                                                                                                non_blocking=True),
+        cu_seqlens_k=torch.cat([k_lens.new_zeros([1]), k_lens]).cumsum(0, dtype=torch.int32).to(k.device,
+                                                                                                non_blocking=True),
+        max_seqlen_q=lq,
+        max_seqlen_k=lk,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        deterministic=deterministic,
+    )
     if (version is None or version == 3) and FLASH_ATTN_3_AVAILABLE:
-        x = flash_attn_interface.flash_attn_varlen_func(
-            q=q,
-            k=k,
-            v=v,
-            cu_seqlens_q=cu_q,
-            cu_seqlens_k=cu_k,
-            seqused_q=None,
-            seqused_k=None,
-            max_seqlen_q=lq,
-            max_seqlen_k=lk,
-            softmax_scale=softmax_scale,
-            causal=causal,
-            deterministic=deterministic,
-        ).unflatten(0, (b, lq))
+        x = flash_attn_interface.flash_attn_varlen_func(**kwargs, seqused_q=None, seqused_k=None)
     else:
         assert FLASH_ATTN_2_AVAILABLE
-        x = flash_attn.flash_attn_varlen_func(
-            q=q,
-            k=k,
-            v=v,
-            cu_seqlens_q=cu_q,
-            cu_seqlens_k=cu_k,
-            max_seqlen_q=lq,
-            max_seqlen_k=lk,
-            dropout_p=dropout_p,
-            softmax_scale=softmax_scale,
-            causal=causal,
-            window_size=window_size,
-            deterministic=deterministic,
-        ).unflatten(0, (b, lq))
-    return x.type(out_dtype)
+        x = flash_attn.flash_attn_varlen_func(**kwargs, dropout_p=dropout_p, window_size=window_size)
+    return x.unflatten(0, (b, lq)).type(out_dtype)
 
 
 def attention(
@@ -186,9 +157,7 @@ def attention(
     assert backend == AttentionBackendEnum.TORCH_SDPA
     if q_lens is not None or k_lens is not None:
         warnings.warn("Padding masks are disabled without FlashAttention.")
-    q = q.transpose(1, 2).to(dtype)
-    k = k.transpose(1, 2).to(dtype)
-    v = v.transpose(1, 2).to(dtype)
+    q, k, v = (t.transpose(1, 2).to(dtype) for t in (q, k, v))
     out = F.scaled_dot_product_attention(q, k, v, attn_mask=None, is_causal=causal, dropout_p=dropout_p)
     return out.transpose(1, 2).contiguous()
 
@@ -215,9 +184,7 @@ def causal_rope_apply(
             ],
             dim=-1,
         ).reshape(seq_len, 1, -1)
-        x_i = torch.view_as_real(x_i * freqs_i).flatten(2)
-        x_i = torch.cat([x_i, x[i, seq_len:]])
-        output.append(x_i)
+        output.append(torch.cat([torch.view_as_real(x_i * freqs_i).flatten(2), x[i, seq_len:]]))
     return torch.stack(output).type_as(x)
 
 
@@ -314,58 +281,39 @@ class CausalWanSelfAttention(nn.Module):
             q = sequence_model_parallel_all_to_all_4D(q, scatter_dim=2, gather_dim=1)
             k = sequence_model_parallel_all_to_all_4D(k, scatter_dim=2, gather_dim=1)
             v = sequence_model_parallel_all_to_all_4D(v, scatter_dim=2, gather_dim=1)
-            padded_seq_len = s * sp_size
-            roped_query = causal_rope_apply(q, grid_sizes, freqs, start_frame=current_start_frame).type_as(v)
-            roped_key = causal_rope_apply(k, grid_sizes, freqs, start_frame=current_start_frame).type_as(v)
-            roped_query = roped_query[:, :seq_lens_int]
-            roped_key = roped_key[:, :seq_lens_int]
-            v = v[:, :seq_lens_int]
-            num_new_tokens = seq_lens_int
-        else:
-            padded_seq_len = s
-            roped_query = causal_rope_apply(q, grid_sizes, freqs, start_frame=current_start_frame).type_as(v)
-            roped_key = causal_rope_apply(k, grid_sizes, freqs, start_frame=current_start_frame).type_as(v)
-            num_new_tokens = roped_query.shape[1]
+        q = causal_rope_apply(q, grid_sizes, freqs, start_frame=current_start_frame).type_as(v)
+        k = causal_rope_apply(k, grid_sizes, freqs, start_frame=current_start_frame).type_as(v)
+        if sp_size > 1:
+            q, k, v = (t[:, :seq_lens_int] for t in (q, k, v))
 
+        num_new_tokens = q.shape[1] if sp_size == 1 else seq_lens_int
         current_end = current_start + num_new_tokens
-        sink_tokens = self.sink_size * frame_seqlen
-        kv_cache_size = kv_cache["k"].shape[1]
-
         if self.local_attn_size == -1:
-            local_end_index = current_start + num_new_tokens
-            local_start_index = current_start
-            kv_cache["k"][:, local_start_index:local_end_index] = roped_key
-            kv_cache["v"][:, local_start_index:local_end_index] = v
-        elif (current_end
-              > kv_cache["global_end_index"].item()) and (num_new_tokens + kv_cache["local_end_index"].item()
-                                                          > kv_cache_size):
-            num_evicted_tokens = num_new_tokens + kv_cache["local_end_index"].item() - kv_cache_size
-            num_rolled_tokens = kv_cache["local_end_index"].item() - num_evicted_tokens - sink_tokens
-            kv_cache["k"][:, sink_tokens:sink_tokens +
-                          num_rolled_tokens] = kv_cache["k"][:, sink_tokens + num_evicted_tokens:sink_tokens +
-                                                             num_evicted_tokens + num_rolled_tokens].clone()
-            kv_cache["v"][:, sink_tokens:sink_tokens +
-                          num_rolled_tokens] = kv_cache["v"][:, sink_tokens + num_evicted_tokens:sink_tokens +
-                                                             num_evicted_tokens + num_rolled_tokens].clone()
-            local_end_index = kv_cache["local_end_index"].item() + current_end - kv_cache["global_end_index"].item(
-            ) - num_evicted_tokens
-            local_start_index = local_end_index - num_new_tokens
-            kv_cache["k"][:, local_start_index:local_end_index] = roped_key
-            kv_cache["v"][:, local_start_index:local_end_index] = v
+            local_end_index = current_end
         else:
-            local_end_index = kv_cache["local_end_index"].item() + current_end - kv_cache["global_end_index"].item()
-            local_start_index = local_end_index - num_new_tokens
-            kv_cache["k"][:, local_start_index:local_end_index] = roped_key
-            kv_cache["v"][:, local_start_index:local_end_index] = v
+            global_end = kv_cache["global_end_index"].item()
+            local_end = kv_cache["local_end_index"].item()
+            local_end_index = local_end + current_end - global_end
+            num_evicted_tokens = num_new_tokens + local_end - kv_cache["k"].shape[1]
+            if current_end > global_end and num_evicted_tokens > 0:
+                # Roll the window left, keeping the first `sink_tokens` in place.
+                sink_tokens = self.sink_size * frame_seqlen
+                rolled_end = local_end - num_evicted_tokens
+                for name in ("k", "v"):
+                    cache = kv_cache[name]
+                    cache[:, sink_tokens:rolled_end] = cache[:, sink_tokens + num_evicted_tokens:local_end].clone()
+                local_end_index -= num_evicted_tokens
+        local_start_index = local_end_index - num_new_tokens
+        kv_cache["k"][:, local_start_index:local_end_index] = k
+        kv_cache["v"][:, local_start_index:local_end_index] = v
 
-        k_cache = kv_cache["k"][:, max(0, local_end_index - max_attention_size):local_end_index]
-        v_cache = kv_cache["v"][:, max(0, local_end_index - max_attention_size):local_end_index]
-        x = attention(roped_query, k_cache, v_cache, self.backend)
+        window = slice(max(0, local_end_index - max_attention_size), local_end_index)
+        x = attention(q, kv_cache["k"][:, window], kv_cache["v"][:, window], self.backend)
         kv_cache["global_end_index"].fill_(current_end)
         kv_cache["local_end_index"].fill_(local_end_index)
 
         if sp_size > 1:
-            sp_pad = padded_seq_len - seq_lens_int
+            sp_pad = s * sp_size - seq_lens_int
             if sp_pad > 0:
                 x = torch.cat([x, x.new_zeros(b, sp_pad, x.size(2), d)], dim=1)
             x = sequence_model_parallel_all_to_all_4D(x, scatter_dim=1, gather_dim=2)
@@ -465,10 +413,10 @@ class CausalWanAttentionBlock(nn.Module):
         assert kv_cache is not None
         assert e.dtype == torch.float32
         with torch.amp.autocast("cuda", dtype=torch.float32):
-            e = (self.modulation.unsqueeze(0) + e).chunk(6, dim=2)
+            e = [m.squeeze(2) for m in (self.modulation.unsqueeze(0) + e).chunk(6, dim=2)]
 
         y = self.self_attn(
-            self.norm1(x).float() * (1 + e[1].squeeze(2)) + e[0].squeeze(2),
+            self.norm1(x).float() * (1 + e[1]) + e[0],
             seq_lens,
             grid_sizes,
             freqs,
@@ -479,13 +427,12 @@ class CausalWanAttentionBlock(nn.Module):
             seq_lens_int=seq_lens_int,
         )
         with torch.amp.autocast("cuda", dtype=torch.float32):
-            x = x + y * e[2].squeeze(2)
+            x = x + y * e[2]
 
         if dit_cond_dict is not None and "c2ws_plucker_emb" in dit_cond_dict:
-            c2ws_plucker_emb = dit_cond_dict["c2ws_plucker_emb"]
-            c2ws_hidden_states = self.cam_injector_layer2(F.silu(self.cam_injector_layer1(c2ws_plucker_emb)))
-            c2ws_hidden_states = c2ws_hidden_states + c2ws_plucker_emb
-            x = (1.0 + self.cam_scale_layer(c2ws_hidden_states)) * x + self.cam_shift_layer(c2ws_hidden_states)
+            cam = dit_cond_dict["c2ws_plucker_emb"]
+            cam = self.cam_injector_layer2(F.silu(self.cam_injector_layer1(cam))) + cam
+            x = (1.0 + self.cam_scale_layer(cam)) * x + self.cam_shift_layer(cam)
 
         x = x + self.cross_attn(
             self.norm3(x),
@@ -494,10 +441,9 @@ class CausalWanAttentionBlock(nn.Module):
             crossattn_cache=crossattn_cache,
             cross_attn_first_call=cross_attn_first_call,
         )
-        y = self.ffn(self.norm2(x).float() * (1 + e[4].squeeze(2)) + e[3].squeeze(2))
+        y = self.ffn(self.norm2(x).float() * (1 + e[4]) + e[3])
         with torch.amp.autocast("cuda", dtype=torch.float32):
-            x = x + y * e[5].squeeze(2)
-        return x
+            return x + y * e[5]
 
 
 class CausalHead(nn.Module):
@@ -517,9 +463,8 @@ class CausalHead(nn.Module):
         """Normalize, modulate, and project hidden states to latent patches."""
         assert e.dtype == torch.float32
         with torch.amp.autocast("cuda", dtype=torch.float32):
-            e = (self.modulation.unsqueeze(0) + e.unsqueeze(2)).chunk(2, dim=2)
-            x = self.head(self.norm(x) * (1 + e[1].squeeze(2)) + e[0].squeeze(2))
-        return x
+            shift, scale = (self.modulation.unsqueeze(0) + e.unsqueeze(2)).chunk(2, dim=2)
+            return self.head(self.norm(x) * (1 + scale.squeeze(2)) + shift.squeeze(2))
 
 
 class LingBotWorld2CausalFastTransformer3DModel(BaseDiT):
@@ -541,15 +486,12 @@ class LingBotWorld2CausalFastTransformer3DModel(BaseDiT):
         self.patch_size = tuple(config.patch_size)
         self.text_len = config.text_len
         self.in_dim = config.in_dim
-        self.dim = config.dim
-        self.hidden_size = config.dim
+        self.dim = self.hidden_size = config.dim
         self.ffn_dim = config.ffn_dim
         self.freq_dim = config.freq_dim
         self.text_dim = config.text_dim
-        self.out_dim = config.out_dim
-        self.out_channels = config.out_dim
-        self.num_heads = config.num_heads
-        self.num_attention_heads = config.num_heads
+        self.out_dim = self.out_channels = self.num_channels_latents = config.out_dim
+        self.num_heads = self.num_attention_heads = config.num_heads
         self.attention_head_dim = config.dim // config.num_heads
         self.num_layers = config.num_layers
         self.local_attn_size = config.local_attn_size
@@ -557,38 +499,20 @@ class LingBotWorld2CausalFastTransformer3DModel(BaseDiT):
         self.qk_norm = config.qk_norm
         self.cross_attn_norm = config.cross_attn_norm
         self.eps = config.eps
-        self.num_channels_latents = config.out_dim
 
-        control_dim = 6
         self.patch_embedding = nn.Conv3d(self.in_dim, self.dim, kernel_size=self.patch_size, stride=self.patch_size)
-        self.patch_embedding_wancamctrl = nn.Linear(
-            control_dim * 64 * self.patch_size[0] * self.patch_size[1] * self.patch_size[2],
-            self.dim,
-        )
+        control_dim = 6
+        self.patch_embedding_wancamctrl = nn.Linear(control_dim * 64 * math.prod(self.patch_size), self.dim)
         self.c2ws_hidden_states_layer1 = nn.Linear(self.dim, self.dim)
         self.c2ws_hidden_states_layer2 = nn.Linear(self.dim, self.dim)
-        self.text_embedding = nn.Sequential(
-            nn.Linear(self.text_dim, self.dim),
-            nn.GELU(approximate="tanh"),
-            nn.Linear(self.dim, self.dim),
-        )
-        self.time_embedding = nn.Sequential(
-            nn.Linear(self.freq_dim, self.dim),
-            nn.SiLU(),
-            nn.Linear(self.dim, self.dim),
-        )
+        self.text_embedding = nn.Sequential(nn.Linear(self.text_dim, self.dim), nn.GELU(approximate="tanh"),
+                                            nn.Linear(self.dim, self.dim))
+        self.time_embedding = nn.Sequential(nn.Linear(self.freq_dim, self.dim), nn.SiLU(),
+                                            nn.Linear(self.dim, self.dim))
         self.time_projection = nn.Sequential(nn.SiLU(), nn.Linear(self.dim, self.dim * 6))
         self.blocks = nn.ModuleList([
-            CausalWanAttentionBlock(
-                self.dim,
-                self.ffn_dim,
-                self.num_heads,
-                self.local_attn_size,
-                self.sink_size,
-                self.qk_norm,
-                self.cross_attn_norm,
-                self.eps,
-            ) for _ in range(self.num_layers)
+            CausalWanAttentionBlock(self.dim, self.ffn_dim, self.num_heads, self.local_attn_size, self.sink_size,
+                                    self.qk_norm, self.cross_attn_norm, self.eps) for _ in range(self.num_layers)
         ])
         self.head = CausalHead(self.dim, self.out_dim, self.patch_size, self.eps)
         self.freqs: torch.Tensor | None = None
@@ -599,14 +523,8 @@ class LingBotWorld2CausalFastTransformer3DModel(BaseDiT):
         """Materialize the non-persistent RoPE frequency table outside meta init."""
         if self.freqs is None or self.freqs.is_meta or self.freqs.device != device:
             d = self.dim // self.num_heads
-            self.freqs = torch.cat(
-                [
-                    rope_params(1024, d - 4 * (d // 6)),
-                    rope_params(1024, 2 * (d // 6)),
-                    rope_params(1024, 2 * (d // 6)),
-                ],
-                dim=1,
-            ).to(device)
+            axis_dims = (d - 4 * (d // 6), 2 * (d // 6), 2 * (d // 6))
+            self.freqs = torch.cat([rope_params(1024, axis_dim) for axis_dim in axis_dims], dim=1).to(device)
         return self.freqs
 
     def forward(
@@ -641,8 +559,6 @@ class LingBotWorld2CausalFastTransformer3DModel(BaseDiT):
             t = timestep
         if context is None:
             context = encoder_hidden_states
-        if isinstance(context, torch.Tensor):
-            context = [u for u in context]
         assert context is not None
         assert seq_len is not None
         assert kv_cache is not None
@@ -678,50 +594,26 @@ class LingBotWorld2CausalFastTransformer3DModel(BaseDiT):
                 sinusoidal_embedding_1d(self.freq_dim, t).unflatten(0, (bt, padded_seq_len)).float())
             e0 = self.time_projection(e).unflatten(2, (6, self.dim))
 
-        context_lens = None
         context = self.text_embedding(
             torch.stack([torch.cat([u, u.new_zeros(self.text_len - u.size(0), u.size(1))]) for u in context]))
 
         if dit_cond_dict is not None and "c2ws_plucker_emb" in dit_cond_dict:
-            c2ws_plucker_emb = dit_cond_dict["c2ws_plucker_emb"]
-            c2ws_plucker_emb = [
-                rearrange(
-                    i,
-                    "1 c (f c1) (h c2) (w c3) -> 1 (f h w) (c c1 c2 c3)",
-                    c1=self.patch_size[0],
-                    c2=self.patch_size[1],
-                    c3=self.patch_size[2],
-                ) for i in c2ws_plucker_emb
+            c1, c2, c3 = self.patch_size
+            cam = [
+                rearrange(i, "1 c (f c1) (h c2) (w c3) -> 1 (f h w) (c c1 c2 c3)", c1=c1, c2=c2, c3=c3)
+                for i in dit_cond_dict["c2ws_plucker_emb"]
             ]
-            c2ws_plucker_emb = torch.cat(c2ws_plucker_emb, dim=1)
-            c2ws_plucker_emb = self.patch_embedding_wancamctrl(c2ws_plucker_emb)
-            c2ws_hidden_states = self.c2ws_hidden_states_layer2(F.silu(
-                self.c2ws_hidden_states_layer1(c2ws_plucker_emb)))
-            c2ws_plucker_emb = c2ws_plucker_emb + c2ws_hidden_states
-            cam_len = c2ws_plucker_emb.size(1)
-            if cam_len < padded_seq_len:
-                c2ws_plucker_emb = torch.cat(
-                    [
-                        c2ws_plucker_emb,
-                        c2ws_plucker_emb.new_zeros(
-                            c2ws_plucker_emb.size(0),
-                            padded_seq_len - cam_len,
-                            c2ws_plucker_emb.size(2),
-                        ),
-                    ],
-                    dim=1,
-                )
-            elif cam_len > padded_seq_len:
-                c2ws_plucker_emb = c2ws_plucker_emb[:, :padded_seq_len, :]
+            cam = self.patch_embedding_wancamctrl(torch.cat(cam, dim=1))
+            cam = cam + self.c2ws_hidden_states_layer2(F.silu(self.c2ws_hidden_states_layer1(cam)))
+            if cam.size(1) < padded_seq_len:
+                cam = torch.cat([cam, cam.new_zeros(cam.size(0), padded_seq_len - cam.size(1), cam.size(2))], dim=1)
+            cam = cam[:, :padded_seq_len]
             if sp_size > 1:
-                c2ws_plucker_emb = torch.chunk(c2ws_plucker_emb, sp_size, dim=1)[sp_rank]
-            dit_cond_dict = dict(dit_cond_dict)
-            dit_cond_dict["c2ws_plucker_emb"] = c2ws_plucker_emb
+                cam = torch.chunk(cam, sp_size, dim=1)[sp_rank]
+            dit_cond_dict = {**dit_cond_dict, "c2ws_plucker_emb": cam}
 
         if sp_size > 1:
-            x = torch.chunk(x, sp_size, dim=1)[sp_rank]
-            e = torch.chunk(e, sp_size, dim=1)[sp_rank]
-            e0 = torch.chunk(e0, sp_size, dim=1)[sp_rank]
+            x, e, e0 = (torch.chunk(u, sp_size, dim=1)[sp_rank] for u in (x, e, e0))
 
         for block_index, block in enumerate(self.blocks):
             x = block(
@@ -731,7 +623,7 @@ class LingBotWorld2CausalFastTransformer3DModel(BaseDiT):
                 grid_sizes=grid_sizes,
                 freqs=freqs,
                 context=context,
-                context_lens=context_lens,
+                context_lens=None,
                 dit_cond_dict=dit_cond_dict,
                 kv_cache=kv_cache[block_index],
                 crossattn_cache=crossattn_cache[block_index],
@@ -752,10 +644,8 @@ class LingBotWorld2CausalFastTransformer3DModel(BaseDiT):
         c = self.out_dim
         out = []
         for u, v in zip(x, grid_sizes.tolist(), strict=True):
-            u = u[:math.prod(v)].view(*v, *self.patch_size, c)
-            u = torch.einsum("fhwpqrc->cfphqwr", u)
-            u = u.reshape(c, *[i * j for i, j in zip(v, self.patch_size, strict=True)])
-            out.append(u)
+            u = torch.einsum("fhwpqrc->cfphqwr", u[:math.prod(v)].view(*v, *self.patch_size, c))
+            out.append(u.reshape(c, *[i * j for i, j in zip(v, self.patch_size, strict=True)]))
         return out
 
     def init_weights(self) -> None:
@@ -768,10 +658,7 @@ class LingBotWorld2CausalFastTransformer3DModel(BaseDiT):
                 if m.bias is not None:
                     nn.init.zeros_(m.bias)
         nn.init.xavier_uniform_(self.patch_embedding.weight.flatten(1))
-        for m in self.text_embedding.modules():
-            if isinstance(m, nn.Linear):
-                nn.init.normal_(m.weight, std=0.02)
-        for m in self.time_embedding.modules():
+        for m in (*self.text_embedding.modules(), *self.time_embedding.modules()):
             if isinstance(m, nn.Linear):
                 nn.init.normal_(m.weight, std=0.02)
         nn.init.zeros_(self.head.head.weight)

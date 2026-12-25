@@ -2,10 +2,9 @@
 """Bit-exact fused inference kernels for the NVFP4 MiniMax-H3 decoder blocks.
 
 The eager NVFP4 block (``NVFP4DecoderLinear`` inside ``MiniMaxH3VideoTransformerBlock``)
-spends most of its time in small elementwise kernels around the FP4 GEMMs: bias adds,
-RMSNorms, casts, RoPE, SiLU, residuals and three separate quantizations of the shared
-q/k/v input. These Triton kernels fuse them while reproducing every rounding step of
-the eager path, so the decoder output is bit-identical:
+spends most of its time in small elementwise kernels around the FP4 GEMMs. These Triton
+kernels fuse them while reproducing every rounding step of the eager path, so the decoder
+output is bit-identical:
 
 * ``rms_norm`` follows ATen's ``vectorized_layer_norm_kernel`` reduction order
   (128 threads, 4-wide vectors, sequential FMA per thread, warp shuffle-down tree,
@@ -34,18 +33,11 @@ from fastvideo.models.vaes.minimax_h3_nvfp4_decoder import NVFP4DecoderLinear, N
 
 NVFP4_BLOCK = 16
 SF_ROW_TILE = 128
-# ATen's vectorized layer/RMS norm: 4 warps x 32 lanes, 4 elements per vector load.
-_NORM_THREADS = 128
-_NORM_VEC = 4
 
 
 @triton.jit
 def _rcp_approx_ftz(x):
-    return tl.inline_asm_elementwise("rcp.approx.ftz.f32 $0, $1;",
-                                     "=r,r", [x],
-                                     dtype=tl.float32,
-                                     is_pure=True,
-                                     pack=1)
+    return tl.inline_asm_elementwise("rcp.approx.ftz.f32 $0, $1;", "=r,r", [x], dtype=tl.float32, is_pure=True, pack=1)
 
 
 @triton.jit
@@ -56,20 +48,16 @@ def _rsqrt_approx(x):
 @triton.jit
 def _mul_rn(a, b):
     # A rounded product that the compiler may not contract into an FMA with a following add.
-    return tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=r,r,r", [a, b],
-                                     dtype=tl.float32,
-                                     is_pure=True,
-                                     pack=1)
+    return tl.inline_asm_elementwise("mul.rn.f32 $0, $1, $2;", "=r,r,r", [a, b], dtype=tl.float32, is_pure=True, pack=1)
 
 
 @triton.jit
 def _e4m3_bits(x):
-    return tl.inline_asm_elementwise(
-        "{ .reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, $1, $1; cvt.u32.u16 $0, t; }",
-        "=r,r", [x],
-        dtype=tl.int32,
-        is_pure=True,
-        pack=1) & 0xFF
+    return tl.inline_asm_elementwise("{ .reg .b16 t; cvt.rn.satfinite.e4m3x2.f32 t, $1, $1; cvt.u32.u16 $0, t; }",
+                                     "=r,r", [x],
+                                     dtype=tl.int32,
+                                     is_pure=True,
+                                     pack=1) & 0xFF
 
 
 @triton.jit
@@ -82,12 +70,11 @@ def _e4m3_to_f32(bits):
 
 @triton.jit
 def _e2m1x2(lo, hi):
-    return tl.inline_asm_elementwise(
-        "{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, $2, $1; cvt.u32.u8 $0, t; }",
-        "=r,r,r", [lo, hi],
-        dtype=tl.int32,
-        is_pure=True,
-        pack=1)
+    return tl.inline_asm_elementwise("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, $2, $1; cvt.u32.u8 $0, t; }",
+                                     "=r,r,r", [lo, hi],
+                                     dtype=tl.int32,
+                                     is_pure=True,
+                                     pack=1)
 
 
 @triton.jit
@@ -127,14 +114,26 @@ def _sf_offsets(rows, sf_cols, NUM_SF_COLS: tl.constexpr):
 
 
 @triton.jit
-def _store_quantized(q_ptr, sf_ptr, packed, sf_bits, rows, col0, row_ok, sf_row_ok, R: tl.constexpr,
-                     N: tl.constexpr, K: tl.constexpr):
+def _store_quantized(q_ptr, sf_ptr, packed, sf_bits, rows, col0, row_ok, sf_row_ok, R: tl.constexpr, N: tl.constexpr,
+                     K: tl.constexpr):
     """Store a quantized [R, N] tile that starts at input column ``col0`` of a K-wide activation."""
     rows64 = rows.to(tl.int64)
     byte_cols = col0 // 2 + tl.arange(0, N // 2)
     tl.store(q_ptr + rows64[:, None] * (K // 2) + byte_cols[None, :], packed, mask=row_ok[:, None])
     sf_cols = col0 // 16 + tl.arange(0, N // 16)
     tl.store(sf_ptr + _sf_offsets(rows64[:, None], sf_cols[None, :], K // 16), sf_bits, mask=sf_row_ok[:, None])
+
+
+@triton.jit
+def _fma_squares4(x, acc, ROWS: tl.constexpr, THREADS: tl.constexpr):
+    """Add ``x`` [ROWS, THREADS * 4] squared to ``acc``: ATen thread t sums elements 4t..4t+3 in order."""
+    evens, odds = tl.split(tl.reshape(x, (ROWS, THREADS, 2, 2)))
+    x0, x2 = tl.split(evens)
+    x1, x3 = tl.split(odds)
+    acc = tl.fma(x0, x0, acc)
+    acc = tl.fma(x1, x1, acc)
+    acc = tl.fma(x2, x2, acc)
+    return tl.fma(x3, x3, acc)
 
 
 @triton.jit
@@ -154,8 +153,7 @@ def _lane_tree_sum32(s, ROWS: tl.constexpr):
 
 @triton.jit
 def _residual_norm_quant_kernel(h_ptr, o_ptr, bias_ptr, scale_ptr, gamma_ptr, gsf_ptr, q_ptr, sf_ptr, M, M_PAD, eps,
-                                D: tl.constexpr, R: tl.constexpr, HAS_RESIDUAL: tl.constexpr,
-                                HAS_NORM: tl.constexpr):
+                                D: tl.constexpr, R: tl.constexpr, HAS_RESIDUAL: tl.constexpr, HAS_NORM: tl.constexpr):
     """``h += bf16(o + bias) * scale`` (optional), then NVFP4(bf16(rms_norm(h) * gamma)) (optional)."""
     rows = tl.program_id(0) * R + tl.arange(0, R)
     row_ok = rows < M
@@ -171,14 +169,7 @@ def _residual_norm_quant_kernel(h_ptr, o_ptr, bias_ptr, scale_ptr, gamma_ptr, gs
             h = h + _mul_rn(biased, tl.load(scale_ptr + cols)[None, :])
             tl.store(h_ptr + offs, h, mask=row_ok[:, None])
         if HAS_NORM:
-            # Column 512k + 4t + i belongs to ATen thread t; each thread sums its 4-vectors in order.
-            evens, odds = tl.split(tl.reshape(h, (R, 128, 2, 2)))
-            x0, x2 = tl.split(evens)
-            x1, x3 = tl.split(odds)
-            acc = tl.fma(x0, x0, acc)
-            acc = tl.fma(x1, x1, acc)
-            acc = tl.fma(x2, x2, acc)
-            acc = tl.fma(x3, x3, acc)
+            acc = _fma_squares4(h, acc, R, 128)
     if HAS_NORM:
         warp_sums = _lane_tree_sum32(tl.reshape(acc, (R * 4, 32)), R * 4)
         sigma2 = tl.sum(tl.sum(tl.reshape(warp_sums, (R, 2, 2)), axis=1), axis=1)
@@ -243,32 +234,21 @@ def _qkv_epilogue_kernel(q_ptr, k_ptr, v_ptr, bq_ptr, bk_ptr, bv_ptr, cos_ptr, s
         v = tl.load(v_ptr + offs, mask=mask, other=0.0).to(tl.float32) + tl.load(bv_ptr + cols).to(tl.float32)[None, :]
         tl.store(v_out + offs, v.to(tl.bfloat16), mask=mask)
     else:
-        src = q_ptr
-        bias_ptr = bq_ptr
-        dst = q_out
+        src, bias_ptr, dst = q_ptr, bq_ptr, q_out
         if which == 1:
-            src = k_ptr
-            bias_ptr = bk_ptr
-            dst = k_out
+            src, bias_ptr, dst = k_ptr, bk_ptr, k_out
         RH: tl.constexpr = R * H
         head_rows = tl.arange(0, RH)
         tokens = tl.program_id(0) * R + head_rows // H
         token_ok = (tokens < M)[:, None]
-        base = tokens.to(tl.int64)[:, None] * D + ((head_rows % H) * HD)[:, None]
         bias_base = ((head_rows % H) * HD)[:, None]
+        base = tokens.to(tl.int64)[:, None] * D + bias_base
         d = tl.arange(0, HD)[None, :]
         x = _bf16(
             tl.load(src + base + d, mask=token_ok, other=0.0).to(tl.float32) +
             tl.load(bias_ptr + bias_base + d).to(tl.float32))
-        # ATen's per-row RMSNorm over HD = 64: thread t < 16 sums elements 4t..4t+3 in order.
-        evens, odds = tl.split(tl.reshape(x, (RH, HD // 4, 2, 2)))
-        x0, x2 = tl.split(evens)
-        x1, x3 = tl.split(odds)
-        acc = tl.fma(x0, x0, tl.zeros((RH, HD // 4), tl.float32))
-        acc = tl.fma(x1, x1, acc)
-        acc = tl.fma(x2, x2, acc)
-        acc = tl.fma(x3, x3, acc)
-        sigma2 = _lane_tree_sum16(acc, RH)
+        # ATen's per-row RMSNorm over HD = 64 uses 16 threads.
+        sigma2 = _lane_tree_sum16(_fma_squares4(x, tl.zeros((RH, HD // 4), tl.float32), RH, HD // 4), RH)
         rstd = _rsqrt_approx(sigma2 * (1.0 / HD) + eps)[:, None]
         normed = _bf16(rstd * x)
         half: tl.constexpr = ROT // 2
@@ -292,12 +272,12 @@ def _padded_rows(m: int) -> int:
 
 def new_quantized(m: int, k: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
     """Buffers shaped like FlashInfer's ``nvfp4_quantize`` output for an [m, k] activation."""
-    packed = torch.empty((m, k // 2), dtype=torch.uint8, device=device)
-    scales = torch.empty((_padded_rows(m), k // NVFP4_BLOCK), dtype=torch.uint8, device=device)
-    return packed, scales
+    return (torch.empty((m, k // 2), dtype=torch.uint8, device=device),
+            torch.empty((_padded_rows(m), k // NVFP4_BLOCK), dtype=torch.uint8, device=device))
 
 
-def residual_norm_quantize(h: torch.Tensor, residual: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
+def residual_norm_quantize(h: torch.Tensor,
+                           residual: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
                            norm: tuple[torch.Tensor, float, torch.Tensor] | None,
                            rows_per_program: int = 4) -> tuple[torch.Tensor, torch.Tensor] | None:
     """In place ``h += bf16(o + bias) * scale`` and/or NVFP4 of ``bf16(rms_norm(h, gamma, eps))``.
@@ -313,32 +293,22 @@ def residual_norm_quantize(h: torch.Tensor, residual: tuple[torch.Tensor, torch.
     gamma, eps, gsf = norm if norm is not None else (h, 0.0, h)
     rows = _padded_rows(m) if norm is not None else m
     grid = (triton.cdiv(rows, rows_per_program), )
-    _residual_norm_quant_kernel[grid](h,
-                                      o,
-                                      bias,
-                                      scale,
-                                      gamma,
-                                      gsf,
-                                      quantized[0],
-                                      quantized[1],
-                                      m,
-                                      rows,
-                                      eps,
-                                      D=d,
-                                      R=rows_per_program,
-                                      HAS_RESIDUAL=residual is not None,
-                                      HAS_NORM=norm is not None,
-                                      num_warps=4)
+    args = (h, o, bias, scale, gamma, gsf, *quantized, m, rows, eps)
+    flags = {"HAS_RESIDUAL": residual is not None, "HAS_NORM": norm is not None}
+    _residual_norm_quant_kernel[grid](*args, D=d, R=rows_per_program, **flags, num_warps=4)
     return quantized if norm is not None else None
 
 
-def quantize(x: torch.Tensor, gsf: torch.Tensor, rows_per_program: int = 8,
+def quantize(x: torch.Tensor,
+             gsf: torch.Tensor,
+             rows_per_program: int = 8,
              block_n: int = 512) -> tuple[torch.Tensor, torch.Tensor]:
     """FlashInfer-exact NVFP4 quantization (``layout_128x4``) of a contiguous bf16 [M, K] tensor."""
     m, k = x.shape
+    rows = _padded_rows(m)
     quantized = new_quantized(m, k, x.device)
-    grid = (triton.cdiv(_padded_rows(m), rows_per_program), triton.cdiv(k, block_n))
-    _quantize_kernel[grid](x, gsf, quantized[0], quantized[1], m, _padded_rows(m), K=k, R=rows_per_program, BN=block_n)
+    grid = (triton.cdiv(rows, rows_per_program), triton.cdiv(k, block_n))
+    _quantize_kernel[grid](x, gsf, *quantized, m, rows, K=k, R=rows_per_program, BN=block_n)
     return quantized
 
 
@@ -349,31 +319,29 @@ def _silu_table(device_index: int) -> torch.Tensor:
     return F.silu(patterns.to(torch.int16).view(torch.bfloat16))  # int32 -> int16 wraps to the bit pattern
 
 
-def swiglu_quantize(o: torch.Tensor, bias: torch.Tensor, gsf: torch.Tensor, rows_per_program: int = 2,
+def swiglu_quantize(o: torch.Tensor,
+                    bias: torch.Tensor,
+                    gsf: torch.Tensor,
+                    rows_per_program: int = 2,
                     block_n: int = 512) -> tuple[torch.Tensor, torch.Tensor]:
     """NVFP4 of the H3 SwiGLU of a value-first packed projection ``o`` [M, 2F] (bias not yet added)."""
     m, two_f = o.shape
-    f = two_f // 2
+    f, rows = two_f // 2, _padded_rows(m)
     quantized = new_quantized(m, f, o.device)
-    grid = (triton.cdiv(_padded_rows(m), rows_per_program), triton.cdiv(f, block_n))
-    _swiglu_quantize_kernel[grid](o,
-                                  bias,
-                                  _silu_table(o.device.index),
-                                  gsf,
-                                  quantized[0],
-                                  quantized[1],
-                                  m,
-                                  _padded_rows(m),
-                                  F=f,
-                                  R=rows_per_program,
-                                  BN=block_n,
-                                  num_warps=2)
+    grid = (triton.cdiv(rows, rows_per_program), triton.cdiv(f, block_n))
+    args = (o, bias, _silu_table(o.device.index), gsf, *quantized, m, rows)
+    _swiglu_quantize_kernel[grid](*args, F=f, R=rows_per_program, BN=block_n, num_warps=2)
     return quantized
 
 
-def qkv_epilogue(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, biases: tuple[torch.Tensor, torch.Tensor,
-                                                                               torch.Tensor], cos: torch.Tensor,
-                 sin: torch.Tensor, heads: int, eps: float,
+def qkv_epilogue(q: torch.Tensor,
+                 k: torch.Tensor,
+                 v: torch.Tensor,
+                 biases: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+                 cos: torch.Tensor,
+                 sin: torch.Tensor,
+                 heads: int,
+                 eps: float,
                  rows_per_program: int = 2) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Projected q/k/v [M, H*HD] bf16 (bias not yet added) -> roped q, k and biased v, each [M, H, HD].
 
@@ -381,23 +349,11 @@ def qkv_epilogue(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, biases: tupl
     """
     m, d = q.shape
     head_dim = d // heads
-    outs = [torch.empty((m, heads, head_dim), dtype=torch.bfloat16, device=q.device) for _ in range(3)]
+    outs = tuple(torch.empty((m, heads, head_dim), dtype=torch.bfloat16, device=q.device) for _ in range(3))
     grid = (triton.cdiv(m, rows_per_program), 3)
-    _qkv_epilogue_kernel[grid](q,
-                               k,
-                               v,
-                               *biases,
-                               cos,
-                               sin,
-                               *outs,
-                               m,
-                               eps,
-                               H=heads,
-                               HD=head_dim,
-                               ROT=cos.shape[-1],
-                               R=rows_per_program,
-                               num_warps=4)
-    return outs[0], outs[1], outs[2]
+    sizes = {"H": heads, "HD": head_dim, "ROT": cos.shape[-1], "R": rows_per_program}
+    _qkv_epilogue_kernel[grid](q, k, v, *biases, cos, sin, *outs, m, eps, **sizes, num_warps=4)
+    return outs
 
 
 class _BlockPlan(NamedTuple):
@@ -422,11 +378,6 @@ def _rms_norm_args(norm: nn.Module, affine: bool) -> tuple[torch.Tensor | None, 
     return norm.weight, norm.eps if norm.eps is not None else torch.finfo(torch.float32).eps
 
 
-def _clear_block_plan(module: nn.Module) -> None:
-    """Drop a block's cached fused plan, whose tensors point at the previous weight storage."""
-    module.__dict__.pop("_nvfp4_fused_plan", None)
-
-
 def _block_plan(block: nn.Module) -> _BlockPlan | None:
     """The fused plan of one ``MiniMaxH3VideoTransformerBlock``, or None if it must run eagerly."""
     attn, ff = block.attn, block.ff
@@ -436,7 +387,7 @@ def _block_plan(block: nn.Module) -> _BlockPlan | None:
     # The plan holds views of the parameter storage, so the offload walk has to
     # drop it when the module moves to the host (parameters/buffers alone miss it).
     if "clear_offload_caches" not in block.__dict__:
-        block.__dict__["clear_offload_caches"] = lambda module=block: _clear_block_plan(module)
+        block.__dict__["clear_offload_caches"] = lambda: block.__dict__.pop("_nvfp4_fused_plan", None)
     states = [layer.fused_state() for layer in linears]
     if any(state is None for state in states):
         return None
@@ -446,19 +397,16 @@ def _block_plan(block: nn.Module) -> _BlockPlan | None:
         return cached[1]
     norm1, norm2 = _rms_norm_args(block.norm1, True), _rms_norm_args(block.norm2, True)
     norm_q, norm_k = _rms_norm_args(attn.norm_q, False), _rms_norm_args(attn.norm_k, False)
-    dim = attn.heads * attn.dim_head
-    # The quantization kernels tile the inner dimension by 512 columns without a column mask.
-    ff_inner = ff.net[0].proj.out_features
     plan = None
+    # The quantization kernels tile the inner dimension by 512 columns without a column mask.
     if (None not in (norm1, norm2, norm_q, norm_k) and norm_q[1] == norm_k[1] and attn.attn_impl is not None
-            and attn.dim_head == 64 and attn.heads & (attn.heads - 1) == 0 and dim % 512 == 0
-            and ff_inner % 512 == 0
-            and block.scale1.dtype == block.scale2.dtype == torch.float32
+            and attn.dim_head == 64 and attn.heads & (attn.heads - 1) == 0 and attn.heads * attn.dim_head % 512 == 0
+            and ff.net[0].proj.out_features % 512 == 0 and block.scale1.dtype == block.scale2.dtype == torch.float32
             and isinstance(ff.net[0].activation, nn.SiLU)
             and all(state.global_sf_x is states[0].global_sf_x or torch.equal(state.global_sf_x, states[0].global_sf_x)
                     for state in states[1:3])):
-        plan = _BlockPlan(tuple(states[:3]), states[3], states[4], states[5], norm1, norm2, norm_q[1], block.scale1,
-                          block.scale2, attn.heads, attn.attn_impl)
+        plan = _BlockPlan(tuple(states[:3]), *states[3:], norm1, norm2, norm_q[1], block.scale1, block.scale2,
+                          attn.heads, attn.attn_impl)
     block._nvfp4_fused_plan = (key, plan)
     return plan
 
@@ -492,13 +440,17 @@ def _gemm_workspace(device_index: int) -> torch.Tensor:
 _GEMM_TACTICS: dict[tuple[int, int, int, int], int] = {}
 
 
+def _tactic_key(x_fp4: torch.Tensor, out: torch.Tensor) -> tuple[int, int, int, int]:
+    return out.device.index, out.shape[0], out.shape[1], x_fp4.shape[1]
+
+
 def _gemm_tactic(module: Any, args: tuple, out: torch.Tensor) -> int:
     """Fastest CUTLASS tactic for this GEMM shape, measured once.
 
     Every tactic computes the same K-ordered fp32 accumulation, so the choice changes speed only
     (``test_cutlass_fp4_tactics_are_bit_identical`` checks this).
     """
-    key = (out.device.index, out.shape[0], out.shape[1], args[0].shape[1])
+    key = _tactic_key(args[0], out)
     if key not in _GEMM_TACTICS:
         timings = []
         for tactic in range(-1, module.fp4_gemm_tactic_num()):
@@ -525,9 +477,8 @@ def _gemm(quantized: tuple[torch.Tensor, torch.Tensor], state: NVFP4FusedState) 
     if module is not None:
         # mm_fp4(backend="cutlass") hands the module the same operands (it transposes b and b's scales back).
         args = (x_fp4, state.packed, x_inv_scale, state.inv_scale, state.alpha)
-        key = (out.device.index, out.shape[0], out.shape[1], x_fp4.shape[1])
         # Tuning synchronizes, so a CUDA graph capture uses an already tuned (or the default) tactic.
-        tactic = (_GEMM_TACTICS.get(key, -1)
+        tactic = (_GEMM_TACTICS.get(_tactic_key(x_fp4, out), -1)
                   if torch.cuda.is_current_stream_capturing() else _gemm_tactic(module, args, out))
         module.fp4_gemm(*args, out, _gemm_workspace(out.device.index), tactic)
         return out
@@ -535,7 +486,6 @@ def _gemm(quantized: tuple[torch.Tensor, torch.Tensor], state: NVFP4FusedState) 
 
     from fastvideo.models.vaes import minimax_h3_nvfp4_decoder
 
-    backend = minimax_h3_nvfp4_decoder.mm_fp4_backend(out.device)
     flashinfer.mm_fp4(x_fp4,
                       state.packed.T,
                       x_inv_scale,
@@ -545,12 +495,12 @@ def _gemm(quantized: tuple[torch.Tensor, torch.Tensor], state: NVFP4FusedState) 
                       out,
                       block_size=NVFP4_BLOCK,
                       use_8x4_sf_layout=False,
-                      backend=backend)
+                      backend=minimax_h3_nvfp4_decoder.mm_fp4_backend(out.device))
     return out
 
 
 def _run_blocks(plans: list[_BlockPlan], hidden: torch.Tensor, rotary_emb: tuple[torch.Tensor,
-                                                                                  torch.Tensor]) -> torch.Tensor:
+                                                                                 torch.Tensor]) -> torch.Tensor:
     batch, seq, dim = hidden.shape
     rows = batch * seq
     cos, sin = (t.to(torch.bfloat16).expand(batch, seq, 1, -1).reshape(rows, -1).contiguous() for t in rotary_emb)
@@ -568,14 +518,13 @@ def _run_blocks(plans: list[_BlockPlan], hidden: torch.Tensor, rotary_emb: tuple
         attended = attended.reshape(rows, dim).contiguous()
         out = _gemm(quantize(attended, plan.out.global_sf_x), plan.out)
         del attended
-        quantized = residual_norm_quantize(h, (out, plan.out.bias, plan.scale1),
-                                           (*plan.norm2, plan.ff_in.global_sf_x))
+        quantized = residual_norm_quantize(h, (out, plan.out.bias, plan.scale1), (*plan.norm2, plan.ff_in.global_sf_x))
         out = _gemm(quantized, plan.ff_in)
         out = _gemm(swiglu_quantize(out, plan.ff_in.bias, plan.ff_out.global_sf_x), plan.ff_out)
         following = plans[index + 1] if index + 1 < len(plans) else None
-        quantized = residual_norm_quantize(h, (out, plan.ff_out.bias, plan.scale2),
-                                           None if following is None else
-                                           (*following.norm1, following.qkv[0].global_sf_x))
+        quantized = residual_norm_quantize(
+            h, (out, plan.ff_out.bias, plan.scale2), None if following is None else
+            (*following.norm1, following.qkv[0].global_sf_x))
         del out
     return h.view(batch, seq, dim)
 
@@ -585,7 +534,6 @@ def _run_blocks(plans: list[_BlockPlan], hidden: torch.Tensor, rotary_emb: tuple
 # are GPU-bound and run directly, without holding a graph memory pool.
 GRAPH_MAX_ROWS = 4 * 1797
 
-
 # Replayed geometries kept at once. Each entry holds static tensors and a graph's memory pool, so a
 # long-lived generator that walks through tile batching choices must not keep every shape it has seen.
 GRAPH_CACHE_LIMIT = 2
@@ -594,9 +542,7 @@ GRAPH_CACHE_LIMIT = 2
 class _GraphedStack(NamedTuple):
     plan_ids: tuple[int, ...]
     graph: torch.cuda.CUDAGraph
-    hidden: torch.Tensor
-    cos: torch.Tensor
-    sin: torch.Tensor
+    inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor]  # hidden, cos, sin
     out: torch.Tensor
 
 
@@ -645,17 +591,14 @@ def _graphed_blocks(blocks: nn.ModuleList, plans: list[_BlockPlan], hidden: torc
             # First call: run eagerly so Triton compiles, GEMM tactics are tuned and lazy tables exist.
             graphs[("warm", key)] = plan_ids
             return _run_blocks(plans, hidden, rotary_emb)
-        static_hidden = hidden.clone()
-        static_cos, static_sin = (t.clone() for t in rotary_emb)
+        static = (hidden.clone(), rotary_emb[0].clone(), rotary_emb[1].clone())
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            static_out = _run_blocks(plans, static_hidden, (static_cos, static_sin))
-        entry = _GraphedStack(plan_ids, graph, static_hidden, static_cos, static_sin, static_out)
-        graphs[key] = entry
+            static_out = _run_blocks(plans, static[0], static[1:])
+        entry = graphs[key] = _GraphedStack(plan_ids, graph, static, static_out)
         _trim_graphs(graphs)
-    entry.hidden.copy_(hidden)
-    entry.cos.copy_(rotary_emb[0])
-    entry.sin.copy_(rotary_emb[1])
+    for target, source in zip(entry.inputs, (hidden, *rotary_emb), strict=True):
+        target.copy_(source)
     entry.graph.replay()
     return entry.out.clone()
 

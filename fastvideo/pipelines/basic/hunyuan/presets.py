@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Hunyuan model family pipeline presets."""
 from fastvideo.api.presets import InferencePreset, PresetStageSpec
 
 _DENOISE_STAGE = PresetStageSpec(

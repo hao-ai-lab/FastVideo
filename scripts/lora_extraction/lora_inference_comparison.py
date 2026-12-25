@@ -26,12 +26,12 @@ python lora_inference_comparison.py \
 from __future__ import annotations
 
 import argparse
+import json
+import logging
 import os
 import sys
 from pathlib import Path
-from typing import Optional, Dict, Any
-
-import logging
+from typing import Any
 
 # minimal distributed env defaults (kept for compatibility)
 os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
@@ -50,16 +50,13 @@ logger = logging.getLogger("inference_comparison")
 
 def configure_logging(level: str = "INFO") -> None:
     handler = logging.StreamHandler()
-    fmt = "%(asctime)s %(levelname)s %(message)s"
-    handler.setFormatter(logging.Formatter(fmt, datefmt="%Y-%m-%d %H:%M:%S"))
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
     logger.addHandler(handler)
     logger.setLevel(level)
 
 
-def _validate_adapter(adapter: Optional[str]) -> Optional[str]:
-    if not adapter:
-        return None
-    if adapter.upper() == "NONE":
+def _validate_adapter(adapter: str | None) -> str | None:
+    if not adapter or adapter.upper() == "NONE":
         return None
     p = Path(adapter).expanduser()
     if not p.exists():
@@ -72,9 +69,7 @@ def _validate_adapter(adapter: Optional[str]) -> Optional[str]:
         if p.stat().st_size == 0:
             raise ValueError(f"Adapter file is empty: {p}")
     elif p.is_dir():
-        # Check if directory contains at least one .safetensors file
-        safetensors_files = list(p.glob("*.safetensors"))
-        if not safetensors_files:
+        if not any(p.glob("*.safetensors")):
             raise ValueError(f"Adapter directory contains no .safetensors files: {p}")
     else:
         raise ValueError(f"Adapter must be a file or directory: {p}")
@@ -88,14 +83,14 @@ def generate_with_model(
     output_name: str,
     prompt: str,
     seed: int,
-    lora_path: Optional[str],
+    lora_path: str | None,
     height: int,
     width: int,
     num_frames: int,
     num_inference_steps: int,
     guidance_scale: float,
-    flow_shift: Optional[float] = None,
-    embedded_guidance_scale: Optional[float] = None,
+    flow_shift: float | None = None,
+    embedded_guidance_scale: float | None = None,
 ) -> str:
     """Produce a video with VideoGenerator.from_pretrained; returns video path."""
     try:
@@ -103,7 +98,7 @@ def generate_with_model(
     except Exception as exc:
         raise RuntimeError(f"Failed to import fastvideo.VideoGenerator: {exc}") from exc
 
-    init_kwargs: Dict[str, Any] = {
+    init_kwargs: dict[str, Any] = {
         "num_gpus": 1,
         "dit_cpu_offload": True,
         "vae_cpu_offload": True,
@@ -111,8 +106,7 @@ def generate_with_model(
         "pin_cpu_memory": True,
     }
     if lora_path:
-        init_kwargs["lora_path"] = lora_path
-        init_kwargs["lora_nickname"] = "extracted"
+        init_kwargs.update(lora_path=lora_path, lora_nickname="extracted")
 
     generator = VideoGenerator.from_pretrained(model_path, **init_kwargs)
 
@@ -172,24 +166,18 @@ def compute_metrics(output_dir: str, ft_video: str, other_video: str, num_infere
 
             loss_fn = lpips.LPIPS(net='alex')
 
-            # Load videos
             vid1, _, _ = tv_io.read_video(ft_video, pts_unit='sec')
             vid2, _, _ = tv_io.read_video(other_video, pts_unit='sec')
+            # Normalize to [-1, 1], (T, C, H, W)
+            vid1, vid2 = ((vid.float() / 127.5 - 1.0).permute(0, 3, 1, 2) for vid in (vid1, vid2))
 
-            # Normalize to [-1, 1]
-            vid1 = (vid1.float() / 127.5 - 1.0).permute(0, 3, 1, 2)  # (T, C, H, W)
-            vid2 = (vid2.float() / 127.5 - 1.0).permute(0, 3, 1, 2)
-
-            lpips_scores = []
             with torch.no_grad():
-                for frame1, frame2 in zip(vid1, vid2):
-                    score = loss_fn(frame1.unsqueeze(0), frame2.unsqueeze(0))
-                    lpips_scores.append(float(score.item()))
-
+                lpips_scores = [
+                    float(loss_fn(frame1.unsqueeze(0), frame2.unsqueeze(0)).item())
+                    for frame1, frame2 in zip(vid1, vid2)
+                ]
             results["mean_lpips"] = sum(lpips_scores) / len(lpips_scores)
 
-            # Write LPIPS results
-            import json
             lpips_file = Path(output_dir) / f"steps{num_inference_steps}_{prompt.replace(' ', '_')[:30]}_lpips.json"
             with open(lpips_file, 'w') as f:
                 json.dump({"mean_lpips": results["mean_lpips"], "lpips_per_frame": lpips_scores}, f, indent=2)
@@ -224,7 +212,7 @@ def parse_args() -> argparse.Namespace:
 def compare_inference(
     base: str,
     ft: str,
-    adapter: Optional[str],
+    adapter: str | None,
     output_dir: str,
     prompt: str = "A cat sitting on a windowsill",
     seed: int = 42,
@@ -233,34 +221,15 @@ def compare_inference(
     num_frames: int = 49,
     num_inference_steps: int = 32,
     guidance_scale: float = 5.0,
-    flow_shift: Optional[float] = None,
-    embedded_guidance_scale: Optional[float] = None,
+    flow_shift: float | None = None,
+    embedded_guidance_scale: float | None = None,
     compute_ssim: bool = False,
     compute_lpips: bool = False,
     log_level: str = "INFO",
 ) -> dict:
     """Compare inference between fine-tuned model and merged/base+adapter model.
-    
-    Args:
-        base: Base or merged model ID/path
-        ft: Fine-tuned model ID/path
-        adapter: LoRA adapter path (or NONE for merged model)
-        output_dir: Output directory for videos
-        prompt: Generation prompt
-        seed: Random seed
-        height: Video height
-        width: Video width
-        num_frames: Number of frames
-        num_inference_steps: Inference steps
-        guidance_scale: CFG scale
-        flow_shift: Flow shift
-        embedded_guidance_scale: Embedded guidance scale
-        compute_ssim: Compute SSIM metric
-        compute_lpips: Compute LPIPS metric
-        log_level: Logging level
-        
-    Returns:
-        Dictionary with metric results
+
+    ``base`` is a merged model when ``adapter`` is unset or NONE. Returns the metric results.
     """
     configure_logging(log_level)
 
@@ -271,24 +240,23 @@ def compare_inference(
         logger.error("Adapter validation failed: %s", exc)
         sys.exit(2)
 
+    common = {
+        "output_dir": output_dir,
+        "prompt": prompt,
+        "seed": seed,
+        "height": height,
+        "width": width,
+        "num_frames": num_frames,
+        "num_inference_steps": num_inference_steps,
+        "guidance_scale": guidance_scale,
+        "flow_shift": flow_shift,
+        "embedded_guidance_scale": embedded_guidance_scale,
+    }
+
     # 1) generate with fine-tuned model (reference)
     logger.info("Generating reference (fine-tuned): %s", ft)
     try:
-        ft_video = generate_with_model(
-            model_path=ft,
-            output_dir=output_dir,
-            output_name="fine_tuned",
-            prompt=prompt,
-            seed=seed,
-            lora_path=None,
-            height=height,
-            width=width,
-            num_frames=num_frames,
-            num_inference_steps=num_inference_steps,
-            guidance_scale=guidance_scale,
-            flow_shift=flow_shift,
-            embedded_guidance_scale=embedded_guidance_scale,
-        )
+        ft_video = generate_with_model(model_path=ft, output_name="fine_tuned", lora_path=None, **common)
         logger.info("Reference video saved: %s", ft_video)
     except Exception as exc:
         logger.error("Reference generation failed: %s", exc)
@@ -299,21 +267,10 @@ def compare_inference(
     mode = "merged model" if use_merged else "base+adapter"
     logger.info("Generating target (%s): %s", mode, base)
     try:
-        target_video = generate_with_model(
-            model_path=base,
-            output_dir=output_dir,
-            output_name="merged_model" if use_merged else "base_plus_lora",
-            prompt=prompt,
-            seed=seed,
-            lora_path=None if use_merged else adapter_path,
-            height=height,
-            width=width,
-            num_frames=num_frames,
-            num_inference_steps=num_inference_steps,
-            guidance_scale=guidance_scale,
-            flow_shift=flow_shift,
-            embedded_guidance_scale=embedded_guidance_scale,
-        )
+        target_video = generate_with_model(model_path=base,
+                                           output_name="merged_model" if use_merged else "base_plus_lora",
+                                           lora_path=adapter_path,
+                                           **common)
         logger.info("Target video saved: %s", target_video)
     except Exception as exc:
         logger.error("Target generation failed: %s", exc)
@@ -335,25 +292,7 @@ def compare_inference(
 
 def main() -> None:
     """CLI wrapper for compare_inference."""
-    args = parse_args()
-    compare_inference(
-        base=args.base,
-        ft=args.ft,
-        adapter=args.adapter,
-        output_dir=args.output_dir,
-        prompt=args.prompt,
-        seed=args.seed,
-        height=args.height,
-        width=args.width,
-        num_frames=args.num_frames,
-        num_inference_steps=args.num_inference_steps,
-        guidance_scale=args.guidance_scale,
-        flow_shift=args.flow_shift,
-        embedded_guidance_scale=args.embedded_guidance_scale,
-        compute_ssim=args.compute_ssim,
-        compute_lpips=args.compute_lpips,
-        log_level=args.log_level,
-    )
+    compare_inference(**vars(parse_args()))
 
 
 if __name__ == "__main__":

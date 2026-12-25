@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# f"supported from-scratch variants: {supported}")
 """MMAudio model plugin for the modular FastVideo trainer."""
 
 from __future__ import annotations
@@ -14,17 +15,13 @@ from fastvideo.configs.models.dits import (
     MMAUDIO_VARIANT_ARCHITECTURES,
     get_mmaudio_transformer_config,
 )
-from fastvideo.configs.pipelines.mmaudio import (
-    MMAUDIO_PIPELINE_CONFIGS,
-    MMAudioV2AConfig,
-)
+from fastvideo.configs.pipelines.mmaudio import MMAUDIO_PIPELINE_CONFIGS, MMAudioV2AConfig
 from fastvideo.distributed import get_local_torch_device, get_world_group
 from fastvideo.forward_context import set_forward_context
 from fastvideo.logger import init_logger
 from fastvideo.models.dits.mmaudio import MMAudioTransformer
 from fastvideo.models.loader.fsdp_load import build_fsdp_model_from_scratch
-from fastvideo.models.schedulers.scheduling_flow_match_euler_discrete import (
-    FlowMatchEulerDiscreteScheduler, )
+from fastvideo.models.schedulers.scheduling_flow_match_euler_discrete import FlowMatchEulerDiscreteScheduler
 from fastvideo.pipelines import TrainingBatch
 from fastvideo.platforms import AttentionBackendEnum
 from fastvideo.train.models.base import ModelBase
@@ -44,6 +41,16 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+_CONDITION_NAMES = ("clip_features", "sync_features", "text_features")
+_NULL_VIDEO_TOKENS = ("empty_clip_feat", "empty_sync_feat")
+
+
+def _read_empty_string_tensor(path: Path) -> torch.Tensor | None:
+    from safetensors import safe_open
+
+    with safe_open(path, framework="pt", device="cpu") as handle:
+        return handle.get_tensor("empty_string_feat").float() if "empty_string_feat" in handle else None
+
 
 def _load_empty_string_features(path: str | Path) -> torch.Tensor:
     """Load only the fixed CLIP empty-string embedding from an official asset."""
@@ -52,43 +59,32 @@ def _load_empty_string_features(path: str | Path) -> torch.Tensor:
         raise FileNotFoundError(f"MMAudio empty-string feature source does not exist: {source}")
 
     if source.is_dir():
-        preferred = (
-            source / "transformer" / "diffusion_pytorch_model.safetensors",
-            source / "diffusion_pytorch_model.safetensors",
-        )
+        preferred = (source / "transformer" / "diffusion_pytorch_model.safetensors",
+                     source / "diffusion_pytorch_model.safetensors")
         candidates = [candidate for candidate in preferred if candidate.is_file()]
         if not candidates:
             candidates = sorted(source.rglob("*.safetensors"))
         for candidate in candidates:
-            from safetensors import safe_open
-
-            with safe_open(candidate, framework="pt", device="cpu") as handle:
-                if "empty_string_feat" in handle:
-                    return handle.get_tensor("empty_string_feat").float()
+            feature = _read_empty_string_tensor(candidate)
+            if feature is not None:
+                return feature
         raise ValueError(f"No 'empty_string_feat' tensor was found in safetensors under {source}")
 
     if source.suffix == ".safetensors":
-        from safetensors import safe_open
-
-        with safe_open(source, framework="pt", device="cpu") as handle:
-            if "empty_string_feat" not in handle:
-                raise ValueError(f"MMAudio safetensors {source} has no 'empty_string_feat' tensor")
-            return handle.get_tensor("empty_string_feat").float()
+        feature = _read_empty_string_tensor(source)
+        if feature is None:
+            raise ValueError(f"MMAudio safetensors {source} has no 'empty_string_feat' tensor")
+        return feature
 
     state = torch.load(source, map_location="cpu", weights_only=True)
-    if isinstance(state, torch.Tensor):
-        tensor = state
-    elif isinstance(state, dict):
+    tensor = state
+    if isinstance(state, dict):
         tensor = state.get("empty_string_feat")
         if tensor is None and isinstance(state.get("state_dict"), dict):
             tensor = state["state_dict"].get("empty_string_feat")
         if tensor is None:
-            for key, value in state.items():
-                if str(key).endswith("empty_string_feat") and isinstance(value, torch.Tensor):
-                    tensor = value
-                    break
-    else:
-        tensor = None
+            tensor = next((value for key, value in state.items()
+                           if str(key).endswith("empty_string_feat") and isinstance(value, torch.Tensor)), None)
     if not isinstance(tensor, torch.Tensor):
         raise ValueError(f"MMAudio asset {source} does not contain an empty-string tensor")
     if tensor.ndim == 3 and tensor.shape[0] == 1:
@@ -96,13 +92,8 @@ def _load_empty_string_features(path: str | Path) -> torch.Tensor:
     return tensor.float()
 
 
-def _load_or_compute_latent_stats(
-    training_config: TrainingConfig,
-    *,
-    variant: str,
-    cache_path: str | None,
-    chunk_size: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
+def _load_or_compute_latent_stats(training_config: TrainingConfig, *, variant: str, cache_path: str | None,
+                                  chunk_size: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute/cache official latent statistics once, then share across ranks."""
     world_group = get_world_group()
     payload: dict[str, Any] | None = None
@@ -115,8 +106,7 @@ def _load_or_compute_latent_stats(
             payload = loaded
             logger.info("Loaded MMAudio latent statistics from %s", stats_path)
         else:
-            from fastvideo.dataset.mmaudio_feature_dataset import (
-                compute_mmaudio_latent_stats, )
+            from fastvideo.dataset.mmaudio_feature_dataset import compute_mmaudio_latent_stats
 
             architecture = MMAUDIO_VARIANT_ARCHITECTURES[variant]
             logger.info("Computing MMAudio latent statistics from the first feature cache")
@@ -126,11 +116,7 @@ def _load_or_compute_latent_stats(
                 latent_dim=int(architecture["latent_dim"]),
                 chunk_size=chunk_size,
             )
-            payload = {
-                "variant": variant,
-                "latent_mean": latent_mean,
-                "latent_std": latent_std,
-            }
+            payload = {"variant": variant, "latent_mean": latent_mean, "latent_std": latent_std}
             if stats_path is not None:
                 stats_path.parent.mkdir(parents=True, exist_ok=True)
                 torch.save(payload, stats_path)
@@ -140,7 +126,7 @@ def _load_or_compute_latent_stats(
     if not isinstance(payload, dict):
         raise RuntimeError("Failed to broadcast MMAudio latent statistics")
     cached_variant = payload.get("variant")
-    same_44k_contract = (cached_variant in MMAUDIO_44K_TRAINING_VARIANTS and variant in MMAUDIO_44K_TRAINING_VARIANTS)
+    same_44k_contract = cached_variant in MMAUDIO_44K_TRAINING_VARIANTS and variant in MMAUDIO_44K_TRAINING_VARIANTS
     if cached_variant is not None and cached_variant != variant and not same_44k_contract:
         raise ValueError(f"MMAudio latent statistics are for {cached_variant!r}, not {variant!r}")
     latent_mean = payload.get("latent_mean")
@@ -149,9 +135,8 @@ def _load_or_compute_latent_stats(
         raise ValueError("MMAudio latent statistics must contain tensor mean/std values")
     expected_shape = (1, 1, int(MMAUDIO_VARIANT_ARCHITECTURES[variant]["latent_dim"]))
     if tuple(latent_mean.shape) != expected_shape or tuple(latent_std.shape) != expected_shape:
-        raise ValueError(f"MMAudio latent statistics for {variant!r} must have shape "
-                         f"{expected_shape}, got {tuple(latent_mean.shape)} and "
-                         f"{tuple(latent_std.shape)}")
+        raise ValueError(f"MMAudio latent statistics for {variant!r} must have shape {expected_shape}, "
+                         f"got {tuple(latent_mean.shape)} and {tuple(latent_std.shape)}")
     return latent_mean, latent_std
 
 
@@ -180,11 +165,7 @@ class MMAudioModel(ModelBase):
         attention_backend: AttentionBackendEnum | str | None = None,
         transformer: torch.nn.Module | None = None,
     ) -> None:
-        super().__init__(
-            trainable=trainable,
-            lora=lora,
-            attention_backend=attention_backend,
-        )
+        super().__init__(trainable=trainable, lora=lora, attention_backend=attention_backend)
         if int(training_config.distributed.sp_size or 1) != 1:
             raise ValueError("MMAudio training does not yet support sequence parallelism; set sp_size=1")
         if int(training_config.distributed.tp_size or 1) != 1:
@@ -192,8 +173,8 @@ class MMAudioModel(ModelBase):
         use_ddp = is_ddp_strategy(training_config)
         if use_ddp and (int(training_config.distributed.hsdp_replicate_dim) != 1
                         or int(training_config.distributed.hsdp_shard_dim) not in {-1, 1}):
-            raise ValueError("MMAudio DDP strategy does not use HSDP dimensions; "
-                             "set hsdp_replicate_dim=1 and hsdp_shard_dim=1")
+            raise ValueError(
+                "MMAudio DDP strategy does not use HSDP dimensions; set hsdp_replicate_dim=1 and hsdp_shard_dim=1")
 
         self.training_config = training_config
         if variant is not None:
@@ -211,73 +192,13 @@ class MMAudioModel(ModelBase):
                 if init_from:
                     raise ValueError("MMAudio from_scratch=true cannot also set init_from; use "
                                      "empty_string_features_path for the fixed CLIP embedding")
-                if variant is None:
-                    raise ValueError("MMAudio from-scratch training requires variant")
-                if variant not in MMAUDIO_TRAINING_VARIANTS:
-                    supported = ", ".join(MMAUDIO_TRAINING_VARIANTS)
-                    raise ValueError(f"The official MMAudio recipe does not train {variant!r}; "
-                                     f"supported from-scratch variants: {supported}")
-                if not empty_string_features_path:
-                    raise ValueError("MMAudio from-scratch training requires "
-                                     "empty_string_features_path")
-                latent_mean, latent_std = _load_or_compute_latent_stats(
-                    self.training_config,
-                    variant=variant,
-                    cache_path=latent_statistics_path,
-                    chunk_size=latent_statistics_chunk_size,
-                )
-                empty_string_feat = _load_empty_string_features(empty_string_features_path)
-                architecture = MMAUDIO_VARIANT_ARCHITECTURES[variant]
-                expected_text_shape = (77, 1024)
-                if tuple(empty_string_feat.shape) != expected_text_shape:
-                    raise ValueError("MMAudio empty-string features must have shape "
-                                     f"{expected_text_shape}, got {tuple(empty_string_feat.shape)}")
-                model_config = get_mmaudio_transformer_config(variant)
-                hf_config = {
-                    "_class_name": self._transformer_cls_name,
-                    **architecture,
-                    "clip_dim": 1024,
-                    "clip_seq_len": 64,
-                    "sync_dim": 768,
-                    "sync_seq_len": 192,
-                    "text_dim": 1024,
-                    "text_seq_len": 77,
-                    "mlp_ratio": 4.0,
-                }
-                default_dtype = PRECISION_TO_TYPE[self.training_config.dit_precision]
-                init_params = {
-                    "config": model_config,
-                    "hf_config": hf_config,
-                    "latent_mean": latent_mean,
-                    "latent_std": latent_std,
-                    "empty_string_feat": empty_string_feat,
-                }
-                if use_ddp:
-                    transformer = build_replicated_model_from_scratch(
-                        MMAudioTransformer,
-                        init_params,
-                        device=get_local_torch_device(),
-                        default_dtype=default_dtype,
-                        seed=self.training_config.data.seed,
-                    )
-                else:
-                    transformer = build_fsdp_model_from_scratch(
-                        model_cls=MMAudioTransformer,
-                        init_params=init_params,
-                        device=get_local_torch_device(),
-                        hsdp_replicate_dim=self.training_config.distributed.hsdp_replicate_dim,
-                        hsdp_shard_dim=self.training_config.distributed.hsdp_shard_dim,
-                        default_dtype=default_dtype,
-                        param_dtype=torch.bfloat16,
-                        reduce_dtype=torch.float32,
-                        seed=self.training_config.data.seed,
-                        pin_cpu_memory=self.training_config.distributed.pin_cpu_memory,
-                    )
+                transformer = self._build_from_scratch(variant, empty_string_features_path, latent_statistics_path,
+                                                       latent_statistics_chunk_size, use_ddp)
                 self._init_from = f"scratch:{variant}"
             else:
                 if not init_from:
-                    raise ValueError("MMAudio pretrained training requires init_from, or set "
-                                     "from_scratch=true with a variant")
+                    raise ValueError(
+                        "MMAudio pretrained training requires init_from, or set from_scratch=true with a variant")
                 if use_ddp:
                     raise NotImplementedError("MMAudio DDP currently supports from_scratch=true only; "
                                               "pretrained component loading remains on the FSDP path")
@@ -302,34 +223,83 @@ class MMAudioModel(ModelBase):
             # These are checkpoint statistics/fixed text features in the
             # official model, not optimization variables. ``apply_trainable``
             # intentionally enables a whole module, so restore their contract.
-            for name in ("latent_mean", "latent_std", "empty_string_feat"):
-                parameter = getattr(self.transformer, name, None)
-                if isinstance(parameter, torch.nn.Parameter):
-                    parameter.requires_grad_(False)
             # The two learned null-video tokens are trained by MMAudio.
-            for name in ("empty_clip_feat", "empty_sync_feat"):
+            for name in ("latent_mean", "latent_std", "empty_string_feat", *_NULL_VIDEO_TOKENS):
                 parameter = getattr(self.transformer, name, None)
                 if isinstance(parameter, torch.nn.Parameter):
-                    parameter.requires_grad_(True)
+                    parameter.requires_grad_(name in _NULL_VIDEO_TOKENS)
         if use_ddp:
             # Official MMAudio wraps the fully initialized FP32 model after
             # selecting trainable parameters. It disables buffer broadcasts;
             # the fixed latent statistics and positional buffers are identical
             # because every rank uses the same initialization seed.
-            self.transformer = wrap_module_ddp(
-                self.transformer,
-                device=get_local_torch_device(),
-                broadcast_buffers=False,
-            )
+            self.transformer = wrap_module_ddp(self.transformer,
+                                               device=get_local_torch_device(),
+                                               broadcast_buffers=False)
 
-        self.noise_scheduler = FlowMatchEulerDiscreteScheduler(
-            shift=1.0,
-            invert_sigmas=True,
-            sigma_min=0.0,
-            use_reference_discrete_timesteps=True,
-        )
+        self.noise_scheduler = FlowMatchEulerDiscreteScheduler(shift=1.0,
+                                                               invert_sigmas=True,
+                                                               sigma_min=0.0,
+                                                               use_reference_discrete_timesteps=True)
         self.dataloader: Any = None
         self.start_step = 0
+
+    def _build_from_scratch(self, variant: str | None, empty_string_features_path: str | None,
+                            latent_statistics_path: str | None, chunk_size: int, use_ddp: bool) -> torch.nn.Module:
+        if variant is None:
+            raise ValueError("MMAudio from-scratch training requires variant")
+        if variant not in MMAUDIO_TRAINING_VARIANTS:
+            supported = ", ".join(MMAUDIO_TRAINING_VARIANTS)
+            raise ValueError(
+                f"The official MMAudio recipe does not train {variant!r}; supported from-scratch variants: {supported}")
+        if not empty_string_features_path:
+            raise ValueError("MMAudio from-scratch training requires empty_string_features_path")
+        config = self.training_config
+        latent_mean, latent_std = _load_or_compute_latent_stats(config,
+                                                                variant=variant,
+                                                                cache_path=latent_statistics_path,
+                                                                chunk_size=chunk_size)
+        empty_string_feat = _load_empty_string_features(empty_string_features_path)
+        if tuple(empty_string_feat.shape) != (77, 1024):
+            raise ValueError(
+                f"MMAudio empty-string features must have shape (77, 1024), got {tuple(empty_string_feat.shape)}")
+        init_params = {
+            "config": get_mmaudio_transformer_config(variant),
+            "hf_config": {
+                "_class_name": self._transformer_cls_name,
+                **MMAUDIO_VARIANT_ARCHITECTURES[variant], "clip_dim": 1024,
+                "clip_seq_len": 64,
+                "sync_dim": 768,
+                "sync_seq_len": 192,
+                "text_dim": 1024,
+                "text_seq_len": 77,
+                "mlp_ratio": 4.0
+            },
+            "latent_mean": latent_mean,
+            "latent_std": latent_std,
+            "empty_string_feat": empty_string_feat
+        }
+        default_dtype = PRECISION_TO_TYPE[config.dit_precision]
+        if use_ddp:
+            return build_replicated_model_from_scratch(
+                MMAudioTransformer,
+                init_params,
+                device=get_local_torch_device(),
+                default_dtype=default_dtype,
+                seed=config.data.seed,
+            )
+        return build_fsdp_model_from_scratch(
+            model_cls=MMAudioTransformer,
+            init_params=init_params,
+            device=get_local_torch_device(),
+            hsdp_replicate_dim=config.distributed.hsdp_replicate_dim,
+            hsdp_shard_dim=config.distributed.hsdp_shard_dim,
+            default_dtype=default_dtype,
+            param_dtype=torch.bfloat16,
+            reduce_dtype=torch.float32,
+            seed=config.data.seed,
+            pin_cpu_memory=config.distributed.pin_cpu_memory,
+        )
 
     @property
     def device(self) -> torch.device:
@@ -340,30 +310,26 @@ class MMAudioModel(ModelBase):
         if callable(unshard):
             unshard()
 
-    def eager_optimizer_state_parameters(self, ) -> tuple[torch.nn.Parameter, ...]:
-        parameters = (
-            getattr(self.transformer, "empty_clip_feat", None),
-            getattr(self.transformer, "empty_sync_feat", None),
-        )
+    def eager_optimizer_state_parameters(self) -> tuple[torch.nn.Parameter, ...]:
+        parameters = (getattr(self.transformer, name, None) for name in _NULL_VIDEO_TOKENS)
         return tuple(parameter for parameter in parameters
                      if isinstance(parameter, torch.nn.Parameter) and parameter.requires_grad)
 
     def init_preprocessors(self, training_config: TrainingConfig) -> None:
         if training_config.data.preprocessed_data_type != "mmaudio_features":
-            raise ValueError("MMAudioModel requires "
-                             "training.data.preprocessed_data_type=mmaudio_features")
-        from fastvideo.dataset.mmaudio_feature_dataset import (
-            build_mmaudio_feature_dataloader, )
+            raise ValueError("MMAudioModel requires training.data.preprocessed_data_type=mmaudio_features")
+        from fastvideo.dataset.mmaudio_feature_dataset import build_mmaudio_feature_dataloader
 
+        arch_config = self.transformer.config.arch_config
         feature_shapes = {
             "latent_seq_len": int(self.transformer.latent_seq_len),
             "latent_dim": int(self.transformer.latent_dim),
             "clip_seq_len": int(self.transformer.clip_seq_len),
-            "clip_dim": int(self.transformer.config.arch_config.clip_dim),
+            "clip_dim": int(arch_config.clip_dim),
             "sync_seq_len": int(self.transformer.sync_seq_len),
-            "sync_dim": int(self.transformer.config.arch_config.sync_dim),
-            "text_seq_len": int(self.transformer.config.arch_config.text_seq_len),
-            "text_dim": int(self.transformer.config.arch_config.text_dim),
+            "sync_dim": int(arch_config.sync_dim),
+            "text_seq_len": int(arch_config.text_seq_len),
+            "text_dim": int(arch_config.text_dim)
         }
         self.dataloader = build_mmaudio_feature_dataloader(
             training_config.data.data_path,
@@ -385,14 +351,8 @@ class MMAudioModel(ModelBase):
         return value
 
     @staticmethod
-    def _existence_mask(
-        raw_batch: dict[str, Any],
-        primary: str,
-        alias: str,
-        *,
-        batch_size: int,
-        device: torch.device,
-    ) -> torch.Tensor:
+    def _existence_mask(raw_batch: dict[str, Any], primary: str, alias: str, *, batch_size: int,
+                        device: torch.device) -> torch.Tensor:
         value = raw_batch.get(primary, raw_batch.get(alias))
         if value is None:
             return torch.ones(batch_size, device=device, dtype=torch.bool)
@@ -420,50 +380,32 @@ class MMAudioModel(ModelBase):
         device = self.device
         latent_mean = self._batch_tensor(raw_batch, "audio_latent_mean", "a_mean").to(device=device)
         latent_std = self._batch_tensor(raw_batch, "audio_latent_std", "a_std").to(device=device)
-        clip_features = self._batch_tensor(raw_batch, "clip_features").to(device=device).clone()
-        sync_features = self._batch_tensor(raw_batch, "sync_features").to(device=device).clone()
-        text_features = self._batch_tensor(raw_batch, "text_features").to(device=device).clone()
-
+        clip_features, sync_features, text_features = (self._batch_tensor(raw_batch, name).to(device=device).clone()
+                                                       for name in _CONDITION_NAMES)
         if latent_mean.shape != latent_std.shape:
             raise ValueError("MMAudio audio latent mean/std shapes must match, got "
                              f"{tuple(latent_mean.shape)} and {tuple(latent_std.shape)}")
         batch_size = int(latent_mean.shape[0])
-        expected_latent_shape = (
-            batch_size,
-            int(self.transformer.latent_seq_len),
-            int(self.transformer.latent_dim),
-        )
+        expected_latent_shape = (batch_size, int(self.transformer.latent_seq_len), int(self.transformer.latent_dim))
         if tuple(latent_mean.shape) != expected_latent_shape:
-            raise ValueError(f"MMAudio audio latents must have shape {expected_latent_shape}, "
-                             f"got {tuple(latent_mean.shape)}")
+            raise ValueError(
+                f"MMAudio audio latents must have shape {expected_latent_shape}, got {tuple(latent_mean.shape)}")
 
-        video_exists = self._existence_mask(
-            raw_batch,
-            "video_exists",
-            "video_exist",
-            batch_size=batch_size,
-            device=device,
-        )
-        text_exists = self._existence_mask(
-            raw_batch,
-            "text_exists",
-            "text_exist",
-            batch_size=batch_size,
-            device=device,
-        )
+        video_exists, text_exists = (self._existence_mask(raw_batch,
+                                                          f"{kind}_exists",
+                                                          f"{kind}_exist",
+                                                          batch_size=batch_size,
+                                                          device=device)[:, None, None] for kind in ("video", "text"))
         empty_clip = self.transformer.get_empty_clip_sequence(1).to(dtype=clip_features.dtype)
         empty_sync = self.transformer.get_empty_sync_sequence(1).to(dtype=sync_features.dtype)
         empty_text = self.transformer.get_empty_string_sequence(1).to(dtype=text_features.dtype)
-        video_exists_expanded = video_exists[:, None, None]
-        text_exists_expanded = text_exists[:, None, None]
-        clip_features = torch.where(video_exists_expanded, clip_features, empty_clip)
-        sync_features = torch.where(video_exists_expanded, sync_features, empty_sync)
-        text_features = torch.where(text_exists_expanded, text_features, empty_text)
+        clip_features = torch.where(video_exists, clip_features, empty_clip)
+        sync_features = torch.where(video_exists, sync_features, empty_sync)
+        text_features = torch.where(text_exists, text_features, empty_text)
 
         if latents_source == "data":
             posterior_noise = torch.empty_like(latent_mean).normal_(generator=generator)
-            clean_latents = latent_mean + latent_std * posterior_noise
-            clean_latents = self.transformer.normalize(clean_latents)
+            clean_latents = self.transformer.normalize(latent_mean + latent_std * posterior_noise)
         elif latents_source == "zeros":
             clean_latents = torch.zeros_like(latent_mean)
         else:
@@ -479,13 +421,11 @@ class MMAudioModel(ModelBase):
         null_probability = float(self.training_config.data.training_cfg_rate)
         if not 0.0 <= null_probability <= 1.0:
             raise ValueError("training.data.training_cfg_rate must be in [0, 1]")
-        null_video = torch.rand(batch_size, device=device, generator=generator) < null_probability
-        null_video_expanded = null_video[:, None, None]
-        clip_features = torch.where(null_video_expanded, empty_clip, clip_features)
-        sync_features = torch.where(null_video_expanded, empty_sync, sync_features)
-        null_text = torch.rand(batch_size, device=device, generator=generator) < null_probability
-        null_text_expanded = null_text[:, None, None]
-        text_features = torch.where(null_text_expanded, empty_text, text_features)
+        null_video = (torch.rand(batch_size, device=device, generator=generator) < null_probability)[:, None, None]
+        clip_features = torch.where(null_video, empty_clip, clip_features)
+        sync_features = torch.where(null_video, empty_sync, sync_features)
+        null_text = (torch.rand(batch_size, device=device, generator=generator) < null_probability)[:, None, None]
+        text_features = torch.where(null_text, empty_text, text_features)
 
         # Keep learned null-video tokens in every step's autograd graph even
         # when this batch samples no null conditions. AdamW then creates a
@@ -503,57 +443,31 @@ class MMAudioModel(ModelBase):
         batch.sigmas = timestep_expanded
         batch.training_target = clean_latents - prior_noise
         batch.raw_latent_shape = tuple(clean_latents.shape)
-        batch.conditional_dict = {
-            "clip_features": clip_features,
-            "sync_features": sync_features,
-            "text_features": text_features,
-        }
+        batch.conditional_dict = dict(zip(_CONDITION_NAMES, (clip_features, sync_features, text_features), strict=True))
         return batch
 
-    def add_noise(
-        self,
-        clean_latents: torch.Tensor,
-        noise: torch.Tensor,
-        timestep: torch.Tensor,
-    ) -> torch.Tensor:
+    def add_noise(self, clean_latents: torch.Tensor, noise: torch.Tensor, timestep: torch.Tensor) -> torch.Tensor:
         while timestep.ndim < clean_latents.ndim:
             timestep = timestep.unsqueeze(-1)
         return (1.0 - timestep) * noise + timestep * clean_latents
 
-    def compile_training_forward(
-        self,
-        compile_kwargs: dict[str, Any],
-    ) -> None:
+    def compile_training_forward(self, compile_kwargs: dict[str, Any]) -> None:
         """Compile transformer math while leaving DDP control flow eager."""
         module = unwrap_ddp_module(self.transformer)
-        compiled_forward = torch.compile(module.forward, **compile_kwargs)
-        module.forward = compiled_forward
-        logger.info(
-            "Compiled inner MMAudio transformer forward with kwargs=%s",
-            compile_kwargs,
-        )
+        module.forward = torch.compile(module.forward, **compile_kwargs)
+        logger.info("Compiled inner MMAudio transformer forward with kwargs=%s", compile_kwargs)
 
-    def flow_matching_forward(
-        self,
-        noisy_latents: torch.Tensor,
-        timestep: torch.Tensor,
-        clip_features: torch.Tensor,
-        sync_features: torch.Tensor,
-        text_features: torch.Tensor,
-    ) -> torch.Tensor:
+    def flow_matching_forward(self, noisy_latents: torch.Tensor, timestep: torch.Tensor, clip_features: torch.Tensor,
+                              sync_features: torch.Tensor, text_features: torch.Tensor) -> torch.Tensor:
         """Tensor-only adapter around the DDP-wrapped training forward."""
         device_type = noisy_latents.device.type
-        with torch.autocast(
-                device_type=device_type,
-                dtype=torch.bfloat16,
-                enabled=device_type == "cuda",
-        ):
+        with torch.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=device_type == "cuda"):
             return self.transformer(
                 hidden_states=noisy_latents,
                 encoder_hidden_states={
                     "clip_features": clip_features,
                     "sync_features": sync_features,
-                    "text_features": text_features,
+                    "text_features": text_features
                 },
                 timestep=timestep,
             )
@@ -582,25 +496,13 @@ class MMAudioModel(ModelBase):
             conditions = {
                 "clip_features": self.transformer.get_empty_clip_sequence(batch_size),
                 "sync_features": self.transformer.get_empty_sync_sequence(batch_size),
-                "text_features": self.transformer.get_empty_string_sequence(batch_size),
+                "text_features": self.transformer.get_empty_string_sequence(batch_size)
             }
 
         with set_forward_context(current_timestep=timestep, attn_metadata=None):
-            return self.flow_matching_forward(
-                noisy_latents,
-                timestep,
-                conditions["clip_features"],
-                conditions["sync_features"],
-                conditions["text_features"],
-            )
+            return self.flow_matching_forward(noisy_latents, timestep, *(conditions[name] for name in _CONDITION_NAMES))
 
-    def backward(
-        self,
-        loss: torch.Tensor,
-        ctx: Any,
-        *,
-        grad_accum_rounds: int,
-    ) -> None:
+    def backward(self, loss: torch.Tensor, ctx: Any, *, grad_accum_rounds: int) -> None:
         timestep, attn_metadata = ctx
         with set_forward_context(current_timestep=timestep, attn_metadata=attn_metadata):
             (loss / max(1, int(grad_accum_rounds))).backward()

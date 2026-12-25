@@ -28,16 +28,13 @@ def _compute_refiner_sigmas(
         raise ValueError(f"LingBot-Video refiner t_thresh must be in (0, 1], got {t_thresh}")
     if num_inference_steps < 1:
         raise ValueError("LingBot-Video refiner requires at least one inference step")
-    base = np.linspace(sigma_max, sigma_min, num_inference_steps + 1).copy()[:-1]
+    base = np.linspace(sigma_max, sigma_min, num_inference_steps + 1)[:-1]
     shifted = shift * base / (1.0 + (shift - 1.0) * base)
     sigmas = shifted[shifted <= t_thresh + 1e-6]
     if sigmas.size == 0 or abs(float(sigmas[0]) - t_thresh) > 1e-6:
         sigmas = np.concatenate(([t_thresh], sigmas))
-    tail = np.linspace(
-        float(sigmas[-1]),
-        min(sigma_min, float(sigmas[-1])),
-        LINGBOT_VIDEO_REFINER_TAIL_STEPS + 2,
-    )[1:-1]
+    last = float(sigmas[-1])
+    tail = np.linspace(last, min(sigma_min, last), LINGBOT_VIDEO_REFINER_TAIL_STEPS + 2)[1:-1]
     sigmas = np.concatenate((sigmas, tail))
     if sigmas.size > 1 and not np.all(np.diff(sigmas) < 0.0):
         raise ValueError(f"LingBot-Video refiner sigmas must descend strictly, got {sigmas.tolist()}")
@@ -89,21 +86,11 @@ class LingBotVideoLatentPreparationStage(PipelineStage):
         del fastvideo_args
         if not all(isinstance(value, int) for value in (batch.num_frames, batch.height, batch.width)):
             raise TypeError("latent geometry must contain integer frames, height, and width")
-        shape = (
-            1,
-            self.transformer.num_channels_latents,
-            (batch.num_frames - 1) // 4 + 1,
-            batch.height // 8,
-            batch.width // 8,
-        )
+        shape = (1, self.transformer.num_channels_latents, (batch.num_frames - 1) // 4 + 1, batch.height // 8,
+                 batch.width // 8)
         device = get_local_torch_device()
         if batch.latents is None:
-            batch.latents = torch.randn(
-                shape,
-                generator=batch.generator,
-                device=device,
-                dtype=torch.float32,
-            )
+            batch.latents = torch.randn(shape, generator=batch.generator, device=device, dtype=torch.float32)
         else:
             if tuple(batch.latents.shape) != shape:
                 raise ValueError(f"supplied latent shape {tuple(batch.latents.shape)} does not match {shape}")
@@ -129,12 +116,7 @@ class LingBotVideoRefinerPreparationStage(PipelineStage):
         resized = F.interpolate(flat, size=(height, width), mode="bicubic", align_corners=False).clamp(0.0, 1.0)
         return resized.reshape(batch, frames, channels, height, width).permute(0, 2, 1, 3, 4).contiguous()
 
-    def _encode_video(
-        self,
-        video: torch.Tensor,
-        generator: torch.Generator,
-        device: torch.device,
-    ) -> torch.Tensor:
+    def _encode_video(self, video: torch.Tensor, generator: torch.Generator, device: torch.device) -> torch.Tensor:
         """Encode `[0,1]` pixels and convert Wan VAE latents to normalized DiT space."""
         video = video.to(device=device, dtype=torch.float32).mul(2.0).sub(1.0)
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
@@ -143,12 +125,10 @@ class LingBotVideoRefinerPreparationStage(PipelineStage):
             latents = encoded.latent_dist.sample(generator)
         elif hasattr(encoded, "sample") and callable(encoded.sample):
             latents = encoded.sample(generator)
-        elif isinstance(encoded, tuple | list):
-            latents = encoded[0]
         else:
-            latents = encoded
-        mean = torch.tensor(self.vae.config.latents_mean, device=device, dtype=torch.float32).view(1, -1, 1, 1, 1)
-        std = torch.tensor(self.vae.config.latents_std, device=device, dtype=torch.float32).view(1, -1, 1, 1, 1)
+            latents = encoded[0] if isinstance(encoded, tuple | list) else encoded
+        mean, std = (torch.tensor(stat, device=device, dtype=torch.float32).view(1, -1, 1, 1, 1)
+                     for stat in (self.vae.config.latents_mean, self.vae.config.latents_std))
         return ((latents.float() - mean) / std).to(latents)
 
     def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
@@ -204,22 +184,16 @@ class LingBotVideoDenoisingStage(PipelineStage):
         self.refiner = refiner
 
     @staticmethod
-    def _pad_condition(
-        embeds: torch.Tensor,
-        mask: torch.Tensor,
-        length: int,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def _pad_condition(embeds: torch.Tensor, mask: torch.Tensor, length: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Right-pad one condition stream to a shared batched-CFG length."""
         pad_length = length - embeds.shape[1]
         if pad_length < 0 or embeds.shape[:2] != mask.shape:
             raise ValueError("invalid LingBot-Video prompt embedding/mask shapes")
         if pad_length == 0:
             return embeds, mask
-        embed_padding = embeds.new_zeros(embeds.shape[0], pad_length, embeds.shape[2])
-        mask_padding = mask.new_zeros(mask.shape[0], pad_length)
         return (
-            torch.cat((embeds, embed_padding), dim=1),
-            torch.cat((mask, mask_padding), dim=1),
+            torch.cat((embeds, embeds.new_zeros(embeds.shape[0], pad_length, embeds.shape[2])), dim=1),
+            torch.cat((mask, mask.new_zeros(mask.shape[0], pad_length)), dim=1),
         )
 
     @staticmethod
@@ -230,15 +204,11 @@ class LingBotVideoDenoisingStage(PipelineStage):
             sigma = sigma.to(dtype)
         return (sigma * 1000.0).float()
 
-    def _prepare_conditions(
-        self,
-        batch: ForwardBatch,
-        dtype: torch.dtype,
-        device: torch.device,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def _prepare_conditions(self, batch: ForwardBatch, dtype: torch.dtype,
+                            device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
         """Pack conditional then unconditional text streams for one batched CFG call."""
         prompt = batch.prompt_embeds[0].to(device=device, dtype=dtype)
-        if batch.prompt_attention_mask is None or not batch.prompt_attention_mask:
+        if not batch.prompt_attention_mask:
             raise ValueError("LingBot-Video requires a prompt attention mask")
         prompt_mask = batch.prompt_attention_mask[0].to(device=device)
         if not self._uses_cfg(batch) or not batch.batch_cfg:
@@ -247,10 +217,7 @@ class LingBotVideoDenoisingStage(PipelineStage):
         target_length = max(prompt.shape[1], negative.shape[1])
         prompt, prompt_mask = self._pad_condition(prompt, prompt_mask, target_length)
         negative, negative_mask = self._pad_condition(negative, negative_mask, target_length)
-        return (
-            torch.cat((prompt, negative), dim=0),
-            torch.cat((prompt_mask, negative_mask), dim=0),
-        )
+        return torch.cat((prompt, negative), dim=0), torch.cat((prompt_mask, negative_mask), dim=0)
 
     def _negative_condition(
         self,
@@ -263,9 +230,9 @@ class LingBotVideoDenoisingStage(PipelineStage):
         """Use the refiner's zero-cloned null condition or the encoded negative prompt."""
         if self.refiner:
             return torch.zeros_like(prompt), prompt_mask.clone()
-        if batch.negative_prompt_embeds is None or not batch.negative_prompt_embeds:
+        if not batch.negative_prompt_embeds:
             raise ValueError("LingBot-Video CFG requires negative prompt embeddings")
-        if batch.negative_attention_mask is None or not batch.negative_attention_mask:
+        if not batch.negative_attention_mask:
             raise ValueError("LingBot-Video CFG requires a negative prompt mask")
         return (
             batch.negative_prompt_embeds[0].to(device=device, dtype=dtype),
@@ -283,6 +250,14 @@ class LingBotVideoDenoisingStage(PipelineStage):
             raise ValueError("LingBot-Video denoising requires latents and timesteps")
         device = get_local_torch_device()
         transformer_dtype = next(self.transformer.parameters()).dtype
+        autocast_enabled = device.type == "cuda" and transformer_dtype != torch.float32
+
+        def predict(hidden_states: torch.Tensor, timestep: torch.Tensor, embeds: torch.Tensor,
+                    mask: torch.Tensor) -> torch.Tensor:
+            with torch.autocast(device_type=device.type, dtype=transformer_dtype, enabled=autocast_enabled):
+                return self.transformer(hidden_states, timestep, embeds, encoder_attention_mask=mask,
+                                        return_dict=False)[0].float()
+
         condition, condition_mask = self._prepare_conditions(batch, transformer_dtype, device)
         latents = batch.latents.to(device=device, dtype=torch.float32)
         do_cfg = self._uses_cfg(batch)
@@ -301,43 +276,19 @@ class LingBotVideoDenoisingStage(PipelineStage):
             if do_cfg and batch.batch_cfg:
                 latent_input = torch.cat((latents, latents), dim=0)
                 timestep_batch = torch.cat((timestep_batch, timestep_batch), dim=0)
-            autocast_enabled = device.type == "cuda" and transformer_dtype != torch.float32
-            with torch.autocast(device_type=device.type, dtype=transformer_dtype, enabled=autocast_enabled):
-                prediction = self.transformer(
-                    latent_input,
-                    timestep_batch,
-                    condition,
-                    encoder_attention_mask=condition_mask,
-                    return_dict=False,
-                )[0].float()
+            prediction = predict(latent_input, timestep_batch, condition, condition_mask)
             if do_cfg:
                 if batch.batch_cfg:
                     conditional, unconditional = prediction.chunk(2, dim=0)
                 else:
-                    with torch.autocast(
-                            device_type=device.type,
-                            dtype=transformer_dtype,
-                            enabled=autocast_enabled,
-                    ):
-                        unconditional = self.transformer(
-                            latents,
-                            timestep_batch,
-                            negative,
-                            encoder_attention_mask=negative_mask,
-                            return_dict=False,
-                        )[0].float()
                     conditional = prediction
+                    unconditional = predict(latents, timestep_batch, negative, negative_mask)
                 guidance_scale = batch.guidance_scale_2 if self.refiner else batch.guidance_scale
                 if guidance_scale is None:
                     raise ValueError("LingBot-Video CFG requires a guidance scale")
                 prediction = unconditional + guidance_scale * (conditional - unconditional)
-            latents = self.scheduler.step(
-                prediction,
-                timestep,
-                latents,
-                return_dict=False,
-                generator=batch.generator,
-            )[0].float()
+            latents = self.scheduler.step(prediction, timestep, latents, return_dict=False,
+                                          generator=batch.generator)[0].float()
             if batch.return_trajectory_latents:
                 trajectory.append(latents.detach().cpu())
                 trajectory_timesteps.append(timestep.detach().cpu())

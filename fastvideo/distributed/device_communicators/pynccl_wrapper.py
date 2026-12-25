@@ -36,6 +36,9 @@ from fastvideo.utils import find_nccl_library
 
 logger = init_logger(__name__)
 
+# === export types and functions from nccl to Python ===
+# for the original nccl definition, please check
+# https://github.com/NVIDIA/nccl/blob/master/src/nccl.h.in
 _P = ctypes.POINTER
 _c_int = ctypes.c_int
 _c_size = ctypes.c_size_t
@@ -101,9 +104,11 @@ class ncclRedOpTypeEnum:
 
     @classmethod
     def from_torch(cls, op: ReduceOp) -> int:
-        if op not in cls._MAP:
-            raise ValueError(f"Unsupported op: {op}")
-        return cls._MAP[op]
+        # Compare with == and `op` on the left: a ReduceOp instance equals ReduceOp.SUM, but a dict lookup misses it.
+        for torch_op, nccl_op in cls._MAP.items():
+            if op == torch_op:
+                return nccl_op
+        raise ValueError(f"Unsupported op: {op}")
 
 
 @dataclass
@@ -114,6 +119,7 @@ class Function:
 
 
 class NCCLLibrary:
+    # C signatures are in nccl.h. ncclComm_t and cudaStream_t are already pointer types.
     exported_functions = [
         Function("ncclGetErrorString", ctypes.c_char_p, [ncclResult_t]),
         Function("ncclGetVersion", ncclResult_t, [_P(_c_int)]),
@@ -129,6 +135,10 @@ class NCCLLibrary:
         Function("ncclRecv", ncclResult_t, [buffer_type, _c_size, ncclDataType_t, _c_int, ncclComm_t, cudaStream_t]),
         Function("ncclBroadcast", ncclResult_t,
                  [buffer_type, buffer_type, _c_size, ncclDataType_t, _c_int, ncclComm_t, cudaStream_t]),
+        # be cautious! this is a collective call, it will block until all
+        # processes in the communicator have called this function.
+        # because Python object destruction can happen in random order,
+        # it is better not to call it at all.
         Function("ncclCommDestroy", ncclResult_t, [ncclComm_t]),
     ]
 
@@ -174,7 +184,7 @@ class NCCLLibrary:
     def ncclGetVersion(self) -> str:
         raw = _c_int()
         self.NCCL_CHECK(self._funcs["ncclGetVersion"](ctypes.byref(raw)))
-        s = str(raw.value)
+        s = str(raw.value)  # something like 21903 --> "2.19.3"
         return f"{s[0].lstrip('0')}.{s[1:3].lstrip('0')}.{s[3:].lstrip('0')}"
 
     def ncclGetUniqueId(self) -> ncclUniqueId:

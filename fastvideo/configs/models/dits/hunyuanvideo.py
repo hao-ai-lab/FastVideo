@@ -22,117 +22,75 @@ def is_txt_in(n: str, m) -> bool:
     return n.split(".")[-1] == "txt_in"
 
 
+_REFINER_BLOCK = r"context_embedder\.token_refiner\.refiner_blocks\.(\d+)"
+# The Diffusers names that HunyuanVideo and HunyuanVideo 1.5 share. These rules are applied first.
+_CONTEXT_EMBEDDER_MAPPING: dict[str, str | tuple] = {
+    r"^context_embedder\.time_text_embed\.timestep_embedder\.linear_1\.(.*)$": r"txt_in.t_embedder.mlp.fc_in.\1",
+    r"^context_embedder\.time_text_embed\.timestep_embedder\.linear_2\.(.*)$": r"txt_in.t_embedder.mlp.fc_out.\1",
+    r"^context_embedder\.proj_in\.(.*)$": r"txt_in.input_embedder.\1",
+    r"^context_embedder\.time_text_embed\.text_embedder\.linear_1\.(.*)$": r"txt_in.c_embedder.fc_in.\1",
+    r"^context_embedder\.time_text_embed\.text_embedder\.linear_2\.(.*)$": r"txt_in.c_embedder.fc_out.\1",
+    rf"^{_REFINER_BLOCK}\.norm1\.(.*)$": r"txt_in.refiner_blocks.\1.norm1.\2",
+    rf"^{_REFINER_BLOCK}\.norm2\.(.*)$": r"txt_in.refiner_blocks.\1.norm2.\2",
+    rf"^{_REFINER_BLOCK}\.attn\.to_q\.(.*)$": (r"txt_in.refiner_blocks.\1.self_attn_qkv.\2", 0, 3),
+    rf"^{_REFINER_BLOCK}\.attn\.to_k\.(.*)$": (r"txt_in.refiner_blocks.\1.self_attn_qkv.\2", 1, 3),
+    rf"^{_REFINER_BLOCK}\.attn\.to_v\.(.*)$": (r"txt_in.refiner_blocks.\1.self_attn_qkv.\2", 2, 3),
+    rf"^{_REFINER_BLOCK}\.attn\.to_out\.0\.(.*)$": r"txt_in.refiner_blocks.\1.self_attn_proj.\2",
+    rf"^{_REFINER_BLOCK}\.ff\.net\.0(?:\.proj)?\.(.*)$": r"txt_in.refiner_blocks.\1.mlp.fc_in.\2",
+    rf"^{_REFINER_BLOCK}\.ff\.net\.2(?:\.proj)?\.(.*)$": r"txt_in.refiner_blocks.\1.mlp.fc_out.\2",
+    rf"^{_REFINER_BLOCK}\.norm_out\.linear\.(.*)$": r"txt_in.refiner_blocks.\1.adaLN_modulation.linear.\2",
+}
+_DOUBLE_BLOCKS_MAPPING: dict[str, str | tuple] = {
+    r"^transformer_blocks\.(\d+)\.norm1\.linear\.(.*)$": r"double_blocks.\1.img_mod.linear.\2",
+    r"^transformer_blocks\.(\d+)\.norm1_context\.linear\.(.*)$": r"double_blocks.\1.txt_mod.linear.\2",
+    r"^transformer_blocks\.(\d+)\.attn\.norm_q\.(.*)$": r"double_blocks.\1.img_attn_q_norm.\2",
+    r"^transformer_blocks\.(\d+)\.attn\.norm_k\.(.*)$": r"double_blocks.\1.img_attn_k_norm.\2",
+    r"^transformer_blocks\.(\d+)\.attn\.to_q\.(.*)$": (r"double_blocks.\1.img_attn_qkv.\2", 0, 3),
+    r"^transformer_blocks\.(\d+)\.attn\.to_k\.(.*)$": (r"double_blocks.\1.img_attn_qkv.\2", 1, 3),
+    r"^transformer_blocks\.(\d+)\.attn\.to_v\.(.*)$": (r"double_blocks.\1.img_attn_qkv.\2", 2, 3),
+    r"^transformer_blocks\.(\d+)\.attn\.add_q_proj\.(.*)$": (r"double_blocks.\1.txt_attn_qkv.\2", 0, 3),
+    r"^transformer_blocks\.(\d+)\.attn\.add_k_proj\.(.*)$": (r"double_blocks.\1.txt_attn_qkv.\2", 1, 3),
+    r"^transformer_blocks\.(\d+)\.attn\.add_v_proj\.(.*)$": (r"double_blocks.\1.txt_attn_qkv.\2", 2, 3),
+    r"^transformer_blocks\.(\d+)\.attn\.to_out\.0\.(.*)$": r"double_blocks.\1.img_attn_proj.\2",
+    r"^transformer_blocks\.(\d+)\.attn\.to_add_out\.(.*)$": r"double_blocks.\1.txt_attn_proj.\2",
+    r"^transformer_blocks\.(\d+)\.attn\.norm_added_q\.(.*)$": r"double_blocks.\1.txt_attn_q_norm.\2",
+    r"^transformer_blocks\.(\d+)\.attn\.norm_added_k\.(.*)$": r"double_blocks.\1.txt_attn_k_norm.\2",
+    r"^transformer_blocks\.(\d+)\.ff\.net\.0(?:\.proj)?\.(.*)$": r"double_blocks.\1.img_mlp.fc_in.\2",
+    r"^transformer_blocks\.(\d+)\.ff\.net\.2(?:\.proj)?\.(.*)$": r"double_blocks.\1.img_mlp.fc_out.\2",
+    r"^transformer_blocks\.(\d+)\.ff_context\.net\.0(?:\.proj)?\.(.*)$": r"double_blocks.\1.txt_mlp.fc_in.\2",
+    r"^transformer_blocks\.(\d+)\.ff_context\.net\.2(?:\.proj)?\.(.*)$": r"double_blocks.\1.txt_mlp.fc_out.\2",
+}
+_FINAL_LAYER_MAPPING: dict[str, str | tuple] = {
+    r"^norm_out\.linear\.(.*)$": r"final_layer.adaLN_modulation.linear.\1",
+    r"^proj_out\.(.*)$": r"final_layer.linear.\1",
+}
+
+
 @dataclass
 class HunyuanVideoArchConfig(DiTArchConfig):
     _fsdp_shard_conditions: list = field(default_factory=lambda: [is_double_block, is_single_block, is_refiner_block])
-
     _compile_conditions: list = field(default_factory=lambda: [is_double_block, is_single_block, is_txt_in])
-
     param_names_mapping: dict = field(
         default_factory=lambda: {
-            # 1. context_embedder.time_text_embed submodules (specific rules, applied first):
-            r"^context_embedder\.time_text_embed\.timestep_embedder\.linear_1\.(.*)$":
-            r"txt_in.t_embedder.mlp.fc_in.\1",
-            r"^context_embedder\.time_text_embed\.timestep_embedder\.linear_2\.(.*)$":
-            r"txt_in.t_embedder.mlp.fc_out.\1",
-            r"^context_embedder\.proj_in\.(.*)$":
-            r"txt_in.input_embedder.\1",
-            r"^context_embedder\.time_text_embed\.text_embedder\.linear_1\.(.*)$":
-            r"txt_in.c_embedder.fc_in.\1",
-            r"^context_embedder\.time_text_embed\.text_embedder\.linear_2\.(.*)$":
-            r"txt_in.c_embedder.fc_out.\1",
-            r"^context_embedder\.token_refiner\.refiner_blocks\.(\d+)\.norm1\.(.*)$":
-            r"txt_in.refiner_blocks.\1.norm1.\2",
-            r"^context_embedder\.token_refiner\.refiner_blocks\.(\d+)\.norm2\.(.*)$":
-            r"txt_in.refiner_blocks.\1.norm2.\2",
-            r"^context_embedder\.token_refiner\.refiner_blocks\.(\d+)\.attn\.to_q\.(.*)$":
-            (r"txt_in.refiner_blocks.\1.self_attn_qkv.\2", 0, 3),
-            r"^context_embedder\.token_refiner\.refiner_blocks\.(\d+)\.attn\.to_k\.(.*)$":
-            (r"txt_in.refiner_blocks.\1.self_attn_qkv.\2", 1, 3),
-            r"^context_embedder\.token_refiner\.refiner_blocks\.(\d+)\.attn\.to_v\.(.*)$":
-            (r"txt_in.refiner_blocks.\1.self_attn_qkv.\2", 2, 3),
-            r"^context_embedder\.token_refiner\.refiner_blocks\.(\d+)\.attn\.to_out\.0\.(.*)$":
-            r"txt_in.refiner_blocks.\1.self_attn_proj.\2",
-            r"^context_embedder\.token_refiner\.refiner_blocks\.(\d+)\.ff\.net\.0(?:\.proj)?\.(.*)$":
-            r"txt_in.refiner_blocks.\1.mlp.fc_in.\2",
-            r"^context_embedder\.token_refiner\.refiner_blocks\.(\d+)\.ff\.net\.2(?:\.proj)?\.(.*)$":
-            r"txt_in.refiner_blocks.\1.mlp.fc_out.\2",
-            r"^context_embedder\.token_refiner\.refiner_blocks\.(\d+)\.norm_out\.linear\.(.*)$":
-            r"txt_in.refiner_blocks.\1.adaLN_modulation.linear.\2",
-
-            # 3. x_embedder mapping:
-            r"^x_embedder\.proj\.(.*)$":
-            r"img_in.proj.\1",
-
-            # 4. Top-level time_text_embed mappings:
-            r"^time_text_embed\.timestep_embedder\.linear_1\.(.*)$":
-            r"time_in.mlp.fc_in.\1",
-            r"^time_text_embed\.timestep_embedder\.linear_2\.(.*)$":
-            r"time_in.mlp.fc_out.\1",
-            r"^time_text_embed\.guidance_embedder\.linear_1\.(.*)$":
-            r"guidance_in.mlp.fc_in.\1",
-            r"^time_text_embed\.guidance_embedder\.linear_2\.(.*)$":
-            r"guidance_in.mlp.fc_out.\1",
-            r"^time_text_embed\.text_embedder\.linear_1\.(.*)$":
-            r"vector_in.fc_in.\1",
-            r"^time_text_embed\.text_embedder\.linear_2\.(.*)$":
-            r"vector_in.fc_out.\1",
-
-            # 5. transformer_blocks mapping:
-            r"^transformer_blocks\.(\d+)\.norm1\.linear\.(.*)$":
-            r"double_blocks.\1.img_mod.linear.\2",
-            r"^transformer_blocks\.(\d+)\.norm1_context\.linear\.(.*)$":
-            r"double_blocks.\1.txt_mod.linear.\2",
-            r"^transformer_blocks\.(\d+)\.attn\.norm_q\.(.*)$":
-            r"double_blocks.\1.img_attn_q_norm.\2",
-            r"^transformer_blocks\.(\d+)\.attn\.norm_k\.(.*)$":
-            r"double_blocks.\1.img_attn_k_norm.\2",
-            r"^transformer_blocks\.(\d+)\.attn\.to_q\.(.*)$": (r"double_blocks.\1.img_attn_qkv.\2", 0, 3),
-            r"^transformer_blocks\.(\d+)\.attn\.to_k\.(.*)$": (r"double_blocks.\1.img_attn_qkv.\2", 1, 3),
-            r"^transformer_blocks\.(\d+)\.attn\.to_v\.(.*)$": (r"double_blocks.\1.img_attn_qkv.\2", 2, 3),
-            r"^transformer_blocks\.(\d+)\.attn\.add_q_proj\.(.*)$": (r"double_blocks.\1.txt_attn_qkv.\2", 0, 3),
-            r"^transformer_blocks\.(\d+)\.attn\.add_k_proj\.(.*)$": (r"double_blocks.\1.txt_attn_qkv.\2", 1, 3),
-            r"^transformer_blocks\.(\d+)\.attn\.add_v_proj\.(.*)$": (r"double_blocks.\1.txt_attn_qkv.\2", 2, 3),
-            r"^transformer_blocks\.(\d+)\.attn\.to_out\.0\.(.*)$":
-            r"double_blocks.\1.img_attn_proj.\2",
-            # Corrected: merge attn.to_add_out into the main projection.
-            r"^transformer_blocks\.(\d+)\.attn\.to_add_out\.(.*)$":
-            r"double_blocks.\1.txt_attn_proj.\2",
-            r"^transformer_blocks\.(\d+)\.attn\.norm_added_q\.(.*)$":
-            r"double_blocks.\1.txt_attn_q_norm.\2",
-            r"^transformer_blocks\.(\d+)\.attn\.norm_added_k\.(.*)$":
-            r"double_blocks.\1.txt_attn_k_norm.\2",
-            r"^transformer_blocks\.(\d+)\.ff\.net\.0(?:\.proj)?\.(.*)$":
-            r"double_blocks.\1.img_mlp.fc_in.\2",
-            r"^transformer_blocks\.(\d+)\.ff\.net\.2(?:\.proj)?\.(.*)$":
-            r"double_blocks.\1.img_mlp.fc_out.\2",
-            r"^transformer_blocks\.(\d+)\.ff_context\.net\.0(?:\.proj)?\.(.*)$":
-            r"double_blocks.\1.txt_mlp.fc_in.\2",
-            r"^transformer_blocks\.(\d+)\.ff_context\.net\.2(?:\.proj)?\.(.*)$":
-            r"double_blocks.\1.txt_mlp.fc_out.\2",
-
-            # 6. single_transformer_blocks mapping:
-            r"^single_transformer_blocks\.(\d+)\.attn\.norm_q\.(.*)$":
-            r"single_blocks.\1.q_norm.\2",
-            r"^single_transformer_blocks\.(\d+)\.attn\.norm_k\.(.*)$":
-            r"single_blocks.\1.k_norm.\2",
+            **_CONTEXT_EMBEDDER_MAPPING,
+            r"^x_embedder\.proj\.(.*)$": r"img_in.proj.\1",
+            r"^time_text_embed\.timestep_embedder\.linear_1\.(.*)$": r"time_in.mlp.fc_in.\1",
+            r"^time_text_embed\.timestep_embedder\.linear_2\.(.*)$": r"time_in.mlp.fc_out.\1",
+            r"^time_text_embed\.guidance_embedder\.linear_1\.(.*)$": r"guidance_in.mlp.fc_in.\1",
+            r"^time_text_embed\.guidance_embedder\.linear_2\.(.*)$": r"guidance_in.mlp.fc_out.\1",
+            r"^time_text_embed\.text_embedder\.linear_1\.(.*)$": r"vector_in.fc_in.\1",
+            r"^time_text_embed\.text_embedder\.linear_2\.(.*)$": r"vector_in.fc_out.\1",
+            **_DOUBLE_BLOCKS_MAPPING,
+            r"^single_transformer_blocks\.(\d+)\.attn\.norm_q\.(.*)$": r"single_blocks.\1.q_norm.\2",
+            r"^single_transformer_blocks\.(\d+)\.attn\.norm_k\.(.*)$": r"single_blocks.\1.k_norm.\2",
             r"^single_transformer_blocks\.(\d+)\.attn\.to_q\.(.*)$": (r"single_blocks.\1.linear1.\2", 0, 4),
             r"^single_transformer_blocks\.(\d+)\.attn\.to_k\.(.*)$": (r"single_blocks.\1.linear1.\2", 1, 4),
             r"^single_transformer_blocks\.(\d+)\.attn\.to_v\.(.*)$": (r"single_blocks.\1.linear1.\2", 2, 4),
             r"^single_transformer_blocks\.(\d+)\.proj_mlp\.(.*)$": (r"single_blocks.\1.linear1.\2", 3, 4),
-            # Corrected: map proj_out to modulation.linear rather than a separate proj_out branch.
-            r"^single_transformer_blocks\.(\d+)\.proj_out\.(.*)$":
-            r"single_blocks.\1.linear2.\2",
-            r"^single_transformer_blocks\.(\d+)\.norm\.linear\.(.*)$":
-            r"single_blocks.\1.modulation.linear.\2",
-
-            # 7. Final layers mapping:
-            r"^norm_out\.linear\.(.*)$":
-            r"final_layer.adaLN_modulation.linear.\1",
-            r"^proj_out\.(.*)$":
-            r"final_layer.linear.\1",
+            r"^single_transformer_blocks\.(\d+)\.proj_out\.(.*)$": r"single_blocks.\1.linear2.\2",
+            r"^single_transformer_blocks\.(\d+)\.norm\.linear\.(.*)$": r"single_blocks.\1.modulation.linear.\2",
+            **_FINAL_LAYER_MAPPING,
         })
-
     # Reverse mapping for saving checkpoints: custom -> hf
     reverse_param_names_mapping: dict = field(default_factory=lambda: {})
 

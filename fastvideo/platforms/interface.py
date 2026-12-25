@@ -54,6 +54,11 @@ class DeviceCapability(NamedTuple):
         return f"{self.major}.{self.minor}"
 
     def to_int(self) -> int:
+        """
+        Express device capability as an integer ``<major><minor>``.
+
+        It is assumed that the minor version is always a single digit.
+        """
         assert 0 <= self.minor < 10
         return self.major * 10 + self.minor
 
@@ -63,41 +68,63 @@ class Platform:
     device_name: str
     device_type: str
     dispatch_key: str = "CPU"
+    # platform-agnostic way to specify the device control environment variable,
+    # .e.g. CUDA_VISIBLE_DEVICES for CUDA.
+    # hint: search for "get_visible_accelerator_ids_env_var" in
+    # https://github.com/ray-project/ray/tree/master/python/ray/_private/accelerators # noqa
     device_control_env_var: str = "FASTVIDEO_DEVICE_CONTROL_ENV_VAR_PLACEHOLDER"
+    # available ray device keys:
+    # https://github.com/ray-project/ray/blob/10ba5adadcc49c60af2c358a33bb943fb491a171/python/ray/_private/ray_constants.py#L438 # noqa
+    # empty string means the device does not support ray
     ray_device_key: str = ""
+    # The torch.compile backend for compiling simple and
+    # standalone functions. The default value is "inductor" to keep
+    # the same behavior as PyTorch.
+    # NOTE: for the forward part of the model, vLLM has another separate
+    # compilation strategy.
     simple_compile_backend: str = "inductor"
     supported_quantization: list[str] = []
     additional_env_vars: list[str] = []
 
     def is_cuda(self) -> bool:
-        return self._enum is PlatformEnum.CUDA
+        return self._enum == PlatformEnum.CUDA
 
     def is_rocm(self) -> bool:
-        return self._enum is PlatformEnum.ROCM
+        return self._enum == PlatformEnum.ROCM
 
     def is_tpu(self) -> bool:
-        return self._enum is PlatformEnum.TPU
+        return self._enum == PlatformEnum.TPU
 
     def is_xpu(self) -> bool:
-        return self._enum is PlatformEnum.XPU
+        return self._enum == PlatformEnum.XPU
 
     def is_cpu(self) -> bool:
-        return self._enum is PlatformEnum.CPU
+        return self._enum == PlatformEnum.CPU
 
     def is_out_of_tree(self) -> bool:
-        return self._enum is PlatformEnum.OOT
+        return self._enum == PlatformEnum.OOT
 
     def is_cuda_alike(self) -> bool:
         return self._enum in (PlatformEnum.CUDA, PlatformEnum.ROCM)
 
     def is_mps(self) -> bool:
-        return self._enum is PlatformEnum.MPS
+        return self._enum == PlatformEnum.MPS
 
     def is_npu(self) -> bool:
-        return self._enum is PlatformEnum.NPU
+        return self._enum == PlatformEnum.NPU
 
     @classmethod
     def has_unified_memory(cls, device_id: int = 0) -> bool:
+        """Whether host and device allocations come out of one physical pool.
+
+        Where this is true, moving a tensor between host and device frees
+        nothing: both ends are the same RAM. Anything that offloads to save
+        memory needs to know, because on such a device the copy is at best a
+        no-op and at worst holds two copies at once.
+
+        Implementations may need runtime device properties. Call this only
+        after the current worker has selected and initialized ``device_id``.
+        """
         return False
 
     @classmethod
@@ -115,6 +142,7 @@ class Platform:
 
     @classmethod
     def has_device_capability(cls, capability: tuple[int, int] | int, device_id: int = 0) -> bool:
+        """``capability`` is ``(major, minor)`` or ``<major><minor>`` (see :meth:`DeviceCapability.to_int`)."""
         cap = cls.get_device_capability(device_id=device_id)
         if cap is None:
             return False
@@ -126,10 +154,12 @@ class Platform:
 
     @classmethod
     def get_device_uuid(cls, device_id: int = 0) -> str:
+        """Get the uuid of a device, e.g. the PCI bus ID."""
         raise NotImplementedError
 
     @classmethod
     def get_device_total_memory(cls, device_id: int = 0) -> int:
+        """Get the total memory of a device in bytes."""
         raise NotImplementedError
 
     @classmethod
@@ -142,10 +172,17 @@ class Platform:
 
     @classmethod
     def inference_mode(cls):
+        """A device-specific wrapper of `torch.inference_mode`.
+
+        This wrapper is recommended because some hardware backends such as TPU
+        do not support `torch.inference_mode`. In such a case, they will fall
+        back to `torch.no_grad` by overriding this method.
+        """
         return torch.inference_mode(mode=True)
 
     @classmethod
     def seed_everything(cls, seed: int | None = None) -> None:
+        # Loosely based on: https://github.com/Lightning-AI/pytorch-lightning/blob/2.4.0/src/lightning/fabric/utilities/seed.py#L20
         if seed is None:
             return
         random.seed(seed)
@@ -155,6 +192,7 @@ class Platform:
 
     @classmethod
     def verify_model_arch(cls, model_arch: str) -> None:
+        """Raise or warn if the platform does not support ``model_arch``; by default all are supported."""
         return None
 
     @classmethod
@@ -164,6 +202,7 @@ class Platform:
 
     @classmethod
     def get_current_memory_usage(cls, device: torch.types.Device | None = None) -> float:
+        """Return the memory usage in bytes."""
         raise NotImplementedError
 
     @classmethod

@@ -8,47 +8,45 @@ def is_transformer_blocks(n: str, m) -> bool:
     return "transformer_blocks" in n and str.isdigit(n.split(".")[-1])
 
 
+def _cosmos_param_names_mapping() -> dict[str, str]:
+    projections = (("to_q", "to_q"), ("to_k", "to_k"), ("to_v", "to_v"), (r"to_out\.0", "to_out"), ("norm_q", "norm_q"),
+                   ("norm_k", "norm_k"))
+    return {
+        r"^patch_embed\.(.*)$": r"patch_embed.\1",
+        r"^time_embed\.time_proj\.(.*)$": r"time_embed.time_proj.\1",
+        r"^time_embed\.t_embedder\.(.*)$": r"time_embed.t_embedder.\1",
+        r"^time_embed\.norm\.(.*)$": r"time_embed.norm.\1",
+        **{
+            rf"^transformer_blocks\.(\d+)\.{attn}\.{src}\.(.*)$": rf"transformer_blocks.\1.{attn}.{dst}.\2"
+            for attn in ("attn1", "attn2")
+            for src, dst in projections
+        },
+        r"^transformer_blocks\.(\d+)\.ff\.net\.0\.proj\.(.*)$": r"transformer_blocks.\1.ff.fc_in.\2",
+        r"^transformer_blocks\.(\d+)\.ff\.net\.2\.(.*)$": r"transformer_blocks.\1.ff.fc_out.\2",
+        r"^norm_out\.(.*)$": r"norm_out.\1",
+        r"^proj_out\.(.*)$": r"proj_out.\1",
+    }
+
+
+def _cosmos_lora_param_names_mapping(ff: str) -> dict[str, str]:
+    """Shared by the Cosmos family, whose blocks name the feed-forward layer ``ff`` or ``mlp``."""
+    return {
+        **{
+            rf"^transformer_blocks\.(\d+)\.{attn}\.{proj}\.(.*)$": rf"transformer_blocks.\1.{attn}.{proj}.\2"
+            for attn in ("attn1", "attn2")
+            for proj in ("to_q", "to_k", "to_v", "to_out")
+        },
+        rf"^transformer_blocks\.(\d+)\.{ff}\.(.*)$": rf"transformer_blocks.\1.{ff}.\2",
+    }
+
+
 @dataclass
 class CosmosArchConfig(DiTArchConfig):
     _fsdp_shard_conditions: list = field(default_factory=lambda: [is_transformer_blocks])
+    param_names_mapping: dict = field(default_factory=_cosmos_param_names_mapping)
+    lora_param_names_mapping: dict = field(default_factory=lambda: _cosmos_lora_param_names_mapping("ff"))
 
-    param_names_mapping: dict = field(
-        default_factory=lambda: {
-            r"^patch_embed\.(.*)$": r"patch_embed.\1",
-            r"^time_embed\.time_proj\.(.*)$": r"time_embed.time_proj.\1",
-            r"^time_embed\.t_embedder\.(.*)$": r"time_embed.t_embedder.\1",
-            r"^time_embed\.norm\.(.*)$": r"time_embed.norm.\1",
-            r"^transformer_blocks\.(\d+)\.attn1\.to_q\.(.*)$": r"transformer_blocks.\1.attn1.to_q.\2",
-            r"^transformer_blocks\.(\d+)\.attn1\.to_k\.(.*)$": r"transformer_blocks.\1.attn1.to_k.\2",
-            r"^transformer_blocks\.(\d+)\.attn1\.to_v\.(.*)$": r"transformer_blocks.\1.attn1.to_v.\2",
-            r"^transformer_blocks\.(\d+)\.attn1\.to_out\.0\.(.*)$": r"transformer_blocks.\1.attn1.to_out.\2",
-            r"^transformer_blocks\.(\d+)\.attn1\.norm_q\.(.*)$": r"transformer_blocks.\1.attn1.norm_q.\2",
-            r"^transformer_blocks\.(\d+)\.attn1\.norm_k\.(.*)$": r"transformer_blocks.\1.attn1.norm_k.\2",
-            r"^transformer_blocks\.(\d+)\.attn2\.to_q\.(.*)$": r"transformer_blocks.\1.attn2.to_q.\2",
-            r"^transformer_blocks\.(\d+)\.attn2\.to_k\.(.*)$": r"transformer_blocks.\1.attn2.to_k.\2",
-            r"^transformer_blocks\.(\d+)\.attn2\.to_v\.(.*)$": r"transformer_blocks.\1.attn2.to_v.\2",
-            r"^transformer_blocks\.(\d+)\.attn2\.to_out\.0\.(.*)$": r"transformer_blocks.\1.attn2.to_out.\2",
-            r"^transformer_blocks\.(\d+)\.attn2\.norm_q\.(.*)$": r"transformer_blocks.\1.attn2.norm_q.\2",
-            r"^transformer_blocks\.(\d+)\.attn2\.norm_k\.(.*)$": r"transformer_blocks.\1.attn2.norm_k.\2",
-            r"^transformer_blocks\.(\d+)\.ff\.net\.0\.proj\.(.*)$": r"transformer_blocks.\1.ff.fc_in.\2",
-            r"^transformer_blocks\.(\d+)\.ff\.net\.2\.(.*)$": r"transformer_blocks.\1.ff.fc_out.\2",
-            r"^norm_out\.(.*)$": r"norm_out.\1",
-            r"^proj_out\.(.*)$": r"proj_out.\1",
-        })
-
-    lora_param_names_mapping: dict = field(
-        default_factory=lambda: {
-            r"^transformer_blocks\.(\d+)\.attn1\.to_q\.(.*)$": r"transformer_blocks.\1.attn1.to_q.\2",
-            r"^transformer_blocks\.(\d+)\.attn1\.to_k\.(.*)$": r"transformer_blocks.\1.attn1.to_k.\2",
-            r"^transformer_blocks\.(\d+)\.attn1\.to_v\.(.*)$": r"transformer_blocks.\1.attn1.to_v.\2",
-            r"^transformer_blocks\.(\d+)\.attn1\.to_out\.(.*)$": r"transformer_blocks.\1.attn1.to_out.\2",
-            r"^transformer_blocks\.(\d+)\.attn2\.to_q\.(.*)$": r"transformer_blocks.\1.attn2.to_q.\2",
-            r"^transformer_blocks\.(\d+)\.attn2\.to_k\.(.*)$": r"transformer_blocks.\1.attn2.to_k.\2",
-            r"^transformer_blocks\.(\d+)\.attn2\.to_v\.(.*)$": r"transformer_blocks.\1.attn2.to_v.\2",
-            r"^transformer_blocks\.(\d+)\.attn2\.to_out\.(.*)$": r"transformer_blocks.\1.attn2.to_out.\2",
-            r"^transformer_blocks\.(\d+)\.ff\.(.*)$": r"transformer_blocks.\1.ff.\2",
-        })
-
+    # Cosmos-specific config parameters based on transformer_cosmos.py
     # Cosmos-specific config parameters based on transformer_cosmos.py
     # in_channels includes the condition_mask channel (16 latent + 1 cond = 17)
     in_channels: int = 17

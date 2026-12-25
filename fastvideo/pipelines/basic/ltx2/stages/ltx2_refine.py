@@ -2,28 +2,14 @@
 """LTX-2 refinement stages for 2x spatial upscaling + distilled denoising.
 
 Public-side port of ``FastVideo-internal/.../stages/ltx2_refine.py``.
-The three stages run between the stage-1 denoising pass and the stage-2
-denoising pass:
-
-* :class:`LTX2RefineInitStage` — halves the requested resolution so the
-  first denoise runs at ½× and stashes the original target resolution
-  on ``batch.extra`` so the upsample stage can recover it.
-* :class:`LTX2UpsampleStage` — upsamples the stage-1 latents through
-  the LTX-2 latent upsampler, optionally re-applies image conditioning,
-  and mixes in fresh noise scaled by the stage-2 sigma so the next
-  denoise has something to refine.
-* :class:`LTX2RefineLoRAStage` — swaps in a refinement LoRA before the
-  stage-2 denoise (no-op when the path is unset).
-
-Behaviour matches the internal version 1:1 for the text-to-video path;
-the i2v / continuation branches inside ``build_ltx2_image_conditioning``
-defer to a NotImplementedError until the rest of the i2v conditioning
-module is ported.
+The three stages run between the stage-1 and the stage-2 denoising pass and
+match the internal version 1:1 for the text-to-video path.
 """
 
 from __future__ import annotations
 
 import weakref
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -70,8 +56,7 @@ class LTX2RefineInitStage(PipelineStage):
         if not fastvideo_args.ltx2_refine_enabled:
             return batch
 
-        height = batch.height
-        width = batch.width
+        height, width = batch.height, batch.width
         if height is None or width is None:
             raise ValueError("Height and width must be provided for LTX-2 refinement.")
         if isinstance(height, list) or isinstance(width, list):
@@ -81,25 +66,16 @@ class LTX2RefineInitStage(PipelineStage):
             raise ValueError("LTX-2 refinement requires even height/width so stage1 can be "
                              "half resolution.")
 
-        spatial_ratio = (fastvideo_args.pipeline_config.vae_config.arch_config.spatial_compression_ratio)
-        stage1_height = height // 2
-        stage1_width = width // 2
+        spatial_ratio = fastvideo_args.pipeline_config.vae_config.arch_config.spatial_compression_ratio
+        stage1_height, stage1_width = height // 2, width // 2
         if stage1_height % spatial_ratio != 0 or stage1_width % spatial_ratio != 0:
             raise ValueError(f"LTX-2 refinement requires height/width divisible by "
                              f"{2 * spatial_ratio} (got {height}x{width}).")
 
         batch.extra["ltx2_refine_target_height"] = height
         batch.extra["ltx2_refine_target_width"] = width
-        batch.height = stage1_height
-        batch.width = stage1_width
-
-        logger.info(
-            "[LTX2] Refinement enabled: stage1=%dx%d stage2=%dx%d",
-            stage1_width,
-            stage1_height,
-            width,
-            height,
-        )
+        batch.height, batch.width = stage1_height, stage1_width
+        logger.info("[LTX2] Refinement enabled: stage1=%dx%d stage2=%dx%d", stage1_width, stage1_height, width, height)
         return batch
 
     def verify_output(
@@ -145,23 +121,14 @@ class LTX2UpsampleStage(PipelineStage):
 
         latents = batch.latents
         if batch.return_continuation_state:
-            batch.extra[LTX2_CONTINUATION_STAGE1_LAST_LATENT_KEY] = (latents[:, :, -1:, :, :].detach().clone())
+            batch.extra[LTX2_CONTINUATION_STAGE1_LAST_LATENT_KEY] = latents[:, :, -1:, :, :].detach().clone()
 
-        orig_dtype = latents.dtype
-        orig_device = latents.device
+        orig_dtype, orig_device = latents.dtype, latents.device
         if isinstance(self.upsampler, torch.nn.Module):
             first_param = next(self.upsampler.parameters(), None)
-            if first_param is not None:
-                if first_param.device != orig_device:
-                    latents = latents.to(device=first_param.device)
-                if first_param.dtype != latents.dtype:
-                    latents = latents.to(dtype=first_param.dtype)
-                if (latents.dtype != orig_dtype or latents.device != orig_device):
-                    logger.info(
-                        "[LTX2] Cast latents to %s on %s for upsampler.",
-                        latents.dtype,
-                        latents.device,
-                    )
+            if first_param is not None and (first_param.device != orig_device or first_param.dtype != orig_dtype):
+                latents = latents.to(device=first_param.device).to(dtype=first_param.dtype)
+                logger.info("[LTX2] Cast latents to %s on %s for upsampler.", latents.dtype, latents.device)
         target_height = batch.extra.get("ltx2_refine_target_height")
         target_width = batch.extra.get("ltx2_refine_target_width")
         if target_height is None or target_width is None:
@@ -171,8 +138,7 @@ class LTX2UpsampleStage(PipelineStage):
         if video_encoder is None:
             raise ValueError("LTX-2 VAE encoder is required for latent upsampling.")
 
-        upsampler_module = getattr(self.upsampler, "model", self.upsampler)
-        latents = upsample_video(latents, video_encoder, upsampler_module)
+        latents = upsample_video(latents, video_encoder, getattr(self.upsampler, "model", self.upsampler))
         if latents.dtype != orig_dtype or latents.device != orig_device:
             latents = latents.to(device=orig_device, dtype=orig_dtype)
 
@@ -207,32 +173,13 @@ class LTX2UpsampleStage(PipelineStage):
         sigma0 = float(self.sigmas[0]) if self.sigmas else 1.0
         if self.add_noise:
             patchifier = getattr(self.transformer, "patchifier", None)
-            patch_noise_shape: torch.Size | None = None
-            video_shape: VideoLatentShape | None = None
+            video_shape = patch_shape = None
             if patchifier is not None:
                 video_shape = VideoLatentShape.from_torch_shape(latents.shape)
-                patch_noise_shape = patchifier.patchify(latents).shape
-            noise_path = fastvideo_args.ltx2_refine_noise_path
-            noise = self._load_noise(
-                noise_path,
-                device=latents.device,
-                dtype=latents.dtype,
-                expected_shape=latents.shape,
-                alternate_shape=patch_noise_shape,
-            ) if noise_path else None
-            if noise is None:
-                noise = randn_tensor(
-                    latents.shape,
-                    generator=batch.generator,
-                    device=latents.device,
-                    dtype=latents.dtype,
-                )
-                if noise_path and fastvideo_args.is_output_rank:
-                    self._save_noise(noise_path, noise)
-            elif (patchifier is not None and patch_noise_shape is not None and video_shape is not None
-                  and noise.shape == patch_noise_shape):
-                noise = patchifier.unpatchify(noise, video_shape)
-
+                patch_shape = patchifier.patchify(latents).shape
+            noise = self._load_or_sample_noise(fastvideo_args.ltx2_refine_noise_path, latents.shape, latents, batch,
+                                               fastvideo_args, patch_shape,
+                                               lambda loaded: patchifier.unpatchify(loaded, video_shape))
             latents = apply_ltx2_gaussian_noiser(
                 noise=noise,
                 clean_latent=clean_latents,
@@ -246,59 +193,55 @@ class LTX2UpsampleStage(PipelineStage):
         if audio_latents is not None:
             audio_latents = audio_latents.to(device=latents.device)
             if self.add_noise:
-                audio_patchifier = getattr(self.transformer, "audio_patchifier", None)
-                if audio_patchifier is not None:
-                    audio_shape = AudioLatentShape.from_torch_shape(audio_latents.shape)
-                    audio_patch = audio_patchifier.patchify(audio_latents)
-                    audio_noise_shape = audio_patch.shape
-                    audio_noise_path = (fastvideo_args.ltx2_refine_audio_noise_path)
-                    audio_noise = self._load_noise(
-                        audio_noise_path,
-                        device=audio_latents.device,
-                        dtype=audio_latents.dtype,
-                        expected_shape=audio_noise_shape,
-                        alternate_shape=audio_latents.shape,
-                    ) if audio_noise_path else None
-                    if audio_noise is None:
-                        audio_noise = randn_tensor(
-                            audio_noise_shape,
-                            generator=batch.generator,
-                            device=audio_latents.device,
-                            dtype=audio_latents.dtype,
-                        )
-                        if audio_noise_path and fastvideo_args.is_output_rank:
-                            self._save_noise(audio_noise_path, audio_noise)
-                    elif audio_noise.shape == audio_latents.shape:
-                        audio_noise = audio_patchifier.patchify(audio_noise)
-                    audio_noised_patch = audio_noise * sigma0 + audio_patch * (1.0 - sigma0)
-                    audio_latents = audio_patchifier.unpatchify(audio_noised_patch, audio_shape)
-                else:
-                    audio_noise_path = (fastvideo_args.ltx2_refine_audio_noise_path)
-                    audio_noise = self._load_noise(
-                        audio_noise_path,
-                        device=audio_latents.device,
-                        dtype=audio_latents.dtype,
-                        expected_shape=audio_latents.shape,
-                    ) if audio_noise_path else None
-                    if audio_noise is None:
-                        audio_noise = randn_tensor(
-                            audio_latents.shape,
-                            generator=batch.generator,
-                            device=audio_latents.device,
-                            dtype=audio_latents.dtype,
-                        )
-                        if audio_noise_path and fastvideo_args.is_output_rank:
-                            self._save_noise(audio_noise_path, audio_noise)
-                    # Same noise mixing as video latents for the
-                    # distilled refinement schedule.
-                    audio_latents = audio_noise * sigma0 + audio_latents * (1.0 - sigma0)
+                audio_latents = self._add_audio_noise(audio_latents, sigma0, batch, fastvideo_args)
             batch.extra["ltx2_audio_latents"] = audio_latents
 
         batch.latents = latents
         batch.raw_latent_shape = latents.shape
-        batch.height = target_height
-        batch.width = target_width
+        batch.height, batch.width = target_height, target_width
         return batch
+
+    def _add_audio_noise(self, audio_latents: torch.Tensor, sigma0: float, batch: ForwardBatch,
+                         fastvideo_args: FastVideoArgs) -> torch.Tensor:
+        """Mix noise into the audio latents like the video latents, in token order when the DiT patchifies audio."""
+        noise_path = fastvideo_args.ltx2_refine_audio_noise_path
+        audio_patchifier = getattr(self.transformer, "audio_patchifier", None)
+        if audio_patchifier is None:
+            noise = self._load_or_sample_noise(noise_path, audio_latents.shape, audio_latents, batch, fastvideo_args)
+            return noise * sigma0 + audio_latents * (1.0 - sigma0)
+
+        audio_patch = audio_patchifier.patchify(audio_latents)
+        noise = self._load_or_sample_noise(noise_path, audio_patch.shape, audio_latents, batch, fastvideo_args,
+                                           audio_latents.shape, audio_patchifier.patchify)
+        return audio_patchifier.unpatchify(noise * sigma0 + audio_patch * (1.0 - sigma0),
+                                           AudioLatentShape.from_torch_shape(audio_latents.shape))
+
+    def _load_or_sample_noise(
+        self,
+        noise_path: str | None,
+        shape: torch.Size,
+        reference: torch.Tensor,
+        batch: ForwardBatch,
+        fastvideo_args: FastVideoArgs,
+        alternate_shape: torch.Size | None = None,
+        convert: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Load noise from ``noise_path``, or sample ``shape`` (and save it there on the output rank).
+
+        Only loaded noise may come in ``alternate_shape``; ``convert`` brings it to ``shape``.
+        """
+        noise = self._load_noise(noise_path,
+                                 device=reference.device,
+                                 dtype=reference.dtype,
+                                 expected_shape=shape,
+                                 alternate_shape=alternate_shape) if noise_path else None
+        if noise is None:
+            noise = randn_tensor(shape, generator=batch.generator, device=reference.device, dtype=reference.dtype)
+            if noise_path and fastvideo_args.is_output_rank:
+                self._save_noise(noise_path, noise)
+        elif convert is not None and noise.shape == alternate_shape:
+            noise = convert(noise)
+        return noise
 
     def verify_input(
         self,
@@ -324,12 +267,9 @@ class LTX2UpsampleStage(PipelineStage):
         path = Path(noise_path)
         if not path.exists():
             return None
-        payload = torch.load(path, map_location=device)
-        if isinstance(payload, dict):
-            noise = (payload.get("noise") or payload.get("latent_noise") or payload.get("latent")
-                     or payload.get("video_noise"))
-        else:
-            noise = payload
+        noise = torch.load(path, map_location=device)
+        if isinstance(noise, dict):
+            noise = noise.get("noise") or noise.get("latent_noise") or noise.get("latent") or noise.get("video_noise")
         if not torch.is_tensor(noise):
             raise TypeError(f"Expected tensor noise in {path}")
         noise_shape = tuple(noise.shape)
@@ -360,7 +300,7 @@ class LTX2RefineLoRAStage(PipelineStage):
         lora_nickname: str = "ltx2_refine",
     ) -> None:
         super().__init__()
-        self._pipeline_ref = (weakref.ref(pipeline) if pipeline is not None else None)
+        self._pipeline_ref = weakref.ref(pipeline) if pipeline is not None else None
         self._lora_path = lora_path
         self._lora_nickname = lora_nickname
         self._applied = False
@@ -376,7 +316,7 @@ class LTX2RefineLoRAStage(PipelineStage):
         if not lora_path or self._applied:
             return batch
 
-        pipeline = (self._pipeline_ref() if self._pipeline_ref is not None else None)
+        pipeline = self._pipeline_ref() if self._pipeline_ref is not None else None
         if pipeline is None or not hasattr(pipeline, "set_lora_adapter"):
             raise ValueError("LTX2 refinement LoRA requested but pipeline does not "
                              "support LoRA adapters.")

@@ -4,18 +4,33 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any, Literal
 
 import torch
 
-from fastvideo.models.schedulers.scheduling_flow_match_euler_discrete import (
-    FlowMatchEulerDiscreteScheduler, )
+from fastvideo.models.schedulers.scheduling_flow_match_euler_discrete import FlowMatchEulerDiscreteScheduler
 from fastvideo.pipelines import TrainingBatch
 from fastvideo.train.models.base import ModelBase
 
 SchedulerName = Literal["flow_match_euler", "model_default"]
 TrajectoryName = Literal["ode", "sde_reflow"]
+
+
+def _choice(raw: dict[str, Any], key: str, default: str, choices: tuple[str, ...]) -> Any:
+    value = str(raw.get(key, default) or default).strip().lower()
+    if value not in choices:
+        raise ValueError(f"method.sampling.{key} must be one of {{{', '.join(choices)}}}, got {raw.get(key)!r}")
+    return value
+
+
+def _float_list(raw: dict[str, Any], key: str) -> list[float] | None:
+    value = raw.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, list) or not value:
+        raise ValueError(f"method.sampling.{key} must be a non-empty list when set")
+    return [float(v) for v in value]
 
 
 @dataclass(slots=True)
@@ -35,51 +50,22 @@ class SamplingConfig:
             return cls()
         if not isinstance(raw, dict):
             raise ValueError(f"method.sampling must be a mapping, got {type(raw).__name__}")
-        supported_keys = {
-            "flow_shift",
-            "num_steps",
-            "scheduler",
-            "sigmas",
-            "timesteps",
-            "trajectory",
-        }
-        unsupported_keys = sorted(set(raw) - supported_keys)
+        supported_keys = sorted(field.name for field in fields(cls))
+        unsupported_keys = sorted(set(raw) - set(supported_keys))
         if unsupported_keys:
             raise ValueError(f"Unsupported method.sampling key(s): {unsupported_keys}. "
-                             f"Supported keys: {sorted(supported_keys)}")
-        scheduler = str(raw.get("scheduler", "model_default") or "model_default").strip().lower()
-        if scheduler not in {"flow_match_euler", "model_default"}:
-            raise ValueError("method.sampling.scheduler must be one of "
-                             "{flow_match_euler, model_default}, got "
-                             f"{raw.get('scheduler')!r}")
-        trajectory = str(raw.get("trajectory", "ode") or "ode").strip().lower()
-        if trajectory not in {"ode", "sde_reflow"}:
-            raise ValueError("method.sampling.trajectory must be one of "
-                             "{ode, sde_reflow}, got "
-                             f"{raw.get('trajectory')!r}")
-        timesteps = raw.get("timesteps")
-        sigmas = raw.get("sigmas")
-        if timesteps is not None:
-            if not isinstance(timesteps, list) or not timesteps:
-                raise ValueError("method.sampling.timesteps must be a non-empty list when set")
-            timesteps = [float(t) for t in timesteps]
-        if sigmas is not None:
-            if not isinstance(sigmas, list) or not sigmas:
-                raise ValueError("method.sampling.sigmas must be a non-empty list when set")
-            sigmas = [float(s) for s in sigmas]
+                             f"Supported keys: {supported_keys}")
+        scheduler = _choice(raw, "scheduler", "model_default", ("flow_match_euler", "model_default"))
+        trajectory = _choice(raw, "trajectory", "ode", ("ode", "sde_reflow"))
+        timesteps, sigmas = _float_list(raw, "timesteps"), _float_list(raw, "sigmas")
         if timesteps is not None and sigmas is not None and len(timesteps) != len(sigmas):
             raise ValueError("method.sampling.timesteps and method.sampling.sigmas must have the same length")
         num_steps = int(raw.get("num_steps", 25) or 25)
         if num_steps <= 0:
             raise ValueError("method.sampling.num_steps must be positive")
-        return cls(
-            num_steps=num_steps,
-            scheduler=scheduler,  # type: ignore[arg-type]
-            trajectory=trajectory,  # type: ignore[arg-type]
-            flow_shift=(None if raw.get("flow_shift", None) in (None, "inherit") else float(raw["flow_shift"])),
-            timesteps=timesteps,
-            sigmas=sigmas,
-        )
+        shift = raw.get("flow_shift")
+        flow_shift = None if shift is None or shift == "inherit" else float(shift)
+        return cls(num_steps, scheduler, trajectory, flow_shift, timesteps, sigmas)
 
 
 @dataclass(slots=True)
@@ -92,132 +78,64 @@ class SamplingResult:
 class DiffusionSampler:
     """Thin model/scheduler sampler used by RL methods.
 
-    This intentionally does not call FastVideo's full inference pipelines.
-    RL training needs a reusable sampling primitive that works with
-    ``ModelBase`` wrappers and scheduler math without binding a method to
-    model-family pipeline classes such as ``WanDMDPipeline``.
+    This intentionally does not call FastVideo's full inference pipelines: RL training needs a sampling primitive that
+    works with ``ModelBase`` wrappers without binding a method to model-family classes such as ``WanDMDPipeline``.
     """
 
     def __init__(self, config: SamplingConfig) -> None:
         self.config = config
 
     @torch.no_grad()
-    def sample(
-        self,
-        model: ModelBase,
-        batch: TrainingBatch,
-        *,
-        generator: torch.Generator | None,
-    ) -> SamplingResult:
+    def sample(self, model: ModelBase, batch: TrainingBatch, *, generator: torch.Generator | None) -> SamplingResult:
         latents = batch.latents
         if latents is None:
             raise RuntimeError("TrainingBatch.latents is required for RL sampling")
-        current = torch.randn(
-            latents.shape,
-            device=latents.device,
-            dtype=latents.dtype,
-            generator=generator,
-        )
-
+        current = torch.randn(latents.shape, device=latents.device, dtype=latents.dtype, generator=generator)
         scheduler = self._prepare_scheduler(model, current.device)
         timesteps = scheduler.timesteps.to(device=current.device)
         sigmas = scheduler.sigmas.to(device=current.device)
 
         original_timesteps = batch.timesteps
+        pred_clean = current
         try:
-            if self.config.trajectory == "ode":
-                pred_clean = current
-                for timestep in timesteps:
-                    model_timestep = self._model_timestep(timestep, current)
-                    batch.timesteps = model_timestep
-                    pred_noise = model.predict_noise(
-                        current,
-                        model_timestep,
-                        batch,
-                        conditional=True,
-                        attn_kind="dense",
-                    )
-                    current = scheduler.step(
-                        pred_noise.flatten(0, 1),
-                        timestep,
-                        current.flatten(0, 1),
-                        return_dict=False,
-                    )[0].unflatten(0, pred_noise.shape[:2])
+            for step_idx, timestep in enumerate(timesteps):
+                model_timestep = timestep.reshape(1).to(device=current.device).expand(current.shape[0]).contiguous()
+                batch.timesteps = model_timestep
+                if self.config.trajectory == "ode":
+                    pred_noise = model.predict_noise(current,
+                                                     model_timestep,
+                                                     batch,
+                                                     conditional=True,
+                                                     attn_kind="dense")
+                    current = scheduler.step(pred_noise.flatten(0, 1),
+                                             timestep,
+                                             current.flatten(0, 1),
+                                             return_dict=False)[0].unflatten(0, pred_noise.shape[:2])
                     pred_clean = current
-                return SamplingResult(latents=pred_clean, timesteps=timesteps, sigmas=sigmas)
-
-            return SamplingResult(
-                latents=self._sample_sde_reflow(
-                    model,
-                    batch,
-                    current,
-                    timesteps,
-                    generator=generator,
-                ),
-                timesteps=timesteps,
-                sigmas=sigmas,
-            )
+                    continue
+                pred_clean = model.predict_x0(current, model_timestep, batch, conditional=True, attn_kind="dense")
+                if step_idx < len(timesteps) - 1:
+                    next_timestep = timesteps[step_idx + 1].reshape(1).to(device=current.device)
+                    noise = torch.randn(pred_clean.shape,
+                                        device=pred_clean.device,
+                                        dtype=pred_clean.dtype,
+                                        generator=generator)
+                    current = model.add_noise(pred_clean, noise, next_timestep)
         finally:
             batch.timesteps = original_timesteps
+        return SamplingResult(latents=pred_clean, timesteps=timesteps, sigmas=sigmas)
 
-    def _prepare_scheduler(
-        self,
-        model: ModelBase,
-        device: torch.device,
-    ) -> Any:
-        if self.config.scheduler == "flow_match_euler":
-            shift = self.config.flow_shift
-            if shift is None:
-                shift = float(getattr(model.noise_scheduler, "shift", 1.0))
-            scheduler = FlowMatchEulerDiscreteScheduler(shift=float(shift))
+    def _prepare_scheduler(self, model: ModelBase, device: torch.device) -> Any:
+        config = self.config
+        if config.scheduler == "flow_match_euler":
+            shift = getattr(model.noise_scheduler, "shift", 1.0) if config.flow_shift is None else config.flow_shift
+            scheduler: Any = FlowMatchEulerDiscreteScheduler(shift=float(shift))
         else:
             scheduler = copy.deepcopy(model.noise_scheduler)
-        kwargs: dict[str, Any] = {"device": device}
-        if self.config.timesteps is not None:
-            kwargs["timesteps"] = self.config.timesteps
-            kwargs["num_inference_steps"] = len(self.config.timesteps)
-        if self.config.sigmas is not None:
-            kwargs["sigmas"] = self.config.sigmas
-            kwargs["num_inference_steps"] = len(self.config.sigmas)
-        if "num_inference_steps" not in kwargs:
-            kwargs["num_inference_steps"] = self.config.num_steps
+        kwargs: dict[str, Any] = {"device": device, "num_inference_steps": config.num_steps}
+        for key in ("timesteps", "sigmas"):
+            values = getattr(config, key)
+            if values is not None:
+                kwargs.update({key: values, "num_inference_steps": len(values)})
         scheduler.set_timesteps(**kwargs)
         return scheduler
-
-    def _sample_sde_reflow(
-        self,
-        model: ModelBase,
-        batch: TrainingBatch,
-        current: torch.Tensor,
-        timesteps: torch.Tensor,
-        *,
-        generator: torch.Generator | None,
-    ) -> torch.Tensor:
-        pred_clean = current
-        for step_idx, timestep in enumerate(timesteps):
-            timestep_tensor = self._model_timestep(timestep, current)
-            batch.timesteps = timestep_tensor
-            pred_clean = model.predict_x0(
-                current,
-                timestep_tensor,
-                batch,
-                conditional=True,
-                attn_kind="dense",
-            )
-            if step_idx < len(timesteps) - 1:
-                next_timestep = timesteps[step_idx + 1].reshape(1).to(device=current.device)
-                noise = torch.randn(
-                    pred_clean.shape,
-                    device=pred_clean.device,
-                    dtype=pred_clean.dtype,
-                    generator=generator,
-                )
-                current = model.add_noise(pred_clean, noise, next_timestep)
-        return pred_clean
-
-    @staticmethod
-    def _model_timestep(
-        timestep: torch.Tensor,
-        current: torch.Tensor,
-    ) -> torch.Tensor:
-        return timestep.reshape(1).to(device=current.device).expand(current.shape[0]).contiguous()

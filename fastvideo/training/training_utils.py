@@ -33,37 +33,21 @@ def canonical_param_name(name: str) -> str:
     return name.replace("._checkpoint_wrapped_module.", ".")
 
 
-def gather_state_dict_on_cpu_rank0(
-    model,
-    device: torch.device | None = None,
-) -> dict[str, Any]:
+def gather_state_dict_on_cpu_rank0(model, device: torch.device | None = None) -> dict[str, Any]:
+    """Gather the full trainable parameters; collective, only rank 0 gets a non-empty dict."""
     rank = dist.get_rank()
     cpu_state_dict = {}
     sharded_sd = model.state_dict()
-    param_requires_grad = set([canonical_param_name(k) for k, v in model.named_parameters() if v.requires_grad])
+    trainable = {canonical_param_name(k) for k, v in model.named_parameters() if v.requires_grad}
     for param_name, param in sharded_sd.items():
-        if param_name not in param_requires_grad:
+        if param_name not in trainable:
             continue
-        if hasattr(param, "_local_tensor"):
-            # DTensor case
-            if param.is_cpu:
-                # Gather directly on CPU
-                param = param.full_tensor()
-            else:
-                if device is not None:
-                    param = param.to(device)
-                param = param.full_tensor()
-        else:
-            # Regular tensor case
-            if param.is_cpu:
-                pass
-            else:
-                if device is not None:
-                    param = param.to(device)
-
+        if device is not None and not param.is_cpu:
+            param = param.to(device)
+        if hasattr(param, "_local_tensor"):  # DTensor
+            param = param.full_tensor()
         if rank == 0:
             cpu_state_dict[param_name] = param.cpu()
-
     return cpu_state_dict
 
 
@@ -85,32 +69,92 @@ def compute_density_for_timestep_sampling(
     """
     if weighting_scheme == "logit_normal":
         # See 3.1 in the SD3 paper ($rf/lognorm(0.00,1.00)$).
-        u = torch.normal(
-            mean=logit_mean,
-            std=logit_std,
-            size=(batch_size, ),
-            device=device,
-            generator=generator,
-        )
-        u = torch.nn.functional.sigmoid(u)
-    elif weighting_scheme == "mode":
-        u = torch.rand(size=(batch_size, ), device=device, generator=generator)
+        u = torch.normal(mean=logit_mean, std=logit_std, size=(batch_size, ), device=device, generator=generator)
+        return torch.nn.functional.sigmoid(u)
+    u = torch.rand(size=(batch_size, ), device=device, generator=generator)
+    if weighting_scheme == "mode":
         u = 1 - u - mode_scale * (torch.cos(math.pi * u / 2)**2 - 1 + u)
-    else:
-        u = torch.rand(size=(batch_size, ), device=device, generator=generator)
     return u
 
 
 def get_sigmas(noise_scheduler, device, timesteps, n_dim=4, dtype=torch.float32) -> torch.Tensor:
     sigmas = noise_scheduler.sigmas.to(device=device, dtype=dtype)
     schedule_timesteps = noise_scheduler.timesteps.to(device)
-    timesteps = timesteps.to(device)
-    step_indices = [(schedule_timesteps == t).nonzero().item() for t in timesteps]
-
+    step_indices = [(schedule_timesteps == t).nonzero().item() for t in timesteps.to(device)]
     sigma = sigmas[step_indices].flatten()
     while len(sigma.shape) < n_dim:
         sigma = sigma.unsqueeze(-1)
     return sigma
+
+
+def _dcp_states(model, optimizer, dataloader, scheduler, **extra) -> dict[str, Any]:
+    states = {"model": ModelWrapper(model), **extra}
+    if optimizer is not None:
+        states["optimizer"] = OptimizerWrapper(model, optimizer)
+    if dataloader is not None:
+        states["dataloader"] = dataloader
+    if scheduler is not None:
+        states["scheduler"] = SchedulerWrapper(scheduler)
+    return states
+
+
+def _save_dcp(states: dict[str, Any], dcp_dir: str, rank: int, name: str = "") -> None:
+    """``name`` only labels the log lines; end it with a space."""
+    logger.info("rank: %s, saving %sdistributed checkpoint to %s", rank, name, dcp_dir, local_main_process_only=False)
+    begin_time = time.perf_counter()
+    dcp.save(states, checkpoint_id=dcp_dir)
+    logger.info("rank: %s, %sdistributed checkpoint saved in %.2f seconds",
+                rank,
+                name,
+                time.perf_counter() - begin_time,
+                local_main_process_only=False)
+
+
+def _load_dcp(states: dict[str, Any], dcp_dir: str, rank: int, name: str = "") -> None:
+    """``name`` only labels the log lines; end it with a space."""
+    logger.info("rank: %s, loading %sdistributed checkpoint from %s",
+                rank,
+                name,
+                dcp_dir,
+                local_main_process_only=False)
+    begin_time = time.perf_counter()
+    dcp.load(states, checkpoint_id=dcp_dir)
+    logger.info("rank: %s, %sdistributed checkpoint loaded in %.2f seconds",
+                rank,
+                name,
+                time.perf_counter() - begin_time,
+                local_main_process_only=False)
+
+
+def _save_consolidated(transformer,
+                       rank: int,
+                       model_dir: str,
+                       step,
+                       weights_name: str = "",
+                       ckpt_name: str = "") -> None:
+    """Gather the weights and write them on rank 0 in diffusers format; the names only label the log lines."""
+    cpu_state = gather_state_dict_on_cpu_rank0(transformer, device=None)
+    if rank != 0:
+        return
+    os.makedirs(model_dir, exist_ok=True)
+    weight_path = os.path.join(model_dir, "diffusion_pytorch_model.safetensors")
+    logger.info("rank: %s, saving consolidated %scheckpoint to %s",
+                rank,
+                weights_name,
+                weight_path,
+                local_main_process_only=False)
+    save_file(custom_to_hf_state_dict(cpu_state, transformer.reverse_param_names_mapping), weight_path)
+    logger.info("rank: %s, consolidated %scheckpoint saved to %s",
+                rank,
+                weights_name,
+                weight_path,
+                local_main_process_only=False)
+
+    config_dict = transformer.hf_config
+    config_dict.pop("dtype", None)  # TODO
+    with open(os.path.join(model_dir, "config.json"), "w") as f:
+        json.dump(config_dict, f, indent=4)
+    logger.info("--> %scheckpoint saved at step %s to %s", ckpt_name, step, weight_path)
 
 
 def save_checkpoint(transformer,
@@ -127,55 +171,74 @@ def save_checkpoint(transformer,
     """
     save_dir = os.path.join(output_dir, f"checkpoint-{step}")
     os.makedirs(save_dir, exist_ok=True)
+    states = _dcp_states(transformer,
+                         optimizer,
+                         dataloader,
+                         scheduler,
+                         random_state=RandomStateWrapper(noise_generator))
+    _save_dcp(states, os.path.join(save_dir, "distributed_checkpoint"), rank)
+    _save_consolidated(transformer, rank, os.path.join(save_dir, "transformer"), step)
 
-    states = {
-        "model": ModelWrapper(transformer),
-        "random_state": RandomStateWrapper(noise_generator),
-    }
 
-    if optimizer is not None:
-        states["optimizer"] = OptimizerWrapper(transformer, optimizer)
+def _save_generator_ema(ema: Any, module, rank: int, save_dir: str, suffix: str = "") -> None:
+    """Persist EMA separately to avoid shape mismatches across ranks.
 
-    if dataloader is not None:
-        states["dataloader"] = dataloader
+    - mode="rank0_full": save consolidated EMA only on rank 0
+    - mode="local_shard": save per-rank EMA shard for each rank, plus a consolidated file on rank 0
+    """
+    base_name = f"generator_ema{suffix}"
 
-    if scheduler is not None:
-        states["scheduler"] = SchedulerWrapper(scheduler)
-    dcp_dir = os.path.join(save_dir, "distributed_checkpoint")
-    logger.info("rank: %s, saving distributed checkpoint to %s", rank, dcp_dir, local_main_process_only=False)
+    def save_full(get_state_dict: Callable[[], dict[str, Any]], message: str) -> None:
+        ema_dir = os.path.join(save_dir, "ema")
+        os.makedirs(ema_dir, exist_ok=True)
+        output_path = os.path.join(ema_dir, f"{base_name}.safetensors")
+        save_file(custom_to_hf_state_dict(get_state_dict(), module.reverse_param_names_mapping), output_path)
+        logger.info(message, rank, base_name, output_path, local_main_process_only=False)
 
-    begin_time = time.perf_counter()
-    dcp.save(states, checkpoint_id=dcp_dir)
-    end_time = time.perf_counter()
+    try:
+        mode = getattr(ema, "mode", None)
+        if mode == "rank0_full":
+            if rank == 0:
+                save_full(ema.state_dict, "rank: %s, saved %s as consolidated EMA safetensors to %s")
+        elif mode == "local_shard":
+            shard_dir = os.path.join(save_dir, "ema_local_shard")
+            os.makedirs(shard_dir, exist_ok=True)
+            shard_path = os.path.join(shard_dir, f"{base_name}_rank{rank}.pt")
+            torch.save(ema.state_dict(), shard_path)
+            logger.info("rank: %s, saved generator%s EMA shard (local_shard) to %s",
+                        rank,
+                        suffix,
+                        shard_path,
+                        local_main_process_only=False)
+            try:
+                # Temporarily apply EMA to the live (sharded) module and gather full CPU state on rank 0
+                with ema.apply_to_model(module):
+                    full_state = gather_state_dict_on_cpu_rank0(module, device=None)
+                if rank == 0:
+                    save_full(lambda: full_state,
+                              "rank: %s, saved consolidated %s EMA (from local_shard) as safetensors to %s")
+            except Exception as e:
+                logger.warning("rank: %s, failed consolidating %s EMA (local_shard): %s", rank, base_name, str(e))
+    except Exception as e:
+        logger.warning("rank: %s, failed saving EMA%s separately: %s", rank, suffix, str(e))
 
-    logger.info("rank: %s, distributed checkpoint saved in %.2f seconds",
-                rank,
-                end_time - begin_time,
-                local_main_process_only=False)
 
-    cpu_state = gather_state_dict_on_cpu_rank0(transformer, device=None)
-    if rank == 0:
-        # Save model weights (consolidated)
-        transformer_save_dir = os.path.join(save_dir, "transformer")
-        os.makedirs(transformer_save_dir, exist_ok=True)
-        weight_path = os.path.join(transformer_save_dir, "diffusion_pytorch_model.safetensors")
-        logger.info("rank: %s, saving consolidated checkpoint to %s", rank, weight_path, local_main_process_only=False)
-
-        # Convert training format to diffusers format and save
-        diffusers_state_dict = custom_to_hf_state_dict(cpu_state, transformer.reverse_param_names_mapping)
-        save_file(diffusers_state_dict, weight_path)
-
-        logger.info("rank: %s, consolidated checkpoint saved to %s", rank, weight_path, local_main_process_only=False)
-
-        # Save model config
-        config_dict = transformer.hf_config
-        if "dtype" in config_dict:
-            del config_dict["dtype"]  # TODO
-        config_path = os.path.join(transformer_save_dir, "config.json")
-        # save dict as json
-        with open(config_path, "w") as f:
-            json.dump(config_dict, f, indent=4)
-        logger.info("--> checkpoint saved at step %s to %s", step, weight_path)
+def _load_generator_ema(ema: Any, rank: int, checkpoint_path: str, suffix: str = "") -> None:
+    if ema is None:
+        return
+    try:
+        mode = getattr(ema, "mode", None)
+        if mode != "local_shard":
+            logger.info("rank: %s, generator EMA%s mode %s not supported for resume; skipping", rank, suffix, mode)
+            return
+        shard_path = os.path.join(checkpoint_path, "ema_local_shard", f"generator_ema{suffix}_rank{rank}.pt")
+        if os.path.exists(shard_path):
+            ema.load_state_dict(torch.load(shard_path, map_location="cpu"))
+            logger.info("rank: %s, generator EMA%s shard (local_shard) loaded from %s", rank, suffix, shard_path)
+        else:
+            logger.info("rank: %s, generator EMA%s shard file not found at %s; skipping", rank, suffix, shard_path)
+    except Exception as e:
+        logger.warning("rank: %s, failed to load generator EMA%s: %s", rank, suffix, str(e))
 
 
 def save_distillation_checkpoint(
@@ -202,285 +265,43 @@ def save_distillation_checkpoint(
         fake_score_scheduler_2=None,
         generator_ema_2=None) -> None:
     """
-    Save distillation checkpoint with both generator and fake_score models.
-    Supports MoE (Mixture of Experts) models with transformer_2 variants.
-    Saves both distributed checkpoint and consolidated model weights.
-    Only saves the generator model for inference (consolidated weights).
-    
-    Args:
-        generator_transformer: Main generator transformer model
-        fake_score_transformer: Main fake score transformer model
-        only_save_generator_weight: If True, only save the generator model weights for inference
-                                   without saving distributed checkpoint for training resume.
-        generator_transformer_2: Secondary generator transformer for MoE (optional)
-        real_score_transformer_2: Secondary real score transformer for MoE (optional) 
-        fake_score_transformer_2: Secondary fake score transformer for MoE (optional)
-        generator_optimizer_2: Optimizer for generator_transformer_2 (optional)
-        fake_score_optimizer_2: Optimizer for fake_score_transformer_2 (optional)
-        generator_scheduler_2: Scheduler for generator_transformer_2 (optional)
-        fake_score_scheduler_2: Scheduler for fake_score_transformer_2 (optional)
-        generator_ema_2: EMA for generator_transformer_2 (optional)
+    Save a distributed checkpoint of the generator and fake_score models, the generator EMA, and
+    consolidated generator weights for inference. The ``*_2`` arguments are the MoE (Mixture of
+    Experts) transformer_2 variants.
+
+    only_save_generator_weight: skip the distributed checkpoint, which is needed to resume training.
     """
     save_dir = os.path.join(output_dir, f"checkpoint-{step}")
     os.makedirs(save_dir, exist_ok=True)
 
-    # Create directories for models
-    inference_save_dir = os.path.join(save_dir, "generator_inference_transformer")
-
-    # Only save distributed checkpoint if not only saving generator weight
-    if not only_save_generator_weight:
-        # Save generator distributed checkpoint
-        generator_states = {
-            "model": ModelWrapper(generator_transformer),
-        }
-        if generator_optimizer is not None:
-            generator_states["optimizer"] = OptimizerWrapper(generator_transformer, generator_optimizer)
-        if dataloader is not None:
-            generator_states["dataloader"] = dataloader
-        if generator_scheduler is not None:
-            generator_states["scheduler"] = SchedulerWrapper(generator_scheduler)
-
-        generator_dcp_dir = os.path.join(save_dir, "distributed_checkpoint", "generator")
-        logger.info("rank: %s, saving generator distributed checkpoint to %s",
-                    rank,
-                    generator_dcp_dir,
-                    local_main_process_only=False)
-
-        begin_time = time.perf_counter()
-        dcp.save(generator_states, checkpoint_id=generator_dcp_dir)
-        end_time = time.perf_counter()
-
-        logger.info("rank: %s, generator distributed checkpoint saved in %.2f seconds",
-                    rank,
-                    end_time - begin_time,
-                    local_main_process_only=False)
-
-        # Save generator_2 distributed checkpoint (MoE support)
-        if generator_transformer_2 is not None:
-            generator_2_states = {
-                "model": ModelWrapper(generator_transformer_2),
-            }
-            if generator_optimizer_2 is not None:
-                generator_2_states["optimizer"] = OptimizerWrapper(generator_transformer_2, generator_optimizer_2)
-            if dataloader is not None:
-                generator_2_states["dataloader"] = dataloader
-            if generator_scheduler_2 is not None:
-                generator_2_states["scheduler"] = SchedulerWrapper(generator_scheduler_2)
-
-            generator_2_dcp_dir = os.path.join(save_dir, "distributed_checkpoint", "generator_2")
-            logger.info("rank: %s, saving generator_2 distributed checkpoint to %s",
-                        rank,
-                        generator_2_dcp_dir,
-                        local_main_process_only=False)
-
-            begin_time = time.perf_counter()
-            dcp.save(generator_2_states, checkpoint_id=generator_2_dcp_dir)
-            end_time = time.perf_counter()
-
-            logger.info("rank: %s, generator_2 distributed checkpoint saved in %.2f seconds",
-                        rank,
-                        end_time - begin_time,
-                        local_main_process_only=False)
-
-        # Save critic distributed checkpoint
-        critic_states = {
-            "model": ModelWrapper(fake_score_transformer),
-        }
-        if fake_score_optimizer is not None:
-            critic_states["optimizer"] = OptimizerWrapper(fake_score_transformer, fake_score_optimizer)
-        if dataloader is not None:
-            critic_states["dataloader"] = dataloader
-        if fake_score_scheduler is not None:
-            critic_states["scheduler"] = SchedulerWrapper(fake_score_scheduler)
-
-        critic_dcp_dir = os.path.join(save_dir, "distributed_checkpoint", "critic")
-        logger.info("rank: %s, saving critic distributed checkpoint to %s",
-                    rank,
-                    critic_dcp_dir,
-                    local_main_process_only=False)
-
-        begin_time = time.perf_counter()
-        dcp.save(critic_states, checkpoint_id=critic_dcp_dir)
-        end_time = time.perf_counter()
-
-        logger.info("rank: %s, critic distributed checkpoint saved in %.2f seconds",
-                    rank,
-                    end_time - begin_time,
-                    local_main_process_only=False)
-
-        # Save critic_2 distributed checkpoint (MoE support)
-        if fake_score_transformer_2 is not None:
-            critic_2_states = {
-                "model": ModelWrapper(fake_score_transformer_2),
-            }
-            if fake_score_optimizer_2 is not None:
-                critic_2_states["optimizer"] = OptimizerWrapper(fake_score_transformer_2, fake_score_optimizer_2)
-            if dataloader is not None:
-                critic_2_states["dataloader"] = dataloader
-            if fake_score_scheduler_2 is not None:
-                critic_2_states["scheduler"] = SchedulerWrapper(fake_score_scheduler_2)
-
-            critic_2_dcp_dir = os.path.join(save_dir, "distributed_checkpoint", "critic_2")
-            logger.info("rank: %s, saving critic_2 distributed checkpoint to %s",
-                        rank,
-                        critic_2_dcp_dir,
-                        local_main_process_only=False)
-
-            begin_time = time.perf_counter()
-            dcp.save(critic_2_states, checkpoint_id=critic_2_dcp_dir)
-            end_time = time.perf_counter()
-
-            logger.info("rank: %s, critic_2 distributed checkpoint saved in %.2f seconds",
-                        rank,
-                        end_time - begin_time,
-                        local_main_process_only=False)
-
-        # Save real_score_transformer_2 distributed checkpoint (MoE support)
-        if real_score_transformer_2 is not None:
-            real_score_2_states = {
-                "model": ModelWrapper(real_score_transformer_2),
-            }
-            # Note: real_score_transformer_2 typically doesn't have optimizer/scheduler
-            # since it's used for inference only, but we include dataloader for consistency
-            if dataloader is not None:
-                real_score_2_states["dataloader"] = dataloader
-
-            real_score_2_dcp_dir = os.path.join(save_dir, "distributed_checkpoint", "real_score_2")
-            logger.info("rank: %s, saving real_score_2 distributed checkpoint to %s",
-                        rank,
-                        real_score_2_dcp_dir,
-                        local_main_process_only=False)
-
-            begin_time = time.perf_counter()
-            dcp.save(real_score_2_states, checkpoint_id=real_score_2_dcp_dir)
-            end_time = time.perf_counter()
-
-            logger.info("rank: %s, real_score_2 distributed checkpoint saved in %.2f seconds",
-                        rank,
-                        end_time - begin_time,
-                        local_main_process_only=False)
-
-        # Save shared random state separately
-        shared_states = {
-            "random_state": RandomStateWrapper(noise_generator),
-        }
-        shared_dcp_dir = os.path.join(save_dir, "distributed_checkpoint", "shared")
-
-        dcp.save(shared_states, checkpoint_id=shared_dcp_dir)
-
-    else:
+    if only_save_generator_weight:
         logger.info("rank: %s, skipping distributed checkpoint save (only_save_generator_weight=True)",
                     rank,
                     local_main_process_only=False)
+    else:
+        dcp_root = os.path.join(save_dir, "distributed_checkpoint")
+        # real_score is used for inference only, so it has no optimizer or scheduler.
+        for name, model, optimizer, scheduler in (
+            ("generator", generator_transformer, generator_optimizer, generator_scheduler),
+            ("generator_2", generator_transformer_2, generator_optimizer_2, generator_scheduler_2),
+            ("critic", fake_score_transformer, fake_score_optimizer, fake_score_scheduler),
+            ("critic_2", fake_score_transformer_2, fake_score_optimizer_2, fake_score_scheduler_2),
+            ("real_score_2", real_score_transformer_2, None, None),
+        ):
+            if model is None and name.endswith("_2"):
+                continue
+            _save_dcp(_dcp_states(model, optimizer, dataloader, scheduler), os.path.join(dcp_root, name), rank,
+                      f"{name} ")
+        dcp.save({"random_state": RandomStateWrapper(noise_generator)}, checkpoint_id=os.path.join(dcp_root, "shared"))
 
-    # Persist EMA separately to avoid shape mismatches across ranks.
-    # Supports:
-    #   - mode="rank0_full": save consolidated EMA only on rank 0
-    #   - mode="local_shard": save per-rank EMA shard for each rank
-    try:
-        if generator_ema is not None and getattr(generator_ema, "mode", None) == "rank0_full":
-            _save_rank0_full_ema_safetensors(generator_ema, generator_transformer, rank, save_dir, "generator_ema")
-        elif generator_ema is not None and getattr(generator_ema, "mode", None) == "local_shard":
-            # Save per-rank shard
-            ema_dir_shard = os.path.join(save_dir, "ema_local_shard")
-            os.makedirs(ema_dir_shard, exist_ok=True)
-            ema_shard_path = os.path.join(ema_dir_shard, f"generator_ema_rank{rank}.pt")
-            torch.save(generator_ema.state_dict(), ema_shard_path)
-            logger.info("rank: %s, saved generator EMA shard (local_shard) to %s",
-                        rank,
-                        ema_shard_path,
-                        local_main_process_only=False)
+    _save_generator_ema(generator_ema, generator_transformer, rank, save_dir)
+    _save_generator_ema(generator_ema_2, generator_transformer_2, rank, save_dir, "_2")
 
-            # Also consolidate EMA to a single full-state file on rank 0 by applying EMA to the model and gathering
-            _consolidate_local_shard_ema_and_save_safetensors(generator_ema, generator_transformer, rank, save_dir,
-                                                              "generator_ema")
-
-    except Exception as e:
-        logger.warning("rank: %s, failed saving EMA separately: %s", rank, str(e))
-
-    try:
-        if generator_ema_2 is not None and getattr(generator_ema_2, "mode", None) == "rank0_full":
-            _save_rank0_full_ema_safetensors(generator_ema_2, generator_transformer_2, rank, save_dir,
-                                             "generator_ema_2")
-        elif generator_ema_2 is not None and getattr(generator_ema_2, "mode", None) == "local_shard":
-            # Save per-rank shard for EMA_2
-            ema_dir_shard_2 = os.path.join(save_dir, "ema_local_shard")
-            os.makedirs(ema_dir_shard_2, exist_ok=True)
-            ema2_shard_path = os.path.join(ema_dir_shard_2, f"generator_ema_2_rank{rank}.pt")
-            torch.save(generator_ema_2.state_dict(), ema2_shard_path)
-            logger.info("rank: %s, saved generator_2 EMA shard (local_shard) to %s",
-                        rank,
-                        ema2_shard_path,
-                        local_main_process_only=False)
-
-            # Also consolidate EMA_2 to a single full-state file on rank 0
-            _consolidate_local_shard_ema_and_save_safetensors(generator_ema_2, generator_transformer_2, rank, save_dir,
-                                                              "generator_ema_2")
-    except Exception as e:
-        logger.warning("rank: %s, failed saving EMA_2 separately: %s", rank, str(e))
-
-    # Save generator model weights (consolidated) for inference
-    cpu_state = gather_state_dict_on_cpu_rank0(generator_transformer, device=None)
-
-    if rank == 0:
-        # Save generator model weights (consolidated) for inference
-        os.makedirs(inference_save_dir, exist_ok=True)
-        weight_path = os.path.join(inference_save_dir, "diffusion_pytorch_model.safetensors")
-        logger.info("rank: %s, saving consolidated generator inference checkpoint to %s",
-                    rank,
-                    weight_path,
-                    local_main_process_only=False)
-
-        # Convert training format to diffusers format and save
-        diffusers_state_dict = custom_to_hf_state_dict(cpu_state, generator_transformer.reverse_param_names_mapping)
-        save_file(diffusers_state_dict, weight_path)
-
-        logger.info("rank: %s, consolidated generator inference checkpoint saved to %s",
-                    rank,
-                    weight_path,
-                    local_main_process_only=False)
-
-        # Save model config
-        config_dict = generator_transformer.hf_config
-        if "dtype" in config_dict:
-            del config_dict["dtype"]  # TODO
-        config_path = os.path.join(inference_save_dir, "config.json")
-        # save dict as json
-        with open(config_path, "w") as f:
-            json.dump(config_dict, f, indent=4)
-        logger.info("--> distillation checkpoint saved at step %s to %s", step, weight_path)
-
-    # Save generator_2 model weights (consolidated) for inference (MoE support)
+    _save_consolidated(generator_transformer, rank, os.path.join(save_dir, "generator_inference_transformer"), step,
+                       "generator inference ", "distillation ")
     if generator_transformer_2 is not None:
-        inference_save_dir_2 = os.path.join(save_dir, "generator_2_inference_transformer")
-        cpu_state_2 = gather_state_dict_on_cpu_rank0(generator_transformer_2, device=None)
-
-        if rank == 0:
-            os.makedirs(inference_save_dir_2, exist_ok=True)
-            weight_path_2 = os.path.join(inference_save_dir_2, "diffusion_pytorch_model.safetensors")
-            logger.info("rank: %s, saving consolidated generator_2 inference checkpoint to %s",
-                        rank,
-                        weight_path_2,
-                        local_main_process_only=False)
-
-            # Convert training format to diffusers format and save
-            diffusers_state_dict_2 = custom_to_hf_state_dict(cpu_state_2,
-                                                             generator_transformer_2.reverse_param_names_mapping)
-            save_file(diffusers_state_dict_2, weight_path_2)
-
-            logger.info("rank: %s, consolidated generator_2 inference checkpoint saved to %s",
-                        rank,
-                        weight_path_2,
-                        local_main_process_only=False)
-
-            # Save model config
-            config_dict_2 = generator_transformer_2.hf_config
-            if "dtype" in config_dict_2:
-                del config_dict_2["dtype"]  # TODO
-            config_path_2 = os.path.join(inference_save_dir_2, "config.json")
-            with open(config_path_2, "w") as f:
-                json.dump(config_dict_2, f, indent=4)
-            logger.info("--> generator_2 distillation checkpoint saved at step %s to %s", step, weight_path_2)
+        _save_consolidated(generator_transformer_2, rank, os.path.join(save_dir, "generator_2_inference_transformer"),
+                           step, "generator_2 inference ", "generator_2 distillation ")
 
 
 def load_checkpoint(transformer,
@@ -497,45 +318,21 @@ def load_checkpoint(transformer,
     if not os.path.exists(checkpoint_path):
         logger.warning("Checkpoint path %s does not exist", checkpoint_path)
         return 0
-
-    # Extract step number from checkpoint path
     step = int(os.path.basename(os.path.normpath(checkpoint_path)).split('-')[-1])
-
     if rank == 0:
         logger.info("Loading checkpoint from step %s", step)
 
     dcp_dir = os.path.join(checkpoint_path, "distributed_checkpoint")
-
     if not os.path.exists(dcp_dir):
         logger.warning("Distributed checkpoint directory %s does not exist", dcp_dir)
         return 0
-
-    states = {
-        "model": ModelWrapper(transformer),
-        "random_state": RandomStateWrapper(noise_generator),
-    }
-
-    if optimizer is not None:
-        states["optimizer"] = OptimizerWrapper(transformer, optimizer)
-
-    if dataloader is not None:
-        states["dataloader"] = dataloader
-
-    if scheduler is not None:
-        states["scheduler"] = SchedulerWrapper(scheduler)
-
-    logger.info("rank: %s, loading distributed checkpoint from %s", rank, dcp_dir, local_main_process_only=False)
-
-    begin_time = time.perf_counter()
-    dcp.load(states, checkpoint_id=dcp_dir)
-    end_time = time.perf_counter()
-
-    logger.info("rank: %s, distributed checkpoint loaded in %.2f seconds",
-                rank,
-                end_time - begin_time,
-                local_main_process_only=False)
+    states = _dcp_states(transformer,
+                         optimizer,
+                         dataloader,
+                         scheduler,
+                         random_state=RandomStateWrapper(noise_generator))
+    _load_dcp(states, dcp_dir, rank)
     logger.info("--> checkpoint loaded from step %s", step)
-
     return step
 
 
@@ -561,282 +358,83 @@ def load_distillation_checkpoint(
         fake_score_scheduler_2=None,
         generator_ema_2=None) -> int:
     """
-    Load distillation checkpoint with both generator and fake_score models.
-    Supports MoE (Mixture of Experts) models with transformer_2 variants.
+    Load a checkpoint written by ``save_distillation_checkpoint``. The ``*_2`` arguments are the MoE
+    (Mixture of Experts) transformer_2 variants, skipped when the checkpoint has none.
     Returns the step number from which training should resume.
-    
-    Args:
-        generator_transformer: Main generator transformer model
-        fake_score_transformer: Main fake score transformer model
-        generator_transformer_2: Secondary generator transformer for MoE (optional)
-        real_score_transformer_2: Secondary real score transformer for MoE (optional)
-        fake_score_transformer_2: Secondary fake score transformer for MoE (optional)
-        generator_optimizer_2: Optimizer for generator_transformer_2 (optional)
-        fake_score_optimizer_2: Optimizer for fake_score_transformer_2 (optional)
-        generator_scheduler_2: Scheduler for generator_transformer_2 (optional)
-        fake_score_scheduler_2: Scheduler for fake_score_transformer_2 (optional)
-        generator_ema_2: EMA for generator_transformer_2 (optional)
     """
     if not os.path.exists(checkpoint_path):
         logger.warning("Distillation checkpoint path %s does not exist", checkpoint_path)
         return 0
-
-    # Extract step number from checkpoint path
     step = int(os.path.basename(checkpoint_path).split('-')[-1])
-
     if rank == 0:
         logger.info("Loading distillation checkpoint from step %s", step)
 
-    # Load generator distributed checkpoint
-    generator_dcp_dir = os.path.join(checkpoint_path, "distributed_checkpoint", "generator")
-    if not os.path.exists(generator_dcp_dir):
-        logger.warning("Generator distributed checkpoint directory %s does not exist", generator_dcp_dir)
-        return 0
-
-    generator_states = {
-        "model": ModelWrapper(generator_transformer),
-    }
-
-    if generator_optimizer is not None:
-        generator_states["optimizer"] = OptimizerWrapper(generator_transformer, generator_optimizer)
-
-    if dataloader is not None:
-        generator_states["dataloader"] = dataloader
-
-    if generator_scheduler is not None:
-        generator_states["scheduler"] = SchedulerWrapper(generator_scheduler)
-
-    logger.info("rank: %s, loading generator distributed checkpoint from %s",
-                rank,
-                generator_dcp_dir,
-                local_main_process_only=False)
-
-    begin_time = time.perf_counter()
-    dcp.load(generator_states, checkpoint_id=generator_dcp_dir)
-    end_time = time.perf_counter()
-
-    logger.info("rank: %s, generator distributed checkpoint loaded in %.2f seconds",
-                rank,
-                end_time - begin_time,
-                local_main_process_only=False)
-
-    # Load EMA separately
-    if generator_ema is not None:
-        try:
-            if getattr(generator_ema, "mode", None) == "local_shard":
-                ema_path = os.path.join(checkpoint_path, "ema_local_shard", f"generator_ema_rank{rank}.pt")
-                if os.path.exists(ema_path):
-                    ema_state = torch.load(ema_path, map_location="cpu")
-                    generator_ema.load_state_dict(ema_state)
-                    logger.info("rank: %s, generator EMA shard (local_shard) loaded from %s", rank, ema_path)
-                else:
-                    logger.info("rank: %s, generator EMA shard file not found at %s; skipping", rank, ema_path)
-            else:
-                logger.info("rank: %s, generator EMA mode %s not supported for resume; skipping", rank,
-                            getattr(generator_ema, "mode", None))
-        except Exception as e:
-            logger.warning("rank: %s, failed to load generator EMA: %s", rank, str(e))
-
-    # Load EMA_2 from its shard (symmetric with generator_ema above)
-    if generator_ema_2 is not None:
-        try:
-            if getattr(generator_ema_2, "mode", None) == "local_shard":
-                ema_2_path = os.path.join(checkpoint_path, "ema_local_shard", f"generator_ema_2_rank{rank}.pt")
-                if os.path.exists(ema_2_path):
-                    generator_ema_2.load_state_dict(torch.load(ema_2_path, map_location="cpu"))
-                    logger.info("rank: %s, generator EMA_2 shard (local_shard) loaded from %s", rank, ema_2_path)
-                else:
-                    logger.info("rank: %s, generator EMA_2 shard file not found at %s; skipping", rank, ema_2_path)
-            else:
-                logger.info("rank: %s, generator EMA_2 mode %s not supported for resume; skipping", rank,
-                            getattr(generator_ema_2, "mode", None))
-        except Exception as e:
-            logger.warning("rank: %s, failed to load generator EMA_2: %s", rank, str(e))
-
-    # Load generator_2 distributed checkpoint (MoE support)
-    if generator_transformer_2 is not None:
-        generator_2_dcp_dir = os.path.join(checkpoint_path, "distributed_checkpoint", "generator_2")
-        if os.path.exists(generator_2_dcp_dir):
-            generator_2_states = {
-                "model": ModelWrapper(generator_transformer_2),
-            }
-
-            if generator_optimizer_2 is not None:
-                generator_2_states["optimizer"] = OptimizerWrapper(generator_transformer_2, generator_optimizer_2)
-
-            if dataloader is not None:
-                generator_2_states["dataloader"] = dataloader
-
-            if generator_scheduler_2 is not None:
-                generator_2_states["scheduler"] = SchedulerWrapper(generator_scheduler_2)
-
-            logger.info("rank: %s, loading generator_2 distributed checkpoint from %s",
-                        rank,
-                        generator_2_dcp_dir,
-                        local_main_process_only=False)
-
-            begin_time = time.perf_counter()
-            dcp.load(generator_2_states, checkpoint_id=generator_2_dcp_dir)
-            end_time = time.perf_counter()
-
-            logger.info("rank: %s, generator_2 distributed checkpoint loaded in %.2f seconds",
-                        rank,
-                        end_time - begin_time,
-                        local_main_process_only=False)
+    dcp_root = os.path.join(checkpoint_path, "distributed_checkpoint")
+    for name, model, optimizer, scheduler in (
+        ("generator", generator_transformer, generator_optimizer, generator_scheduler),
+        ("generator_2", generator_transformer_2, generator_optimizer_2, generator_scheduler_2),
+        ("critic", fake_score_transformer, fake_score_optimizer, fake_score_scheduler),
+        ("critic_2", fake_score_transformer_2, fake_score_optimizer_2, fake_score_scheduler_2),
+        ("real_score_2", real_score_transformer_2, None, None),
+    ):
+        optional = name.endswith("_2")
+        if model is None and optional:
+            continue
+        dcp_dir = os.path.join(dcp_root, name)
+        if os.path.exists(dcp_dir):
+            _load_dcp(_dcp_states(model, optimizer, dataloader, scheduler), dcp_dir, rank, f"{name} ")
+        elif optional:
+            logger.info("rank: %s, %s checkpoint not found, skipping", rank, name)
         else:
-            logger.info("rank: %s, generator_2 checkpoint not found, skipping", rank)
+            logger.warning("%s distributed checkpoint directory %s does not exist", name.capitalize(), dcp_dir)
+            return 0
+        if name == "generator":
+            _load_generator_ema(generator_ema, rank, checkpoint_path)
+            _load_generator_ema(generator_ema_2, rank, checkpoint_path, "_2")
 
-    # Load critic distributed checkpoint
-    critic_dcp_dir = os.path.join(checkpoint_path, "distributed_checkpoint", "critic")
-    if not os.path.exists(critic_dcp_dir):
-        logger.warning("Critic distributed checkpoint directory %s does not exist", critic_dcp_dir)
-        return 0
-
-    critic_states = {
-        "model": ModelWrapper(fake_score_transformer),
-    }
-
-    if fake_score_optimizer is not None:
-        critic_states["optimizer"] = OptimizerWrapper(fake_score_transformer, fake_score_optimizer)
-
-    if dataloader is not None:
-        critic_states["dataloader"] = dataloader
-
-    if fake_score_scheduler is not None:
-        critic_states["scheduler"] = SchedulerWrapper(fake_score_scheduler)
-
-    logger.info("rank: %s, loading critic distributed checkpoint from %s",
-                rank,
-                critic_dcp_dir,
-                local_main_process_only=False)
-
-    begin_time = time.perf_counter()
-    dcp.load(critic_states, checkpoint_id=critic_dcp_dir)
-    end_time = time.perf_counter()
-
-    logger.info("rank: %s, critic distributed checkpoint loaded in %.2f seconds",
-                rank,
-                end_time - begin_time,
-                local_main_process_only=False)
-
-    # Load critic_2 distributed checkpoint (MoE support)
-    if fake_score_transformer_2 is not None:
-        critic_2_dcp_dir = os.path.join(checkpoint_path, "distributed_checkpoint", "critic_2")
-        if os.path.exists(critic_2_dcp_dir):
-            critic_2_states = {
-                "model": ModelWrapper(fake_score_transformer_2),
-            }
-
-            if fake_score_optimizer_2 is not None:
-                critic_2_states["optimizer"] = OptimizerWrapper(fake_score_transformer_2, fake_score_optimizer_2)
-
-            if dataloader is not None:
-                critic_2_states["dataloader"] = dataloader
-
-            if fake_score_scheduler_2 is not None:
-                critic_2_states["scheduler"] = SchedulerWrapper(fake_score_scheduler_2)
-
-            logger.info("rank: %s, loading critic_2 distributed checkpoint from %s",
-                        rank,
-                        critic_2_dcp_dir,
-                        local_main_process_only=False)
-
-            begin_time = time.perf_counter()
-            dcp.load(critic_2_states, checkpoint_id=critic_2_dcp_dir)
-            end_time = time.perf_counter()
-
-            logger.info("rank: %s, critic_2 distributed checkpoint loaded in %.2f seconds",
-                        rank,
-                        end_time - begin_time,
-                        local_main_process_only=False)
-        else:
-            logger.info("rank: %s, critic_2 checkpoint not found, skipping", rank)
-
-    # Load real_score_2 distributed checkpoint (MoE support)
-    if real_score_transformer_2 is not None:
-        real_score_2_dcp_dir = os.path.join(checkpoint_path, "distributed_checkpoint", "real_score_2")
-        if os.path.exists(real_score_2_dcp_dir):
-            real_score_2_states = {
-                "model": ModelWrapper(real_score_transformer_2),
-            }
-
-            if dataloader is not None:
-                real_score_2_states["dataloader"] = dataloader
-
-            logger.info("rank: %s, loading real_score_2 distributed checkpoint from %s",
-                        rank,
-                        real_score_2_dcp_dir,
-                        local_main_process_only=False)
-
-            begin_time = time.perf_counter()
-            dcp.load(real_score_2_states, checkpoint_id=real_score_2_dcp_dir)
-            end_time = time.perf_counter()
-
-            logger.info("rank: %s, real_score_2 distributed checkpoint loaded in %.2f seconds",
-                        rank,
-                        end_time - begin_time,
-                        local_main_process_only=False)
-        else:
-            logger.info("rank: %s, real_score_2 checkpoint not found, skipping", rank)
-
-    # Load shared random state
-    shared_dcp_dir = os.path.join(checkpoint_path, "distributed_checkpoint", "shared")
+    shared_dcp_dir = os.path.join(dcp_root, "shared")
     if not os.path.exists(shared_dcp_dir):
         logger.warning("Shared random state directory %s does not exist", shared_dcp_dir)
         return 0
-
-    shared_states = {
-        "random_state": RandomStateWrapper(noise_generator),
-    }
-
     begin_time = time.perf_counter()
-    dcp.load(shared_states, checkpoint_id=shared_dcp_dir)
-    end_time = time.perf_counter()
-
+    dcp.load({"random_state": RandomStateWrapper(noise_generator)}, checkpoint_id=shared_dcp_dir)
     logger.info("rank: %s, shared random state loaded in %.2f seconds",
                 rank,
-                end_time - begin_time,
+                time.perf_counter() - begin_time,
                 local_main_process_only=False)
     logger.info("--> distillation checkpoint loaded from step %s", step)
     return step
 
 
 def normalize_dit_input(model_type, latents, vae) -> torch.Tensor:
-    if model_type == "hunyuan_hf" or model_type == "hunyuan":
+
+    def channelwise(stat: torch.Tensor) -> torch.Tensor:
+        return stat.view(1, -1, 1, 1, 1).to(device=latents.device)
+
+    if model_type in ("hunyuan_hf", "hunyuan"):
         return latents * vae.config.scaling_factor
-    elif model_type == "hunyuan15":
+    if model_type == "hunyuan15":
         # Parquet latents are raw latent_dist.mode() outputs; inference
         # divides by scaling_factor before decode, so training multiplies.
         return latents * vae.scaling_factor
-    elif model_type == "wan":
-        latents_mean = torch.tensor(vae.latents_mean)
-        latents_std = 1.0 / torch.tensor(vae.latents_std)
-
-        latents_mean = latents_mean.view(1, -1, 1, 1, 1).to(device=latents.device)
-        latents_std = latents_std.view(1, -1, 1, 1, 1).to(device=latents.device)
-        latents = ((latents.float() - latents_mean) * latents_std).to(latents)
-        return latents
-    elif model_type == "cosmos":
+    if model_type == "wan":
+        mean = channelwise(torch.tensor(vae.latents_mean))
+        inv_std = channelwise(1.0 / torch.tensor(vae.latents_std))
+        return ((latents.float() - mean) * inv_std).to(latents)
+    if model_type == "cosmos":
         # Support both diffusers VAE (vae.config.latents_mean)
         # and Cosmos25WanVAE/Adapter (vae._latents_mean buffer).
         cfg = getattr(vae, "config", None)
         if cfg is not None and hasattr(cfg, "latents_mean"):
-            lm = torch.tensor(cfg.latents_mean)
-            ls = torch.tensor(cfg.latents_std)
+            mean, std = torch.tensor(cfg.latents_mean), torch.tensor(cfg.latents_std)
         elif hasattr(vae, "_latents_mean"):
-            lm = vae._latents_mean.flatten()
-            ls = vae._latents_std.flatten()
+            mean, std = vae._latents_mean.flatten(), vae._latents_std.flatten()
         elif hasattr(vae, "latents_mean"):
-            lm = torch.tensor(vae.latents_mean)
-            ls = torch.tensor(vae.latents_std)
+            mean, std = torch.tensor(vae.latents_mean), torch.tensor(vae.latents_std)
         else:
             raise ValueError("Cannot find latents_mean/latents_std on VAE")
-        latents_mean = lm.view(1, -1, 1, 1, 1).to(device=latents.device)
-        latents_std = ls.view(1, -1, 1, 1, 1).to(device=latents.device)
-        latents = ((latents.float() - latents_mean) / latents_std).to(latents)
-        return latents
-    else:
-        raise NotImplementedError(f"model_type {model_type} not supported")
+        return ((latents.float() - channelwise(mean)) / channelwise(std)).to(latents)
+    raise NotImplementedError(f"model_type {model_type} not supported")
 
 
 def clip_grad_norm_while_handling_failing_dtensor_cases(
@@ -878,57 +476,24 @@ def clip_grad_norm_(
     pp_mesh: torch.distributed.device_mesh.DeviceMesh | None = None,
 ) -> torch.Tensor:
     r"""
-    Clip the gradient norm of parameters.
+    Clip the gradient norm of parameters and return their total norm.
 
-    Gradient norm clipping requires computing the gradient norm over the entire model.
-    `torch.nn.utils.clip_grad_norm_` only computes gradient norm along DP/FSDP/TP dimensions.
-    We need to manually reduce the gradient norm across PP stages.
-    See https://github.com/pytorch/torchtitan/issues/596 for details.
-
-    Args:
-        parameters (`torch.Tensor` or `List[torch.Tensor]`):
-            Tensors that will have gradients normalized.
-        max_norm (`float`):
-            Maximum norm of the gradients after clipping.
-        norm_type (`float`, defaults to `2.0`):
-            Type of p-norm to use. Can be `inf` for infinity norm.
-        error_if_nonfinite (`bool`, defaults to `False`):
-            If `True`, an error is thrown if the total norm of the gradients from `parameters` is `nan`, `inf`, or `-inf`.
-        foreach (`bool`, defaults to `None`):
-            Use the faster foreach-based implementation. If `None`, use the foreach implementation for CUDA and CPU native tensors
-            and silently fall back to the slow implementation for other device types.
-        pp_mesh (`torch.distributed.device_mesh.DeviceMesh`, defaults to `None`):
-            Pipeline parallel device mesh. If not `None`, will reduce gradient norm across PP stages.
-
-    Returns:
-        `torch.Tensor`:
-            Total norm of the gradients
+    `torch.nn.utils.clip_grad_norm_` only computes gradient norm along DP/FSDP/TP dimensions, not across
+    PP stages. See https://github.com/pytorch/torchtitan/issues/596 for details. `pp_mesh` is not supported yet.
     """
     grads = [p.grad for p in parameters if p.grad is not None]
 
     # TODO(aryan): Wait for next Pytorch release to use `torch.nn.utils.get_total_norm`
-    # total_norm = torch.nn.utils.get_total_norm(grads, norm_type, error_if_nonfinite, foreach)
     total_norm = _get_total_norm(grads, norm_type, error_if_nonfinite, foreach)
 
     # If total_norm is a DTensor, the placements must be `torch.distributed._tensor.ops.math_ops._NormPartial`.
-    # We can simply reduce the DTensor to get the total norm in this tensor's process group
-    # and then convert it to a local tensor.
-    # It has two purposes:
-    #   1. to make sure the total norm is computed correctly when PP is used (see below)
-    #   2. to return a reduced total_norm tensor whose .item() would return the correct value
+    # Reduce it to the total norm in this tensor's process group so .item() returns the correct value.
+    # If only using PP, total_norm will be a local tensor.
     if isinstance(total_norm, torch.distributed.tensor.DTensor):
-        # Will reach here if any non-PP parallelism is used.
-        # If only using PP, total_norm will be a local tensor.
         total_norm = total_norm.full_tensor()
 
     if pp_mesh is not None:
         raise NotImplementedError("Pipeline parallel is not supported")
-        if math.isinf(norm_type):
-            dist.all_reduce(total_norm, op=dist.ReduceOp.MAX, group=pp_mesh.get_group())
-        else:
-            total_norm **= norm_type
-            dist.all_reduce(total_norm, op=dist.ReduceOp.SUM, group=pp_mesh.get_group())
-            total_norm **= 1.0 / norm_type
 
     _clip_grads_with_norm_(parameters, max_norm, total_norm, foreach)
     return total_norm
@@ -947,22 +512,14 @@ def _clip_grads_with_norm_(
     max_norm = float(max_norm)
     if len(grads) == 0:
         return
-    grouped_grads: dict[tuple[torch.device, torch.dtype],
-                        tuple[list[list[torch.Tensor]],
-                              list[int]]] = (_group_tensors_by_device_and_dtype([grads]))  # type: ignore[assignment]
-
-    clip_coef = max_norm / (total_norm + 1e-6)
 
     # Note: multiplying by the clamped coef is redundant when the coef is clamped to 1, but doing so
     # avoids a `if clip_coef < 1:` conditional which can require a CPU <=> device synchronization
     # when the gradients do not reside in CPU memory.
-    clip_coef_clamped = torch.clamp(clip_coef, max=1.0)
-    for (device, _), ([device_grads], _) in grouped_grads.items():
-        if (foreach is None
-                and _has_foreach_support(device_grads, device)) or (foreach and _device_has_foreach_support(device)):
+    clip_coef_clamped = torch.clamp(max_norm / (total_norm + 1e-6), max=1.0)
+    for (device, _), ([device_grads], _) in _group_by_device_and_dtype(grads).items():
+        if _use_foreach(device_grads, device, foreach):
             torch._foreach_mul_(device_grads, clip_coef_clamped.to(device))
-        elif foreach:
-            raise RuntimeError(f"foreach=True was passed, but can't use the foreach API on {device.type} tensors")
         else:
             clip_coef_clamped_device = clip_coef_clamped.to(device)
             for g in device_grads:
@@ -980,18 +537,12 @@ def _get_total_norm(
     if len(tensors) == 0:
         return torch.tensor(0.0)
     first_device = tensors[0].device
-    grouped_tensors: dict[tuple[torch.device, torch.dtype], tuple[list[list[torch.Tensor]], list[int]]] = (
-        _group_tensors_by_device_and_dtype([tensors]  # type: ignore[list-item]
-                                           ))  # type: ignore[assignment]
 
     norms: list[torch.Tensor] = []
-    for (device, _), ([device_tensors], _) in grouped_tensors.items():
+    for (device, _), ([device_tensors], _) in _group_by_device_and_dtype(tensors).items():
         local_tensors = [t.to_local() if isinstance(t, torch.distributed.tensor.DTensor) else t for t in device_tensors]
-        if (foreach is None
-                and _has_foreach_support(local_tensors, device)) or (foreach and _device_has_foreach_support(device)):
+        if _use_foreach(local_tensors, device, foreach):
             norms.extend(torch._foreach_norm(local_tensors, norm_type))
-        elif foreach:
-            raise RuntimeError(f"foreach=True was passed, but can't use the foreach API on {device.type} tensors")
         else:
             norms.extend([torch.linalg.vector_norm(g, norm_type) for g in local_tensors])
 
@@ -1011,21 +562,17 @@ def _get_total_norm(
                 continue
             key = (id(tensor.device_mesh), mesh_dim)
             replicate = isinstance(placement, torch.distributed.tensor.Replicate)
-            previous = mesh_dims.get(key)
-            mesh_dims[key] = (tensor.device_mesh, mesh_dim,
-                              replicate if previous is None else previous[2] and replicate)
+            if key in mesh_dims:
+                replicate = mesh_dims[key][2] and replicate
+            mesh_dims[key] = (tensor.device_mesh, mesh_dim, replicate)
 
     if mesh_dims and dist.is_available() and dist.is_initialized():
         if norm_type == math.inf:
             # Max commutes with both reductions: exact across sharded dims
             # (disjoint slices) and idempotent across replicated dims. The
             # sum-of-powers reduction below is only valid for finite norms.
-            for mesh, mesh_dim, _replicate in mesh_dims.values():
-                dist.all_reduce(
-                    total_norm,
-                    op=dist.ReduceOp.MAX,
-                    group=mesh.get_group(mesh_dim),
-                )
+            for mesh, mesh_dim, _ in mesh_dims.values():
+                dist.all_reduce(total_norm, op=dist.ReduceOp.MAX, group=mesh.get_group(mesh_dim))
         else:
             accumulated = total_norm.pow(norm_type)
             for mesh, mesh_dim, replicate in mesh_dims.values():
@@ -1042,151 +589,66 @@ def _get_total_norm(
     return total_norm
 
 
-def _get_foreach_kernels_supported_devices() -> list[str]:
-    r"""Return the device type list that supports foreach kernels."""
-    return ["cuda", "xpu", torch._C._get_privateuse1_backend_name()]
-
-
 @torch.no_grad()
-def _group_tensors_by_device_and_dtype(
-    tensorlistlist: list[list[torch.Tensor | None]],
-    with_indices: bool = False,
-) -> dict[tuple[torch.device, torch.dtype], tuple[list[list[torch.Tensor | None]], list[int]]]:
-    return torch._C._group_tensors_by_device_and_dtype(  # type: ignore[no-any-return]
-        tensorlistlist, with_indices)
+def _group_by_device_and_dtype(tensors: list[torch.Tensor]) -> dict[tuple[torch.device, torch.dtype], Any]:
+    return torch._C._group_tensors_by_device_and_dtype([tensors], False)  # type: ignore[no-any-return]
 
 
-def _device_has_foreach_support(device: torch.device) -> bool:
-    return device.type in (_get_foreach_kernels_supported_devices() + ["cpu"]) and not torch.jit.is_scripting()
-
-
-def _has_foreach_support(tensors: list[torch.Tensor], device: torch.device) -> bool:
-    return _device_has_foreach_support(device) and all(t is None or type(t) in [torch.Tensor] for t in tensors)
+def _use_foreach(tensors: list[torch.Tensor], device: torch.device, foreach: bool | None) -> bool:
+    """``foreach=None`` picks the foreach kernels when the device and every tensor type support them."""
+    supported = (device.type in ("cuda", "xpu", torch._C._get_privateuse1_backend_name(), "cpu")
+                 and not torch.jit.is_scripting())
+    if foreach is None:
+        return supported and all(t is None or type(t) is torch.Tensor for t in tensors)
+    if foreach and not supported:
+        raise RuntimeError(f"foreach=True was passed, but can't use the foreach API on {device.type} tensors")
+    return foreach
 
 
 def custom_to_hf_state_dict(state_dict: dict[str, Any] | Iterator[tuple[str, torch.Tensor]],
                             reverse_param_names_mapping: dict[str, tuple[str, int, int]]) -> dict[str, Any]:
     """
-    Convert fastvideo's custom model format to diffusers format using reverse_param_names_mapping.
-    
-    Args:
-        state_dict: State dict in fastvideo's custom format
-        reverse_param_names_mapping: Reverse mapping from fastvideo's custom format to diffusers format
-        
-    Returns:
-        State dict in diffusers format
+    Convert fastvideo's custom model format to diffusers format.
+
+    ``reverse_param_names_mapping`` maps a fastvideo name to (diffusers name, merge index, number of merged
+    params). Merged parameters are split along dim 0; names without a mapping are kept as they are.
     """
     assert len(reverse_param_names_mapping) > 0, "reverse_param_names_mapping is empty"
     if isinstance(state_dict, Iterator):
         state_dict = dict(state_dict)
     new_state_dict = {}
-    # Group parameters that need to be split (merged parameters)
     merge_groups: dict[str, list[tuple[str, int, int]]] = {}
-
-    # First pass: collect all merge groups
     for training_key, (diffusers_key, merge_index, num_params_to_merge) in reverse_param_names_mapping.items():
         if merge_index is not None:
-            # This is a merged parameter that needs to be split
-            if training_key not in merge_groups:
-                merge_groups[training_key] = []
-            merge_groups[training_key].append((diffusers_key, merge_index, num_params_to_merge))
+            merge_groups.setdefault(training_key, []).append((diffusers_key, merge_index, num_params_to_merge))
 
-    # Second pass: handle merged parameters by splitting them
     used_keys = set()
     for training_key, splits in merge_groups.items():
         if training_key in state_dict:
             v = state_dict[training_key]
-            # Sort by merge_index to ensure correct order
             splits.sort(key=lambda x: x[1])
-            total = splits[0][2]
-            split_size = v.shape[0] // total
-            split_tensors = torch.split(v, split_size, dim=0)
-
+            split_tensors = torch.split(v, v.shape[0] // splits[0][2], dim=0)
             for diffusers_key, split_index, _ in splits:
                 new_state_dict[diffusers_key] = split_tensors[split_index]
             used_keys.add(training_key)
 
-    # Third pass: handle regular parameters (direct mappings)
     for training_key, v in state_dict.items():
         if training_key in used_keys:
             continue
-
         if training_key in reverse_param_names_mapping:
             diffusers_key, merge_index, _ = reverse_param_names_mapping[training_key]
             if merge_index is None:
-                # Direct mapping
                 new_state_dict[diffusers_key] = v
         else:
-            # No mapping found, keep as is
             new_state_dict[training_key] = v
-
     return new_state_dict
-
-
-def _save_full_ema_safetensors_from_state(
-    state_dict: dict[str, Any],
-    reverse_param_names_mapping: dict[str, tuple[str, int, int]],
-    output_path: str,
-) -> None:
-    """
-    Convert a training-format state_dict to HF format and save as safetensors.
-    """
-    diffusers_state_dict = custom_to_hf_state_dict(state_dict, reverse_param_names_mapping)
-    save_file(diffusers_state_dict, output_path)
-
-
-def _save_rank0_full_ema_safetensors(
-    ema: "EMA_FSDP",
-    module,
-    rank: int,
-    save_dir: str,
-    base_name: str,
-) -> None:
-    if rank != 0:
-        return
-    ema_dir = os.path.join(save_dir, "ema")
-    os.makedirs(ema_dir, exist_ok=True)
-    output_path = os.path.join(ema_dir, f"{base_name}.safetensors")
-    ema_state = ema.state_dict()
-    _save_full_ema_safetensors_from_state(ema_state, module.reverse_param_names_mapping, output_path)
-    logger.info("rank: %s, saved %s as consolidated EMA safetensors to %s",
-                rank,
-                base_name,
-                output_path,
-                local_main_process_only=False)
-
-
-def _consolidate_local_shard_ema_and_save_safetensors(
-    ema: "EMA_FSDP",
-    module,
-    rank: int,
-    save_dir: str,
-    base_name: str,
-) -> None:
-    try:
-        # Temporarily apply EMA to the live (sharded) module and gather full CPU state on rank 0
-        with ema.apply_to_model(module):
-            cpu_state_full = gather_state_dict_on_cpu_rank0(module, device=None)
-        if rank == 0:
-            ema_dir = os.path.join(save_dir, "ema")
-            os.makedirs(ema_dir, exist_ok=True)
-            output_path = os.path.join(ema_dir, f"{base_name}.safetensors")
-            _save_full_ema_safetensors_from_state(cpu_state_full, module.reverse_param_names_mapping, output_path)
-            logger.info("rank: %s, saved consolidated %s EMA (from local_shard) as safetensors to %s",
-                        rank,
-                        base_name,
-                        output_path,
-                        local_main_process_only=False)
-    except Exception as ce:
-        logger.warning("rank: %s, failed consolidating %s EMA (local_shard): %s", rank, base_name, str(ce))
 
 
 def shift_timestep(timestep: torch.Tensor, shift: float, num_train_timestep: float) -> torch.Tensor:
     if shift == 1:
         return timestep
     t = timestep / num_train_timestep
-    denominator = 1 + (shift - 1) * t
-    return num_train_timestep * (shift * t / denominator)
+    return num_train_timestep * (shift * t / (1 + (shift - 1) * t))
 
 
 # coding=utf-8
@@ -1219,117 +681,56 @@ class SchedulerType(Enum):
     PIECEWISE_CONSTANT = "piecewise_constant"
 
 
+def _with_warmup(num_warmup_steps: int, decay: Callable[[int], float]) -> Callable[[int], float]:
+    """LR multiplier that rises linearly from 0 to 1 during warmup, then follows ``decay(current_step)``."""
+
+    def lr_lambda(current_step: int) -> float:
+        if current_step < num_warmup_steps:
+            return float(current_step) / float(max(1, num_warmup_steps))
+        return decay(current_step)
+
+    return lr_lambda
+
+
+def _decay_progress(current_step: int, num_warmup_steps: int, num_training_steps: int) -> float:
+    return float(current_step - num_warmup_steps) / float(max(1, num_training_steps - num_warmup_steps))
+
+
 def get_constant_schedule(optimizer: Optimizer, last_epoch: int = -1) -> LambdaLR:
-    """
-    Create a schedule with a constant learning rate, using the learning rate set in optimizer.
-
-    Args:
-        optimizer ([`~torch.optim.Optimizer`]):
-            The optimizer for which to schedule the learning rate.
-        last_epoch (`int`, *optional*, defaults to -1):
-            The index of the last epoch when resuming training.
-
-    Return:
-        `torch.optim.lr_scheduler.LambdaLR` with the appropriate schedule.
-    """
     return LambdaLR(optimizer, lambda _: 1, last_epoch=last_epoch)
 
 
 def get_constant_schedule_with_warmup(optimizer: Optimizer, num_warmup_steps: int, last_epoch: int = -1) -> LambdaLR:
-    """
-    Create a schedule with a constant learning rate preceded by a warmup period during which the learning rate
-    increases linearly between 0 and the initial lr set in the optimizer.
-
-    Args:
-        optimizer ([`~torch.optim.Optimizer`]):
-            The optimizer for which to schedule the learning rate.
-        num_warmup_steps (`int`):
-            The number of steps for the warmup phase.
-        last_epoch (`int`, *optional*, defaults to -1):
-            The index of the last epoch when resuming training.
-
-    Return:
-        `torch.optim.lr_scheduler.LambdaLR` with the appropriate schedule.
-    """
-
-    def lr_lambda(current_step: int):
-        if current_step < num_warmup_steps:
-            return float(current_step) / float(max(1.0, num_warmup_steps))
-        return 1.0
-
-    return LambdaLR(optimizer, lr_lambda, last_epoch=last_epoch)
+    return LambdaLR(optimizer, _with_warmup(num_warmup_steps, lambda _: 1.0), last_epoch=last_epoch)
 
 
 def get_piecewise_constant_schedule(optimizer: Optimizer, step_rules: str, last_epoch: int = -1) -> LambdaLR:
     """
-    Create a schedule with a constant learning rate, using the learning rate set in optimizer.
+    Multiply the initial lr by a constant per range of steps.
 
-    Args:
-        optimizer ([`~torch.optim.Optimizer`]):
-            The optimizer for which to schedule the learning rate.
-        step_rules (`string`):
-            The rules for the learning rate. ex: rule_steps="1:10,0.1:20,0.01:30,0.005" it means that the learning rate
-            if multiple 1 for the first 10 steps, multiple 0.1 for the next 20 steps, multiple 0.01 for the next 30
-            steps and multiple 0.005 for the other steps.
-        last_epoch (`int`, *optional*, defaults to -1):
-            The index of the last epoch when resuming training.
-
-    Return:
-        `torch.optim.lr_scheduler.LambdaLR` with the appropriate schedule.
+    step_rules: ex: "1:10,0.1:20,0.01:30,0.005" multiplies the learning rate by 1 for the first 10 steps, by 0.1
+    until step 20, by 0.01 until step 30 and by 0.005 for the other steps.
     """
+    *rule_list, last_lr_multiple = step_rules.split(",")
+    rules_dict = {int(steps): float(value) for value, steps in (rule.split(":") for rule in rule_list)}
+    rules, last_multiple = sorted(rules_dict.items()), float(last_lr_multiple)
 
-    rules_dict = {}
-    rule_list = step_rules.split(",")
-    for rule_str in rule_list[:-1]:
-        value_str, steps_str = rule_str.split(":")
-        steps = int(steps_str)
-        value = float(value_str)
-        rules_dict[steps] = value
-    last_lr_multiple = float(rule_list[-1])
+    def rule_func(current_step: int) -> float:
+        return next((multiple for threshold, multiple in rules if current_step < threshold), last_multiple)
 
-    def create_rules_function(rules_dict: dict, last_lr_multiple: float) -> Callable[[int], float]:
-
-        def rule_func(steps: int) -> float:
-            for step_threshold, lr_multiple in sorted(rules_dict.items()):
-                if steps < step_threshold:
-                    return lr_multiple
-            return last_lr_multiple
-
-        return rule_func
-
-    rules_func = create_rules_function(rules_dict, last_lr_multiple)
-
-    return LambdaLR(optimizer, rules_func, last_epoch=last_epoch)
+    return LambdaLR(optimizer, rule_func, last_epoch=last_epoch)
 
 
 def get_linear_schedule_with_warmup(optimizer: Optimizer,
                                     num_warmup_steps: int,
                                     num_training_steps: int,
                                     last_epoch: int = -1) -> LambdaLR:
-    """
-    Create a schedule with a learning rate that decreases linearly from the initial lr set in the optimizer to 0, after
-    a warmup period during which it increases linearly from 0 to the initial lr set in the optimizer.
+    """Decrease linearly from the initial lr to 0 after warmup."""
 
-    Args:
-        optimizer ([`~torch.optim.Optimizer`]):
-            The optimizer for which to schedule the learning rate.
-        num_warmup_steps (`int`):
-            The number of steps for the warmup phase.
-        num_training_steps (`int`):
-            The total number of training steps.
-        last_epoch (`int`, *optional*, defaults to -1):
-            The index of the last epoch when resuming training.
-
-    Return:
-        `torch.optim.lr_scheduler.LambdaLR` with the appropriate schedule.
-    """
-
-    def lr_lambda(current_step: int):
-        if current_step < num_warmup_steps:
-            return float(current_step) / float(max(1, num_warmup_steps))
+    def decay(current_step: int) -> float:
         return max(0.0, float(num_training_steps - current_step) / float(max(1, num_training_steps - num_warmup_steps)))
 
-    return LambdaLR(optimizer, lr_lambda, last_epoch)
+    return LambdaLR(optimizer, _with_warmup(num_warmup_steps, decay), last_epoch)
 
 
 def get_cosine_schedule_with_warmup(optimizer: Optimizer,
@@ -1337,35 +738,8 @@ def get_cosine_schedule_with_warmup(optimizer: Optimizer,
                                     num_training_steps: int,
                                     num_cycles: float = 0.5,
                                     last_epoch: int = -1) -> LambdaLR:
-    """
-    Create a schedule with a learning rate that decreases following the values of the cosine function between the
-    initial lr set in the optimizer to 0, after a warmup period during which it increases linearly between 0 and the
-    initial lr set in the optimizer.
-
-    Args:
-        optimizer ([`~torch.optim.Optimizer`]):
-            The optimizer for which to schedule the learning rate.
-        num_warmup_steps (`int`):
-            The number of steps for the warmup phase.
-        num_training_steps (`int`):
-            The total number of training steps.
-        num_periods (`float`, *optional*, defaults to 0.5):
-            The number of periods of the cosine function in a schedule (the default is to just decrease from the max
-            value to 0 following a half-cosine).
-        last_epoch (`int`, *optional*, defaults to -1):
-            The index of the last epoch when resuming training.
-
-    Return:
-        `torch.optim.lr_scheduler.LambdaLR` with the appropriate schedule.
-    """
-
-    def lr_lambda(current_step):
-        if current_step < num_warmup_steps:
-            return float(current_step) / float(max(1, num_warmup_steps))
-        progress = float(current_step - num_warmup_steps) / float(max(1, num_training_steps - num_warmup_steps))
-        return max(0.0, 0.5 * (1.0 + math.cos(math.pi * float(num_cycles) * 2.0 * progress)))
-
-    return LambdaLR(optimizer, lr_lambda, last_epoch)
+    """Decrease to 0 along ``num_cycles`` periods of the cosine after warmup (0.5 is a half-cosine)."""
+    return get_cosine_schedule_with_min_lr(optimizer, num_warmup_steps, num_training_steps, 0.0, num_cycles, last_epoch)
 
 
 def get_cosine_schedule_with_min_lr(optimizer: Optimizer,
@@ -1374,40 +748,13 @@ def get_cosine_schedule_with_min_lr(optimizer: Optimizer,
                                     min_lr_ratio: float = 0.1,
                                     num_cycles: float = 0.5,
                                     last_epoch: int = -1) -> LambdaLR:
-    """
-    Create a schedule with a learning rate that decreases following the values of the cosine function between the
-    initial lr set in the optimizer to a minimum lr (min_lr_ratio * initial_lr), after a warmup period during which 
-    it increases linearly between 0 and the initial lr set in the optimizer.
+    """Same cosine as ``get_cosine_schedule_with_warmup``, clamped from below at ``min_lr_ratio * initial_lr``."""
 
-    Args:
-        optimizer ([`~torch.optim.Optimizer`]):
-            The optimizer for which to schedule the learning rate.
-        num_warmup_steps (`int`):
-            The number of steps for the warmup phase.
-        num_training_steps (`int`):
-            The total number of training steps.
-        min_lr_ratio (`float`, *optional*, defaults to 0.1):
-            The ratio of minimum learning rate to initial learning rate.
-        num_cycles (`float`, *optional*, defaults to 0.5):
-            The number of periods of the cosine function in a schedule.
-        last_epoch (`int`, *optional*, defaults to -1):
-            The index of the last epoch when resuming training.
+    def decay(current_step: int) -> float:
+        progress = _decay_progress(current_step, num_warmup_steps, num_training_steps)
+        return max(min_lr_ratio, 0.5 * (1.0 + math.cos(math.pi * float(num_cycles) * 2.0 * progress)))
 
-    Return:
-        `torch.optim.lr_scheduler.LambdaLR` with the appropriate schedule.
-    """
-
-    def lr_lambda(current_step):
-        if current_step < num_warmup_steps:
-            return float(current_step) / float(max(1, num_warmup_steps))
-        progress = float(current_step - num_warmup_steps) / float(max(1, num_training_steps - num_warmup_steps))
-        # Cosine decay from 1.0 to min_lr_ratio over num_cycles periods
-        # Use the same formula as standard cosine but ensure minimum is min_lr_ratio instead of 0
-        cosine_value = 0.5 * (1.0 + math.cos(math.pi * float(num_cycles) * 2.0 * progress))
-        # Ensure the value doesn't go below min_lr_ratio
-        return max(min_lr_ratio, cosine_value)
-
-    return LambdaLR(optimizer, lr_lambda, last_epoch)
+    return LambdaLR(optimizer, _with_warmup(num_warmup_steps, decay), last_epoch)
 
 
 def get_cosine_with_hard_restarts_schedule_with_warmup(optimizer: Optimizer,
@@ -1415,36 +762,15 @@ def get_cosine_with_hard_restarts_schedule_with_warmup(optimizer: Optimizer,
                                                        num_training_steps: int,
                                                        num_cycles: int = 1,
                                                        last_epoch: int = -1) -> LambdaLR:
-    """
-    Create a schedule with a learning rate that decreases following the values of the cosine function between the
-    initial lr set in the optimizer to 0, with several hard restarts, after a warmup period during which it increases
-    linearly between 0 and the initial lr set in the optimizer.
+    """Decrease from the initial lr to 0 along a cosine ``num_cycles`` times after warmup, with hard restarts."""
 
-    Args:
-        optimizer ([`~torch.optim.Optimizer`]):
-            The optimizer for which to schedule the learning rate.
-        num_warmup_steps (`int`):
-            The number of steps for the warmup phase.
-        num_training_steps (`int`):
-            The total number of training steps.
-        num_cycles (`int`, *optional*, defaults to 1):
-            The number of hard restarts to use.
-        last_epoch (`int`, *optional*, defaults to -1):
-            The index of the last epoch when resuming training.
-
-    Return:
-        `torch.optim.lr_scheduler.LambdaLR` with the appropriate schedule.
-    """
-
-    def lr_lambda(current_step):
-        if current_step < num_warmup_steps:
-            return float(current_step) / float(max(1, num_warmup_steps))
-        progress = float(current_step - num_warmup_steps) / float(max(1, num_training_steps - num_warmup_steps))
+    def decay(current_step: int) -> float:
+        progress = _decay_progress(current_step, num_warmup_steps, num_training_steps)
         if progress >= 1.0:
             return 0.0
         return max(0.0, 0.5 * (1.0 + math.cos(math.pi * ((float(num_cycles) * progress) % 1.0))))
 
-    return LambdaLR(optimizer, lr_lambda, last_epoch)
+    return LambdaLR(optimizer, _with_warmup(num_warmup_steps, decay), last_epoch)
 
 
 def get_polynomial_decay_schedule_with_warmup(
@@ -1456,50 +782,24 @@ def get_polynomial_decay_schedule_with_warmup(
     last_epoch: int = -1,
 ) -> LambdaLR:
     """
-    Create a schedule with a learning rate that decreases as a polynomial decay from the initial lr set in the
-    optimizer to end lr defined by *lr_end*, after a warmup period during which it increases linearly from 0 to the
-    initial lr set in the optimizer.
-
-    Args:
-        optimizer ([`~torch.optim.Optimizer`]):
-            The optimizer for which to schedule the learning rate.
-        num_warmup_steps (`int`):
-            The number of steps for the warmup phase.
-        num_training_steps (`int`):
-            The total number of training steps.
-        lr_end (`float`, *optional*, defaults to 1e-7):
-            The end LR.
-        power (`float`, *optional*, defaults to 1.0):
-            Power factor.
-        last_epoch (`int`, *optional*, defaults to -1):
-            The index of the last epoch when resuming training.
+    Decrease as a polynomial from the initial lr to ``lr_end`` after warmup.
 
     Note: *power* defaults to 1.0 as in the fairseq implementation, which in turn is based on the original BERT
     implementation at
     https://github.com/google-research/bert/blob/f39e881b169b9d53bea03d2d341b31707a6c052b/optimization.py#L37
-
-    Return:
-        `torch.optim.lr_scheduler.LambdaLR` with the appropriate schedule.
-
     """
-
     lr_init = optimizer.defaults["lr"]
     if not (lr_init > lr_end):
         raise ValueError(f"lr_end ({lr_end}) must be smaller than initial lr ({lr_init})")
 
-    def lr_lambda(current_step: int):
-        if current_step < num_warmup_steps:
-            return float(current_step) / float(max(1, num_warmup_steps))
-        elif current_step > num_training_steps:
-            return lr_end / lr_init  # as LambdaLR multiplies by lr_init
-        else:
-            lr_range = lr_init - lr_end
-            decay_steps = num_training_steps - num_warmup_steps
-            pct_remaining = 1 - (current_step - num_warmup_steps) / decay_steps
-            decay = lr_range * pct_remaining**power + lr_end
-            return decay / lr_init  # as LambdaLR multiplies by lr_init
+    # Divided by lr_init because LambdaLR multiplies by it.
+    def decay(current_step: int) -> float:
+        if current_step > num_training_steps:
+            return lr_end / lr_init
+        pct_remaining = 1 - (current_step - num_warmup_steps) / (num_training_steps - num_warmup_steps)
+        return ((lr_init - lr_end) * pct_remaining**power + lr_end) / lr_init
 
-    return LambdaLR(optimizer, lr_lambda, last_epoch)
+    return LambdaLR(optimizer, _with_warmup(num_warmup_steps, decay), last_epoch)
 
 
 # Type alias for scheduler functions
@@ -1531,88 +831,40 @@ def get_scheduler(
     """
     Unified API to get any scheduler from its name.
 
-    Args:
-        name (`str` or `SchedulerType`):
-            The name of the scheduler to use.
-        optimizer (`torch.optim.Optimizer`):
-            The optimizer that will be used during training.
-        step_rules (`str`, *optional*):
-            A string representing the step rules to use. This is only used by the `PIECEWISE_CONSTANT` scheduler.
-        num_warmup_steps (`int`, *optional*):
-            The number of warmup steps to do. This is not required by all schedulers (hence the argument being
-            optional), the function will raise an error if it's unset and the scheduler type requires it.
-        num_training_steps (`int``, *optional*):
-            The number of training steps to do. This is not required by all schedulers (hence the argument being
-            optional), the function will raise an error if it's unset and the scheduler type requires it.
-        num_cycles (`int`, *optional*):
-            The number of hard restarts used in `COSINE_WITH_RESTARTS` scheduler.
-        power (`float`, *optional*, defaults to 1.0):
-            Power factor. See `POLYNOMIAL` scheduler
-        min_lr_ratio (`float`, *optional*, defaults to 0.1):
-            The ratio of minimum learning rate to initial learning rate. Used in `COSINE_WITH_MIN_LR` scheduler.
-        last_epoch (`int`, *optional*, defaults to -1):
-            The index of the last epoch when resuming training.
+    Only some schedulers use the options: ``step_rules`` is for PIECEWISE_CONSTANT, ``num_cycles`` for
+    COSINE_WITH_RESTARTS, ``power`` for POLYNOMIAL and ``min_lr_ratio`` for COSINE_WITH_MIN_LR.
     """
     name = SchedulerType(name)
     schedule_func = TYPE_TO_SCHEDULER_FUNCTION[name]
     if name == SchedulerType.CONSTANT:
         return schedule_func(optimizer, last_epoch=last_epoch)
-
     if name == SchedulerType.PIECEWISE_CONSTANT:
         return schedule_func(optimizer, step_rules=step_rules, last_epoch=last_epoch)
 
-    # All other schedulers require `num_warmup_steps`
     if num_warmup_steps is None:
         raise ValueError(f"{name} requires `num_warmup_steps`, please provide that argument.")
-
     if name == SchedulerType.CONSTANT_WITH_WARMUP:
         return schedule_func(optimizer, num_warmup_steps=num_warmup_steps, last_epoch=last_epoch)
 
-    # All other schedulers require `num_training_steps`
     if num_training_steps is None:
         raise ValueError(f"{name} requires `num_training_steps`, please provide that argument.")
-
+    options: dict[str, Any] = {}
     if name == SchedulerType.COSINE_WITH_RESTARTS:
-        return schedule_func(
-            optimizer,
-            num_warmup_steps=num_warmup_steps,
-            num_training_steps=num_training_steps,
-            num_cycles=num_cycles,
-            last_epoch=last_epoch,
-        )
-
-    if name == SchedulerType.POLYNOMIAL:
-        return schedule_func(
-            optimizer,
-            num_warmup_steps=num_warmup_steps,
-            num_training_steps=num_training_steps,
-            power=power,
-            last_epoch=last_epoch,
-        )
-
-    if name == SchedulerType.COSINE_WITH_MIN_LR:
-        return schedule_func(
-            optimizer,
-            num_warmup_steps=num_warmup_steps,
-            num_training_steps=num_training_steps,
-            min_lr_ratio=min_lr_ratio,
-            last_epoch=last_epoch,
-        )
-
+        options["num_cycles"] = num_cycles
+    elif name == SchedulerType.POLYNOMIAL:
+        options["power"] = power
+    elif name == SchedulerType.COSINE_WITH_MIN_LR:
+        options["min_lr_ratio"] = min_lr_ratio
     return schedule_func(optimizer,
                          num_warmup_steps=num_warmup_steps,
                          num_training_steps=num_training_steps,
-                         last_epoch=last_epoch)
-
-
-def _local_numel(p: torch.Tensor) -> int:
-    if hasattr(p, "to_local"):
-        return p.to_local().numel()
-    return p.numel()
+                         last_epoch=last_epoch,
+                         **options)
 
 
 def count_trainable(model: torch.nn.Module) -> int:
-    return sum(_local_numel(p) for p in model.parameters() if p.requires_grad)
+    """Number of trainable elements held by this rank."""
+    return sum((p.to_local() if hasattr(p, "to_local") else p).numel() for p in model.parameters() if p.requires_grad)
 
 
 class EMA_FSDP:
@@ -1630,11 +882,6 @@ class EMA_FSDP:
       with ema.apply_to_model(model):
           with torch.no_grad():
               y_teacher = model(...)
-
-    Usage (rank0_full for export):
-      ema = EMA_FSDP(model, decay=0.999, mode="rank0_full")
-      ema.update(model)
-      ema.state_dict()  # on rank 0
     """
 
     def __init__(self, module, decay: float = 0.999, mode: str = "local_shard"):
@@ -1680,56 +927,44 @@ class EMA_FSDP:
     def _init_shadow(self, module):
         if self.mode == "rank0_full":
             cpu_state = gather_state_dict_on_cpu_rank0(module, device=None)
-            if self.rank == 0:
-                self.shadow = {k: v.detach().clone().float().cpu() for k, v in cpu_state.items()}
-            else:
-                self.shadow = {}
+            self.shadow = {k: v.detach().clone().float().cpu() for k, v in cpu_state.items()} if self.rank == 0 else {}
             return
 
-        # local_shard: maintain EMA of local shards for requires_grad params.
         # Shadow keys use canonical names so EMA state stays loadable when the
         # activation checkpointing policy changes between runs.
         self.shadow = {}
         self._shard_specs = {}
         for name, p in module.named_parameters():
-            if not p.requires_grad:
-                continue
-            name = canonical_param_name(name)
-            local = self._to_local_tensor(p.detach())
-            self.shadow[name] = local.clone().float().cpu()
-            self._shard_specs[name] = self._shard_spec(p)
+            if p.requires_grad:
+                name = canonical_param_name(name)
+                self.shadow[name] = self._to_local_tensor(p.detach()).clone().float().cpu()
+                self._shard_specs[name] = self._shard_spec(p)
+
+    def _blend(self, name: str, value: torch.Tensor) -> None:
+        value = value.detach().float().cpu()
+        if name in self.shadow:
+            self.shadow[name].mul_(self.decay).add_(value, alpha=1.0 - self.decay)
+        else:
+            self.shadow[name] = value.clone()
 
     @torch.no_grad()
     def update(self, module):
-        d = self.decay
         if self.mode == "rank0_full":
-            if self.rank != 0:
-                return
-            cpu_state = gather_state_dict_on_cpu_rank0(module, device=None)
-            for n, v in cpu_state.items():
-                v_cpu = v.detach().float().cpu()
-                if n not in self.shadow:
-                    self.shadow[n] = v_cpu.clone()
-                else:
-                    self.shadow[n].mul_(d).add_(v_cpu, alpha=1.0 - d)
+            if self.rank == 0:
+                for name, value in gather_state_dict_on_cpu_rank0(module, device=None).items():
+                    self._blend(name, value)
             return
 
-        # local_shard: update local shard EMA on every rank
         for name, p in module.named_parameters():
-            if not p.requires_grad:
-                continue
-            name = canonical_param_name(name)
-            local = self._to_local_tensor(p.detach())
-            v_cpu = local.float().cpu()
-            if name not in self.shadow:
-                self.shadow[name] = v_cpu.clone()
-                self._shard_specs[name] = self._shard_spec(p)
-            else:
-                self.shadow[name].mul_(d).add_(v_cpu, alpha=1.0 - d)
+            if p.requires_grad:
+                name = canonical_param_name(name)
+                if name not in self.shadow:
+                    self._shard_specs[name] = self._shard_spec(p)
+                self._blend(name, self._to_local_tensor(p.detach()))
 
     def state_dict(self) -> dict[str, torch.Tensor]:
-        if self.mode == "rank0_full":
-            return {k: v.clone() for k, v in self.shadow.items()} if self.rank == 0 else {}
+        if self.mode == "rank0_full" and self.rank != 0:
+            return {}
         return {k: v.clone() for k, v in self.shadow.items()}
 
     def dcp_state_dict(self) -> dict[str, torch.Tensor]:
@@ -1780,6 +1015,12 @@ class EMA_FSDP:
             self.module = module
             self.saved: dict[str, torch.Tensor] = {}
 
+        @staticmethod
+        def _copy_shard(p_local: torch.Tensor, source: torch.Tensor | None) -> None:
+            # Shard shapes can differ (e.g., empty shard here); leave the parameter alone then.
+            if source is not None and source.numel() == p_local.numel():
+                p_local.copy_(source.to(dtype=p_local.dtype, device=p_local.device))
+
         def __enter__(self):
             if self.ema.mode != "local_shard":
                 raise RuntimeError("EMA apply_to_model is only supported for mode='local_shard'")
@@ -1787,32 +1028,17 @@ class EMA_FSDP:
                 for name, p in self.module.named_parameters():
                     if not p.requires_grad:
                         continue
-                    # Save local shard
                     p_local = EMA_FSDP._to_local_tensor(p.detach())
-                    if p_local.numel() == 0:
-                        # Nothing to swap on this rank for this param
-                        continue
-                    self.saved[name] = p_local.clone().to("cpu")
-                    ema_cpu = self.ema.shadow.get(canonical_param_name(name))
-                    if ema_cpu is not None:
-                        if ema_cpu.numel() != p_local.numel():
-                            # Shard shape mismatch (e.g., empty shard here), skip
-                            continue
-                        # Copy EMA shard into local param shard
-                        p_local.copy_(ema_cpu.to(dtype=p_local.dtype, device=p_local.device))
+                    if p_local.numel() > 0:
+                        self.saved[name] = p_local.clone().to("cpu")
+                        self._copy_shard(p_local, self.ema.shadow.get(canonical_param_name(name)))
             return self.module
 
         def __exit__(self, exc_type, exc, tb):
             with torch.no_grad():
                 for name, p in self.module.named_parameters():
                     if name in self.saved:
-                        p_local = EMA_FSDP._to_local_tensor(p.detach())
-                        if p_local.numel() == 0:
-                            continue
-                        saved_local = self.saved[name]
-                        if saved_local.numel() != p_local.numel():
-                            continue
-                        p_local.copy_(saved_local.to(dtype=p_local.dtype, device=p_local.device))
+                        self._copy_shard(EMA_FSDP._to_local_tensor(p.detach()), self.saved[name])
             self.saved.clear()
             return False
 

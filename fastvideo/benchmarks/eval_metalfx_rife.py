@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import time
 from pathlib import Path
@@ -18,20 +19,18 @@ from types import SimpleNamespace
 import imageio.v2 as imageio
 import numpy as np
 
-from examples.inference.basic.mlx_wan_prompt_to_video import encode_prompt, make_rotary_embeddings
-from fastvideo.benchmarks.mlx_fastwan_bench import _generate_cell, _ms_ssim
+from fastvideo.benchmarks.mlx_fastwan_bench import (
+    _apply_runtime_limits,
+    _diffusion_inputs,
+    _encode_prompt,
+    _generate_cell,
+    _ms_ssim,
+)
 from fastvideo.mlx_runtime.rife_interp import RIFEBackendError, interpolate, load_model
-from fastvideo.mlx_runtime.memory import add_memory_limit_args, apply_memory_limits
+from fastvideo.mlx_runtime.memory import add_memory_limit_args
 
 FOX_PROMPT = "A fox runs through a misty pine forest, leaves kicking up behind it."
 DEFAULT_MODEL_ROOT = Path("/Users/aryank/models/qad_int8_v2")
-
-
-def _parse_timesteps(raw: str) -> list[int]:
-    timesteps = [int(part.strip()) for part in raw.split(",") if part.strip()]
-    if not timesteps:
-        raise SystemExit("No DMD timesteps parsed from --dmd-denoising-steps")
-    return timesteps
 
 
 def _read_video(path: Path) -> list[np.ndarray]:
@@ -58,97 +57,33 @@ def _copy_video(src: Path, dst: Path) -> Path:
     return dst
 
 
-def _make_generation_inputs(args, num_frames: int):
-    import mlx.core as mx
-    import torch
-
-    config_path = args.model_root / "transformer" / "config.json"
-    checkpoint_path = args.model_root / "transformer" / "diffusion_pytorch_model.safetensors"
-    if not config_path.is_file():
-        raise SystemExit(f"Missing DiT config: {config_path}")
-    if not checkpoint_path.is_file():
-        raise SystemExit(f"Missing DiT checkpoint: {checkpoint_path}")
-
-    config = json.loads(config_path.read_text())
-    latent_frames = (num_frames - 1) // 4 + 1
-    latent_height = args.height // 8
-    latent_width = args.width // 8
-    freqs_cis = make_rotary_embeddings(
-        config,
-        latent_frames=latent_frames,
-        latent_height=latent_height,
-        latent_width=latent_width,
-    )
-
-    generator = torch.Generator(device="cpu").manual_seed(args.seed)
-    latents_seed = torch.randn(
-        (1, int(config["in_channels"]), latent_frames, latent_height, latent_width),
-        generator=generator,
-        dtype=torch.float32,
-    ).numpy()
-    timesteps = _parse_timesteps(args.dmd_denoising_steps)
-    renoise_by_step = [
-        torch.randn(latents_seed.shape, generator=generator, dtype=torch.float32).numpy()
-        for _ in range(max(0,
-                           len(timesteps) - 1))
-    ]
-    prompt_embeds = encode_prompt(
-        model_root=args.model_root,
-        prompt=args.prompt,
-        max_sequence_length=args.max_sequence_length,
-        device_arg=args.torch_device,
-        dtype_arg=args.torch_dtype,
-    )
-    return {
-        "checkpoint_path": checkpoint_path,
-        "config_path": config_path,
-        "encoder_hidden_states": mx.array(prompt_embeds.numpy()),
-        "freqs_cis": freqs_cis,
-        "timesteps": timesteps,
-        "latents_seed": latents_seed,
-        "renoise_by_step": renoise_by_step,
-        "latent_frames": latent_frames,
-    }
-
-
 def _generate(args, num_frames: int):
+    import mlx.core as mx
+
+    transformer_dir = args.model_root / "transformer"
+    if not (transformer_dir / "config.json").is_file():
+        raise SystemExit(f"Missing DiT config: {transformer_dir / 'config.json'}")
+    if not (transformer_dir / "diffusion_pytorch_model.safetensors").is_file():
+        raise SystemExit(f"Missing DiT checkpoint: {transformer_dir / 'diffusion_pytorch_model.safetensors'}")
+    inputs = _diffusion_inputs(args, num_frames)
+    if not inputs["timesteps"]:
+        raise SystemExit("No DMD timesteps parsed from --dmd-denoising-steps")
+    encoder_hidden_states = _encode_prompt(args, args.prompt, mx)
+
     cell_args = SimpleNamespace(
-        model_root=args.model_root,
-        height=args.height,
-        width=args.width,
+        **vars(args),
         num_frames=num_frames,
-        fps=args.fps,
-        flow_shift=args.flow_shift,
-        torch_device=args.torch_device,
-        torch_dtype=args.torch_dtype,
-        taehv_source_path=args.taehv_source_path,
-        taehv_checkpoint_path=args.taehv_checkpoint_path,
-        taehv_parallel=args.taehv_parallel,
-        mlx_checkpoint_cache=args.mlx_checkpoint_cache,
-        mlx_memory_limit_gib=args.mlx_memory_limit_gib,
-        mlx_cache_limit_gib=args.mlx_cache_limit_gib,
-        mlx_disable_cache=args.mlx_disable_cache,
-        mlx_wired_limit_gib=args.mlx_wired_limit_gib,
-        torch_mps_high_watermark_ratio=args.torch_mps_high_watermark_ratio,
-        torch_mps_low_watermark_ratio=args.torch_mps_low_watermark_ratio,
         benchmark_preset="metalfx-rife",
         current_prompt_id=f"fox-{num_frames}f",
         current_prompt=args.prompt,
-        output_dir=args.output_dir,
     )
-    inputs = _make_generation_inputs(args, num_frames)
-    print(f"=== generate: {num_frames} frames ({inputs['latent_frames']} latent frames) ===", flush=True)
+    print(f"=== generate: {num_frames} frames ({(num_frames - 1) // 4 + 1} latent frames) ===", flush=True)
     return _generate_cell(
         args=cell_args,
         mode=args.mode,
         decoder=args.decoder,
-        checkpoint_path=inputs["checkpoint_path"],
-        config_path=inputs["config_path"],
-        encoder_hidden_states=inputs["encoder_hidden_states"],
-        freqs_cis=inputs["freqs_cis"],
-        timesteps=inputs["timesteps"],
-        latents_seed=inputs["latents_seed"],
-        renoise_by_step=inputs["renoise_by_step"],
+        encoder_hidden_states=encoder_hidden_states,
+        **inputs,
     )
 
 
@@ -161,12 +96,11 @@ def _relative_to_output(path: Path, output_dir: Path) -> str:
 
 def _write_report(args, result: dict) -> Path:
     report_path = args.output_dir / "metalfx_rife_report.md"
-    rows = result["speed_rows"]
     table_lines = [
         "| path | denoise_s | decode_s | gen_total_s | rife_s | net_s | speedup_vs_81 |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    for row in rows:
+    for row in result["speed_rows"]:
         table_lines.append(
             "| {path} | {denoise_s:.3f} | {decode_s:.3f} | {gen_total_s:.3f} | {rife_s:.3f} | {net_s:.3f} | {speedup_vs_81:.3f}x |"
             .format(**row))
@@ -196,6 +130,20 @@ Raw metrics are in `{_relative_to_output(args.output_dir / 'metrics.json', args.
 """
     report_path.write_text(text)
     return report_path
+
+
+def _speed_row(path: str, denoise_s: float, decode_s: float, rife_s: float, baseline_s: float) -> dict:
+    gen_total_s = denoise_s + decode_s
+    net_s = gen_total_s + rife_s
+    return {
+        "path": path,
+        "denoise_s": denoise_s,
+        "decode_s": decode_s,
+        "gen_total_s": gen_total_s,
+        "rife_s": rife_s,
+        "net_s": net_s,
+        "speedup_vs_81": baseline_s / net_s,
+    }
 
 
 def main() -> None:
@@ -230,8 +178,6 @@ def main() -> None:
         raise SystemExit(
             "--reference-frames must equal (--reduced-frames - 1) * 2 + 1 for the default every-other-frame test")
     if args.compile:
-        import os
-
         os.environ["FASTVIDEO_MLX_COMPILE"] = "1"
 
     args.model_root = args.model_root.expanduser().resolve()
@@ -243,19 +189,8 @@ def main() -> None:
         args.mlx_checkpoint_cache = args.mlx_checkpoint_cache.expanduser().resolve()
 
     import mlx.core as mx
-    import torch
 
-    runtime_limits = apply_memory_limits(
-        mlx_memory_limit_gib=args.mlx_memory_limit_gib,
-        mlx_cache_limit_gib=args.mlx_cache_limit_gib,
-        mlx_disable_cache=args.mlx_disable_cache,
-        mlx_wired_limit_gib=args.mlx_wired_limit_gib,
-        torch_mps_high_watermark_ratio=args.torch_mps_high_watermark_ratio,
-        torch_mps_low_watermark_ratio=args.torch_mps_low_watermark_ratio,
-        mx_module=mx,
-    ).as_metrics()
-    mx.random.seed(args.seed)
-    torch.manual_seed(args.seed)
+    runtime_limits = _apply_runtime_limits(args, mx)
 
     reference_cell = _generate(args, args.reference_frames)
     reduced_cell = _generate(args, args.reduced_frames)
@@ -293,73 +228,36 @@ def main() -> None:
     generated41_rife_video = args.output_dir / "fox_generated41_rife81.mp4"
     _write_video(generated41_rife_video, generated41_rife_frames, args.fps)
 
-    direct_denoise_s = float(reference_cell.metrics["denoise_s"])
-    reduced_denoise_s = float(reduced_cell.metrics["denoise_s"])
-    direct_gen_total_s = float(reference_cell.metrics["denoise_s"]) + float(reference_cell.metrics["decode_s"])
-    reduced_gen_total_s = float(reduced_cell.metrics["denoise_s"]) + float(reduced_cell.metrics["decode_s"])
-    net_denoise_rife_s = reduced_denoise_s + generated41_rife_s
-    net_gen_rife_s = reduced_gen_total_s + generated41_rife_s
-
+    denoise_81, decode_81 = (float(reference_cell.metrics[key]) for key in ("denoise_s", "decode_s"))
+    denoise_41, decode_41 = (float(reduced_cell.metrics[key]) for key in ("denoise_s", "decode_s"))
+    speed_rows = [
+        _speed_row("generate_81", denoise_81, decode_81, 0.0, denoise_81 + decode_81),
+        _speed_row("generate_41_plus_rife81_denoise_only", denoise_41, 0.0, generated41_rife_s, denoise_81),
+        _speed_row("generate_41_plus_rife81_decode_included", denoise_41, decode_41, generated41_rife_s,
+                   denoise_81 + decode_81),
+    ]
+    videos = {
+        "reference": _relative_to_output(reference_video, args.output_dir),
+        "drop41_rife81": _relative_to_output(reconstructed_video, args.output_dir),
+        "generated41": _relative_to_output(generated41_video, args.output_dir),
+        "generated41_rife81": _relative_to_output(generated41_rife_video, args.output_dir),
+    }
+    rife_impl = "rife-mlx vendored at fastvideo/third_party/rife_mlx, weights mlx-community/RIFE-4.25"
     result = {
-        "prompt":
-        args.prompt,
-        "model_root":
-        str(args.model_root),
-        "rife_impl":
-        "rife-mlx vendored at fastvideo/third_party/rife_mlx, weights mlx-community/RIFE-4.25",
-        "runtime_limits":
-        runtime_limits,
-        "reference_frames":
-        len(reference_frames),
-        "reduced_frames":
-        len(generated41_frames),
-        "interpolated_frames":
-        len(generated41_rife_frames),
-        "reconstruction_ms_ssim":
-        reconstruction_ms_ssim,
-        "reconstruction_rife_s":
-        recon_rife_s,
-        "generated41_rife_s":
-        generated41_rife_s,
-        "reference_metrics":
-        reference_cell.metrics,
-        "reduced_metrics":
-        reduced_cell.metrics,
-        "speed_rows": [
-            {
-                "path": "generate_81",
-                "denoise_s": direct_denoise_s,
-                "decode_s": float(reference_cell.metrics["decode_s"]),
-                "gen_total_s": direct_gen_total_s,
-                "rife_s": 0.0,
-                "net_s": direct_gen_total_s,
-                "speedup_vs_81": 1.0,
-            },
-            {
-                "path": "generate_41_plus_rife81_denoise_only",
-                "denoise_s": reduced_denoise_s,
-                "decode_s": 0.0,
-                "gen_total_s": reduced_denoise_s,
-                "rife_s": generated41_rife_s,
-                "net_s": net_denoise_rife_s,
-                "speedup_vs_81": direct_denoise_s / net_denoise_rife_s,
-            },
-            {
-                "path": "generate_41_plus_rife81_decode_included",
-                "denoise_s": reduced_denoise_s,
-                "decode_s": float(reduced_cell.metrics["decode_s"]),
-                "gen_total_s": reduced_gen_total_s,
-                "rife_s": generated41_rife_s,
-                "net_s": net_gen_rife_s,
-                "speedup_vs_81": direct_gen_total_s / net_gen_rife_s,
-            },
-        ],
-        "videos": {
-            "reference": _relative_to_output(reference_video, args.output_dir),
-            "drop41_rife81": _relative_to_output(reconstructed_video, args.output_dir),
-            "generated41": _relative_to_output(generated41_video, args.output_dir),
-            "generated41_rife81": _relative_to_output(generated41_rife_video, args.output_dir),
-        },
+        "prompt": args.prompt,
+        "model_root": str(args.model_root),
+        "rife_impl": rife_impl,
+        "runtime_limits": runtime_limits,
+        "reference_frames": len(reference_frames),
+        "reduced_frames": len(generated41_frames),
+        "interpolated_frames": len(generated41_rife_frames),
+        "reconstruction_ms_ssim": reconstruction_ms_ssim,
+        "reconstruction_rife_s": recon_rife_s,
+        "generated41_rife_s": generated41_rife_s,
+        "reference_metrics": reference_cell.metrics,
+        "reduced_metrics": reduced_cell.metrics,
+        "speed_rows": speed_rows,
+        "videos": videos,
     }
     metrics_path = args.output_dir / "metrics.json"
     metrics_path.write_text(json.dumps(result, indent=2))

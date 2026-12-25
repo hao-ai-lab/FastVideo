@@ -93,124 +93,53 @@ class PipelineConfig:
     lucy_edit_task: bool = False
     boundary_ratio: float | None = None
 
-    # Compilation
-    # enable_torch_compile: bool = False
-
     @staticmethod
     def add_cli_args(parser: FlexibleArgumentParser, prefix: str = "") -> FlexibleArgumentParser:
         prefix_with_dot = f"{prefix}." if (prefix.strip() != "") else ""
 
+        def add(name: str, help_text: str, **kwargs: Any) -> None:
+            parser.add_argument(f"--{prefix_with_dot}{name.replace('_', '-')}",
+                                dest=f"{prefix_with_dot.replace('-', '_')}{name}",
+                                help=help_text,
+                                **kwargs)
+
+        precision: dict[str, Any] = {"type": str, "choices": ["fp32", "fp16", "bf16"]}
+
         # model_path will be conflicting with the model_path in FastVideoArgs,
         # so we add it separately if prefix is not empty
         if prefix_with_dot != "":
-            parser.add_argument(
-                f"--{prefix_with_dot}model-path",
-                type=str,
-                dest=f"{prefix_with_dot.replace('-', '_')}model_path",
-                default=PipelineConfig.model_path,
-                help="Path to the pretrained model",
-            )
+            add("model_path", "Path to the pretrained model", type=str, default=PipelineConfig.model_path)
 
-        parser.add_argument(
-            f"--{prefix_with_dot}pipeline-config-path",
+        add("pipeline_config_path",
+            "Path to the pipeline config",
             type=str,
-            dest=f"{prefix_with_dot.replace('-', '_')}pipeline_config_path",
-            default=PipelineConfig.pipeline_config_path,
-            help="Path to the pipeline config",
-        )
-        parser.add_argument(
-            f"--{prefix_with_dot}embedded-cfg-scale",
-            type=float,
-            dest=f"{prefix_with_dot.replace('-', '_')}embedded_cfg_scale",
-            default=PipelineConfig.embedded_cfg_scale,
-            help="Embedded CFG scale",
-        )
-        parser.add_argument(
-            f"--{prefix_with_dot}flow-shift",
-            type=float,
-            dest=f"{prefix_with_dot.replace('-', '_')}flow_shift",
-            default=PipelineConfig.flow_shift,
-            help="Flow shift parameter",
-        )
-
-        # DiT configuration
-        parser.add_argument(
-            f"--{prefix_with_dot}dit-precision",
-            type=str,
-            dest=f"{prefix_with_dot.replace('-', '_')}dit_precision",
-            default=PipelineConfig.dit_precision,
-            choices=["fp32", "fp16", "bf16"],
-            help="Precision for the DiT model",
-        )
-
-        # VAE configuration
-        parser.add_argument(
-            f"--{prefix_with_dot}vae-precision",
-            type=str,
-            dest=f"{prefix_with_dot.replace('-', '_')}vae_precision",
-            default=PipelineConfig.vae_precision,
-            choices=["fp32", "fp16", "bf16"],
-            help="Precision for VAE",
-        )
-        parser.add_argument(
-            f"--{prefix_with_dot}vae-decode-precision",
-            type=str,
-            dest=f"{prefix_with_dot.replace('-', '_')}vae_decode_precision",
+            default=PipelineConfig.pipeline_config_path)
+        add("embedded_cfg_scale", "Embedded CFG scale", type=float, default=PipelineConfig.embedded_cfg_scale)
+        add("flow_shift", "Flow shift parameter", type=float, default=PipelineConfig.flow_shift)
+        add("dit_precision", "Precision for the DiT model", default=PipelineConfig.dit_precision, **precision)
+        add("vae_precision", "Precision for VAE", default=PipelineConfig.vae_precision, **precision)
+        add("vae_decode_precision",
+            "Optional decode-only VAE precision override (falls back to --vae-precision when unset)",
             default=PipelineConfig.vae_decode_precision,
-            choices=["fp32", "fp16", "bf16"],
-            help="Optional decode-only VAE precision override (falls back to "
-            "--vae-precision when unset)",
-        )
-        parser.add_argument(
-            f"--{prefix_with_dot}vae-tiling",
-            action=StoreBoolean,
-            dest=f"{prefix_with_dot.replace('-', '_')}vae_tiling",
-            default=PipelineConfig.vae_tiling,
-            help="Enable VAE tiling",
-        )
-        parser.add_argument(
-            f"--{prefix_with_dot}vae-sp",
-            action=StoreBoolean,
-            dest=f"{prefix_with_dot.replace('-', '_')}vae_sp",
-            help="Enable VAE spatial parallelism",
-        )
-
-        # Text encoder configuration
-        parser.add_argument(
-            f"--{prefix_with_dot}text-encoder-precisions",
+            **precision)
+        add("vae_tiling", "Enable VAE tiling", action=StoreBoolean, default=PipelineConfig.vae_tiling)
+        add("vae_sp", "Enable VAE spatial parallelism", action=StoreBoolean)
+        add("text_encoder_precisions",
+            "Precision for each text encoder",
             nargs="+",
-            type=str,
-            dest=f"{prefix_with_dot.replace('-', '_')}text_encoder_precisions",
             default=PipelineConfig.DEFAULT_TEXT_ENCODER_PRECISIONS,
-            choices=["fp32", "fp16", "bf16"],
-            help="Precision for each text encoder",
-        )
-
-        # Image encoder configuration
-        parser.add_argument(
-            f"--{prefix_with_dot}image-encoder-precision",
-            type=str,
-            dest=f"{prefix_with_dot.replace('-', '_')}image_encoder_precision",
+            **precision)
+        add("image_encoder_precision",
+            "Precision for image encoder",
             default=PipelineConfig.image_encoder_precision,
-            choices=["fp32", "fp16", "bf16"],
-            help="Precision for image encoder",
-        )
-        # DMD parameters
-        parser.add_argument(
-            f"--{prefix_with_dot}dmd-denoising-steps",
+            **precision)
+        add("dmd_denoising_steps",
+            "Comma-separated list of denoising steps (e.g., '1000,757,522')",
             type=parse_int_list,
-            default=PipelineConfig.dmd_denoising_steps,
-            help="Comma-separated list of denoising steps (e.g., '1000,757,522')",
-        )
+            default=PipelineConfig.dmd_denoising_steps)
 
-        # Add VAE configuration arguments
-        from fastvideo.configs.models.vaes.base import VAEConfig
         VAEConfig.add_cli_args(parser, prefix=f"{prefix_with_dot}vae-config")
-
-        # Add DiT configuration arguments
-        from fastvideo.configs.models.dits.base import DiTConfig
         DiTConfig.add_cli_args(parser, prefix=f"{prefix_with_dot}dit-config")
-
         return parser
 
     def update_config_from_dict(self, args: dict[str, Any], prefix: str = "") -> None:
@@ -309,28 +238,19 @@ class PipelineConfig:
         return sampling_param
 
     def dump_to_json(self, file_path: str):
-        output_dict = shallow_asdict(self)
-        del_keys = []
-        for key, value in output_dict.items():
-            if isinstance(value, ModelConfig):
-                model_dict = asdict(value)
-                # Model Arch Config should be hidden away from the users
-                model_dict.pop("arch_config")
-                output_dict[key] = model_dict
-            elif isinstance(value, tuple) and all(isinstance(v, ModelConfig) for v in value):
-                model_dicts = []
-                for v in value:
-                    model_dict = asdict(v)
-                    # Model Arch Config should be hidden away from the users
-                    model_dict.pop("arch_config")
-                    model_dicts.append(model_dict)
-                output_dict[key] = model_dicts
-            elif isinstance(value, tuple) and all(callable(f) for f in value):
-                # Skip dumping functions
-                del_keys.append(key)
 
-        for key in del_keys:
-            output_dict.pop(key, None)
+        def dump_model(config: ModelConfig) -> dict[str, Any]:
+            # Model Arch Config should be hidden away from the users
+            return {key: value for key, value in asdict(config).items() if key != "arch_config"}
+
+        output_dict: dict[str, Any] = {}
+        for key, value in shallow_asdict(self).items():
+            if isinstance(value, ModelConfig):
+                output_dict[key] = dump_model(value)
+            elif isinstance(value, tuple) and all(isinstance(v, ModelConfig) for v in value):
+                output_dict[key] = [dump_model(v) for v in value]
+            elif not (isinstance(value, tuple) and all(callable(f) for f in value)):  # skip dumping functions
+                output_dict[key] = value
 
         with open(file_path, "w") as f:
             json.dump(output_dict, f, indent=2)

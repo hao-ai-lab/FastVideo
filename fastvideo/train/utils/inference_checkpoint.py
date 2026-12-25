@@ -8,15 +8,14 @@ in memory: rank 0 reads one bounded shard at a time from an already-complete
 role/module-only DCP checkpoint and publishes an immutable inference directory
 with an atomic rename.
 
-The manager-facing entry point is :func:`export_inference_checkpoint`; the
-lower-level :func:`export_inference_checkpoint_from_dcp` exposes the same
-rank-0-only conversion with a run-root destination. The checkpoint manager
-owns distributed coordination around the temporary DCP save and local export.
+The checkpoint manager calls :func:`export_inference_checkpoint` and owns
+distributed coordination around the temporary DCP save and local export.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -37,6 +36,8 @@ DEFAULT_MAX_SHARD_SIZE_BYTES = 5 * 1024**3
 _FORMAT_VERSION = 1
 # The sampling contract a model may declare for its export (FastH3 PDD students).
 INFERENCE_CONTRACT_FILE = "fastvideo_inference.json"
+_MODEL_INDEX_FILES = ("model_index.json", "modular_model_index.json")
+_WEIGHT_INDEX_FILE = "diffusion_pytorch_model.safetensors.index.json"
 _ALLOWED_NATIVE_EXTRA_KEYS = (re.compile(r"(?:^|\.)attn\.to_gate_compress\.weight$"), )
 _CHECKPOINT_WRAPPER_SEGMENT = "_checkpoint_wrapped_module"
 _SAFETENSORS_FLOAT_DTYPES = frozenset({"F64", "F32", "F16", "BF16", "F8_E4M3", "F8_E5M2"})
@@ -47,6 +48,8 @@ _TORCH_DTYPE_TO_SAFETENSORS = {
     torch.bfloat16: "BF16",
 }
 
+ExpectedShapeOverride = Callable[[str, tuple[int, ...]], tuple[int, ...]]
+
 
 class InferenceCheckpointExportError(RuntimeError):
     """The model-only checkpoint could not be exported safely."""
@@ -56,51 +59,58 @@ class UnsupportedMergedReverseMappingError(InferenceCheckpointExportError):
     """A fused training parameter would need to be split for inference."""
 
 
-def _is_allowed_native_extra(key: str) -> bool:
-    return any(pattern.search(key) for pattern in _ALLOWED_NATIVE_EXTRA_KEYS)
-
-
-@dataclass(frozen=True, slots=True)
-class _TensorPlan:
-    checkpoint_key: str
-    internal_key: str
-    output_key: str
-    shape: tuple[int, ...]
-    source_dtype: torch.dtype
-    output_dtype: torch.dtype
-    output_nbytes: int
-    lora_a_checkpoint_key: str | None = None
-    lora_a_shape: tuple[int, ...] | None = None
-    lora_a_dtype: torch.dtype | None = None
-    lora_b_checkpoint_key: str | None = None
-    lora_b_shape: tuple[int, ...] | None = None
-    lora_b_dtype: torch.dtype | None = None
-    lora_scale: float | None = None
-    lora_wrapper: torch.nn.Module | None = None
-
-
 @dataclass(frozen=True, slots=True)
 class _LoraMergeSpec:
     """One training wrapper that must become a native inference weight."""
 
-    prefix: str
     wrapper: torch.nn.Module
-    base_weight_key: str
     lora_a_key: str
     lora_b_key: str
     scale: float
 
 
+@dataclass(frozen=True, slots=True)
+class _StagedTensor:
+    """One tensor to read from the DCP."""
+
+    key: str
+    shape: tuple[int, ...]
+    dtype: torch.dtype
+
+
+@dataclass(frozen=True, slots=True)
+class _TensorPlan:
+    source: _StagedTensor
+    internal_key: str
+    output_key: str
+    output_dtype: torch.dtype
+    output_nbytes: int
+    # The merge spec with its staged A and B adapter weights.
+    lora: tuple[_LoraMergeSpec, _StagedTensor, _StagedTensor] | None
+
+
 def _rank() -> int:
-    if dist.is_available() and dist.is_initialized():
-        return int(dist.get_rank())
-    return 0
+    return int(dist.get_rank()) if dist.is_available() and dist.is_initialized() else 0
+
+
+def _is_allowed_native_extra(key: str) -> bool:
+    return any(pattern.search(key) for pattern in _ALLOWED_NATIVE_EXTRA_KEYS)
+
+
+def _read_json(path: Path, error: str) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise InferenceCheckpointExportError(f"{error}: {path}") from exc
+
+
+def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def _normalize_output_dtype(dtype: torch.dtype | str) -> torch.dtype:
     if isinstance(dtype, str):
-        name = dtype.removeprefix("torch.")
-        resolved = getattr(torch, name, None)
+        resolved = getattr(torch, dtype.removeprefix("torch."), None)
         if not isinstance(resolved, torch.dtype):
             raise ValueError(f"Unsupported inference checkpoint dtype: {dtype!r}")
         dtype = resolved
@@ -120,9 +130,6 @@ def _resolve_dcp_dir(checkpoint: str | os.PathLike[str]) -> Path:
     if not (path / ".metadata").is_file():
         raise FileNotFoundError(f"Incomplete inference checkpoint DCP (missing .metadata): {path}")
     return path
-
-
-ExpectedShapeOverride = Callable[[str, tuple[int, ...]], tuple[int, ...]]
 
 
 def _expected_export_shape(
@@ -185,28 +192,27 @@ def validate_complete_inference_checkpoint(
         raise InferenceCheckpointExportError(f"Cannot read inference completion marker: {complete_path}") from exc
     if complete_marker != "complete\n":
         raise InferenceCheckpointExportError(f"Invalid inference completion marker: {complete_path}")
-    try:
-        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise InferenceCheckpointExportError(
-            f"Invalid metadata for existing inference checkpoint: {metadata_path}") from exc
+    metadata = _read_json(metadata_path, "Invalid metadata for existing inference checkpoint")
     if (metadata.get("format_version") != _FORMAT_VERSION or metadata.get("kind") != "inference"
             or metadata.get("step") != step):
         raise InferenceCheckpointExportError(
             f"Existing inference checkpoint metadata does not match step={step}: {metadata_path}")
+
     role = metadata.get("role")
     dtype = metadata.get("dtype")
     if expected_role is not None and role != expected_role:
         raise InferenceCheckpointExportError(f"Inference checkpoint role {role!r} != requested {expected_role!r}")
     if not isinstance(role, str) or not role or "." in role or dtype not in {"bfloat16", "float16", "float32"}:
         raise InferenceCheckpointExportError(f"Inference checkpoint role/dtype metadata is invalid: {metadata_path}")
-    normalized_expected_dtype = (_normalize_output_dtype(expected_dtype) if expected_dtype is not None else None)
-    if normalized_expected_dtype is not None and dtype != str(normalized_expected_dtype).removeprefix("torch."):
-        raise InferenceCheckpointExportError(
-            f"Inference checkpoint dtype {dtype!r} does not match requested dtype "
-            f"{str(normalized_expected_dtype).removeprefix('torch.')!r}: {metadata_path}")
-    expected_safetensors_dtype = (_TORCH_DTYPE_TO_SAFETENSORS.get(normalized_expected_dtype)
-                                  if normalized_expected_dtype is not None else None)
+    expected_safetensors_dtype = None
+    if expected_dtype is not None:
+        requested_dtype = _normalize_output_dtype(expected_dtype)
+        requested_name = str(requested_dtype).removeprefix("torch.")
+        if dtype != requested_name:
+            raise InferenceCheckpointExportError(f"Inference checkpoint dtype {dtype!r} does not match requested dtype "
+                                                 f"{requested_name!r}: {metadata_path}")
+        expected_safetensors_dtype = _TORCH_DTYPE_TO_SAFETENSORS.get(requested_dtype)
+
     module_name = str(metadata.get("module") or "")
     if expected_module is not None and module_name != expected_module:
         raise InferenceCheckpointExportError(
@@ -215,24 +221,20 @@ def validate_complete_inference_checkpoint(
         raise InferenceCheckpointExportError(
             f"Inference checkpoint has an invalid module name {module_name!r}: {metadata_path}")
     module_dir = path / module_name
-    index_path = module_dir / "diffusion_pytorch_model.safetensors.index.json"
+    index_path = module_dir / _WEIGHT_INDEX_FILE
     if not index_path.is_file():
         raise InferenceCheckpointExportError(f"Inference checkpoint is missing its module index: {index_path}")
-    component_config_path = module_dir / "config.json"
-    if not component_config_path.is_file():
+    config_path = module_dir / "config.json"
+    if not config_path.is_file():
         raise InferenceCheckpointExportError(f"Inference checkpoint is missing its module config: {module_dir}")
     if expected_config_overrides is not None:
-        try:
-            component_config = json.loads(component_config_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        config = _read_json(config_path, "Invalid inference checkpoint component config")
+        if not isinstance(config, dict):
             raise InferenceCheckpointExportError(
-                f"Invalid inference checkpoint component config: {component_config_path}") from exc
-        if not isinstance(component_config, dict):
-            raise InferenceCheckpointExportError(
-                f"Inference checkpoint component config must be an object: {component_config_path}")
+                f"Inference checkpoint component config must be an object: {config_path}")
         mismatches = {
-            key: (component_config.get(key), value)
-            for key, value in expected_config_overrides.items() if component_config.get(key) != value
+            key: (config.get(key), value)
+            for key, value in expected_config_overrides.items() if config.get(key) != value
         }
         if mismatches:
             raise InferenceCheckpointExportError(
@@ -241,18 +243,13 @@ def validate_complete_inference_checkpoint(
         contract_path = path / INFERENCE_CONTRACT_FILE
         if contract_path.is_symlink():
             raise InferenceCheckpointExportError(f"Inference contract must belong to this checkpoint: {contract_path}")
-        try:
-            contract = json.loads(contract_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise InferenceCheckpointExportError(f"Missing or invalid inference contract: {contract_path}") from exc
+        contract = _read_json(contract_path, "Missing or invalid inference contract")
         if contract != dict(expected_inference_contract):
             raise InferenceCheckpointExportError(f"Inference contract differs from the requested one: {contract_path}")
-    if not any((path / name).is_file() for name in ("model_index.json", "modular_model_index.json")):
+    if not any((path / name).is_file() for name in _MODEL_INDEX_FILES):
         raise InferenceCheckpointExportError(f"Inference checkpoint is missing its model index: {path}")
-    try:
-        index = json.loads(index_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise InferenceCheckpointExportError(f"Invalid inference checkpoint index: {index_path}") from exc
+
+    index = _read_json(index_path, "Invalid inference checkpoint index")
     weight_map = index.get("weight_map")
     if not isinstance(weight_map, dict) or not weight_map:
         raise InferenceCheckpointExportError(f"Inference checkpoint index has no weight map: {index_path}")
@@ -270,10 +267,10 @@ def validate_complete_inference_checkpoint(
         raise InferenceCheckpointExportError(
             f"Inference checkpoint shards differ from its index under {module_dir}: "
             f"missing={sorted(expected_shards - actual_shards)} extra={sorted(actual_shards - expected_shards)}")
+
     shard_sizes: list[int] = []
     output_shapes: dict[str, tuple[int, ...]] = {}
-    for filename in sorted(expected_by_shard):
-        expected_keys = expected_by_shard[filename]
+    for filename, expected_keys in sorted(expected_by_shard.items()):
         shard_path = module_dir / filename
         try:
             with safe_open(str(shard_path), framework="pt", device="cpu") as handle:
@@ -296,6 +293,7 @@ def validate_complete_inference_checkpoint(
                 f"Inference checkpoint shard keys differ from its index for {shard_path}: "
                 f"missing={sorted(expected_keys - actual_keys)[:10]} extra={sorted(actual_keys - expected_keys)[:10]}")
         shard_sizes.append(shard_path.stat().st_size)
+
     if int(metadata.get("tensor_count", -1)) != len(weight_map):
         raise InferenceCheckpointExportError(
             f"Inference checkpoint tensor_count does not match its index: {metadata_path}")
@@ -314,8 +312,7 @@ def validate_complete_inference_checkpoint(
             or total_size != sum(logical_shard_sizes) or index_total_size != total_size):
         raise InferenceCheckpointExportError(
             f"Inference checkpoint logical shard sizes are inconsistent: {metadata_path}")
-    recorded_shard_sizes = metadata.get("shard_file_sizes")
-    if not isinstance(recorded_shard_sizes, list) or recorded_shard_sizes != shard_sizes:
+    if metadata.get("shard_file_sizes") != shard_sizes:
         raise InferenceCheckpointExportError(
             f"Inference checkpoint shard_file_sizes do not match files on disk: {metadata_path}")
 
@@ -324,47 +321,40 @@ def validate_complete_inference_checkpoint(
         raise InferenceCheckpointExportError(f"Inference checkpoint has no base_model_dir: {metadata_path}")
     base_shapes = _component_tensor_shapes(Path(base_model_dir) / module_name)
     for key, shape in output_shapes.items():
-        expected_shape = base_shapes.get(key)
-        if expected_shape is None:
+        if key not in base_shapes:
             if not _is_allowed_native_extra(key):
                 raise InferenceCheckpointExportError(
                     f"Inference checkpoint contains unknown non-native tensor {key!r}: {path}")
             continue
-        expected_shape, contract = _expected_export_shape(key, expected_shape, expected_shape_override)
+        expected_shape, contract_name = _expected_export_shape(key, base_shapes[key], expected_shape_override)
         if shape != expected_shape:
             raise InferenceCheckpointExportError(
-                f"Inference checkpoint tensor {key!r} shape {shape} != {contract} {expected_shape}")
-    missing_base_keys = set(base_shapes) - set(output_shapes)
+                f"Inference checkpoint tensor {key!r} shape {shape} != {contract_name} {expected_shape}")
+    _require_base_keys(base_shapes, output_shapes)
+    return path
+
+
+def _require_base_keys(base_shapes: Mapping[str, Any], output_keys: Any) -> None:
+    missing_base_keys = set(base_shapes) - set(output_keys)
     if missing_base_keys:
         raise InferenceCheckpointExportError(
             f"Inference checkpoint is missing {len(missing_base_keys)} base transformer tensors; "
             f"first={sorted(missing_base_keys)[:10]}")
-    return path
 
 
 def _component_tensor_shapes(module_dir: Path) -> dict[str, tuple[int, ...]]:
     """Read the base component's exact key/shape contract from safetensors headers."""
-    index_candidates = (
-        module_dir / "diffusion_pytorch_model.safetensors.index.json",
-        module_dir / "model.safetensors.index.json",
-    )
+    index_candidates = (module_dir / _WEIGHT_INDEX_FILE, module_dir / "model.safetensors.index.json")
     index_path = next((path for path in index_candidates if path.is_file()), None)
-    expected_files: set[str] | None = None
     indexed_keys: set[str] | None = None
     if index_path is not None:
-        try:
-            index = json.loads(index_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise InferenceCheckpointExportError(f"Invalid base transformer index: {index_path}") from exc
-        weight_map = index.get("weight_map")
+        weight_map = _read_json(index_path, "Invalid base transformer index").get("weight_map")
         if not isinstance(weight_map, dict) or not weight_map:
             raise InferenceCheckpointExportError(f"Base transformer index has no weight map: {index_path}")
         indexed_keys = set(weight_map)
-        expected_files = {str(filename) for filename in weight_map.values()}
-
-    files = sorted(module_dir.glob("*.safetensors"))
-    if expected_files is not None:
-        files = [module_dir / filename for filename in sorted(expected_files)]
+        files = [module_dir / filename for filename in sorted({str(filename) for filename in weight_map.values()})]
+    else:
+        files = sorted(module_dir.glob("*.safetensors"))
     if not files or any(not path.is_file() for path in files):
         raise InferenceCheckpointExportError(f"Base transformer safetensors are incomplete under {module_dir}")
 
@@ -388,20 +378,16 @@ def _component_tensor_shapes(module_dir: Path) -> dict[str, tuple[int, ...]]:
     return shapes
 
 
-def _canonical_state_prefix(module_name: str) -> str:
-    """Map module traversal names to checkpoint-wrapper-free state keys."""
-    return ".".join(segment for segment in module_name.split(".") if segment != _CHECKPOINT_WRAPPER_SEGMENT)
-
-
 def _lora_merge_specs(module: torch.nn.Module) -> dict[str, _LoraMergeSpec]:
-    """Describe every training LoRA wrapper without materializing its state."""
+    """Describe every training LoRA wrapper by base weight key, without materializing its state."""
     from fastvideo.layers.lora.linear import BaseLayerWithLoRA
 
     specs: dict[str, _LoraMergeSpec] = {}
     for module_name, child in module.named_modules():
         if not module_name or not isinstance(child, BaseLayerWithLoRA):
             continue
-        prefix = _canonical_state_prefix(module_name)
+        # State keys never contain the checkpoint-wrapper segment.
+        prefix = ".".join(segment for segment in module_name.split(".") if segment != _CHECKPOINT_WRAPPER_SEGMENT)
         if not prefix:
             raise InferenceCheckpointExportError(f"LoRA module {module_name!r} has an empty state prefix")
         base_weight_key = f"{prefix}.base_layer.weight"
@@ -414,9 +400,7 @@ def _lora_merge_specs(module: torch.nn.Module) -> dict[str, _LoraMergeSpec]:
             raise InferenceCheckpointExportError(f"LoRA module {prefix!r} has no adapter parameters")
         alpha = child.lora_alpha if child.lora_alpha is not None else rank
         specs[base_weight_key] = _LoraMergeSpec(
-            prefix=prefix,
             wrapper=child,
-            base_weight_key=base_weight_key,
             lora_a_key=f"{prefix}.lora_A",
             lora_b_key=f"{prefix}.lora_B",
             scale=(float(alpha) / float(rank)) * float(child.lora_strength),
@@ -424,18 +408,13 @@ def _lora_merge_specs(module: torch.nn.Module) -> dict[str, _LoraMergeSpec]:
     return specs
 
 
-def _mapping_output_key(
-    internal_key: str,
-    reverse_mapping: Mapping[str, Any],
-    *,
-    native_fallback_key: str | None = None,
-) -> str:
+def _mapping_output_key(internal_key: str, reverse_mapping: Mapping[str, Any], *, native_fallback_key: str) -> str:
     entry = reverse_mapping.get(internal_key)
     if entry is None:
         # FastVideo-native additions such as MiniMax-H3's learned
         # ``attn.to_gate_compress`` VSA parameters intentionally have no key in
         # the base checkpoint.  The component loader accepts their native name.
-        return native_fallback_key or internal_key
+        return native_fallback_key
     if not isinstance(entry, tuple | list) or len(entry) != 3:
         raise InferenceCheckpointExportError(f"Invalid reverse mapping for {internal_key!r}: expected "
                                              "(output_key, merge_index, num_params_to_merge)")
@@ -451,10 +430,12 @@ def _mapping_output_key(
     return output_key
 
 
-def _tensor_output_dtype(source_dtype: torch.dtype, configured_dtype: torch.dtype) -> torch.dtype:
-    if torch.empty((), dtype=source_dtype).is_floating_point():
-        return configured_dtype
-    return source_dtype
+def _staged_tensor(key: str, tensor_metadata: Any, error: str) -> _StagedTensor:
+    shape = getattr(tensor_metadata, "size", None)
+    dtype = getattr(getattr(tensor_metadata, "properties", None), "dtype", None)
+    if shape is None or not isinstance(dtype, torch.dtype):
+        raise InferenceCheckpointExportError(error)
+    return _StagedTensor(key, tuple(int(dim) for dim in shape), dtype)
 
 
 def _build_tensor_plan(
@@ -468,12 +449,10 @@ def _build_tensor_plan(
     lora_specs: Mapping[str, _LoraMergeSpec],
     expected_shape_override: ExpectedShapeOverride | None = None,
 ) -> list[_TensorPlan]:
-    metadata = FileSystemReader(str(dcp_dir)).read_metadata()
+    state_metadata = FileSystemReader(str(dcp_dir)).read_metadata().state_dict_metadata
     plans: list[_TensorPlan] = []
     output_keys: set[str] = set()
-    state_metadata = metadata.state_dict_metadata
     lora_auxiliary_keys = {key for spec in lora_specs.values() for key in (spec.lora_a_key, spec.lora_b_key)}
-    found_lora_weights: set[str] = set()
 
     for checkpoint_key in sorted(state_metadata):
         if not checkpoint_key.startswith(state_prefix):
@@ -481,145 +460,93 @@ def _build_tensor_plan(
         internal_key = checkpoint_key[len(state_prefix):]
         if internal_key in lora_auxiliary_keys:
             continue
-
-        tensor_metadata = state_metadata[checkpoint_key]
-        properties = getattr(tensor_metadata, "properties", None)
-        shape = getattr(tensor_metadata, "size", None)
-        source_dtype = getattr(properties, "dtype", None)
-        if shape is None or not isinstance(source_dtype, torch.dtype):
-            raise InferenceCheckpointExportError(f"Inference state contains a non-tensor value at {checkpoint_key!r}; "
-                                                 "safetensors exports support tensors only")
-
+        source = _staged_tensor(
+            checkpoint_key, state_metadata[checkpoint_key],
+            f"Inference state contains a non-tensor value at {checkpoint_key!r}; "
+            "safetensors exports support tensors only")
         if not internal_key:
             raise InferenceCheckpointExportError(f"Empty module key under DCP prefix {state_prefix!r}")
 
-        native_internal_key = internal_key
-        lora_spec = lora_specs.get(internal_key)
-        if ".base_layer." in internal_key:
-            native_internal_key = internal_key.replace(".base_layer.", ".", 1)
         # The FSDP loader normally aliases the reverse mapping to the
         # transformed ``base_layer`` key. Prefer that production form, while
         # accepting a native-key mapping for older/custom loaders.
+        native_key = internal_key.replace(".base_layer.", ".", 1)
         mapping_key = internal_key
-        if mapping_key not in reverse_mapping and native_internal_key in reverse_mapping:
-            mapping_key = native_internal_key
-        if lora_spec is not None:
-            found_lora_weights.add(internal_key)
-        output_key = _mapping_output_key(
-            mapping_key,
-            reverse_mapping,
-            native_fallback_key=native_internal_key,
-        )
-        tensor_shape = tuple(int(dim) for dim in shape)
-        expected_shape = base_shapes.get(output_key)
-        if expected_shape is None:
+        if mapping_key not in reverse_mapping and native_key in reverse_mapping:
+            mapping_key = native_key
+        output_key = _mapping_output_key(mapping_key, reverse_mapping, native_fallback_key=native_key)
+        base_shape = base_shapes.get(output_key)
+        if base_shape is None:
             if mapping_key in reverse_mapping or not _is_allowed_native_extra(output_key):
                 raise InferenceCheckpointExportError(
                     f"Inference tensor {internal_key!r} maps to unknown base key {output_key!r}; "
                     "only MiniMax-H3 attn.to_gate_compress.weight may be exported as a native extra")
         else:
-            expected_shape, contract = _expected_export_shape(output_key, expected_shape, expected_shape_override)
-            if tensor_shape != expected_shape:
-                raise InferenceCheckpointExportError(f"Inference tensor {output_key!r} shape {tensor_shape} != "
+            expected_shape, contract = _expected_export_shape(output_key, base_shape, expected_shape_override)
+            if source.shape != expected_shape:
+                raise InferenceCheckpointExportError(f"Inference tensor {output_key!r} shape {source.shape} != "
                                                      f"{contract} {expected_shape}")
         if output_key in output_keys:
             raise InferenceCheckpointExportError(f"Reverse mapping produces duplicate inference key {output_key!r}")
         output_keys.add(output_key)
 
-        tensor_output_dtype = _tensor_output_dtype(source_dtype, output_dtype)
-        numel = 1
-        for dim in tensor_shape:
-            numel *= dim
-        output_nbytes = numel * torch.empty((), dtype=tensor_output_dtype).element_size()
+        # Only floating tensors are cast; integer and boolean tensors keep their dtype.
+        tensor_dtype = output_dtype if torch.empty((), dtype=source.dtype).is_floating_point() else source.dtype
+        output_nbytes = math.prod(source.shape) * torch.empty((), dtype=tensor_dtype).element_size()
         if output_nbytes > max_shard_size_bytes:
             raise InferenceCheckpointExportError(
                 f"Tensor {checkpoint_key!r} requires {output_nbytes} bytes after casting, "
                 f"which exceeds max_shard_size_bytes={max_shard_size_bytes}")
-        lora_fields: dict[str, Any] = {}
-        if lora_spec is not None:
-            auxiliary = []
-            for name, auxiliary_internal_key in (
-                ("lora_a", lora_spec.lora_a_key),
-                ("lora_b", lora_spec.lora_b_key),
-            ):
-                auxiliary_checkpoint_key = f"{state_prefix}{auxiliary_internal_key}"
-                auxiliary_metadata = state_metadata.get(auxiliary_checkpoint_key)
-                if auxiliary_metadata is None:
+
+        lora = None
+        spec = lora_specs.get(internal_key)
+        if spec is not None:
+            adapters = []
+            for adapter_key in (spec.lora_a_key, spec.lora_b_key):
+                adapter_checkpoint_key = f"{state_prefix}{adapter_key}"
+                adapter_metadata = state_metadata.get(adapter_checkpoint_key)
+                if adapter_metadata is None:
                     raise InferenceCheckpointExportError(
-                        f"LoRA inference export is missing {auxiliary_internal_key!r} for {internal_key!r}")
-                auxiliary_properties = getattr(auxiliary_metadata, "properties", None)
-                auxiliary_shape = getattr(auxiliary_metadata, "size", None)
-                auxiliary_dtype = getattr(auxiliary_properties, "dtype", None)
-                if auxiliary_shape is None or not isinstance(auxiliary_dtype, torch.dtype):
-                    raise InferenceCheckpointExportError(
-                        f"LoRA inference state contains a non-tensor value at {auxiliary_checkpoint_key!r}")
-                auxiliary.append(
-                    (name, auxiliary_checkpoint_key, tuple(int(dim) for dim in auxiliary_shape), auxiliary_dtype))
-            (_, lora_a_checkpoint_key, lora_a_shape, lora_a_dtype), (_, lora_b_checkpoint_key, lora_b_shape,
-                                                                     lora_b_dtype) = auxiliary
-            if (len(lora_a_shape) != 2 or len(lora_b_shape) != 2 or lora_a_shape[0] != lora_b_shape[1]
-                    or lora_b_shape[0] != tensor_shape[0] or lora_a_shape[1] != tensor_shape[1]):
+                        f"LoRA inference export is missing {adapter_key!r} for {internal_key!r}")
+                adapters.append(
+                    _staged_tensor(adapter_checkpoint_key, adapter_metadata,
+                                   f"LoRA inference state contains a non-tensor value at {adapter_checkpoint_key!r}"))
+            lora_a, lora_b = adapters
+            if (len(lora_a.shape) != 2 or len(lora_b.shape) != 2 or lora_a.shape[0] != lora_b.shape[1]
+                    or lora_b.shape[0] != source.shape[0] or lora_a.shape[1] != source.shape[1]):
                 raise InferenceCheckpointExportError(
-                    f"LoRA shapes for {internal_key!r} cannot merge into {tensor_shape}: "
-                    f"A={lora_a_shape}, B={lora_b_shape}")
-            lora_fields = {
-                "lora_a_checkpoint_key": lora_a_checkpoint_key,
-                "lora_a_shape": lora_a_shape,
-                "lora_a_dtype": lora_a_dtype,
-                "lora_b_checkpoint_key": lora_b_checkpoint_key,
-                "lora_b_shape": lora_b_shape,
-                "lora_b_dtype": lora_b_dtype,
-                "lora_scale": lora_spec.scale,
-                "lora_wrapper": lora_spec.wrapper,
-            }
-        plans.append(
-            _TensorPlan(
-                checkpoint_key=checkpoint_key,
-                internal_key=internal_key,
-                output_key=output_key,
-                shape=tensor_shape,
-                source_dtype=source_dtype,
-                output_dtype=tensor_output_dtype,
-                output_nbytes=output_nbytes,
-                **lora_fields,
-            ))
+                    f"LoRA shapes for {internal_key!r} cannot merge into {source.shape}: "
+                    f"A={lora_a.shape}, B={lora_b.shape}")
+            lora = (spec, lora_a, lora_b)
+        plans.append(_TensorPlan(source, internal_key, output_key, tensor_dtype, output_nbytes, lora))
 
     if not plans:
         raise InferenceCheckpointExportError(f"No tensor keys found under DCP prefix {state_prefix!r} in {dcp_dir}")
-    missing_lora_weights = set(lora_specs) - found_lora_weights
+    missing_lora_weights = set(lora_specs) - {plan.internal_key for plan in plans}
     if missing_lora_weights:
         raise InferenceCheckpointExportError("LoRA inference export is missing base weights for wrappers; "
                                              f"first={sorted(missing_lora_weights)[:10]}")
-    missing_base_keys = set(base_shapes) - output_keys
-    if missing_base_keys:
-        raise InferenceCheckpointExportError(
-            f"Inference checkpoint is missing {len(missing_base_keys)} base transformer tensors; "
-            f"first={sorted(missing_base_keys)[:10]}")
+    _require_base_keys(base_shapes, output_keys)
     return plans
 
 
 def _group_shards(plans: list[_TensorPlan], max_shard_size_bytes: int) -> list[list[_TensorPlan]]:
     shards: list[list[_TensorPlan]] = []
-    current: list[_TensorPlan] = []
     current_nbytes = 0
     for plan in plans:
-        if current and current_nbytes + plan.output_nbytes > max_shard_size_bytes:
-            shards.append(current)
-            current = []
+        if not shards or current_nbytes + plan.output_nbytes > max_shard_size_bytes:
+            shards.append([])
             current_nbytes = 0
-        current.append(plan)
+        shards[-1].append(plan)
         current_nbytes += plan.output_nbytes
-    if current:
-        shards.append(current)
     return shards
 
 
 def _prepare_model_layout(temp_dir: Path, base_model_dir: Path, module_name: str) -> Path:
-    if not any((base_model_dir / name).is_file() for name in ("model_index.json", "modular_model_index.json")):
+    if not any((base_model_dir / name).is_file() for name in _MODEL_INDEX_FILES):
         raise FileNotFoundError(
             f"Base model directory has no model_index.json or modular_model_index.json: {base_model_dir}")
-    base_module_dir = base_model_dir / module_name
-    base_config = base_module_dir / "config.json"
+    base_config = base_model_dir / module_name / "config.json"
     if not base_config.is_file():
         raise FileNotFoundError(f"Base model component config not found: {base_config}")
 
@@ -631,21 +558,16 @@ def _prepare_model_layout(temp_dir: Path, base_model_dir: Path, module_name: str
 
     # Deployment receipts describe this export, not its initialization source.
     # Linking them here would let the later write corrupt a warm-start checkpoint.
-    reserved = {module_name, "metadata.json", ".complete", INFERENCE_CONTRACT_FILE, "export_manifest.json"}
+    reserved = {module_name, "metadata.json", ".complete", INFERENCE_CONTRACT_FILE, "export_manifest.json", ".cache"}
     for entry in sorted(base_model_dir.iterdir(), key=lambda item: item.name):
-        if entry.name in reserved or entry.name == ".cache" or entry.name.startswith(".git"):
-            continue
-        target = temp_dir / entry.name
-        target.symlink_to(entry.resolve(), target_is_directory=entry.is_dir())
+        if entry.name not in reserved and not entry.name.startswith(".git"):
+            (temp_dir / entry.name).symlink_to(entry.resolve(), target_is_directory=entry.is_dir())
     return module_dir
 
 
 def _apply_config_overrides(config_path: Path, overrides: Mapping[str, Any]) -> None:
     """Record model-declared architecture keys in the exported component config."""
-    try:
-        config = json.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise InferenceCheckpointExportError(f"Invalid exported component config: {config_path}") from exc
+    config = _read_json(config_path, "Invalid exported component config")
     if not isinstance(config, dict):
         raise InferenceCheckpointExportError(f"Exported component config must be a JSON object: {config_path}")
     config.update(overrides)
@@ -690,75 +612,46 @@ def _write_tensor_shards(
     shards: list[list[_TensorPlan]],
 ) -> tuple[dict[str, str], int, list[int], list[int]]:
     weight_map: dict[str, str] = {}
-    total_size = 0
     shard_sizes: list[int] = []
     shard_file_sizes: list[int] = []
-    shard_count = len(shards)
 
     for shard_index, shard in enumerate(shards, start=1):
-        filename = (f"diffusion_pytorch_model-{shard_index:05d}-of-{shard_count:05d}.safetensors")
+        filename = f"diffusion_pytorch_model-{shard_index:05d}-of-{len(shards):05d}.safetensors"
         state: dict[str, torch.Tensor] = {}
         for plan in shard:
-            state[plan.checkpoint_key] = torch.empty(plan.shape, dtype=plan.source_dtype, device="cpu")
-            if plan.lora_a_checkpoint_key is not None:
-                if (plan.lora_a_shape is None or plan.lora_a_dtype is None or plan.lora_b_checkpoint_key is None
-                        or plan.lora_b_shape is None or plan.lora_b_dtype is None):
-                    raise InferenceCheckpointExportError(f"Incomplete LoRA tensor plan for {plan.internal_key!r}")
-                state[plan.lora_a_checkpoint_key] = torch.empty(
-                    plan.lora_a_shape,
-                    dtype=plan.lora_a_dtype,
-                    device="cpu",
-                )
-                state[plan.lora_b_checkpoint_key] = torch.empty(
-                    plan.lora_b_shape,
-                    dtype=plan.lora_b_dtype,
-                    device="cpu",
-                )
+            for staged in (plan.source, *(plan.lora[1:] if plan.lora is not None else ())):
+                state[staged.key] = torch.empty(staged.shape, dtype=staged.dtype, device="cpu")
         # This export is deliberately rank-local.  DCP assembles the full CPU
         # tensors from its storage shards without using the live process group.
         dcp.load(state, checkpoint_id=str(dcp_dir), no_dist=True)
 
         output_tensors: dict[str, torch.Tensor] = {}
-        shard_size = 0
         for plan in shard:
-            tensor = state[plan.checkpoint_key]
-            if plan.lora_a_checkpoint_key is not None:
-                if (plan.lora_b_checkpoint_key is None or plan.lora_scale is None or plan.lora_wrapper is None):
-                    raise InferenceCheckpointExportError(f"Incomplete LoRA merge plan for {plan.internal_key!r}")
-                lora_a = state[plan.lora_a_checkpoint_key].to(tensor)
-                lora_b = state[plan.lora_b_checkpoint_key].to(tensor)
-                slice_a = getattr(plan.lora_wrapper, "slice_lora_a_weights", None)
-                slice_b = getattr(plan.lora_wrapper, "slice_lora_b_weights", None)
+            tensor = state[plan.source.key]
+            if plan.lora is not None:
+                spec, lora_a, lora_b = plan.lora
+                slice_a = getattr(spec.wrapper, "slice_lora_a_weights", None)
+                slice_b = getattr(spec.wrapper, "slice_lora_b_weights", None)
                 if not callable(slice_a) or not callable(slice_b):
                     raise InferenceCheckpointExportError(
                         f"LoRA wrapper for {plan.internal_key!r} cannot slice adapter weights")
                 # Merge at the master-weight dtype before the configured
                 # inference cast. Reuse the staged base tensor in place so a
                 # large H3 projection never has two full CPU copies alive.
-                tensor.addmm_(
-                    slice_b(lora_b),
-                    slice_a(lora_a),
-                    alpha=float(plan.lora_scale),
-                )
+                tensor.addmm_(slice_b(state[lora_b.key].to(tensor)),
+                              slice_a(state[lora_a.key].to(tensor)),
+                              alpha=float(spec.scale))
             if tensor.is_floating_point():
                 tensor = tensor.to(dtype=plan.output_dtype)
             output_tensors[plan.output_key] = tensor.detach().cpu().contiguous()
             weight_map[plan.output_key] = filename
-            shard_size += plan.output_nbytes
         save_file(output_tensors, module_dir / filename)
-        total_size += shard_size
-        shard_sizes.append(shard_size)
+        shard_sizes.append(sum(plan.output_nbytes for plan in shard))
         shard_file_sizes.append((module_dir / filename).stat().st_size)
         del output_tensors, state
 
-    index = {
-        "metadata": {
-            "total_size": total_size
-        },
-        "weight_map": weight_map,
-    }
-    index_path = module_dir / "diffusion_pytorch_model.safetensors.index.json"
-    index_path.write_text(json.dumps(index, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    total_size = sum(shard_sizes)
+    _write_json(module_dir / _WEIGHT_INDEX_FILE, {"metadata": {"total_size": total_size}, "weight_map": weight_map})
     return weight_map, total_size, shard_sizes, shard_file_sizes
 
 
@@ -795,7 +688,6 @@ def export_inference_checkpoint_from_dcp(
     ``<output_dir>/inference/checkpoint-<step>``. A valid existing completed
     export is returned unchanged, making retries idempotent.
     """
-
     if _rank() != 0:
         raise InferenceCheckpointExportError("export_inference_checkpoint_from_dcp is rank-0-only; "
                                              "the checkpoint manager must coordinate other ranks")
@@ -811,36 +703,33 @@ def export_inference_checkpoint_from_dcp(
 
     output_dtype = _normalize_output_dtype(dtype)
     expected_shape_override, config_overrides = module_export_hooks(module)
-    run_output_dir = Path(output_dir).expanduser().resolve()
-    inference_root = run_output_dir / "inference"
+    inference_root = Path(output_dir).expanduser().resolve() / "inference"
     final_dir = inference_root / f"checkpoint-{step}"
-    existing = validate_complete_inference_checkpoint(
-        final_dir,
-        step=step,
-        expected_shape_override=expected_shape_override,
-        expected_dtype=output_dtype,
-        expected_config_overrides=config_overrides,
-        expected_role=role,
-        expected_module=module_name,
-        expected_inference_contract=inference_contract,
-    )
+    expected: dict[str, Any] = {
+        "step": step,
+        "expected_shape_override": expected_shape_override,
+        "expected_dtype": output_dtype,
+        "expected_config_overrides": config_overrides,
+        "expected_role": role,
+        "expected_module": module_name,
+        "expected_inference_contract": inference_contract,
+    }
+    existing = validate_complete_inference_checkpoint(final_dir, **expected)
     if existing is not None:
         return existing
 
     dcp_dir = _resolve_dcp_dir(dcp_checkpoint)
     base_dir = Path(base_model_dir).expanduser().resolve()
     base_shapes = _component_tensor_shapes(base_dir / module_name)
-    reverse_mapping = getattr(module, "reverse_param_names_mapping", {})
+    reverse_mapping = getattr(module, "reverse_param_names_mapping", None)
     if reverse_mapping is None:
         reverse_mapping = {}
     if not isinstance(reverse_mapping, Mapping):
         raise InferenceCheckpointExportError("module.reverse_param_names_mapping must be a mapping")
     lora_specs = _lora_merge_specs(module)
-
-    state_prefix = f"roles.{role}.{module_name}."
     plans = _build_tensor_plan(
         dcp_dir=dcp_dir,
-        state_prefix=state_prefix,
+        state_prefix=f"roles.{role}.{module_name}.",
         reverse_mapping=reverse_mapping,
         base_shapes=base_shapes,
         output_dtype=output_dtype,
@@ -851,19 +740,14 @@ def export_inference_checkpoint_from_dcp(
     shards = _group_shards(plans, max_shard_size_bytes)
 
     inference_root.mkdir(parents=True, exist_ok=True)
-    temp_dir = Path(tempfile.mkdtemp(
-        prefix=f".checkpoint-{step}.tmp-",
-        dir=str(inference_root),
-    ))
+    temp_dir = Path(tempfile.mkdtemp(prefix=f".checkpoint-{step}.tmp-", dir=str(inference_root)))
     try:
         module_dir = _prepare_model_layout(temp_dir, base_dir, module_name)
         if config_overrides:
             _apply_config_overrides(module_dir / "config.json", config_overrides)
-        weight_map, total_size, shard_sizes, shard_file_sizes = _write_tensor_shards(
-            dcp_dir=dcp_dir,
-            module_dir=module_dir,
-            shards=shards,
-        )
+        weight_map, total_size, shard_sizes, shard_file_sizes = _write_tensor_shards(dcp_dir=dcp_dir,
+                                                                                     module_dir=module_dir,
+                                                                                     shards=shards)
         metadata = {
             "format_version": _FORMAT_VERSION,
             "kind": "inference",
@@ -884,25 +768,13 @@ def export_inference_checkpoint_from_dcp(
             metadata["config_overrides"] = config_overrides
         if raw_config is not None:
             metadata["config"] = raw_config
-        (temp_dir / "metadata.json").write_text(
-            json.dumps(metadata, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
+        _write_json(temp_dir / "metadata.json", metadata)
         if inference_contract is not None:
             replace_json_file(temp_dir / INFERENCE_CONTRACT_FILE, inference_contract)
         # Written last inside the private temp directory. The subsequent
         # same-filesystem rename publishes the complete tree in one operation.
         (temp_dir / ".complete").write_text("complete\n", encoding="utf-8")
-        validate_complete_inference_checkpoint(
-            temp_dir,
-            step=step,
-            expected_shape_override=expected_shape_override,
-            expected_dtype=output_dtype,
-            expected_config_overrides=config_overrides,
-            expected_role=role,
-            expected_module=module_name,
-            expected_inference_contract=inference_contract,
-        )
+        validate_complete_inference_checkpoint(temp_dir, **expected)
         try:
             temp_dir.rename(final_dir)
         except FileExistsError as exc:
@@ -910,16 +782,7 @@ def export_inference_checkpoint_from_dcp(
     except BaseException:
         shutil.rmtree(temp_dir, ignore_errors=True)
         raise
-    validated = validate_complete_inference_checkpoint(
-        final_dir,
-        step=step,
-        expected_shape_override=expected_shape_override,
-        expected_dtype=output_dtype,
-        expected_config_overrides=config_overrides,
-        expected_role=role,
-        expected_module=module_name,
-        expected_inference_contract=inference_contract,
-    )
+    validated = validate_complete_inference_checkpoint(final_dir, **expected)
     if validated is None:
         raise InferenceCheckpointExportError(f"Published inference checkpoint disappeared: {final_dir}")
     return validated
@@ -949,7 +812,6 @@ def export_inference_checkpoint(
     resumable checkpoint provenance. The ephemeral DCP staging path is not
     persisted because the manager removes it after a successful export.
     """
-
     if len(modules) != 1:
         raise InferenceCheckpointExportError("Inference checkpoint export currently supports exactly one module; "
                                              f"got {sorted(modules)}")
@@ -960,12 +822,10 @@ def export_inference_checkpoint(
     final_dir = Path(output_dir).expanduser().resolve()
     expected_name = f"checkpoint-{step}"
     if final_dir.name != expected_name or final_dir.parent.name != "inference":
-        raise ValueError("CheckpointManager output_dir must be "
-                         f"<run>/inference/{expected_name}, got {final_dir}")
-    run_output_dir = final_dir.parent.parent
+        raise ValueError(f"CheckpointManager output_dir must be <run>/inference/{expected_name}, got {final_dir}")
     return export_inference_checkpoint_from_dcp(
         dcp_checkpoint=dcp_dir,
-        output_dir=run_output_dir,
+        output_dir=final_dir.parent.parent,
         step=step,
         module=module,
         base_model_dir=base_model_path,

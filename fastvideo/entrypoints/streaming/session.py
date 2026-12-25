@@ -1,4 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Per-connection session lifecycle for the streaming server.
+
+Each WebSocket opens exactly one :class:`Session`. :class:`SessionManager`
+enforces the ``generation_segment_cap`` and ``session_timeout_seconds``
+budgets from :class:`fastvideo.api.StreamingConfig`.
+"""
 from __future__ import annotations
 
 import enum
@@ -11,6 +17,8 @@ from fastvideo.api.schema import ContinuationState
 
 
 class SessionState(enum.Enum):
+    """Server-owned states; see ``docs/design/server_contracts/streaming.md`` for the full diagram."""
+
     INITIALIZING = "initializing"
     QUEUED = "queued"
     GPU_BINDING = "gpu_binding"
@@ -23,7 +31,7 @@ class SessionState(enum.Enum):
 
 _TERMINAL_STATES = frozenset({SessionState.COMPLETE, SessionState.ERROR, SessionState.TIMEOUT, SessionState.REJECTED})
 
-_ALLOWED_EDGES: dict[SessionState, frozenset[SessionState]] = {
+_VALID_TRANSITIONS: dict[SessionState, frozenset[SessionState]] = {
     SessionState.INITIALIZING:
     frozenset({SessionState.QUEUED, SessionState.GPU_BINDING, SessionState.REJECTED, SessionState.ERROR}),
     SessionState.QUEUED:
@@ -44,11 +52,11 @@ _ALLOWED_EDGES: dict[SessionState, frozenset[SessionState]] = {
 
 
 class InvalidSessionTransition(RuntimeError):
-    pass
+    """Raised when a session is asked to transition along an illegal edge."""
 
 
 class SessionRejected(RuntimeError):
-    pass
+    """Raised when session creation fails (queue full, auth, etc.)."""
 
 
 @dataclass
@@ -73,7 +81,12 @@ class Session:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def transition(self, target: SessionState) -> None:
-        if target is not self.state and target not in _ALLOWED_EDGES.get(self.state, frozenset()):
+        """Move to ``target`` if the edge is allowed, else raise :class:`InvalidSessionTransition`.
+
+        The self-loop on ``ACTIVE`` is legal so the server can re-assert
+        ACTIVE on segment completion without special casing.
+        """
+        if target is not self.state and target not in _VALID_TRANSITIONS.get(self.state, frozenset()):
             raise InvalidSessionTransition(f"{self.state.value} -> {target.value} is not a valid session transition")
         self.state = target
         self.last_activity = time.monotonic()
@@ -127,6 +140,18 @@ class SessionManager:
         return [s for s in self._sessions.values() if s.is_active()]
 
     def reap_timed_out(self, now: float | None = None) -> list[str]:
+        """Return the ids of sessions that have exceeded the idle timeout.
+
+        The caller is responsible for actually closing them — this
+        method only *identifies* dead sessions so the server can emit
+        ``session_timeout`` frames before dropping the WebSocket.
+
+        TODO: unused until a background driver calls it. Per-connection
+        idle enforcement currently happens via asyncio.wait_for on
+        receive_json; this helper catches sessions stuck before any
+        receive (e.g. future QUEUED state) and is expected to be wired
+        into the GPU-pool reaper.
+        """
         ts = time.monotonic() if now is None else now
         return [
             sid for sid, sess in self._sessions.items()

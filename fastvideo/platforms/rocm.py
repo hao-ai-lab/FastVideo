@@ -15,6 +15,13 @@ _FLASH_CLS = "fastvideo.attention.backends.flash_attn.FlashAttentionBackend"
 
 
 def _vsa_cute_opt_in() -> bool:
+    """True when fastvideo_kernel would send its 128/256-token block-sparse
+    forward to the FlashAttention-4 CuTe kernels, which are CUDA-only.
+
+    These variables belong to fastvideo-kernel; this mirrors its rule in
+    fastvideo_kernel.block_sparse_attn_256._resolve_backend: the CuTe opt-in
+    applies unless one of the force-Triton switches is set.
+    """
     if os.environ.get("FASTVIDEO_VSA_TRITON") == "1" or os.environ.get("FASTVIDEO_KERNEL_VSA_FORCE_TRITON") == "1":
         return False
     return os.environ.get("FASTVIDEO_VSA_CUTEDSL") == "1"
@@ -42,10 +49,11 @@ def _select_rocm_flash_or_sdpa(head_size: int, dtype: torch.dtype) -> str:
     return _FLASH_CLS
 
 
+# ROCm uses the same torch.cuda interface
 class RocmPlatform(Platform):
     _enum = PlatformEnum.ROCM
     device_name: str = "rocm"
-    device_type: str = "cuda"
+    device_type: str = "cuda"  # torch uses 'cuda' backend string
     dispatch_key: str = "CUDA"
     ray_device_key: str = "GPU"
     device_control_env_var: str = "CUDA_VISIBLE_DEVICES"
@@ -97,10 +105,10 @@ class RocmPlatform(Platform):
             logger.info("Using Torch SDPA backend.")
             return _SDPA_CLS
 
-        if selected_backend in (None, AttentionBackendEnum.FLASH_ATTN):
-            return _select_rocm_flash_or_sdpa(head_size, dtype)
-
         if selected_backend == AttentionBackendEnum.VIDEO_SPARSE_ATTN:
+            # fastvideo_kernel's block-sparse attention dispatcher takes its
+            # Triton route here: the ThunderKittens kernels are CUDA-only and
+            # the CuTe fastpath (FASTVIDEO_VSA_CUTEDSL) is not available on ROCm.
             try:
                 from fastvideo_kernel import video_sparse_attn  # noqa: F401
             except ImportError as exc:
@@ -119,6 +127,8 @@ class RocmPlatform(Platform):
                                   "fastvideo-kernel/build.sh --rocm or pick a different "
                                   "FASTVIDEO_ATTENTION_BACKEND.") from exc
             if _vsa_cute_opt_in():
+                # Without this check the backend is selected and the first
+                # 256-token forward fails inside the CuTe import.
                 raise ValueError("FASTVIDEO_VSA_CUTEDSL=1 sends VIDEO_SPARSE_ATTN_H3 to the FlashAttention-4 CuTe "
                                  "kernels, which are CUDA-only. Unset it on ROCm, or set FASTVIDEO_VSA_TRITON=1 "
                                  "to keep the Triton kernels.")
@@ -128,8 +138,11 @@ class RocmPlatform(Platform):
         if selected_backend == AttentionBackendEnum.SAGE_ATTN:
             raise ValueError(f"{selected_backend.name} is not supported on {cls.device_name}.")
 
-        raise ValueError(f"Invalid attention backend for {cls.device_name}: {selected_backend}")
+        if selected_backend and selected_backend != AttentionBackendEnum.FLASH_ATTN:
+            raise ValueError(f"Invalid attention backend for {cls.device_name}: {selected_backend}")
+
+        return _select_rocm_flash_or_sdpa(head_size, dtype)
 
     @classmethod
     def get_device_communicator_cls(cls) -> str:
-        return "fastvideo.distributed.device_communicators.cuda_communicator.CudaCommunicator"
+        return "fastvideo.distributed.device_communicators.cuda_communicator.CudaCommunicator"  # works for ROCm too

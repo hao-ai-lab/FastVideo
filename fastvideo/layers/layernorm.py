@@ -9,14 +9,22 @@ import torch.nn.functional as F
 from fastvideo.layers.custom_op import CustomOp
 
 
-def _broadcast_affine(x: torch.Tensor, factor: torch.Tensor | float, bias: torch.Tensor | None = None) -> torch.Tensor:
-    # 4D modulation tensors have shape [B, F, 1, D] over [B, F*S, D].
-    if isinstance(factor, torch.Tensor) and factor.dim() == 4:
-        frames = factor.shape[1]
-        out = x.unflatten(1, (frames, x.shape[1] // frames)) * factor
-        return (out + bias if bias is not None else out).flatten(1, 2)
-    out = x * factor
-    return out + bias if bias is not None else out
+def _split_frames(x: torch.Tensor, modulation: torch.Tensor) -> torch.Tensor:
+    """[B, F*S, D] -> [B, F, S, D] so per-frame [B, F, 1, D] modulation broadcasts."""
+    num_frames = modulation.shape[1]
+    return x.unflatten(dim=1, sizes=(num_frames, x.shape[1] // num_frames))
+
+
+def _apply_gate(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    if gate.dim() == 4:
+        return (_split_frames(x, gate) * gate).flatten(1, 2)
+    return x * gate
+
+
+def _apply_scale_shift(x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, per_frame: bool) -> torch.Tensor:
+    if per_frame:
+        return (_split_frames(x, scale) * (1.0 + scale) + shift).flatten(1, 2)
+    return x * (1.0 + scale) + shift
 
 
 def _make_norm(hidden_size: int, norm_type: str, eps: float, affine: bool, dtype: torch.dtype,
@@ -32,6 +40,11 @@ def _make_norm(hidden_size: int, norm_type: str, eps: float, affine: bool, dtype
 
 @CustomOp.register("rms_norm")
 class RMSNorm(CustomOp):
+    """Root mean square normalization.
+
+    Computes x -> w * x / sqrt(E[x^2] + eps) where w is the learned weight.
+    Refer to https://arxiv.org/abs/1910.07467
+    """
 
     def __init__(self,
                  hidden_size: int,
@@ -49,6 +62,12 @@ class RMSNorm(CustomOp):
         w = torch.ones(hidden_size) if current_platform.is_cuda_alike() else torch.ones(hidden_size, dtype=dtype)
         self.weight = nn.Parameter(w) if has_weight else w
 
+    # if we do fully_shard(model.layer_norm), and we call layer_form.forward_native(input) instead of layer_norm(input),
+    # we need to call model.layer_norm.register_fsdp_forward_method(model, "forward_native") to make sure fsdp2 hooks are triggered
+    # for mixed precision and cpu offloading
+
+    # the even better way might be fully_shard(model.layer_norm, mp_policy=, cpu_offloading=), and call model.layer_norm(input). everything should work out of the box
+    # because fsdp2 hooks will be triggered with model.layer_norm.__call__
     def forward_native(self,
                        x: torch.Tensor,
                        residual: torch.Tensor | None = None) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
@@ -69,7 +88,7 @@ class RMSNorm(CustomOp):
                     f"Expected hidden_size to be at least {self.variance_size_override}, but found: {width}")
             var_src = work[:, :, :self.variance_size_override]
 
-        out = (work * torch.rsqrt(var_src.square().mean(dim=-1, keepdim=True) + self.variance_epsilon)).to(in_dtype)
+        out = (work * torch.rsqrt(var_src.pow(2).mean(dim=-1, keepdim=True) + self.variance_epsilon)).to(in_dtype)
         if self.has_weight:
             out = out * self.weight
         return (out, residual) if residual is not None else out
@@ -84,7 +103,7 @@ class ScaleResidual(nn.Module):
         super().__init__()
 
     def forward(self, residual: torch.Tensor, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-        return residual + _broadcast_affine(x, gate)
+        return residual + _apply_gate(x, gate)
 
 
 # adapted from Diffusers: https://github.com/huggingface/diffusers/blob/main/src/diffusers/models/normalization.py
@@ -110,6 +129,11 @@ class ScaleResidualLayerNormScaleShift(nn.Module):
                  prefix: str = "",
                  fuse_inference: bool = False):
         super().__init__()
+        # Opt-in Triton fusion for the no-grad path. Off by default: the fused
+        # kernel returns both outputs in the *stream* dtype (so caller-side
+        # .to(orig_dtype) casts become no-ops), which changes the return dtype
+        # contract relative to eager type promotion. Only callers that follow
+        # every call with a cast to the stream dtype (e.g. Wan) should enable.
         self.fuse_inference = fuse_inference
         self.norm = _make_norm(hidden_size, norm_type, eps, elementwise_affine, dtype, compute_dtype, rms_dtype=dtype)
 
@@ -120,6 +144,11 @@ class ScaleResidualLayerNormScaleShift(nn.Module):
                 shift: torch.Tensor | None,
                 scale: torch.Tensor | None,
                 convert_modulation_dtype: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gated residual, then norm, then scale/shift; returns ``(modulated, residual before the norm)``.
+
+        Pass ``shift=None, scale=None`` (both, not just one) to skip the
+        modulation entirely and return the normalized tensor as-is.
+        """
         if (shift is None) != (scale is None):
             raise ValueError("shift and scale must be None together or both be tensors")
 
@@ -129,10 +158,11 @@ class ScaleResidualLayerNormScaleShift(nn.Module):
                 return fused_residual_norm_mod(residual, x, gate, shift, scale, self.norm)
 
         if isinstance(gate, int):
+            # used by cross-attention, should be 1
             assert gate == 1
             res_out = residual + x
         elif isinstance(gate, torch.Tensor):
-            res_out = residual + _broadcast_affine(x, gate)
+            res_out = residual + _apply_gate(x, gate)
         else:
             raise ValueError(f"Gate type {type(gate)} not supported")
 
@@ -141,7 +171,8 @@ class ScaleResidualLayerNormScaleShift(nn.Module):
             return normed, res_out
         if convert_modulation_dtype:
             scale, shift = scale.to(normed.dtype), shift.to(normed.dtype)
-        return _broadcast_affine(normed, 1.0 + scale, shift), res_out
+        per_frame = isinstance(scale, torch.Tensor) and scale.dim() == 4
+        return _apply_scale_shift(normed, scale, shift, per_frame), res_out
 
 
 class LayerNormScaleShift(nn.Module):
@@ -174,5 +205,5 @@ class LayerNormScaleShift(nn.Module):
             normed = normed.float()
         if convert_modulation_dtype:
             scale, shift = scale.to(normed.dtype), shift.to(normed.dtype)
-        out = _broadcast_affine(normed, 1.0 + scale, shift)
+        out = _apply_scale_shift(normed, scale, shift, scale.dim() == 4)
         return out.to(x.dtype) if self.compute_dtype == torch.float32 else out

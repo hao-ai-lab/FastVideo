@@ -12,6 +12,7 @@ optional middle-block spatial token compression (``v2_compression``).
 ``quantization(linears=, attention=)``: ``linears`` toggles the NVFP4 QAD linears; ``attention=False`` switches off
 the FP4 attention emulator and the token compression, so ``quantization(False, False)`` is the BF16 teacher.
 """
+
 from __future__ import annotations
 
 import contextlib
@@ -23,12 +24,24 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from fastvideo.distributed import get_sp_world_size, get_world_group, model_parallel_is_initialized
+from fastvideo.distributed import get_sp_world_size, model_parallel_is_initialized
 from fastvideo.forward_context import set_forward_context
 from fastvideo.logger import init_logger
-from fastvideo.train.models.minimax_h3.omniref_pdd import DEFAULT_TRAINABLE, MiniMaxH3OmniRefPDDModel, _pin_amax
-from fastvideo.train.models.minimax_h3.v2_compression import (CompressionSpec, TokenCompression, block_flops_share,
-                                                              compressed_grid)
+from fastvideo.train.models.minimax_h3.omniref_pdd import (
+    DEFAULT_TRAINABLE,
+    INFERENCE_FILE,
+    MiniMaxH3OmniRefPDDModel,
+    _fp4_numerics,
+    _pin_amax,
+    _qad_plan,
+    _scheduler,
+)
+from fastvideo.train.models.minimax_h3.v2_compression import (
+    CompressionSpec,
+    TokenCompression,
+    block_flops_share,
+    compressed_grid,
+)
 
 if TYPE_CHECKING:
     from fastvideo.train.models.minimax_h3.omniref_data import PreparedRow
@@ -36,12 +49,12 @@ if TYPE_CHECKING:
     from fastvideo.train.utils.training_config import TrainingConfig
 
 logger = init_logger(__name__)
-INFERENCE_FILE = "fastvideo_inference.json"
 
 
 @dataclass(frozen=True)
 class V2Contract:
     """The checkpoint's deployed sampling contract (``fastvideo_inference.json``)."""
+
     dmd_steps: tuple[int, ...]
     video_shift: float
     audio_shift: float
@@ -62,27 +75,30 @@ class MiniMaxH3V2T2VModel(MiniMaxH3OmniRefPDDModel):
 
     _transformer_module_type = "transformer"
 
-    def __init__(self,
-                 *,
-                 init_from: str,
-                 training_config: TrainingConfig,
-                 trainable: bool = True,
-                 enable_gradient_checkpointing_type: str | None = None,
-                 trainable_patterns: str = DEFAULT_TRAINABLE,
-                 qad: dict[str, Any] | None = None,
-                 compression: dict[str, Any] | None = None,
-                 frozen_bf16: bool = False,
-                 data: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        init_from: str,
+        training_config: TrainingConfig,
+        trainable: bool = True,
+        enable_gradient_checkpointing_type: str | None = None,
+        trainable_patterns: str = DEFAULT_TRAINABLE,
+        qad: dict[str, Any] | None = None,
+        compression: dict[str, Any] | None = None,
+        frozen_bf16: bool = False,
+        data: dict[str, Any] | None = None,
+    ) -> None:
         self._compression_cfg = dict(compression or {})
-        super().__init__(init_from=init_from,
-                         training_config=training_config,
-                         trainable=trainable,
-                         enable_gradient_checkpointing_type=enable_gradient_checkpointing_type,
-                         trainable_patterns=trainable_patterns,
-                         qad=qad,
-                         data=data,
-                         frozen_bf16=frozen_bf16)
-        self._vsa_builder: Any = self._vsa_builder
+        super().__init__(
+            init_from=init_from,
+            training_config=training_config,
+            trainable=trainable,
+            enable_gradient_checkpointing_type=enable_gradient_checkpointing_type,
+            trainable_patterns=trainable_patterns,
+            qad=qad,
+            data=data,
+            frozen_bf16=frozen_bf16,
+        )
         self.compression: TokenCompression | None = None
         spec = CompressionSpec.from_config(self._compression_cfg)
         if spec is not None:
@@ -92,7 +108,6 @@ class MiniMaxH3V2T2VModel(MiniMaxH3OmniRefPDDModel):
             logger.info("V2 token compression: blocks [%d, %d) mode %s", spec.start, spec.end, spec.mode)
         self._compression_on = True
 
-    # ------------------------------------------------------------------ construction hooks
     def _read_contract(self, model_path: str) -> Any:
         return V2Contract.read(model_path)
 
@@ -106,8 +121,8 @@ class MiniMaxH3V2T2VModel(MiniMaxH3OmniRefPDDModel):
         With ``qad.fp4_attention.enabled`` the student trains against the same FP4 attention numerics
         used by the fast inference lane; without it V2 keeps the native bf16 VSA path.
         """
-        from fastvideo.attention.backends.fp4_vsa_qat import FP4AttentionNumerics, install_fp4_vsa_attention
-        from fastvideo.layers.quantization.nvfp4_qad import NVFP4QADPlan, install_nvfp4_qad, load_amax_table
+        from fastvideo.attention.backends.fp4_vsa_qat import install_fp4_vsa_attention
+        from fastvideo.layers.quantization.nvfp4_qad import install_nvfp4_qad, load_amax_table
 
         linears = dict(self.qad_config.get("linears") or {})
         if not linears.get("enabled", True):
@@ -117,19 +132,11 @@ class MiniMaxH3V2T2VModel(MiniMaxH3OmniRefPDDModel):
             raise ValueError("qad.linears.amax_json (the Consumer export's static FFN scales) is required")
         table = load_amax_table(amax_path)
         self.amax_sha256 = _pin_amax(amax_path, linears.get("amax_sha256"), self.training_config.checkpoint.output_dir)
-        plan = NVFP4QADPlan(quantize_attention=bool(linears.get("attention", True)),
-                            quantize_gate=bool(linears.get("gate", True)),
-                            quantize_ffn=bool(linears.get("ffn", True)),
-                            skip_blocks=tuple(int(b) for b in linears.get("skip_blocks", ())))
-        self.qad_linears = install_nvfp4_qad(self.transformer, table, plan)
+        self.qad_linears = install_nvfp4_qad(self.transformer, table, _qad_plan(linears))
         self.fp4_numerics = None
         attention = dict(self.qad_config.get("fp4_attention") or {})
         if attention.get("enabled", False):
-            floor = attention.get("first_block_max_floor")
-            self.fp4_numerics = FP4AttentionNumerics(quantize=True,
-                                                     two_level_p=bool(attention.get("two_level_p", False)),
-                                                     smooth_k=bool(attention.get("smooth_k", False)),
-                                                     first_block_max_floor=None if floor is None else float(floor))
+            self.fp4_numerics = _fp4_numerics(attention)
             install_fp4_vsa_attention(self.transformer, self.fp4_numerics)
         logger.info("V2 QAD student: %d NVFP4 QAD linears, attention %s, %.2fB trainable parameters",
                     len(self.qad_linears), self.fp4_numerics, self.num_trainable / 1e9)
@@ -153,9 +160,7 @@ class MiniMaxH3V2T2VModel(MiniMaxH3OmniRefPDDModel):
                 install_fp4_vsa_attention(self.transformer, fp4)
             self._compression_on = previous
 
-    # ------------------------------------------------------------------ data
     def init_preprocessors(self, training_config: TrainingConfig) -> None:
-        from fastvideo.train.models.minimax_h3.omniref_data import RowStream
         from fastvideo.train.models.minimax_h3.v2_data import load_row_specs
 
         cfg = self.data_config
@@ -167,20 +172,14 @@ class MiniMaxH3V2T2VModel(MiniMaxH3OmniRefPDDModel):
             train_rows = train_rows[:int(cfg["max_train_rows"])]
         if int(cfg.get("max_eval_rows", 0)) > 0:
             eval_rows = eval_rows[:int(cfg["max_eval_rows"])]
-        world = get_world_group()
-        sp_size = int(training_config.distributed.sp_size or 1)
-        self.eval_rows, self.train_rows = eval_rows, train_rows
-        self.dataloader = RowStream(train_rows,
-                                    dp_rank=world.rank // sp_size,
-                                    dp_size=world.world_size // sp_size,
-                                    seed=int(training_config.data.seed or 0))
+        self._bind_rows(train_rows, eval_rows, training_config)
         logger.info("V2 QAD rows: %d train, %d held-out eval", len(train_rows), len(eval_rows))
 
     def load_row(self, spec: V2RowSpec) -> PreparedRow:
         from fastvideo.train.models.minimax_h3.v2_data import prepare_row
+
         return prepare_row(spec, patch_size=self.patch_size, latent_channels=24, audio_channels=32, device=self.device)
 
-    # ------------------------------------------------------------------ DMD ladder
     @property
     def plan(self) -> Any:  # pragma: no cover - PDD-only
         raise AttributeError("V2 has no PDD plan")
@@ -191,26 +190,20 @@ class MiniMaxH3V2T2VModel(MiniMaxH3OmniRefPDDModel):
 
     def schedulers(self, prepared: PreparedRow | None = None) -> tuple[Any, Any]:
         """Fresh video/audio schedulers on the DMD sigma grid, as ``MiniMaxH3DenoisingStage._set_dmd_schedule``."""
-        from fastvideo.models.schedulers.scheduling_minimax_h3 import MiniMaxH3Scheduler
         base = torch.tensor([step / 1000.0 for step in self.contract.dmd_steps] + [0.0], dtype=torch.float32)
-        out = []
-        for shift in (self.contract.video_shift, self.contract.audio_shift):
-            scheduler = MiniMaxH3Scheduler(shift=shift)
-            scheduler.set_timesteps(sigmas=shift * base / (1 + (shift - 1) * base), device=self.device)
-            out.append(scheduler)
-        return out[0], out[1]
+        video, audio = (_scheduler(shift, shift * base / (1 + (shift - 1) * base), self.device)
+                        for shift in (self.contract.video_shift, self.contract.audio_shift))
+        return video, audio
 
     def _token_grid(self, prepared: PreparedRow) -> tuple[int, int, int]:
-        layout = self.patch_size
-        return (prepared.layout.num_video_latent_frames // layout[0], prepared.layout.latent_height // layout[1],
-                prepared.layout.latent_width // layout[2])
+        layout, patch = prepared.layout, self.patch_size
+        return (layout.num_video_latent_frames // patch[0], layout.latent_height // patch[1],
+                layout.latent_width // patch[2])
 
     def _metadata(self, prepared: PreparedRow, rung: int, grid: tuple[int, int, int] | None = None) -> Any:
         """VSA-H3 metadata for the full video grid, or for a (compressed) token ``grid``."""
-        from fastvideo.attention.backends.video_sparse_attn_h3 import MiniMaxH3VSAMetadataBuilder
         from fastvideo.pipelines.basic.minimax_h3.stages.minimax_h3_denoising import _h3_vsa_single_region_segments
-        if self._vsa_builder is None:
-            self._vsa_builder = MiniMaxH3VSAMetadataBuilder()
+
         layout = prepared.layout
         if grid is None:
             segments = _h3_vsa_single_region_segments(layout, self.patch_size)
@@ -218,25 +211,12 @@ class MiniMaxH3V2T2VModel(MiniMaxH3OmniRefPDDModel):
             p = self.patch_size
             segments = (int(layout.text_indices.numel()), int(layout.audio_indices.numel()),
                         (grid[0] * p[0], grid[1] * p[1], grid[2] * p[2]))
-        return self._vsa_builder.build(current_timestep=rung,
-                                       patch_size=self.patch_size,
-                                       VSA_sparsity=self.contract.vsa_sparsity,
-                                       packed_segments=segments,
-                                       device=self.device,
-                                       exempt=True,
-                                       dense_layers=(),
-                                       tile_size=self.contract.vsa_tile_size)
+        return self._build_vsa_metadata(rung, segments)
 
     @contextlib.contextmanager
     def rung_scope(self, prepared: PreparedRow, rung: int, timesteps: tuple[Any, Any]) -> Iterator[Any]:
         """Forward context of DMD forward ``rung``; keep backward inside it (activation recompute reads it)."""
-        from fastvideo.pipelines.basic.minimax_h3.packing import MINIMAX_H3_KEYFRAME_NOISE_AUG, build_row_timesteps
-        video_t, audio_t = float(timesteps[0][rung].item()), float(timesteps[1][rung].item())
-        unique, inverse = build_row_timesteps(prepared.layout,
-                                              video_timestep=video_t,
-                                              audio_timestep=audio_t,
-                                              condition_video_timestep=max(video_t, MINIMAX_H3_KEYFRAME_NOISE_AUG),
-                                              condition_audio_timestep=1.0)
+        row_timesteps = self._row_timesteps(prepared, rung, timesteps)
         with contextlib.ExitStack() as stack:
             stack.enter_context(set_forward_context(current_timestep=rung, attn_metadata=self._metadata(prepared,
                                                                                                         rung)))
@@ -245,7 +225,7 @@ class MiniMaxH3V2T2VModel(MiniMaxH3OmniRefPDDModel):
                 grid = self._token_grid(prepared)
                 sub = compressed_grid(self.compression.spec.mode, grid)
                 stack.enter_context(self.compression.scope(grid, self._metadata(prepared, rung, sub)))
-            yield unique.to(self.device), inverse.to(self.device)
+            yield row_timesteps
 
     def set_compression(self, spec: CompressionSpec | None) -> None:
         """Replace the token-compression spec (probes and sweeps); ``None`` removes it."""
@@ -262,11 +242,6 @@ class MiniMaxH3V2T2VModel(MiniMaxH3OmniRefPDDModel):
         out["video_tokens"] = float(grid[0] * grid[1] * grid[2])
         out["sequence_tokens"] = float(prepared.layout.sequence_length)
         return out
-
-    # ------------------------------------------------------------------ PDD-only paths of the parent
-    def forward_rung(self, prepared: PreparedRow, video: torch.Tensor, audio: torch.Tensor,
-                     row_timesteps: tuple[torch.Tensor, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
-        return super().forward_rung(prepared, video, audio, row_timesteps)
 
 
 __all__ = ["MiniMaxH3V2T2VModel", "V2Contract"]

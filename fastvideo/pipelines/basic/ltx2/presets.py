@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+from typing import Any
+
 from fastvideo.api.presets import InferencePreset, PresetStageSpec
 from fastvideo.pipelines.basic.ltx2.stage_overrides import refine_stage_override_fields
 
@@ -28,7 +30,9 @@ _REFINE_STAGE = PresetStageSpec("refine", "refinement", "Latent-upsample + secon
                                 refine_stage_override_fields())
 
 
-def _base_defaults(steps, stg_block, **extra):
+def _base_defaults(steps: int, stg_block: int, **extra: Any) -> dict[str, Any]:
+    # LTX-2.3 base: 30 steps (vs 40 for LTX-2.0 base) + CFG 3.0 + negative
+    # prompt; STG perturbs block 28 (vs 29 for LTX-2.0).
     return {
         "seed": 10,
         "height": 512,
@@ -51,7 +55,7 @@ def _base_defaults(steps, stg_block, **extra):
     }
 
 
-def _distilled_defaults(**extra):
+def _distilled_defaults(**extra: Any) -> dict[str, Any]:
     return {
         "seed": 10,
         "height": 1024,
@@ -65,7 +69,10 @@ def _distilled_defaults(**extra):
     }
 
 
-def _preset(name, description, defaults, refine_defaults=None):
+def _preset(name: str,
+            description: str,
+            defaults: dict[str, Any],
+            refine_defaults: dict[str, Any] | None = None) -> InferencePreset:
     if refine_defaults is None:
         return InferencePreset(name, 1, "ltx2", description, "t2v", (_DENOISE_STAGE, ), defaults)
     return InferencePreset(name, 1, "ltx2", description, "t2v", (_DENOISE_STAGE, _REFINE_STAGE), defaults,

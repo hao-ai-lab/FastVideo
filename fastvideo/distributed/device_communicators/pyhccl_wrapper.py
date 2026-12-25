@@ -70,9 +70,11 @@ class hcclRedOpTypeEnum:
 
     @classmethod
     def from_torch(cls, op: ReduceOp) -> int:
-        if op not in cls._MAP:
-            raise ValueError(f"Unsupported op: {op}")
-        return cls._MAP[op]
+        # Compare with == and `op` on the left: a ReduceOp instance equals ReduceOp.SUM, but a dict lookup misses it.
+        for torch_op, hccl_op in cls._MAP.items():
+            if op == torch_op:
+                return hccl_op
+        raise ValueError(f"Unsupported op: {op}")
 
 
 @dataclass

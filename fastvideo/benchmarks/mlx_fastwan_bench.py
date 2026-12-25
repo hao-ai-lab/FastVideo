@@ -90,43 +90,14 @@ PROMPT_SETS = {
 }
 
 BENCHMARK_PRESETS = {
-    "default":
-    BenchmarkPreset(
-        height=480,
-        width=832,
-        num_frames=81,
-        modes="fp16,bf16,int8,int4",
-        decoders="taehv,wan-vae",
-    ),
-    "mac-16gb":
-    BenchmarkPreset(
-        height=448,
-        width=832,
-        num_frames=61,
-        modes="int8",
-        decoders="taehv",
-        mlx_memory_limit_gib=16.0,
-        mlx_disable_cache=True,
-        torch_mps_high_watermark_ratio=0.57,
-        torch_mps_low_watermark_ratio=0.0,
-    ),
-    "mac-32gb":
-    BenchmarkPreset(
-        height=480,
-        width=832,
-        num_frames=81,
-        modes="int8,fp16",
-        decoders="taehv",
-    ),
-    "mac-64gb":
-    BenchmarkPreset(
-        height=480,
-        width=832,
-        num_frames=81,
-        modes="int8,fp16",
-        decoders="taehv,wan-vae",
-    ),
+    "default": BenchmarkPreset(480, 832, 81, "fp16,bf16,int8,int4", "taehv,wan-vae"),
+    "mac-16gb": BenchmarkPreset(448, 832, 61, "int8", "taehv", 16.0, True, 0.57, 0.0),
+    "mac-32gb": BenchmarkPreset(480, 832, 81, "int8,fp16", "taehv"),
+    "mac-64gb": BenchmarkPreset(480, 832, 81, "int8,fp16", "taehv,wan-vae"),
 }
+
+_MEMORY_LIMIT_ARGS = ("mlx_memory_limit_gib", "mlx_cache_limit_gib", "mlx_disable_cache", "mlx_wired_limit_gib",
+                      "torch_mps_high_watermark_ratio", "torch_mps_low_watermark_ratio")
 
 
 @dataclass
@@ -146,12 +117,7 @@ def _mode_to_dtype_quant(mode: str) -> tuple[str, str | None]:
     Quantized modes keep fp16 activations and quantize only the DiT linear
     weights (matching ``mlx_dit_from_diffusers_safetensors``).
     """
-    if mode == "bf16":
-        return "bf16", None
-    if mode == "fp16":
-        return "fp16", None
-    # int8/int4/mxfp*/nvfp4 -> fp16 activations + quantized weights.
-    return "fp16", mode
+    return (mode, None) if mode in ("bf16", "fp16") else ("fp16", mode)
 
 
 def _mx_dtype(mx, base: str):
@@ -234,24 +200,17 @@ def denoise_dmd_on_device(
     step_times: list[float] = []
     for step_index, timestep in enumerate(timesteps):
         step_start = time.perf_counter()
-        noise_input_latent = latents
         noise_pred = dit(latents.astype(mx_dtype), encoder_hidden_states, timesteps_mx[step_index], freqs_cis)
-
-        noise_input_f32 = noise_input_latent.astype(mx.float32)
-        pred_noise_f32 = noise_pred.astype(mx.float32)
-        if step_index < len(timesteps) - 1:
-            next_ts: float | None = float(timesteps[step_index + 1])
-            renoise = renoise_mx[step_index]
-        else:
-            next_ts, renoise = None, None
+        noise_input_f32 = latents.astype(mx.float32)
+        has_next = step_index < len(timesteps) - 1
         latents = dmd_step(
             latents=noise_input_f32,
             noise_input_latent=noise_input_f32,
-            pred_noise=pred_noise_f32,
+            pred_noise=noise_pred.astype(mx.float32),
             schedule=schedule,
             timestep=float(timestep),
-            next_timestep=next_ts,
-            noise=renoise,
+            next_timestep=float(timesteps[step_index + 1]) if has_next else None,
+            noise=renoise_mx[step_index] if has_next else None,
         ).astype(mx_dtype)
         mx.eval(latents)
         step_times.append(time.perf_counter() - step_start)
@@ -266,9 +225,9 @@ def _peak_memory_bytes(mx) -> int:
 
 
 def _latent_delta_metrics(candidate: np.ndarray, baseline: np.ndarray) -> dict[str, float]:
-    diff = candidate.astype(np.float32) - baseline.astype(np.float32)
-    mse = float(np.mean(np.square(diff)))
-    signal = float(np.mean(np.square(baseline.astype(np.float32))))
+    baseline = baseline.astype(np.float32)
+    mse = float(np.mean(np.square(candidate.astype(np.float32) - baseline)))
+    signal = float(np.mean(np.square(baseline)))
     return {
         "latent_mse_vs_ref_mode": mse,
         "latent_snr_db_vs_ref_mode": float(10.0 * np.log10(signal / mse)) if mse > 0 else float("inf"),
@@ -281,16 +240,7 @@ def _ms_ssim(reference_video: Path, candidate_video: Path, *, required: bool = F
         return None
     try:
         from fastvideo.tests.utils import compute_video_ssim_torchvision
-    except ImportError as exc:
-        message = ("MS-SSIM is unavailable because `pytorch-msssim` is not installed. "
-                   "Install FastVideo with the test extra, e.g. `uv pip install -e '.[mlx,test]'`, "
-                   "or run without an SSIM assertion.")
-        if required:
-            raise RuntimeError(message) from exc
-        print(f"{message} Skipping MS-SSIM.")
-        return None
 
-    try:
         ssim_values = compute_video_ssim_torchvision(str(reference_video), str(candidate_video), use_ms_ssim=True)
     except ImportError as exc:
         message = ("MS-SSIM is unavailable because `pytorch-msssim` is not installed. "
@@ -316,21 +266,10 @@ def _markdown_table(rows: list[dict]) -> str:
         ("ms_ssim_vs_ref", "MS-SSIM"),
         ("lpips_vs_ref", "LPIPS"),
     ]
-    header = "| " + " | ".join(label for _, label in columns) + " |"
-    sep = "| " + " | ".join("---" for _ in columns) + " |"
-    lines = [header, sep]
-    for row in rows:
-        cells = []
-        for key, _ in columns:
-            value = row.get(key)
-            if isinstance(value, float):
-                cells.append(f"{value:.3f}")
-            elif value is None:
-                cells.append("-")
-            else:
-                cells.append(str(value))
-        lines.append("| " + " | ".join(cells) + " |")
-    return "\n".join(lines)
+    rule = ["---"] * len(columns)
+    table = [[label for _, label in columns], rule,
+             *([_format_metric(row.get(key)) for key, _ in columns] for row in rows)]
+    return "\n".join("| " + " | ".join(cells) + " |" for cells in table)
 
 
 def _format_metric(value) -> str:
@@ -409,6 +348,60 @@ def _write_html_grid(rows: list[dict], output_dir: Path) -> Path:
     return html_path
 
 
+def _apply_runtime_limits(args, mx) -> dict:
+    """Apply the CLI memory limits, seed MLX and torch, and return the limits as metrics."""
+    limits = {name: getattr(args, name) for name in _MEMORY_LIMIT_ARGS}
+    # Import torch only after this call: PyTorch reads the MPS watermark variables when its MPS backend initializes.
+    runtime_limits = apply_memory_limits(**limits, mx_module=mx).as_metrics()
+    import torch
+
+    mx.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    return runtime_limits
+
+
+def _diffusion_inputs(args, num_frames: int) -> dict:
+    """Build the ``_generate_cell`` inputs that do not depend on the prompt or on the cell."""
+    import torch
+
+    config_path = args.model_root / "transformer/config.json"
+    config = json.loads(config_path.read_text())
+    latent_frames, latent_height, latent_width = (num_frames - 1) // 4 + 1, args.height // 8, args.width // 8
+    freqs_cis = make_rotary_embeddings(
+        config,
+        latent_frames=latent_frames,
+        latent_height=latent_height,
+        latent_width=latent_width,
+    )
+    generator = torch.Generator(device="cpu").manual_seed(args.seed)
+    shape = (1, int(config["in_channels"]), latent_frames, latent_height, latent_width)
+    latents_seed = torch.randn(shape, generator=generator, dtype=torch.float32).numpy()
+    timesteps = [int(step.strip()) for step in args.dmd_denoising_steps.split(",") if step.strip()]
+    # Keep DMD stochasticity identical across benchmark cells. Without this,
+    # FP16/INT8/decoder comparisons can accidentally measure different re-noise
+    # samples instead of only quantization or decoder differences.
+    renoise_by_step = [torch.randn(shape, generator=generator, dtype=torch.float32).numpy() for _ in timesteps[1:]]
+    return {
+        "checkpoint_path": args.model_root / "transformer/diffusion_pytorch_model.safetensors",
+        "config_path": config_path,
+        "freqs_cis": freqs_cis,
+        "timesteps": timesteps,
+        "latents_seed": latents_seed,
+        "renoise_by_step": renoise_by_step,
+    }
+
+
+def _encode_prompt(args, prompt: str, mx):
+    prompt_embeds = encode_prompt(
+        model_root=args.model_root,
+        prompt=prompt,
+        max_sequence_length=args.max_sequence_length,
+        device_arg=args.torch_device,
+        dtype_arg=args.torch_dtype,
+    )
+    return mx.array(prompt_embeds.numpy())
+
+
 def _generate_cell(
     *,
     args,
@@ -434,38 +427,25 @@ def _generate_cell(
     mx.clear_cache()
     mx.reset_peak_memory()
     load_start = time.perf_counter()
-    load_source = "diffusers"
-    if args.mlx_checkpoint_cache is not None:
-        from fastvideo.mlx_runtime.checkpoint import (
-            load_mlx_dit_checkpoint,
-            save_mlx_dit_checkpoint,
-        )
-
-        mode_ckpt_dir = args.mlx_checkpoint_cache / mode
-        if (mode_ckpt_dir / "mlx_dit.json").exists():
-            dit = load_mlx_dit_checkpoint(mode_ckpt_dir)
-            load_source = "mlx_checkpoint"
-        else:
-            dit = mlx_dit_from_diffusers_safetensors(
-                checkpoint_path,
-                config_path,
-                dtype=base_dtype,
-                quantization=quantization,
-            )
-            save_mlx_dit_checkpoint(dit, mode_ckpt_dir)
-            load_source = "diffusers_then_saved"
+    cache_dir = None if args.mlx_checkpoint_cache is None else args.mlx_checkpoint_cache / mode
+    if cache_dir is not None:
+        from fastvideo.mlx_runtime.checkpoint import load_mlx_dit_checkpoint, save_mlx_dit_checkpoint
+    if cache_dir is not None and (cache_dir / "mlx_dit.json").exists():
+        dit = load_mlx_dit_checkpoint(cache_dir)
+        load_source = "mlx_checkpoint"
     else:
-        dit = mlx_dit_from_diffusers_safetensors(
-            checkpoint_path,
-            config_path,
-            dtype=base_dtype,
-            quantization=quantization,
-        )
+        dit = mlx_dit_from_diffusers_safetensors(checkpoint_path,
+                                                 config_path,
+                                                 dtype=base_dtype,
+                                                 quantization=quantization)
+        load_source = "diffusers"
+        if cache_dir is not None:
+            save_mlx_dit_checkpoint(dit, cache_dir)
+            load_source = "diffusers_then_saved"
     load_s = time.perf_counter() - load_start
     load_peak = _peak_memory_bytes(mx)
 
-    scheduler = FlowMatchEulerDiscreteScheduler(shift=args.flow_shift)
-    schedule = MLXDMDSchedule.from_torch_scheduler(scheduler)
+    schedule = MLXDMDSchedule.from_torch_scheduler(FlowMatchEulerDiscreteScheduler(shift=args.flow_shift))
 
     latents = mx.array(latents_seed).astype(mx_dtype)
     mx.reset_peak_memory()
@@ -527,22 +507,12 @@ def _generate_cell(
         "compute_dtype": base_dtype,
         "compile": envs.FASTVIDEO_MLX_COMPILE.get(),
         "fast_norm": envs.FASTVIDEO_MLX_FAST_NORM.get(),
-        "mlx_memory_limit_gib": args.mlx_memory_limit_gib,
-        "mlx_cache_limit_gib": args.mlx_cache_limit_gib,
-        "mlx_disable_cache": args.mlx_disable_cache,
-        "mlx_wired_limit_gib": args.mlx_wired_limit_gib,
-        "torch_mps_high_watermark_ratio": args.torch_mps_high_watermark_ratio,
-        "torch_mps_low_watermark_ratio": args.torch_mps_low_watermark_ratio,
+        **{
+            name: getattr(args, name)
+            for name in _MEMORY_LIMIT_ARGS
+        },
     }
-    return Cell(
-        prompt_id=args.current_prompt_id,
-        prompt=args.current_prompt,
-        mode=mode,
-        decoder=decoder,
-        video_path=video_path,
-        latents=latents_np,
-        metrics=metrics,
-    )
+    return Cell(args.current_prompt_id, args.current_prompt, mode, decoder, video_path, latents_np, metrics)
 
 
 def main() -> None:
@@ -624,52 +594,13 @@ def main() -> None:
 
     import mlx.core as mx
 
-    runtime_limits = apply_memory_limits(
-        mlx_memory_limit_gib=args.mlx_memory_limit_gib,
-        mlx_cache_limit_gib=args.mlx_cache_limit_gib,
-        mlx_disable_cache=args.mlx_disable_cache,
-        mlx_wired_limit_gib=args.mlx_wired_limit_gib,
-        torch_mps_high_watermark_ratio=args.torch_mps_high_watermark_ratio,
-        torch_mps_low_watermark_ratio=args.torch_mps_low_watermark_ratio,
-        mx_module=mx,
-    ).as_metrics()
-    import torch
-
-    mx.random.seed(args.seed)
-    torch.manual_seed(args.seed)
+    runtime_limits = _apply_runtime_limits(args, mx)
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     modes = _parse_list(args.modes, ALLOWED_MODES, "modes")
     decoders = _parse_list(args.decoders, ALLOWED_DECODERS, "decoders")
 
-    config_path = args.model_root / "transformer/config.json"
-    checkpoint_path = args.model_root / "transformer/diffusion_pytorch_model.safetensors"
-    config = json.loads(config_path.read_text())
-    latent_frames = (args.num_frames - 1) // 4 + 1
-    latent_height = args.height // 8
-    latent_width = args.width // 8
-    freqs_cis = make_rotary_embeddings(
-        config,
-        latent_frames=latent_frames,
-        latent_height=latent_height,
-        latent_width=latent_width,
-    )
-    generator = torch.Generator(device="cpu").manual_seed(args.seed)
-    latents_seed = torch.randn(
-        (1, int(config["in_channels"]), latent_frames, latent_height, latent_width),
-        generator=generator,
-        dtype=torch.float32,
-    ).numpy()
-
-    timesteps = [int(step.strip()) for step in args.dmd_denoising_steps.split(",") if step.strip()]
-    # Keep DMD stochasticity identical across benchmark cells. Without this,
-    # FP16/INT8/decoder comparisons can accidentally measure different re-noise
-    # samples instead of only quantization or decoder differences.
-    renoise_by_step = [
-        torch.randn(latents_seed.shape, generator=generator, dtype=torch.float32).numpy()
-        for _ in range(max(0,
-                           len(timesteps) - 1))
-    ]
+    inputs = _diffusion_inputs(args, args.num_frames)
 
     from fastvideo.mlx_runtime.fastwan import UnsupportedMLXQuantizationError
 
@@ -679,14 +610,7 @@ def main() -> None:
     for prompt_case in prompt_cases:
         args.current_prompt_id = prompt_case.id
         args.current_prompt = prompt_case.prompt
-        prompt_embeds = encode_prompt(
-            model_root=args.model_root,
-            prompt=prompt_case.prompt,
-            max_sequence_length=args.max_sequence_length,
-            device_arg=args.torch_device,
-            dtype_arg=args.torch_dtype,
-        )
-        encoder_hidden_states = mx.array(prompt_embeds.numpy())
+        encoder_hidden_states = _encode_prompt(args, prompt_case.prompt, mx)
 
         for mode in modes:
             for decoder in decoders:
@@ -697,13 +621,8 @@ def main() -> None:
                             args=args,
                             mode=mode,
                             decoder=decoder,
-                            checkpoint_path=checkpoint_path,
-                            config_path=config_path,
                             encoder_hidden_states=encoder_hidden_states,
-                            freqs_cis=freqs_cis,
-                            timesteps=timesteps,
-                            latents_seed=latents_seed,
-                            renoise_by_step=renoise_by_step,
+                            **inputs,
                         ))
                 except UnsupportedMLXQuantizationError as exc:
                     # Record the cell as unsupported and keep sweeping: a partial

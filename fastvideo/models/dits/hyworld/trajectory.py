@@ -1,7 +1,8 @@
 # HY-WorldPlay/hyvideo/generate_custom_trajectory.py
 
-import numpy as np
 import json
+
+import numpy as np
 
 
 def rot_x(theta):
@@ -29,54 +30,30 @@ def generate_camera_trajectory_local(motions):
              - right: Translation (Right or Left)
              - third_yaw: Third Perspective Rotate (Left or Right)
     """
-
-    poses = []
     T = np.eye(4)
-    poses.append(T.copy())
+    poses = [T.copy()]
 
     for move in motions:
-        # Rotate (Left or Right)
         if "yaw" in move:
-            R = rot_y(move["yaw"])
-            T[:3, :3] = T[:3, :3] @ R
-
-        # Rotate (Up or Down)
+            T[:3, :3] = T[:3, :3] @ rot_y(move["yaw"])
         if "pitch" in move:
-            R = rot_x(move["pitch"])
-            T[:3, :3] = T[:3, :3] @ R
+            T[:3, :3] = T[:3, :3] @ rot_x(move["pitch"])
 
-        # Translation (Z-direction of the camera's local coordinate system)
+        # Translations are in the camera's local coordinate system
         forward = move.get("forward", 0.0)
         if forward != 0:
-            local_t = np.array([0, 0, forward])
-            world_t = T[:3, :3] @ local_t
-            T[:3, 3] += world_t
-
-        # Translation (Z-direction of the camera's local coordinate system)
+            T[:3, 3] += T[:3, :3] @ np.array([0, 0, forward])
         right = move.get("right", 0.0)
         if right != 0:
-            local_t = np.array([right, 0, 0])
-            world_t = T[:3, :3] @ local_t
-            T[:3, 3] += world_t
+            T[:3, 3] += T[:3, :3] @ np.array([right, 0, 0])
 
-        # Third Perspective Rotate (Left or Right)
+        # Orbit around the Y-axis through the point one unit ahead of the camera
         third_yaw = move.get("third_yaw", 0.0)
         if third_yaw != 0:
-            theta = -third_yaw
-            C = np.array([[1, 0.0, 0, 0], [0, 1, 0, 0], [0, 0, 1, -1.0], [0, 0, 0, 1]])
-            c_origin = C.copy()
-            # Rotation around the Y-axis
-            R_y = np.array([
-                [np.cos(theta), 0, np.sin(theta)],
-                [0, 1, 0],
-                [-np.sin(theta), 0, np.cos(theta)],
-            ])
-            # Translation
-            C[:3, :3] = C[:3, :3] @ R_y
-            C[:3, 3] = R_y @ C[:3, 3]
-            c_inv = np.linalg.inv(c_origin)
-            c_relative = c_inv @ C
-            T = T @ c_relative
+            orbit = np.eye(4)
+            orbit[:3, :3] = rot_y(-third_yaw)
+            orbit[:3, 3] = np.array([0, 0, 1]) - orbit[:3, 2]
+            T = T @ orbit
 
         poses.append(T.copy())
 
@@ -84,27 +61,20 @@ def generate_camera_trajectory_local(motions):
 
 
 if __name__ == "__main__":
-    # Examples: Forward 0.08 * 16 -> Right Rotate 3 degree * 16
-    motions = []
-    for i in range(15):
-        motions.append({"forward": 0.08})
-
-    for i in range(16):
-        motions.append({"yaw": np.deg2rad(3)})
+    # Examples: Forward 0.08 * 15 -> Right Rotate 3 degree * 16
+    motions = [{"forward": 0.08}] * 15 + [{"yaw": np.deg2rad(3)}] * 16
 
     intrinsic = [
         [969.6969696969696, 0.0, 960.0],
         [0.0, 969.6969696969696, 540.0],
         [0.0, 0.0, 1.0],
     ]
-
-    poses = generate_camera_trajectory_local(motions)
-    custom_c2w = {}
-    for i, p in enumerate(poses):
-        custom_c2w[str(i)] = {"extrinsic": p.tolist(), "K": intrinsic}
-        json.dump(
-            custom_c2w,
-            open("./assets/pose/pose.json", "w"),
-            indent=4,
-            ensure_ascii=False,
-        )
+    custom_c2w = {
+        str(i): {
+            "extrinsic": pose.tolist(),
+            "K": intrinsic
+        }
+        for i, pose in enumerate(generate_camera_trajectory_local(motions))
+    }
+    with open("./assets/pose/pose.json", "w") as f:
+        json.dump(custom_c2w, f, indent=4, ensure_ascii=False)

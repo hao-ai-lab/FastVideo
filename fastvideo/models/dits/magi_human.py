@@ -41,27 +41,18 @@ For the full history and shape-by-shape verification notes, see
 """
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Optional
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from fastvideo.attention import LocalAttention
-from fastvideo.configs.models.dits.magi_human import (
-    MagiHumanArchConfig,
-    MagiHumanVideoConfig,
-)
+from fastvideo.configs.models.dits.magi_human import MagiHumanArchConfig, MagiHumanVideoConfig
 from fastvideo.layers.rotary_embedding import _apply_rotary_emb
 from fastvideo.models.dits.base import BaseDiT
 from fastvideo.platforms import AttentionBackendEnum
-
-# ---------------------------------------------------------------------------
-# Enums
-# ---------------------------------------------------------------------------
 
 
 class Modality(IntEnum):
@@ -70,31 +61,18 @@ class Modality(IntEnum):
     TEXT = 2
 
 
-# ---------------------------------------------------------------------------
-# Activations
-# ---------------------------------------------------------------------------
-
-
 def swiglu7(x: torch.Tensor, alpha: float = 1.702, limit: float = 7.0) -> torch.Tensor:
     """Gated swish-GLU with OpenAI-OSS-style limits and +1 linear bias."""
     in_dtype = x.dtype
     x = x.to(torch.float32)
-    x_glu, x_linear = x[..., ::2], x[..., 1::2]
-    x_glu = x_glu.clamp(max=limit)
-    x_linear = x_linear.clamp(min=-limit, max=limit)
-    out_glu = x_glu * torch.sigmoid(alpha * x_glu)
-    return (out_glu * (x_linear + 1)).to(in_dtype)
+    x_glu, x_linear = x[..., ::2].clamp(max=limit), x[..., 1::2].clamp(min=-limit, max=limit)
+    return (x_glu * torch.sigmoid(alpha * x_glu) * (x_linear + 1)).to(in_dtype)
 
 
 def gelu7(x: torch.Tensor, alpha: float = 1.702, limit: float = 7.0) -> torch.Tensor:
     in_dtype = x.dtype
     x = x.to(torch.float32).clamp(max=limit)
     return (x * torch.sigmoid(alpha * x)).to(in_dtype)
-
-
-# ---------------------------------------------------------------------------
-# Modality dispatcher
-# ---------------------------------------------------------------------------
 
 
 class ModalityDispatcher:
@@ -130,11 +108,6 @@ class ModalityDispatcher:
         return x[inv_permute_mapping]
 
 
-# ---------------------------------------------------------------------------
-# Norms, rotary embed
-# ---------------------------------------------------------------------------
-
-
 class MultiModalityRMSNorm(nn.Module):
     """RMSNorm with optional per-modality scale.
 
@@ -157,11 +130,7 @@ class MultiModalityRMSNorm(nn.Module):
         t = x.float()
         return t * torch.rsqrt(t.pow(2).mean(dim=-1, keepdim=True) + self.eps)
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        modality_dispatcher: Optional[ModalityDispatcher] = None,
-    ) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, modality_dispatcher: ModalityDispatcher | None = None) -> torch.Tensor:
         original_dtype = x.dtype
         t = self._rms(x)
         if self.num_modality == 1:
@@ -187,12 +156,7 @@ class ElementWiseFourierEmbed(nn.Module):
     Weight: `bands` of shape `[dim // 8]` (fixed at init via freq_bands).
     """
 
-    def __init__(
-        self,
-        dim: int,
-        temperature: float = 10000.0,
-        dtype: torch.dtype = torch.float32,
-    ):
+    def __init__(self, dim: int, temperature: float = 10000.0, dtype: torch.dtype = torch.float32):
         super().__init__()
         self.dim = dim
         bands = _freq_bands(dim // 8, temperature=temperature).to(dtype)
@@ -201,26 +165,16 @@ class ElementWiseFourierEmbed(nn.Module):
 
     def forward(self, coords: torch.Tensor) -> torch.Tensor:
         # coords: [L, 9] = (t, h, w, T, H, W, ref_T, ref_H, ref_W)
-        coords_xyz = coords[:, :3]
-        sizes = coords[:, 3:6]
-        refs = coords[:, 6:9]
+        coords_xyz, sizes, refs = coords[:, :3], coords[:, 3:6], coords[:, 6:9]
 
         scales = (refs - 1) / (sizes - 1)
         scales[(refs == 1) & (sizes == 1)] = 1
         # Center H and W (leave time uncentered).
         centers = (sizes - 1) / 2
         centers[:, 0] = 0
-        coords_xyz = coords_xyz - centers
 
-        proj = coords_xyz.unsqueeze(-1) * scales.unsqueeze(-1) * self.bands  # [L, 3, B]
-        sin_proj = proj.sin()
-        cos_proj = proj.cos()
-        return torch.cat((sin_proj, cos_proj), dim=1).flatten(1)
-
-
-# ---------------------------------------------------------------------------
-# Packed-expert linear
-# ---------------------------------------------------------------------------
+        proj = (coords_xyz - centers).unsqueeze(-1) * scales.unsqueeze(-1) * self.bands  # [L, 3, B]
+        return torch.cat((proj.sin(), proj.cos()), dim=1).flatten(1)
 
 
 class PackedExpertLinear(nn.Module):
@@ -261,11 +215,7 @@ class PackedExpertLinear(nn.Module):
         else:
             self.register_parameter("bias", None)
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        modality_dispatcher: Optional[ModalityDispatcher] = None,
-    ) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, modality_dispatcher: ModalityDispatcher | None = None) -> torch.Tensor:
         if self.num_experts == 1:
             return F.linear(x, self.weight, self.bias)
         assert modality_dispatcher is not None, ("PackedExpertLinear with num_experts>1 requires a dispatcher")
@@ -275,11 +225,6 @@ class PackedExpertLinear(nn.Module):
         for i in range(self.num_experts):
             parts[i] = F.linear(parts[i], w_chunks[i], b_chunks[i])
         return modality_dispatcher.undispatch(*parts)
-
-
-# ---------------------------------------------------------------------------
-# Attention & MLP
-# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -301,43 +246,24 @@ class MagiAttention(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.gating_size = cfg.num_heads_q if cfg.enable_attn_gating else 0
-        qkv_out = (cfg.num_heads_q * cfg.head_dim + 2 * cfg.num_heads_kv * cfg.head_dim + self.gating_size)
-        self.pre_norm = MultiModalityRMSNorm(cfg.hidden_size, num_modality=cfg.num_modality)
-        self.linear_qkv = PackedExpertLinear(
-            cfg.hidden_size,
-            qkv_out,
-            num_experts=cfg.num_modality,
-            bias=False,
-        )
-        self.linear_proj = PackedExpertLinear(
-            cfg.num_heads_q * cfg.head_dim,
-            cfg.hidden_size,
-            num_experts=cfg.num_modality,
-            bias=False,
-        )
-        self.q_norm = MultiModalityRMSNorm(cfg.head_dim, num_modality=cfg.num_modality)
-        self.k_norm = MultiModalityRMSNorm(cfg.head_dim, num_modality=cfg.num_modality)
-
         self.q_size = cfg.num_heads_q * cfg.head_dim
         self.kv_size = cfg.num_heads_kv * cfg.head_dim
+        qkv_out = self.q_size + 2 * self.kv_size + self.gating_size
+        self.pre_norm = MultiModalityRMSNorm(cfg.hidden_size, num_modality=cfg.num_modality)
+        self.linear_qkv = PackedExpertLinear(cfg.hidden_size, qkv_out, num_experts=cfg.num_modality)
+        self.linear_proj = PackedExpertLinear(self.q_size, cfg.hidden_size, num_experts=cfg.num_modality)
+        self.q_norm = MultiModalityRMSNorm(cfg.head_dim, num_modality=cfg.num_modality)
+        self.k_norm = MultiModalityRMSNorm(cfg.head_dim, num_modality=cfg.num_modality)
 
         self.attn = LocalAttention(
             num_heads=cfg.num_heads_q,
             head_size=cfg.head_dim,
             num_kv_heads=cfg.num_heads_kv,
             causal=False,
-            supported_attention_backends=(
-                AttentionBackendEnum.FLASH_ATTN,
-                AttentionBackendEnum.TORCH_SDPA,
-            ),
+            supported_attention_backends=(AttentionBackendEnum.FLASH_ATTN, AttentionBackendEnum.TORCH_SDPA),
         )
 
-    def configure_local_attention(
-        self,
-        *,
-        enabled: bool,
-        frame_receptive_field: int = 11,
-    ) -> None:
+    def configure_local_attention(self, *, enabled: bool, frame_receptive_field: int = 11) -> None:
         self.cfg.use_local_attn = enabled
         self.cfg.frame_receptive_field = frame_receptive_field
 
@@ -346,9 +272,7 @@ class MagiAttention(nn.Module):
         if q.numel() == 0:
             return q.new_empty(q.shape)
         out = F.scaled_dot_product_attention(
-            q.transpose(0, 1).unsqueeze(0).contiguous(),
-            k.transpose(0, 1).unsqueeze(0).contiguous(),
-            v.transpose(0, 1).unsqueeze(0).contiguous(),
+            *(t.transpose(0, 1).unsqueeze(0).contiguous() for t in (q, k, v)),
             enable_gqa=self.cfg.num_heads_q != self.cfg.num_heads_kv,
         )
         return out.squeeze(0).transpose(0, 1).contiguous()
@@ -382,42 +306,20 @@ class MagiAttention(nn.Module):
                              f"frames, got {num_video_tokens=} and {num_frames=}.")
 
         token_per_frame = num_video_tokens // num_frames
-        out = torch.zeros(
-            q.shape[0],
-            self.cfg.num_heads_q,
-            self.cfg.head_dim,
-            device=q.device,
-            dtype=q.dtype,
-        )
+        out = torch.zeros(q.shape[0], self.cfg.num_heads_q, self.cfg.head_dim, device=q.device, dtype=q.dtype)
         rf = int(self.cfg.frame_receptive_field)
 
-        q_video = q[:num_video_tokens]
-        k_video = k[:num_video_tokens]
-        v_video = v[:num_video_tokens]
+        q_video, k_video, v_video = q[:num_video_tokens], k[:num_video_tokens], v[:num_video_tokens]
         for frame_idx in range(num_frames):
-            q_start = frame_idx * token_per_frame
-            q_end = q_start + token_per_frame
-            k_start = max(0, (frame_idx - rf) * token_per_frame)
-            k_end = min(num_video_tokens, (frame_idx + rf + 1) * token_per_frame)
-            out[q_start:q_end] = self._sdpa(
-                q_video[q_start:q_end],
-                k_video[k_start:k_end],
-                v_video[k_start:k_end],
-            )
+            queries = slice(frame_idx * token_per_frame, (frame_idx + 1) * token_per_frame)
+            keys = slice(max(0, (frame_idx - rf) * token_per_frame),
+                         min(num_video_tokens, (frame_idx + rf + 1) * token_per_frame))
+            out[queries] = self._sdpa(q_video[queries], k_video[keys], v_video[keys])
 
         if num_video_tokens < q.shape[0]:
-            k_at = k[num_video_tokens:]
-            v_at = v[num_video_tokens:]
-            out[:num_video_tokens] = out[:num_video_tokens] + self._sdpa(
-                q[:num_video_tokens],
-                k_at,
-                v_at,
-            )
-            out[num_video_tokens:] = self._sdpa(
-                q[num_video_tokens:],
-                k,
-                v,
-            )
+            out[:num_video_tokens] = out[:num_video_tokens] + self._sdpa(q[:num_video_tokens], k[num_video_tokens:],
+                                                                         v[num_video_tokens:])
+            out[num_video_tokens:] = self._sdpa(q[num_video_tokens:], k, v)
         return out
 
     def forward(
@@ -433,11 +335,7 @@ class MagiAttention(nn.Module):
         orig_dtype = self.linear_qkv.weight.dtype
         h = self.pre_norm(hidden_states, modality_dispatcher=modality_dispatcher).to(orig_dtype)
         qkv = self.linear_qkv(h, modality_dispatcher=modality_dispatcher).float()
-        q, k, v, g = torch.split(
-            qkv,
-            [self.q_size, self.kv_size, self.kv_size, self.gating_size],
-            dim=-1,
-        )
+        q, k, v, g = torch.split(qkv, [self.q_size, self.kv_size, self.kv_size, self.gating_size], dim=-1)
         q = q.view(-1, self.cfg.num_heads_q, self.cfg.head_dim)
         k = k.view(-1, self.cfg.num_heads_kv, self.cfg.head_dim)
         v = v.view(-1, self.cfg.num_heads_kv, self.cfg.head_dim)
@@ -465,11 +363,8 @@ class MagiAttention(nn.Module):
         rot_dim = cos_emb.shape[-1] * 2
         q_rot = _apply_rotary_emb(q[..., :rot_dim], cos_emb, sin_emb, is_neox_style=True)
         k_rot = _apply_rotary_emb(k[..., :rot_dim], cos_emb, sin_emb, is_neox_style=True)
-        if rot_dim < q.shape[-1]:
-            q = torch.cat([q_rot, q[..., rot_dim:]], dim=-1)
-            k = torch.cat([k_rot, k[..., rot_dim:]], dim=-1)
-        else:
-            q, k = q_rot, k_rot
+        q = torch.cat([q_rot, q[..., rot_dim:]], dim=-1)
+        k = torch.cat([k_rot, k[..., rot_dim:]], dim=-1)
 
         # Run SDPA via FastVideo's LocalAttention so the backend selection
         # (SDPA / FlashAttn / SLA / SageAttn) flows through the standard
@@ -482,19 +377,11 @@ class MagiAttention(nn.Module):
         # promotes back to fp32 implicitly via PyTorch's type-promotion
         # rules: bf16_attn_out * sigmoid(fp32_g) -> fp32, mirroring upstream
         # dit_module.py:649.
-        q = q.to(orig_dtype)
-        k = k.to(orig_dtype)
-        v = v.to(orig_dtype)
+        q, k, v = q.to(orig_dtype), k.to(orig_dtype), v.to(orig_dtype)
         if self.cfg.use_local_attn:
             if num_video_tokens is None or num_frames is None:
                 raise ValueError("MagiHuman local attention requires video token/frame metadata.")
-            out = self._local_window_attention(
-                q,
-                k,
-                v,
-                num_video_tokens=num_video_tokens,
-                num_frames=num_frames,
-            )
+            out = self._local_window_attention(q, k, v, num_video_tokens=num_video_tokens, num_frames=num_frames)
         else:
             out = self.attn(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0)).squeeze(0)
 
@@ -502,7 +389,7 @@ class MagiAttention(nn.Module):
         if g is not None:
             g = ModalityDispatcher.permute(g, permute_mapping)
             out = out * torch.sigmoid(g)
-        out = out.reshape(-1, self.cfg.num_heads_q * self.cfg.head_dim).to(orig_dtype)
+        out = out.reshape(-1, self.q_size).to(orig_dtype)
         return self.linear_proj(out, modality_dispatcher=modality_dispatcher)
 
 
@@ -522,31 +409,16 @@ class MagiMLP(nn.Module):
         self.cfg = cfg
         self.pre_norm = MultiModalityRMSNorm(cfg.hidden_size, num_modality=cfg.num_modality)
         up_out = cfg.intermediate_size * 2 if cfg.gated else cfg.intermediate_size
-        self.up_gate_proj = PackedExpertLinear(
-            cfg.hidden_size,
-            up_out,
-            num_experts=cfg.num_modality,
-            bias=False,
-        )
-        self.down_proj = PackedExpertLinear(
-            cfg.intermediate_size,
-            cfg.hidden_size,
-            num_experts=cfg.num_modality,
-            bias=False,
-        )
+        self.up_gate_proj = PackedExpertLinear(cfg.hidden_size, up_out, num_experts=cfg.num_modality)
+        self.down_proj = PackedExpertLinear(cfg.intermediate_size, cfg.hidden_size, num_experts=cfg.num_modality)
         self._act = swiglu7 if cfg.activation == "swiglu7" else gelu7
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        modality_dispatcher: ModalityDispatcher,
-    ) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, modality_dispatcher: ModalityDispatcher) -> torch.Tensor:
         orig_dtype = self.up_gate_proj.weight.dtype
         x = self.pre_norm(x, modality_dispatcher=modality_dispatcher).to(orig_dtype)
         x = self.up_gate_proj(x, modality_dispatcher=modality_dispatcher).float()
         x = self._act(x).to(orig_dtype)
-        x = self.down_proj(x, modality_dispatcher=modality_dispatcher).float()
-        return x
+        return self.down_proj(x, modality_dispatcher=modality_dispatcher).float()
 
 
 class MagiTransformerLayer(nn.Module):
@@ -569,22 +441,13 @@ class MagiTransformerLayer(nn.Module):
             ))
 
         is_gelu7 = layer_idx in arch.gelu7_layers
-        if is_gelu7:
-            intermediate = arch.hidden_size * 4
-            gated = False
-            activation = "gelu7"
-        else:
-            intermediate = (arch.hidden_size * 4 * 2 // 3) // 4 * 4
-            gated = True
-            activation = "swiglu7"
-
         self.mlp = MagiMLP(
             MLPSubConfig(
                 hidden_size=arch.hidden_size,
-                intermediate_size=intermediate,
-                activation=activation,
+                intermediate_size=arch.hidden_size * 4 if is_gelu7 else (arch.hidden_size * 4 * 2 // 3) // 4 * 4,
+                activation="gelu7" if is_gelu7 else "swiglu7",
                 num_modality=num_modality,
-                gated=gated,
+                gated=not is_gelu7,
             ))
 
         if self.post_norm:
@@ -620,40 +483,20 @@ class MagiTransformerLayer(nn.Module):
         return hidden_states + mlp_out
 
 
-# ---------------------------------------------------------------------------
-# Adapter (per-modality embedders + Fourier RoPE producer)
-# ---------------------------------------------------------------------------
-
-
 class MagiAdapter(nn.Module):
 
     def __init__(self, arch: MagiHumanArchConfig):
         super().__init__()
         # Embedders stay in fp32 to match the reference dtype exactly.
-        self.video_embedder = nn.Linear(
-            arch.video_in_channels,
-            arch.hidden_size,
-            bias=True,
-            dtype=torch.float32,
-        )
-        self.text_embedder = nn.Linear(
-            arch.text_in_channels,
-            arch.hidden_size,
-            bias=True,
-            dtype=torch.float32,
-        )
-        self.audio_embedder = nn.Linear(
-            arch.audio_in_channels,
-            arch.hidden_size,
-            bias=True,
-            dtype=torch.float32,
-        )
+        self.video_embedder = nn.Linear(arch.video_in_channels, arch.hidden_size, bias=True, dtype=torch.float32)
+        self.text_embedder = nn.Linear(arch.text_in_channels, arch.hidden_size, bias=True, dtype=torch.float32)
+        self.audio_embedder = nn.Linear(arch.audio_in_channels, arch.hidden_size, bias=True, dtype=torch.float32)
         self.rope = ElementWiseFourierEmbed(arch.head_dim)
         # RoPE cache: coords_mapping is the same tensor object across timesteps
         # in the denoising loop, so data_ptr()+shape+dtype+device is a fast,
         # collision-free key that avoids recomputing the Fourier embed each step.
-        self._cached_rope: Optional[torch.Tensor] = None
-        self._cached_rope_key: Optional[tuple] = None
+        self._cached_rope: torch.Tensor | None = None
+        self._cached_rope_key: tuple | None = None
 
     def _rope_cache_key(self, t: torch.Tensor) -> tuple:
         return (t.data_ptr(), t.shape, t.dtype, t.device)
@@ -670,30 +513,17 @@ class MagiAdapter(nn.Module):
         if key != self._cached_rope_key:
             self._cached_rope = self.rope(coords_mapping)
             self._cached_rope_key = key
-        rope = self._cached_rope
         # Embedder dtypes may differ from x's dtype when FastVideo's FSDP
         # loader casts all weights to `pipeline_config.precision` (bf16).
         # Match the weight dtype per modality.
-        v_w = self.video_embedder.weight
-        a_w = self.audio_embedder.weight
-        t_w = self.text_embedder.weight
-        out = torch.zeros(
-            x.shape[0],
-            self.video_embedder.out_features,
-            device=x.device,
-            dtype=v_w.dtype,
-        )
-        out[text_mask] = self.text_embedder(x[text_mask, :self.text_embedder.in_features].to(t_w.dtype)).to(out.dtype)
-        out[audio_mask] = self.audio_embedder(x[audio_mask, :self.audio_embedder.in_features].to(a_w.dtype)).to(
-            out.dtype)
-        out[video_mask] = self.video_embedder(x[video_mask, :self.video_embedder.in_features].to(v_w.dtype)).to(
-            out.dtype)
-        return out, rope
-
-
-# ---------------------------------------------------------------------------
-# Top-level DiT
-# ---------------------------------------------------------------------------
+        out = torch.zeros(x.shape[0],
+                          self.video_embedder.out_features,
+                          device=x.device,
+                          dtype=self.video_embedder.weight.dtype)
+        for mask, embedder in ((text_mask, self.text_embedder), (audio_mask, self.audio_embedder),
+                               (video_mask, self.video_embedder)):
+            out[mask] = embedder(x[mask, :embedder.in_features].to(embedder.weight.dtype)).to(out.dtype)
+        return out, self._cached_rope
 
 
 class _TransformerBlock(nn.Module):
@@ -705,17 +535,11 @@ class _TransformerBlock(nn.Module):
         super().__init__()
         self.layers = nn.ModuleList([MagiTransformerLayer(arch, i) for i in range(arch.num_layers)])
 
-    def configure_local_attention(
-        self,
-        local_attn_layers: tuple[int, ...],
-        frame_receptive_field: int = 11,
-    ) -> None:
+    def configure_local_attention(self, local_attn_layers: tuple[int, ...], frame_receptive_field: int = 11) -> None:
         enabled_layers = set(local_attn_layers)
         for idx, layer in enumerate(self.layers):
-            layer.attention.configure_local_attention(
-                enabled=idx in enabled_layers,
-                frame_receptive_field=frame_receptive_field,
-            )
+            layer.attention.configure_local_attention(enabled=idx in enabled_layers,
+                                                      frame_receptive_field=frame_receptive_field)
 
     def forward(
         self,
@@ -777,33 +601,21 @@ class MagiHumanDiT(BaseDiT):
         self.block = _TransformerBlock(arch)
         self.final_norm_video = MultiModalityRMSNorm(arch.hidden_size)
         self.final_norm_audio = MultiModalityRMSNorm(arch.hidden_size)
-        self.final_linear_video = nn.Linear(
-            arch.hidden_size,
-            arch.video_in_channels,
-            bias=False,
-            dtype=torch.float32,
-        )
-        self.final_linear_audio = nn.Linear(
-            arch.hidden_size,
-            arch.audio_in_channels,
-            bias=False,
-            dtype=torch.float32,
-        )
+        self.final_linear_video = nn.Linear(arch.hidden_size, arch.video_in_channels, bias=False, dtype=torch.float32)
+        self.final_linear_audio = nn.Linear(arch.hidden_size, arch.audio_in_channels, bias=False, dtype=torch.float32)
         # Dispatcher + mask cache: modality_mapping is the same tensor object
         # across all timesteps in the denoising loop; data_ptr()+shape+dtype+device
         # is a fast, collision-free key that avoids rebuilding ModalityDispatcher
         # (which calls argsort + bincount) on every forward call.
-        self._cached_dispatcher: Optional[ModalityDispatcher] = None
-        self._cached_video_mask: Optional[torch.Tensor] = None
-        self._cached_audio_mask: Optional[torch.Tensor] = None
-        self._cached_text_mask: Optional[torch.Tensor] = None
-        self._cached_modality_key: Optional[tuple] = None
+        self._cached_dispatcher: ModalityDispatcher | None = None
+        self._cached_video_mask: torch.Tensor | None = None
+        self._cached_audio_mask: torch.Tensor | None = None
+        self._cached_text_mask: torch.Tensor | None = None
+        self._cached_modality_key: tuple | None = None
 
-    def configure_local_attention(
-        self,
-        local_attn_layers: tuple[int, ...] | list[int],
-        frame_receptive_field: int = 11,
-    ) -> None:
+    def configure_local_attention(self,
+                                  local_attn_layers: tuple[int, ...] | list[int],
+                                  frame_receptive_field: int = 11) -> None:
         layers = tuple(int(layer) for layer in local_attn_layers)
         self.arch.local_attn_layers = layers
         self.block.configure_local_attention(layers, frame_receptive_field)
@@ -811,12 +623,7 @@ class MagiHumanDiT(BaseDiT):
     def _modality_cache_key(self, t: torch.Tensor) -> tuple:
         return (t.data_ptr(), t.shape, t.dtype, t.device)
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        coords_mapping: torch.Tensor,
-        modality_mapping: torch.Tensor,
-    ) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, coords_mapping: torch.Tensor, modality_mapping: torch.Tensor) -> torch.Tensor:
         """
         Args:
             x:                [L, max(V_ch, A_ch, T_ch)]
@@ -834,14 +641,9 @@ class MagiHumanDiT(BaseDiT):
             self._cached_text_mask = modality_mapping == Modality.TEXT
             self._cached_modality_key = key
         dispatcher = self._cached_dispatcher
-        video_mask = self._cached_video_mask
-        audio_mask = self._cached_audio_mask
-        text_mask = self._cached_text_mask
+        video_mask, audio_mask, text_mask = self._cached_video_mask, self._cached_audio_mask, self._cached_text_mask
         num_video_tokens = int(video_mask.sum().item())
-        if num_video_tokens:
-            num_frames = int(coords_mapping[:num_video_tokens, 0].max().item()) + 1
-        else:
-            num_frames = 0
+        num_frames = int(coords_mapping[:num_video_tokens, 0].max().item()) + 1 if num_video_tokens else 0
 
         x, rope = self.adapter(x, coords_mapping, video_mask, audio_mask, text_mask)
         # Keep the residual stream in adapter dtype (fp32) entering the block.
@@ -864,12 +666,10 @@ class MagiHumanDiT(BaseDiT):
         )
         x = ModalityDispatcher.inv_permute(x, dispatcher.inv_permute_mapping)
 
-        x_video = x[video_mask].to(self.final_norm_video.weight.dtype)
-        x_video = self.final_norm_video(x_video)
+        x_video = self.final_norm_video(x[video_mask].to(self.final_norm_video.weight.dtype))
         x_video = self.final_linear_video(x_video)
 
-        x_audio = x[audio_mask].to(self.final_norm_audio.weight.dtype)
-        x_audio = self.final_norm_audio(x_audio)
+        x_audio = self.final_norm_audio(x[audio_mask].to(self.final_norm_audio.weight.dtype))
         x_audio = self.final_linear_audio(x_audio)
 
         max_ch = max(self.arch.video_in_channels, self.arch.audio_in_channels)

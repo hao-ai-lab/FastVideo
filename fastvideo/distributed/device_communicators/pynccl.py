@@ -16,6 +16,10 @@ from fastvideo.utils import current_stream
 logger = init_logger(__name__)
 
 
+def _stream_handle(stream) -> cudaStream_t:
+    return cudaStream_t((current_stream() if stream is None else stream).cuda_stream)
+
+
 class PyNcclCommunicator:
 
     def __init__(
@@ -67,20 +71,14 @@ class PyNcclCommunicator:
 
         logger.info("FastVideo is using nccl==%s", self.nccl.ncclGetVersion())
 
-        if self.rank == 0:
-            # get the unique id from NCCL
-            self.unique_id = self.nccl.ncclGetUniqueId()
-        else:
-            # construct an empty unique id
-            self.unique_id = ncclUniqueId()
+        # rank 0 gets the unique id from NCCL; the others fill an empty one from its broadcast
+        self.unique_id = self.nccl.ncclGetUniqueId() if self.rank == 0 else ncclUniqueId()
 
         if not isinstance(group, StatelessProcessGroup):
             tensor = torch.ByteTensor(list(self.unique_id.internal))
-            ranks = dist.get_process_group_ranks(group)
             # arg `src` in `broadcast` is the global rank
-            dist.broadcast(tensor, src=ranks[0], group=group)
-            byte_list = tensor.tolist()
-            for i, byte in enumerate(byte_list):
+            dist.broadcast(tensor, src=dist.get_process_group_ranks(group)[0], group=group)
+            for i, byte in enumerate(tensor.tolist()):
                 self.unique_id.internal[i] = byte
         else:
             self.unique_id = group.broadcast_obj(self.unique_id, src=0)
@@ -105,37 +103,30 @@ class PyNcclCommunicator:
                 stream.synchronize()
             del data
 
-    def all_reduce(self, in_tensor: torch.Tensor, op: ReduceOp = ReduceOp.SUM, stream=None) -> torch.Tensor:
-        if self.disabled:
-            return None
+    def _check_device(self, tensor: torch.Tensor) -> None:
         # nccl communicator created on a specific device
         # will only work on tensors on the same device
         # otherwise it will cause "illegal memory access"
-        assert in_tensor.device == self.device, (f"this nccl communicator is created to work on {self.device}, "
-                                                 f"but the input tensor is on {in_tensor.device}")
+        assert tensor.device == self.device, (f"this nccl communicator is created to work on {self.device}, "
+                                              f"but the input tensor is on {tensor.device}")
 
+    def all_reduce(self, in_tensor: torch.Tensor, op: ReduceOp = ReduceOp.SUM, stream=None) -> torch.Tensor:
+        if self.disabled:
+            return None
+        self._check_device(in_tensor)
         out_tensor = torch.empty_like(in_tensor)
-
-        if stream is None:
-            stream = current_stream()
         self.nccl.ncclAllReduce(buffer_type(in_tensor.data_ptr()), buffer_type(out_tensor.data_ptr()),
                                 in_tensor.numel(), ncclDataTypeEnum.from_torch(in_tensor.dtype),
-                                ncclRedOpTypeEnum.from_torch(op), self.comm, cudaStream_t(stream.cuda_stream))
+                                ncclRedOpTypeEnum.from_torch(op), self.comm, _stream_handle(stream))
         return out_tensor
 
     def all_gather(self, output_tensor: torch.Tensor, input_tensor: torch.Tensor, stream=None):
         if self.disabled:
             return
-        # nccl communicator created on a specific device
-        # will only work on tensors on the same device
-        # otherwise it will cause "illegal memory access"
-        assert input_tensor.device == self.device, (f"this nccl communicator is created to work on {self.device}, "
-                                                    f"but the input tensor is on {input_tensor.device}")
-        if stream is None:
-            stream = current_stream()
+        self._check_device(input_tensor)
         self.nccl.ncclAllGather(buffer_type(input_tensor.data_ptr()), buffer_type(output_tensor.data_ptr()),
                                 input_tensor.numel(), ncclDataTypeEnum.from_torch(input_tensor.dtype), self.comm,
-                                cudaStream_t(stream.cuda_stream))
+                                _stream_handle(stream))
 
     def reduce_scatter(self,
                        output_tensor: torch.Tensor,
@@ -144,50 +135,31 @@ class PyNcclCommunicator:
                        stream=None):
         if self.disabled:
             return
-        # nccl communicator created on a specific device
-        # will only work on tensors on the same device
-        # otherwise it will cause "illegal memory access"
-        assert input_tensor.device == self.device, (f"this nccl communicator is created to work on {self.device}, "
-                                                    f"but the input tensor is on {input_tensor.device}")
-        if stream is None:
-            stream = current_stream()
+        self._check_device(input_tensor)
         self.nccl.ncclReduceScatter(buffer_type(input_tensor.data_ptr()), buffer_type(output_tensor.data_ptr()),
                                     output_tensor.numel(), ncclDataTypeEnum.from_torch(input_tensor.dtype),
-                                    ncclRedOpTypeEnum.from_torch(op), self.comm, cudaStream_t(stream.cuda_stream))
+                                    ncclRedOpTypeEnum.from_torch(op), self.comm, _stream_handle(stream))
 
     def send(self, tensor: torch.Tensor, dst: int, stream=None):
         if self.disabled:
             return
-        assert tensor.device == self.device, (f"this nccl communicator is created to work on {self.device}, "
-                                              f"but the input tensor is on {tensor.device}")
-        if stream is None:
-            stream = current_stream()
+        self._check_device(tensor)
         self.nccl.ncclSend(buffer_type(tensor.data_ptr()), tensor.numel(), ncclDataTypeEnum.from_torch(tensor.dtype),
-                           dst, self.comm, cudaStream_t(stream.cuda_stream))
+                           dst, self.comm, _stream_handle(stream))
 
     def recv(self, tensor: torch.Tensor, src: int, stream=None):
         if self.disabled:
             return
-        assert tensor.device == self.device, (f"this nccl communicator is created to work on {self.device}, "
-                                              f"but the input tensor is on {tensor.device}")
-        if stream is None:
-            stream = current_stream()
+        self._check_device(tensor)
         self.nccl.ncclRecv(buffer_type(tensor.data_ptr()), tensor.numel(), ncclDataTypeEnum.from_torch(tensor.dtype),
-                           src, self.comm, cudaStream_t(stream.cuda_stream))
+                           src, self.comm, _stream_handle(stream))
 
     def broadcast(self, tensor: torch.Tensor, src: int, stream=None):
         if self.disabled:
             return
-        assert tensor.device == self.device, (f"this nccl communicator is created to work on {self.device}, "
-                                              f"but the input tensor is on {tensor.device}")
-        if stream is None:
-            stream = current_stream()
-        if src == self.rank:
-            sendbuff = buffer_type(tensor.data_ptr())
-            # NCCL requires the sender also to have a receive buffer
-            recvbuff = buffer_type(tensor.data_ptr())
-        else:
-            sendbuff = buffer_type()
-            recvbuff = buffer_type(tensor.data_ptr())
+        self._check_device(tensor)
+        # NCCL requires the sender also to have a receive buffer
+        recvbuff = buffer_type(tensor.data_ptr())
+        sendbuff = recvbuff if src == self.rank else buffer_type()
         self.nccl.ncclBroadcast(sendbuff, recvbuff, tensor.numel(), ncclDataTypeEnum.from_torch(tensor.dtype), src,
-                                self.comm, cudaStream_t(stream.cuda_stream))
+                                self.comm, _stream_handle(stream))

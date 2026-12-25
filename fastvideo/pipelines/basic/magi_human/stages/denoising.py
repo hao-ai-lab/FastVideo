@@ -45,11 +45,9 @@ def _dit_forward(
         txt_feat_len=txt_feat_len,
         coords_style=coords_style,
     )
-    video_token_num = static_packed.video_token_num
-    out = dit(x, coords, mm)
     return unpack_tokens(
-        out,
-        video_token_num=video_token_num,
+        dit(x, coords, mm),
+        video_token_num=static_packed.video_token_num,
         audio_feat_len=audio_feat_len,
         video_in_channels=video_in_channels,
         audio_in_channels=audio_in_channels,
@@ -58,15 +56,9 @@ def _dit_forward(
     )
 
 
-def _overwrite_first_frame(
-    video_latent: torch.Tensor,
-    image_latent: torch.Tensor | None,
-) -> torch.Tensor:
+def _overwrite_first_frame(video_latent: torch.Tensor, image_latent: torch.Tensor | None) -> torch.Tensor:
     if image_latent is not None:
-        video_latent[:, :, :1] = image_latent.to(
-            device=video_latent.device,
-            dtype=video_latent.dtype,
-        )[:, :, :1]
+        video_latent[:, :, :1] = image_latent.to(device=video_latent.device, dtype=video_latent.dtype)[:, :, :1]
     return video_latent
 
 
@@ -117,17 +109,8 @@ class MagiHumanDenoisingStage(PipelineStage):
         # step's diff calculation (different shapes -> broadcast error).
         video_scheduler = copy.deepcopy(self.scheduler)
         audio_scheduler = copy.deepcopy(self.scheduler)
-        video_scheduler.set_timesteps(
-            batch.num_inference_steps,
-            device=device,
-            shift=shift,
-        )
-        audio_scheduler.set_timesteps(
-            batch.num_inference_steps,
-            device=device,
-            shift=shift,
-        )
-        timesteps = video_scheduler.timesteps
+        video_scheduler.set_timesteps(batch.num_inference_steps, device=device, shift=shift)
+        audio_scheduler.set_timesteps(batch.num_inference_steps, device=device, shift=shift)
 
         video_latent = batch.latents
         audio_latent = batch.audio_latents
@@ -137,21 +120,17 @@ class MagiHumanDenoisingStage(PipelineStage):
         txt_feat = batch.prompt_embeds[0]
         txt_feat_len = int(batch.magi_original_text_lens[0])
 
-        neg_txt_feat: torch.Tensor | None = None
-        neg_txt_feat_len: int = 0
         if self.cfg_number == 2:
-            neg_list = batch.negative_prompt_embeds or []
-            if not neg_list:
+            if not batch.negative_prompt_embeds:
                 raise ValueError("CFG=2 requires negative prompt embeddings; got None. "
                                  "Did the prompt encoding stage run?")
-            else:
-                neg_txt_feat = neg_list[0]
-                neg_txt_feat_len = int(batch.magi_original_neg_text_lens[0])
+            neg_txt_feat = batch.negative_prompt_embeds[0]
+            neg_txt_feat_len = int(batch.magi_original_neg_text_lens[0])
 
         audio_feat_len = int(audio_latent.shape[1])
 
         disable_tqdm = not getattr(fastvideo_args, "log_level_progress", True)
-        for idx, t in enumerate(tqdm(timesteps, disable=disable_tqdm)):
+        for idx, t in enumerate(tqdm(video_scheduler.timesteps, disable=disable_tqdm)):
             # Stop if interrupted
             if getattr(self, "interrupt", False):
                 break
@@ -171,61 +150,35 @@ class MagiHumanDenoisingStage(PipelineStage):
                     current_timestep=int(t.item()) if torch.is_tensor(t) else int(t),
                     attn_metadata=None,
             ):
-                v_cond_video, v_cond_audio = _dit_forward(
-                    self.transformer,
+                common = dict(
                     video_latent=video_latent,
                     audio_feat_len=audio_feat_len,
-                    txt_feat=txt_feat,
-                    txt_feat_len=txt_feat_len,
                     static_packed=static_packed,
                     coords_style=self.coords_style,
                     video_in_channels=self.video_in_channels,
                     audio_in_channels=self.audio_in_channels,
                     patch_size=self.patch_size,
                 )
-
+                v_video, v_audio = _dit_forward(self.transformer,
+                                                txt_feat=txt_feat,
+                                                txt_feat_len=txt_feat_len,
+                                                **common)
                 if self.cfg_number == 2:
-                    v_uncond_video, v_uncond_audio = _dit_forward(
-                        self.transformer,
-                        video_latent=video_latent,
-                        audio_feat_len=audio_feat_len,
-                        txt_feat=neg_txt_feat,
-                        txt_feat_len=neg_txt_feat_len,
-                        static_packed=static_packed,
-                        coords_style=self.coords_style,
-                        video_in_channels=self.video_in_channels,
-                        audio_in_channels=self.audio_in_channels,
-                        patch_size=self.patch_size,
-                    )
-                else:
-                    v_uncond_video = None
-                    v_uncond_audio = None
+                    v_uncond_video, v_uncond_audio = _dit_forward(self.transformer,
+                                                                  txt_feat=neg_txt_feat,
+                                                                  txt_feat_len=neg_txt_feat_len,
+                                                                  **common)
 
             if self.cfg_number == 2:
                 video_guidance = (self.video_txt_guidance_scale
                                   if t > self.video_guidance_high_t_threshold else self.video_guidance_low_t_value)
-                assert v_uncond_video is not None and v_uncond_audio is not None
-                v_video = v_uncond_video + video_guidance * (v_cond_video - v_uncond_video)
-                v_audio = v_uncond_audio + self.audio_txt_guidance_scale * (v_cond_audio - v_uncond_audio)
-            else:
-                v_video = v_cond_video
-                v_audio = v_cond_audio
+                v_video = v_uncond_video + video_guidance * (v_video - v_uncond_video)
+                v_audio = v_uncond_audio + self.audio_txt_guidance_scale * (v_audio - v_uncond_audio)
 
             # Independent scheduler state per modality (see comment above).
-            video_latent = video_scheduler.step(
-                v_video,
-                t,
-                video_latent,
-                return_dict=False,
-            )[0]
-            audio_latent = audio_scheduler.step(
-                v_audio,
-                t,
-                audio_latent,
-                return_dict=False,
-            )[0]
+            video_latent = video_scheduler.step(v_video, t, video_latent, return_dict=False)[0]
+            audio_latent = audio_scheduler.step(v_audio, t, audio_latent, return_dict=False)[0]
 
-        video_latent = _overwrite_first_frame(video_latent, image_latent)
-        batch.latents = video_latent
+        batch.latents = _overwrite_first_frame(video_latent, image_latent)
         batch.audio_latents = audio_latent
         return batch

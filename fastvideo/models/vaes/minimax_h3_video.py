@@ -16,7 +16,6 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 import fastvideo.envs as envs
-
 from fastvideo.attention import get_attn_backend
 from fastvideo.configs.models.vaes.minimax_h3_video import MiniMaxH3VideoVAEConfig
 from fastvideo.platforms import AttentionBackendEnum
@@ -31,23 +30,15 @@ class DiagonalGaussianDistribution:
         self.mean, self.logvar = torch.chunk(parameters, 2, dim=1)
         self.logvar = torch.clamp(self.logvar, -30.0, 20.0)
         self.deterministic = deterministic
-        self.std = torch.exp(0.5 * self.logvar)
-        self.var = torch.exp(self.logvar)
-        if deterministic:
-            self.std = torch.zeros_like(self.mean)
-            self.var = torch.zeros_like(self.mean)
+        self.std = torch.zeros_like(self.mean) if deterministic else torch.exp(0.5 * self.logvar)
+        self.var = torch.zeros_like(self.mean) if deterministic else torch.exp(self.logvar)
 
     def sample(self, generator: torch.Generator | None = None) -> torch.Tensor:
         noise_device = self.mean.device
         if generator is not None and generator.device.type == "cpu":
             noise_device = torch.device("cpu")
-        noise = torch.randn(
-            self.mean.shape,
-            generator=generator,
-            device=noise_device,
-            dtype=self.mean.dtype,
-        ).to(self.mean.device)
-        return self.mean + self.std * noise
+        noise = torch.randn(self.mean.shape, generator=generator, device=noise_device, dtype=self.mean.dtype)
+        return self.mean + self.std * noise.to(self.mean.device)
 
     def mode(self) -> torch.Tensor:
         return self.mean
@@ -84,11 +75,7 @@ class MiniMaxH3VideoCausalConv3d(nn.Conv3d):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self.spatial_padding > 0:
             padding = self.spatial_padding
-            hidden_states = F.pad(
-                hidden_states,
-                (padding, padding, padding, padding, 0, 0),
-                mode=self.spatial_padding_mode,
-            )
+            hidden_states = F.pad(hidden_states, (padding, ) * 4 + (0, 0), mode=self.spatial_padding_mode)
         if self.temporal_padding > 0:
             hidden_states = F.pad(hidden_states, (0, 0, 0, 0, self.temporal_padding, 0), mode="constant")
         return F.conv3d(hidden_states, self.weight, self.bias, stride=self.stride, padding=0, dilation=self.dilation)
@@ -106,6 +93,11 @@ class MiniMaxH3VideoGroupNorm(nn.GroupNorm):
         return hidden_states.permute(0, 2, 1, 3, 4).contiguous()
 
 
+def _same_conv_args(spatial_padding_mode: str) -> dict:
+    """Shape-preserving 3x3x3 convolution: reflect-padded in space, causal in time."""
+    return {"kernel_size": 3, "spatial_padding": 1, "temporal_padding": 2, "spatial_padding_mode": spatial_padding_mode}
+
+
 class MiniMaxH3VideoResnetBlock3d(nn.Module):
 
     def __init__(
@@ -117,34 +109,19 @@ class MiniMaxH3VideoResnetBlock3d(nn.Module):
         spatial_padding_mode: str = "reflect",
     ) -> None:
         super().__init__()
-        self.in_channels = in_channels
-        self.out_channels = out_channels
+        self.in_channels, self.out_channels = in_channels, out_channels
+        conv_args = _same_conv_args(spatial_padding_mode)
         self.norm1 = MiniMaxH3VideoGroupNorm(norm_num_groups, in_channels, eps=norm_eps, affine=True)
-        self.conv1 = MiniMaxH3VideoCausalConv3d(
-            in_channels,
-            out_channels,
-            kernel_size=3,
-            spatial_padding=1,
-            temporal_padding=2,
-            spatial_padding_mode=spatial_padding_mode,
-        )
+        self.conv1 = MiniMaxH3VideoCausalConv3d(in_channels, out_channels, **conv_args)
         self.norm2 = MiniMaxH3VideoGroupNorm(norm_num_groups, out_channels, eps=norm_eps, affine=True)
-        self.conv2 = MiniMaxH3VideoCausalConv3d(
-            out_channels,
-            out_channels,
-            kernel_size=3,
-            spatial_padding=1,
-            temporal_padding=2,
-            spatial_padding_mode=spatial_padding_mode,
-        )
+        self.conv2 = MiniMaxH3VideoCausalConv3d(out_channels, out_channels, **conv_args)
         self.conv_shortcut = None
         if in_channels != out_channels:
             self.conv_shortcut = MiniMaxH3VideoCausalConv3d(in_channels, out_channels, kernel_size=1)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         residual = hidden_states
-        hidden_states = self.conv1(F.silu(self.norm1(hidden_states)))
-        hidden_states = self.conv2(F.silu(self.norm2(hidden_states)))
+        hidden_states = self.conv2(F.silu(self.norm2(self.conv1(F.silu(self.norm1(hidden_states))))))
         if self.conv_shortcut is not None:
             residual = self.conv_shortcut(residual)
         return residual + hidden_states
@@ -241,14 +218,8 @@ class MiniMaxH3VideoEncoder3d(nn.Module):
         spatial_padding_mode: str,
     ) -> None:
         super().__init__()
-        self.conv_in = MiniMaxH3VideoCausalConv3d(
-            in_channels,
-            block_out_channels[0],
-            kernel_size=3,
-            spatial_padding=1,
-            temporal_padding=2,
-            spatial_padding_mode=spatial_padding_mode,
-        )
+        conv_args = _same_conv_args(spatial_padding_mode)
+        self.conv_in = MiniMaxH3VideoCausalConv3d(in_channels, block_out_channels[0], **conv_args)
         block_in_channels = (block_out_channels[0], ) + tuple(block_out_channels[:-1])
         self.down_blocks = nn.ModuleList([
             MiniMaxH3VideoDownBlock3d(
@@ -263,14 +234,7 @@ class MiniMaxH3VideoEncoder3d(nn.Module):
             ) for index in range(len(block_out_channels))
         ])
         self.norm_out = MiniMaxH3VideoGroupNorm(norm_num_groups, block_out_channels[-1], eps=norm_eps, affine=True)
-        self.conv_out = MiniMaxH3VideoCausalConv3d(
-            block_out_channels[-1],
-            out_channels,
-            kernel_size=3,
-            spatial_padding=1,
-            temporal_padding=2,
-            spatial_padding_mode=spatial_padding_mode,
-        )
+        self.conv_out = MiniMaxH3VideoCausalConv3d(block_out_channels[-1], out_channels, **conv_args)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         hidden_states = self.conv_in(hidden_states)
@@ -294,44 +258,29 @@ class MiniMaxH3VideoRotaryPosEmbed(nn.Module):
         return angles.cos(), angles.sin()
 
 
-def _apply_rotary(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
+def _apply_rotary(query: torch.Tensor, key: torch.Tensor, cos: torch.Tensor,
+                  sin: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply the rotate-half partial RoPE to activation-dtype ``[B, S, H, D]`` Q/K."""
-    rotary_dim = cos.shape[-1]
-    query_rotary, query_pass = query[..., :rotary_dim], query[..., rotary_dim:]
-    key_rotary, key_pass = key[..., :rotary_dim], key[..., rotary_dim:]
-    query_first, query_second = query_rotary.chunk(2, dim=-1)
-    key_first, key_second = key_rotary.chunk(2, dim=-1)
-    query_rotated = torch.cat([-query_second, query_first], dim=-1)
-    key_rotated = torch.cat([-key_second, key_first], dim=-1)
-    query = torch.cat([query_rotary * cos + query_rotated * sin, query_pass], dim=-1)
-    key = torch.cat([key_rotary * cos + key_rotated * sin, key_pass], dim=-1)
-    return query, key
+
+    def rotate(x: torch.Tensor) -> torch.Tensor:
+        x_rotary, x_pass = x[..., :cos.shape[-1]], x[..., cos.shape[-1]:]
+        first, second = x_rotary.chunk(2, dim=-1)
+        return torch.cat([x_rotary * cos + torch.cat([-second, first], dim=-1) * sin, x_pass], dim=-1)
+
+    return rotate(query), rotate(key)
 
 
 def _rotary_tables_fit(query: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> bool:
-    batch, seq_len, head_dim = query.shape[0], query.shape[1], query.shape[-1]
-    if cos.dim() != 4 or cos.shape != sin.shape:
-        return False
-    if cos.shape[0] != batch or cos.shape[1] != seq_len or cos.shape[2] != 1:
+    if cos.dim() != 4 or cos.shape != sin.shape or cos.shape[:3] != (*query.shape[:2], 1):
         return False
     if cos.device != query.device or sin.device != query.device:
         return False
-    if not cos.is_contiguous() or not sin.is_contiguous():
-        return False
     rotary_dim = cos.shape[-1]
-    return 0 < rotary_dim <= head_dim and rotary_dim % 2 == 0
+    return (cos.is_contiguous() and sin.is_contiguous() and 0 < rotary_dim <= query.shape[-1] and rotary_dim % 2 == 0)
 
 
-def _can_fuse_qk_norm_rope(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    rotary_emb: tuple[torch.Tensor, torch.Tensor] | None,
-) -> bool:
+def _can_fuse_qk_norm_rope(query: torch.Tensor, key: torch.Tensor,
+                           rotary_emb: tuple[torch.Tensor, torch.Tensor] | None) -> bool:
     """The Triton prologue needs CUDA, contiguous Q/K, packed per-token rotary tables, and a power-of-two head dim."""
     if rotary_emb is None or not query.is_cuda or not query.is_contiguous():
         return False
@@ -340,17 +289,14 @@ def _can_fuse_qk_norm_rope(
     if torch.is_grad_enabled() and (query.requires_grad or key.requires_grad):
         return False
     head_dim = query.shape[-1]
-    return head_dim & (head_dim - 1) == 0 and _rotary_tables_fit(query, rotary_emb[0], rotary_emb[1])
+    return head_dim & (head_dim - 1) == 0 and _rotary_tables_fit(query, *rotary_emb)
 
 
 class MiniMaxH3VideoAttention(nn.Module):
 
     def __init__(self, dim: int, heads: int, dim_head: int, eps: float = 1e-5, bias: bool = True) -> None:
-        """Build projections and the selected dense FastVideo attention implementation."""
         super().__init__()
-        self.heads = heads
-        self.dim_head = dim_head
-        self.use_bias = bias
+        self.heads, self.dim_head, self.use_bias = heads, dim_head, bias
         self._share_int8_qkv = envs.FASTVIDEO_H3_VAE_INT8_SHARED_QKV.get()
         inner_dim = heads * dim_head
         self.norm_q = nn.RMSNorm(dim_head, eps=eps, elementwise_affine=False)
@@ -368,10 +314,7 @@ class MiniMaxH3VideoAttention(nn.Module):
                 # FlashAttention executes the FP32 VAE activations in BF16 and
                 # restores FP32 output, so resolve against the kernel dtype.
                 torch.bfloat16,
-                supported_attention_backends=(
-                    AttentionBackendEnum.TORCH_SDPA,
-                    AttentionBackendEnum.FLASH_ATTN,
-                ),
+                supported_attention_backends=(AttentionBackendEnum.TORCH_SDPA, AttentionBackendEnum.FLASH_ATTN),
             )
             self.attn_impl = attention_backend.get_impl_cls()(
                 num_heads=heads,
@@ -385,12 +328,9 @@ class MiniMaxH3VideoAttention(nn.Module):
                 nvfp4_fa4=False,
             )
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
-    ) -> torch.Tensor:
-        """Apply dense self-attention to one spatial VAE token sequence."""
+    def forward(self,
+                hidden_states: torch.Tensor,
+                rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
         if self._share_int8_qkv and not torch.is_grad_enabled() and not torch.compiler.is_compiling():
             from fastvideo.models.vaes.minimax_h3_int8_convrot import shared_int8_projections
             projections = shared_int8_projections((self.to_q, self.to_k, self.to_v), hidden_states)
@@ -412,14 +352,12 @@ class MiniMaxH3VideoAttention(nn.Module):
         if self.attn_impl is not None and query.device.type != "cpu":
             # VAE decoding has no diffusion-step metadata, so call the selected
             # backend implementation directly with dense BSHD tensors.
-            hidden_states = self.attn_impl.forward(query, key, value, None)
-            hidden_states = hidden_states.flatten(2, 3)
+            hidden_states = self.attn_impl.forward(query, key, value, None).flatten(2, 3)
         else:
             # Keep CPU construction and execution available without requiring
             # an accelerator attention backend.
             query, key, value = (tensor.permute(0, 2, 1, 3) for tensor in (query, key, value))
-            hidden_states = F.scaled_dot_product_attention(query, key, value)
-            hidden_states = hidden_states.permute(0, 2, 1, 3).flatten(2, 3)
+            hidden_states = F.scaled_dot_product_attention(query, key, value).permute(0, 2, 1, 3).flatten(2, 3)
         return self.to_out[0](hidden_states)
 
 
@@ -471,11 +409,9 @@ class MiniMaxH3VideoTransformerBlock(nn.Module):
         self.ff = MiniMaxH3VideoFeedForward(dim, mult=ffn_mult, bias=bias)
         self.scale2 = nn.Parameter(torch.zeros(dim))
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
-    ) -> torch.Tensor:
+    def forward(self,
+                hidden_states: torch.Tensor,
+                rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
         norm_hidden_states = self.norm1(hidden_states.float()).to(hidden_states.dtype)
         hidden_states = hidden_states + self.attn(norm_hidden_states, rotary_emb) * self.scale1
         norm_hidden_states = self.norm2(hidden_states.float()).to(hidden_states.dtype)
@@ -510,10 +446,8 @@ class MiniMaxH3VideoViTDecoder3d(nn.Module):
     ) -> None:
         super().__init__()
         dim = num_attention_heads * attention_head_dim
-        self.patch_size = patch_size
-        self.patch_size_t = patch_size_t
-        self.out_channels = out_channels
-        self.num_register_tokens = num_register_tokens
+        self.patch_size, self.patch_size_t = patch_size, patch_size_t
+        self.out_channels, self.num_register_tokens = out_channels, num_register_tokens
         self.rope = MiniMaxH3VideoRotaryPosEmbed(int(attention_head_dim * rope_dim_ratio), theta=rope_theta)
         self.proj_in = nn.Linear(in_channels, dim)
         self.register_tokens = nn.Parameter(torch.zeros(1, num_register_tokens, dim))
@@ -552,15 +486,10 @@ class MiniMaxH3VideoViTDecoder3d(nn.Module):
         return len(self.transformer_blocks) if switched else 0
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Decode one latent spatial input through the H3 video transformer."""
         batch_size, num_channels, num_frames, height, width = hidden_states.shape
-        hidden_states = hidden_states.permute(0, 2, 3, 4, 1).reshape(
-            batch_size,
-            num_frames * height * width,
-            num_channels,
-        )
-        hidden_states = self.proj_in(hidden_states)
-        num_patches = hidden_states.shape[1]
+        num_patches = num_frames * height * width
+        hidden_states = self.proj_in(
+            hidden_states.permute(0, 2, 3, 4, 1).reshape(batch_size, num_patches, num_channels))
         register_tokens = self.register_tokens.expand(batch_size, -1, -1)
         cls_token = torch.zeros_like(hidden_states[:, :1, :])
         hidden_states = torch.cat([hidden_states, register_tokens, cls_token], dim=1)
@@ -570,7 +499,7 @@ class MiniMaxH3VideoViTDecoder3d(nn.Module):
             for size in (num_frames, height, width)
         ]
         position_ids = torch.stack(torch.meshgrid(*grids, indexing="ij"), dim=-1).flatten(0, 2)
-        position_ids = position_ids.unsqueeze(0).expand(batch_size, -1, -1)
+        position_ids = position_ids.expand(batch_size, -1, -1)
         suffix_ids = position_ids.new_zeros((batch_size, self.num_register_tokens + 1, 3))
         rotary_emb = self.rope(torch.cat([position_ids, suffix_ids], dim=1))
 
@@ -589,25 +518,10 @@ class MiniMaxH3VideoViTDecoder3d(nn.Module):
                 hidden_states = block(hidden_states, rotary_emb)
 
         hidden_states = self.proj_out(self.norm_out(hidden_states))[:, :num_patches, :]
-        patch_size, patch_size_t = self.patch_size, self.patch_size_t
-        hidden_states = hidden_states.view(
-            batch_size,
-            num_frames,
-            height,
-            width,
-            self.out_channels,
-            patch_size_t,
-            patch_size,
-            patch_size,
-        )
+        size, size_t, channels = self.patch_size, self.patch_size_t, self.out_channels
+        hidden_states = hidden_states.view(batch_size, num_frames, height, width, channels, size_t, size, size)
         hidden_states = hidden_states.permute(0, 4, 1, 5, 2, 6, 3, 7).contiguous()
-        return hidden_states.reshape(
-            batch_size,
-            self.out_channels,
-            num_frames * patch_size_t,
-            height * patch_size,
-            width * patch_size,
-        )
+        return hidden_states.reshape(batch_size, channels, num_frames * size_t, height * size, width * size)
 
 
 def _has_dynamic_nvfp4_act_scale(module: nn.Module) -> bool:
@@ -623,8 +537,33 @@ def _tile_batch_size(decoder: nn.Module | None = None) -> int:
 
 
 def _is_minimax_h3_video_vae_decoder(name: str, submodule: nn.Module) -> bool:
-    """Select the video decoder that serves the H3 VAE ``decode`` path."""
     return name == "decoder" and isinstance(submodule, MiniMaxH3VideoViTDecoder3d)
+
+
+def _compile_fixed_shape(function: Callable) -> Callable:
+    """Record one CUDA graph per input geometry and replay it."""
+    return torch.compile(function, backend="inductor", mode="reduce-overhead", dynamic=False)
+
+
+def _pad_last_frame(x: torch.Tensor, num_frames: int) -> torch.Tensor:
+    """Repeat the last frame until ``x`` [B, C, T, H, W] has ``num_frames`` frames."""
+    missing = num_frames - x.shape[2]
+    return torch.cat([x, x[:, :, -1:].repeat(1, 1, missing, 1, 1)], dim=2) if missing > 0 else x
+
+
+def _span(x: torch.Tensor, dim: int, start: int | None, stop: int | None) -> torch.Tensor:
+    index = [slice(None)] * x.ndim
+    index[dim] = slice(start, stop)
+    return x[tuple(index)]
+
+
+def _run_tile_batches(tiles: list[torch.Tensor], num_columns: int, per_call: int,
+                      forward: Callable[[torch.Tensor], torch.Tensor]) -> list[list[torch.Tensor]]:
+    """Run equally shaped tiles ``per_call`` at a time; return the outputs as grid rows."""
+    outputs: list[torch.Tensor] = []
+    for start in range(0, len(tiles), per_call):
+        outputs.extend(forward(torch.cat(tiles[start:start + per_call], dim=0)).split(tiles[0].shape[0], dim=0))
+    return [outputs[index:index + num_columns] for index in range(0, len(outputs), num_columns)]
 
 
 class AutoencoderKLMiniMaxH3(nn.Module):
@@ -681,10 +620,7 @@ class AutoencoderKLMiniMaxH3(nn.Module):
         self.frame_pre_padding = (-arch.clip_length) % self.temporal_compression_ratio
         self.tokens_chunk_size = math.ceil(arch.clip_length / self.temporal_compression_ratio)
         self.token_overlap = (-arch.token_drop) % self.tokens_chunk_size
-        self.frame_overlap = max(
-            self.token_overlap * self.temporal_compression_ratio - self.frame_pre_padding,
-            0,
-        )
+        self.frame_overlap = max(self.token_overlap * self.temporal_compression_ratio - self.frame_pre_padding, 0)
         self.use_slicing = False
         self.use_tiling = config.use_tiling
         self.tile_sample_min_height = config.tile_sample_min_height
@@ -692,26 +628,10 @@ class AutoencoderKLMiniMaxH3(nn.Module):
         self.tile_sample_min_overlap_height = config.tile_sample_min_overlap_height
         self.tile_sample_min_overlap_width = config.tile_sample_min_overlap_width
 
-        self.register_buffer(
-            "latents_mean",
-            torch.tensor(arch.latents_mean, dtype=torch.float32).view(1, -1, 1, 1, 1),
-            persistent=False,
-        )
-        self.register_buffer(
-            "latents_std",
-            torch.tensor(arch.latents_std, dtype=torch.float32).view(1, -1, 1, 1, 1),
-            persistent=False,
-        )
-        self.register_buffer(
-            "pixel_mean",
-            torch.tensor((0.485, 0.456, 0.406), dtype=torch.float32).view(1, -1, 1, 1, 1),
-            persistent=False,
-        )
-        self.register_buffer(
-            "pixel_std",
-            torch.tensor((0.229, 0.224, 0.225), dtype=torch.float32).view(1, -1, 1, 1, 1),
-            persistent=False,
-        )
+        for name, values in (("latents_mean", arch.latents_mean), ("latents_std", arch.latents_std),
+                             ("pixel_mean", (0.485, 0.456, 0.406)), ("pixel_std", (0.229, 0.224, 0.225))):
+            stats = torch.tensor(values, dtype=torch.float32).view(1, -1, 1, 1, 1)
+            self.register_buffer(name, stats, persistent=False)
         # The released encoder and decoder stay in FP32 for both weights and compute.
         self.float()
         # Lazily installed fixed-shape CUDA-graph encoder-tile graph (opt-in via
@@ -720,16 +640,9 @@ class AutoencoderKLMiniMaxH3(nn.Module):
 
     def to(self, *args, **kwargs) -> "AutoencoderKLMiniMaxH3":
         device, dtype, non_blocking, memory_format = torch._C._nn._parse_to(*args, **kwargs)
-        if dtype is None or dtype == torch.float32:
+        if dtype is None or dtype == torch.float32 or not torch.is_floating_point(torch.empty((), dtype=dtype)):
             return super().to(*args, **kwargs)
-        if not torch.is_floating_point(torch.empty((), dtype=dtype)):
-            return super().to(*args, **kwargs)
-
-        to_kwargs = {
-            "device": device,
-            "dtype": torch.float32,
-            "non_blocking": non_blocking,
-        }
+        to_kwargs = {"device": device, "dtype": torch.float32, "non_blocking": non_blocking}
         if memory_format is not None:
             to_kwargs["memory_format"] = memory_format
         return super().to(**to_kwargs)
@@ -789,34 +702,28 @@ class AutoencoderKLMiniMaxH3(nn.Module):
             tile_start_indices.append(tile_start_indices[-1] + tile_size - overlaps[index])
         return tile_start_indices, [tile_size] * num_tiles, overlaps
 
+    def _split_canvas(self, height: int, width: int):
+        """The spatial tile split of a pixel canvas: ``_split_tiles`` of its rows and of its columns."""
+        return (self._split_tiles(height, self.tile_sample_min_height, self.tile_sample_min_overlap_height),
+                self._split_tiles(width, self.tile_sample_min_width, self.tile_sample_min_overlap_width))
+
     @staticmethod
     def _blend(a: torch.Tensor, b: torch.Tensor, blend_extent: int, dim: int) -> torch.Tensor:
         blend_extent = min(a.shape[dim], b.shape[dim], blend_extent)
-        positions = torch.arange(blend_extent, device=b.device, dtype=b.dtype)
         shape = [1] * a.ndim
         shape[dim] = blend_extent
-        weight_a = (1 - positions / blend_extent).view(shape)
-        weight_b = (positions / blend_extent).view(shape)
-        slice_a = [slice(None)] * a.ndim
-        slice_a[dim] = slice(-blend_extent, None)
-        slice_b = [slice(None)] * b.ndim
-        slice_b[dim] = slice(0, blend_extent)
-        blended = a[tuple(slice_a)] * weight_a + b[tuple(slice_b)] * weight_b
+        weight_b = (torch.arange(blend_extent, device=b.device, dtype=b.dtype) / blend_extent).view(shape)
+        blended = _span(a, dim, -blend_extent, None) * (1 - weight_b) + _span(b, dim, 0, blend_extent) * weight_b
         if blend_extent == b.shape[dim]:
             return blended
-        slice_rest = [slice(None)] * b.ndim
-        slice_rest[dim] = slice(blend_extent, None)
-        return torch.cat([blended, b[tuple(slice_rest)]], dim=dim)
+        return torch.cat([blended, _span(b, dim, blend_extent, None)], dim=dim)
 
     def prepare_for_compile(self) -> None:
         """Compile the fixed-shape tile helpers for the opt-in VAE compile path.
 
         ``ComposedPipelineBase._maybe_compile_pipeline_module`` calls this hook
         only when ``enable_torch_compile_vae`` is set, right before the decoder
-        is compiled through ``_compile_conditions``. The spatial tile grid and
-        the per-tile decoder-input projection have fixed shapes, so
-        ``mode="reduce-overhead"`` records one CUDA graph per geometry and
-        replays it for every tile and temporal chunk. Keeping this behind the
+        is compiled through ``_compile_conditions``. Keeping this behind the
         opt-in means default (eager) users pay neither the inductor/triton
         toolchain requirement and first-decode compile latency nor the
         permanent cudagraph memory pools, and multi-resolution callers never
@@ -824,15 +731,8 @@ class AutoencoderKLMiniMaxH3(nn.Module):
         """
         if self._tile_helpers_compiled:
             return
-        # The fixed spatial tile grid reuses one compiled blend-and-concatenate graph.
-        self._stitch_tiles = torch.compile(self._stitch_tiles, backend="inductor", mode="reduce-overhead", dynamic=False)
-        # Each fixed-shape latent tile reuses one compiled decoder-input projection.
-        self._project_decoder_tile = torch.compile(
-            self._project_decoder_tile,
-            backend="inductor",
-            mode="reduce-overhead",
-            dynamic=False,
-        )
+        self._stitch_tiles = _compile_fixed_shape(self._stitch_tiles)
+        self._project_decoder_tile = _compile_fixed_shape(self._project_decoder_tile)
         self._tile_helpers_compiled = True
 
     def _stitch_tiles(
@@ -859,31 +759,19 @@ class AutoencoderKLMiniMaxH3(nn.Module):
         return torch.cat(result_rows, dim=-2)
 
     def _project_decoder_tile(self, tile: torch.Tensor) -> torch.Tensor:
-        """Project one spatial latent tile into the decoder input channels."""
         return self.post_quant_conv(tile)
 
     def _encode_tile_eager(self, tile: torch.Tensor) -> torch.Tensor:
-        """One encoder tile: causal-3D-CNN encoder followed by the 1x1 quant conv."""
         return self.quant_conv(self.encoder(tile))
 
     def _ensure_encode_tile_compiled(self) -> None:
-        """Install the opt-in fixed-shape CUDA-graph encoder-tile graph.
+        """Install the opt-in encoder-tile graph; ``_split_tiles`` always emits full tiles, so one serves the encode.
 
-        Every tile of the encoder grid has the same shape (``_split_tiles`` always
-        emits full tiles), so one ``mode="reduce-overhead"`` graph serves the whole
-        encode.  Called lazily on the first ``_encode_clip`` so the VAE weights are
+        Called lazily on the first ``_encode_clip`` so the VAE weights are
         already on the accelerator.
         """
-        if getattr(self, "_compiled_encode_tile", None) is not None:
-            return
-        if not envs.FASTVIDEO_H3_VAE_COMPILE_ENCODER.get():
-            return
-        self._compiled_encode_tile = torch.compile(
-            self._encode_tile_eager,
-            backend="inductor",
-            mode="reduce-overhead",
-            dynamic=False,
-        )
+        if getattr(self, "_compiled_encode_tile", None) is None and envs.FASTVIDEO_H3_VAE_COMPILE_ENCODER.get():
+            self._compiled_encode_tile = _compile_fixed_shape(self._encode_tile_eager)
 
     def _encode_tile(self, tile: torch.Tensor) -> torch.Tensor:
         compiled = getattr(self, "_compiled_encode_tile", None)
@@ -898,40 +786,18 @@ class AutoencoderKLMiniMaxH3(nn.Module):
         self._ensure_encode_tile_compiled()
         if not self.use_tiling:
             return self._encode_tile(x)
-        height, width = x.shape[-2:]
-        y_indices, y_lengths, y_overlaps = self._split_tiles(
-            height,
-            self.tile_sample_min_height,
-            self.tile_sample_min_overlap_height,
-        )
-        x_indices, x_lengths, x_overlaps = self._split_tiles(
-            width,
-            self.tile_sample_min_width,
-            self.tile_sample_min_overlap_width,
-        )
+        (y_indices, y_lengths, y_overlaps), (x_indices, x_lengths, x_overlaps) = self._split_canvas(*x.shape[-2:])
+        tiles = [[
+            x[..., top:top + tile_height, left:left + tile_width] for left, tile_width in zip(x_indices, x_lengths)
+        ] for top, tile_height in zip(y_indices, y_lengths)]
         per_call = envs.FASTVIDEO_H3_VAE_ENCODE_TILE_BATCH.get()
-        rows = []
         if per_call > 1 and len(set(y_lengths)) == 1 and len(set(x_lengths)) == 1:
-            tiles = [
-                x[..., y_position:y_position + y_length, x_position:x_position + x_length]
-                for y_position, y_length in zip(y_indices, y_lengths)
-                for x_position, x_length in zip(x_indices, x_lengths)
-            ]
-            encoded: list[torch.Tensor] = []
-            for start in range(0, len(tiles), per_call):
-                batch = torch.cat(tiles[start:start + per_call], dim=0)
-                encoded.extend(self._encode_tile(batch).split(x.shape[0], dim=0))
-            columns = len(x_indices)
-            rows = [encoded[index:index + columns] for index in range(0, len(encoded), columns)]
-        for y_position, y_length in zip(y_indices, y_lengths) if not rows else ():
-            row = []
-            for x_position, x_length in zip(x_indices, x_lengths):
-                tile = x[..., y_position:y_position + y_length, x_position:x_position + x_length]
-                row.append(self._encode_tile(tile))
-            rows.append(row)
-        latent_y_overlaps = [overlap // self.spatial_compression_ratio for overlap in y_overlaps]
-        latent_x_overlaps = [overlap // self.spatial_compression_ratio for overlap in x_overlaps]
-        stitched = self._stitch_tiles(rows, latent_y_overlaps, latent_x_overlaps)
+            rows = _run_tile_batches(sum(tiles, []), len(x_indices), per_call, self._encode_tile)
+        else:
+            rows = [[self._encode_tile(tile) for tile in row] for row in tiles]
+        ratio = self.spatial_compression_ratio
+        stitched = self._stitch_tiles(rows, [overlap // ratio for overlap in y_overlaps],
+                                      [overlap // ratio for overlap in x_overlaps])
         if self._tile_helpers_compiled:
             # Under the opt-in mode="reduce-overhead" compile the stitched
             # canvas is a CUDA-graph static buffer that the next _stitch_tiles
@@ -952,21 +818,10 @@ class AutoencoderKLMiniMaxH3(nn.Module):
                 with nvtx_range("minimax_h3.vae.decode_clip.no_s_tile.decoder_forward"):
                     return self.decoder(projected_clip)
 
-            height = z.shape[-2] * self.spatial_compression_ratio
-            width = z.shape[-1] * self.spatial_compression_ratio
-            with nvtx_range("minimax_h3.vae.decode_clip.split_tiles"):
-                y_indices, y_lengths, y_overlaps = self._split_tiles(
-                    height,
-                    self.tile_sample_min_height,
-                    self.tile_sample_min_overlap_height,
-                )
-                x_indices, x_lengths, x_overlaps = self._split_tiles(
-                    width,
-                    self.tile_sample_min_width,
-                    self.tile_sample_min_overlap_width,
-                )
-
             ratio = self.spatial_compression_ratio
+            with nvtx_range("minimax_h3.vae.decode_clip.split_tiles"):
+                y_split, x_split = self._split_canvas(z.shape[-2] * ratio, z.shape[-1] * ratio)
+            (y_indices, y_lengths, y_overlaps), (x_indices, x_lengths, x_overlaps) = y_split, x_split
             rows = []
             per_call = _tile_batch_size(self.decoder)
             if per_call > 1 and len(set(y_lengths)) == 1 and len(set(x_lengths)) == 1:
@@ -980,15 +835,10 @@ class AutoencoderKLMiniMaxH3(nn.Module):
                         for y_position, y_length in zip(y_indices, y_lengths)
                         for x_position, x_length in zip(x_indices, x_lengths)
                     ]
-                    decoded: list[torch.Tensor] = []
-                    for start in range(0, len(latent_tiles), per_call):
-                        batch = torch.cat(latent_tiles[start:start + per_call], dim=0)
-                        # Clone before retaining: under the reduce-overhead compile the decoder output lives in
-                        # a CUDA-graph pool that the next batch's replay overwrites.
-                        out = self.decoder(self._project_decoder_tile(batch)).clone()
-                        decoded.extend(out.split(z.shape[0], dim=0))
-                    columns = len(x_indices)
-                    rows = [decoded[index:index + columns] for index in range(0, len(decoded), columns)]
+                    # Clone before retaining: under the reduce-overhead compile the decoder output lives in
+                    # a CUDA-graph pool that the next batch's replay overwrites.
+                    rows = _run_tile_batches(latent_tiles, len(x_indices), per_call,
+                                             lambda batch: self.decoder(self._project_decoder_tile(batch)).clone())
             # The eager tile driver owns NVTX so each marker remains outside
             # the compiled decoder graph.
             with nvtx_range("minimax_h3.vae.decode_clip.decode_tiles"):
@@ -996,15 +846,11 @@ class AutoencoderKLMiniMaxH3(nn.Module):
                     row = []
                     for column_index, (x_position, x_length) in enumerate(zip(x_indices, x_lengths)):
                         with nvtx_range(f"minimax_h3.vae.decode_clip.tile.{row_index}.{column_index}"):
-                            tile = z[
-                                ...,
-                                y_position // ratio:y_position // ratio + y_length // ratio,
-                                x_position // ratio:x_position // ratio + x_length // ratio,
-                            ]
-                            projected_tile = self._project_decoder_tile(tile)
+                            top, left = y_position // ratio, x_position // ratio
+                            projected_tile = self._project_decoder_tile(z[..., top:top + y_length // ratio,
+                                                                          left:left + x_length // ratio])
                             with nvtx_range("minimax_h3.vae.decode_clip.tile.decoder_forward"):
-                                decoded_tile = self.decoder(projected_tile)
-                            row.append(decoded_tile)
+                                row.append(self.decoder(projected_tile))
                     rows.append(row)
 
             with nvtx_range("minimax_h3.vae.decode_clip.stitch_tiles"):
@@ -1013,51 +859,31 @@ class AutoencoderKLMiniMaxH3(nn.Module):
                     # Same CUDA-graph output-ownership contract as
                     # _encode_clip: _decode collects chunks across
                     # _stitch_tiles replays before torch.cat, so the pooled
-                    # canvas must not escape this driver. (The streaming
-                    # _decode_to_pixels path copies each chunk out before the
-                    # next decode; the clone keeps it correct too at one D2D
-                    # copy per chunk.)
+                    # canvas must not escape this driver.
                     stitched = stitched.clone()
                 return stitched
 
     def _encode(self, x: torch.Tensor) -> torch.Tensor:
         clip_length = self.config.clip_length
-        num_frames = x.shape[2]
-        if num_frames % clip_length != 0:
-            pad_frames = x[:, :, -1:].repeat(1, 1, (-num_frames) % clip_length, 1, 1)
-            x = torch.cat([x, pad_frames], dim=2)
-        moments = torch.cat(
-            [
-                self._encode_clip(x[:, :, index * clip_length:(index + 1) * clip_length])
-                for index in range(x.shape[2] // clip_length)
-            ],
-            dim=2,
-        )
-        if self.config.token_drop > 0:
-            moments = moments[:, :, :-self.config.token_drop]
-        return moments
+        x = _pad_last_frame(x, -(-x.shape[2] // clip_length) * clip_length)
+        starts = range(0, x.shape[2], clip_length)
+        moments = [self._encode_clip(x[:, :, start:start + clip_length]) for start in starts]
+        return self._drop_tokens(torch.cat(moments, dim=2))
+
+    def _drop_tokens(self, moments: torch.Tensor) -> torch.Tensor:
+        return moments[:, :, :-self.config.token_drop] if self.config.token_drop > 0 else moments
+
+    def _load_pixel_clip(self, pixels: torch.Tensor) -> torch.Tensor:
+        """Move one clip of unnormalized pixels to the VAE device, pad it to ``clip_length``, and normalize it."""
+        clip = pixels.to(device=self.pixel_mean.device, dtype=torch.float32)
+        if pixels.dtype == torch.uint8:
+            clip = clip / 255.0
+        return self.normalize_pixels(_pad_last_frame(clip, self.config.clip_length))
 
     def _encode_pixels(self, pixels: torch.Tensor) -> torch.Tensor:
         """Encode unnormalized pixels while keeping full videos off the accelerator."""
-        clip_length = self.config.clip_length
-        moments = []
-        for frame_start in range(0, pixels.shape[2], clip_length):
-            clip = pixels[:, :, frame_start:frame_start + clip_length].to(
-                device=self.pixel_mean.device,
-                dtype=torch.float32,
-            )
-            if pixels.dtype == torch.uint8:
-                clip = clip / 255.0
-            if clip.shape[2] < clip_length:
-                pad_frames = clip[:, :, -1:].repeat(1, 1, clip_length - clip.shape[2], 1, 1)
-                clip = torch.cat([clip, pad_frames], dim=2)
-            clip = self.normalize_pixels(clip)
-            moments.append(self._encode_clip(clip))
-            del clip
-        encoded = torch.cat(moments, dim=2)
-        if self.config.token_drop > 0:
-            encoded = encoded[:, :, :-self.config.token_drop]
-        return encoded
+        clips = pixels.split(self.config.clip_length, dim=2)
+        return self._drop_tokens(torch.cat([self._encode_clip(self._load_pixel_clip(clip)) for clip in clips], dim=2))
 
     def _temporal_decode_plan(self, latent_num_frames: int) -> tuple[int, int, int]:
         """Return pad tokens, chunk count, and exact decoded frame count."""
@@ -1079,8 +905,9 @@ class AutoencoderKLMiniMaxH3(nn.Module):
             decoded_num_frames += self.frame_overlap
         if pad_tokens > 0:
             intra_tail = self.config.clip_length % temporal_ratio
-            pad_frames = sum(intra_tail if intra_tail and (latent_num_frames + offset) %
-                             tokens_chunk_size == 0 else temporal_ratio for offset in range(pad_tokens))
+            pad_frames = sum(
+                intra_tail if intra_tail and (latent_num_frames + offset) % tokens_chunk_size == 0 else temporal_ratio
+                for offset in range(pad_tokens))
             decoded_num_frames -= pad_frames
         if decoded_num_frames <= 0:
             raise RuntimeError(
@@ -1093,9 +920,7 @@ class AutoencoderKLMiniMaxH3(nn.Module):
         tokens_chunk_size = self.tokens_chunk_size
         chunk_num_frames = tokens_chunk_size * self.temporal_compression_ratio
         pad_tokens, num_chunks, output_num_frames = self._temporal_decode_plan(z.shape[2])
-        if pad_tokens > 0:
-            z = torch.cat([z, z[:, :, -1:].repeat(1, 1, pad_tokens, 1, 1)], dim=2)
-
+        z = _pad_last_frame(z, z.shape[2] + pad_tokens)
         output_frame_start = 0
         overlap = None
         for chunk_index in range(num_chunks):
@@ -1131,13 +956,9 @@ class AutoencoderKLMiniMaxH3(nn.Module):
         if channels != self.latent_channels:
             raise ValueError(f"MiniMax-H3 latents must have {self.latent_channels} channels, got {channels}.")
         _, _, decoded_num_frames = self._temporal_decode_plan(latent_num_frames)
-        return (
-            batch_size,
-            int(self.config.out_channels),
-            decoded_num_frames,
-            latent_height * self.spatial_compression_ratio,
-            latent_width * self.spatial_compression_ratio,
-        )
+        ratio = self.spatial_compression_ratio
+        height, width = latent_height * ratio, latent_width * ratio
+        return batch_size, int(self.config.out_channels), decoded_num_frames, height, width
 
     @staticmethod
     def _streams_chunk_copies(z: torch.Tensor, output: torch.Tensor) -> bool:
@@ -1171,86 +992,67 @@ class AutoencoderKLMiniMaxH3(nn.Module):
     def _decode_to_pixels(self, z: torch.Tensor, output: torch.Tensor) -> None:
         """Decode temporal chunks and immediately copy finalized pixels to CPU.
 
-        Each finalized chunk streams through ``_copy_chunk_pixels`` (direct
-        per-plane memcpys; asynchronous with a pinned ``output``) so the
-        copies overlap the next chunk's decode; ``decode_to_pixels``
-        synchronizes once before returning.
+        With a pinned ``output`` the copies are asynchronous and overlap the
+        next chunk's decode; ``decode_to_pixels`` synchronizes once before
+        returning.
         """
         non_blocking = self._streams_chunk_copies(z, output)
         output_frame_start = 0
         for chunk in self._decode_chunks(z):
-            num_frames = chunk.shape[2]
             pixels = self.denormalize_pixels(chunk.float()).clamp_(0, 1)
             self._copy_chunk_pixels(pixels, output, output_frame_start, non_blocking)
-            output_frame_start += num_frames
+            output_frame_start += chunk.shape[2]
         if output_frame_start != output.shape[2]:
-            raise RuntimeError(
-                f"MiniMax-H3 decode wrote {output_frame_start} frames into an output buffer expecting "
-                f"{output.shape[2]}.")
+            raise RuntimeError(f"MiniMax-H3 decode wrote {output_frame_start} frames into an output buffer expecting "
+                               f"{output.shape[2]}.")
 
     def _decode(self, z: torch.Tensor) -> torch.Tensor:
         return torch.cat(list(self._decode_chunks(z)), dim=2)
 
-    def encode(
-        self,
-        x: torch.Tensor,
-        return_dict: bool = True,
-    ) -> AutoencoderKLOutput | tuple[DiagonalGaussianDistribution]:
+    def _sliced(self, function: Callable[[torch.Tensor], torch.Tensor], x: torch.Tensor) -> torch.Tensor:
         if self.use_slicing and x.shape[0] > 1:
-            moments = torch.cat([self._encode(x_slice) for x_slice in x.split(1)])
-        else:
-            moments = self._encode(x)
+            return torch.cat([function(x_slice) for x_slice in x.split(1)])
+        return function(x)
+
+    @staticmethod
+    def _posterior(moments: torch.Tensor,
+                   return_dict: bool) -> AutoencoderKLOutput | tuple[DiagonalGaussianDistribution]:
         posterior = DiagonalGaussianDistribution(moments)
-        if not return_dict:
-            return (posterior, )
-        return AutoencoderKLOutput(latent_dist=posterior)
+        return AutoencoderKLOutput(latent_dist=posterior) if return_dict else (posterior, )
 
-    def encode_pixels(
-        self,
-        pixels: torch.Tensor,
-        return_dict: bool = True,
-    ) -> AutoencoderKLOutput | tuple[DiagonalGaussianDistribution]:
-        """Encode CPU-resident pixels one VAE clip at a time.
+    def encode(self,
+               x: torch.Tensor,
+               return_dict: bool = True) -> AutoencoderKLOutput | tuple[DiagonalGaussianDistribution]:
+        return self._posterior(self._sliced(self._encode, x), return_dict)
 
-        ``pixels`` stays on CPU as ``uint8`` in ``[0, 255]`` or floating point
-        in ``[0, 1]``; each clip is moved to the VAE device, normalized, and
-        encoded so only one clip of pixels is resident on the accelerator.
-        """
+    def _check_pixels(self, pixels: torch.Tensor) -> None:
         if pixels.ndim != 5 or pixels.shape[1] != self.config.in_channels or pixels.shape[2] <= 0:
-            raise ValueError(
-                f"`pixels` must have shape [B, {self.config.in_channels}, T, H, W] with T > 0, "
-                f"got {tuple(pixels.shape)}.")
+            raise ValueError(f"`pixels` must have shape [B, {self.config.in_channels}, T, H, W] with T > 0, "
+                             f"got {tuple(pixels.shape)}.")
         if pixels.device.type != "cpu":
             raise ValueError(f"`pixels` must remain on CPU, got device={pixels.device}.")
         if pixels.dtype != torch.uint8 and not pixels.is_floating_point():
             raise TypeError(f"`pixels` must use uint8 or a floating-point dtype, got {pixels.dtype}.")
-        if self.use_slicing and pixels.shape[0] > 1:
-            moments = torch.cat([self._encode_pixels(pixel_slice) for pixel_slice in pixels.split(1)])
-        else:
-            moments = self._encode_pixels(pixels)
-        posterior = DiagonalGaussianDistribution(moments)
-        if not return_dict:
-            return (posterior, )
-        return AutoencoderKLOutput(latent_dist=posterior)
 
-    def encode_keyframe(
-        self,
-        x: torch.Tensor,
-        return_dict: bool = True,
-    ) -> AutoencoderKLOutput | tuple[DiagonalGaussianDistribution]:
+    def encode_pixels(self,
+                      pixels: torch.Tensor,
+                      return_dict: bool = True) -> AutoencoderKLOutput | tuple[DiagonalGaussianDistribution]:
+        """Encode CPU-resident pixels one VAE clip at a time.
+
+        ``pixels`` stays on CPU as ``uint8`` in ``[0, 255]`` or floating point
+        in ``[0, 1]``, so only one clip of pixels is resident on the accelerator.
+        """
+        self._check_pixels(pixels)
+        return self._posterior(self._sliced(self._encode_pixels, pixels), return_dict)
+
+    def encode_keyframe(self,
+                        x: torch.Tensor,
+                        return_dict: bool = True) -> AutoencoderKLOutput | tuple[DiagonalGaussianDistribution]:
         """Encode one-frame conditioning inputs without video chunk padding."""
         if x.ndim != 5 or x.shape[2] != 1:
             raise ValueError(f"`x` must contain exactly one video frame, got shape {tuple(x.shape)}.")
         moments = self._encode_keyframe_tile_parallel(x)
-        if moments is None:
-            if self.use_slicing and x.shape[0] > 1:
-                moments = torch.cat([self._encode_clip(x_slice) for x_slice in x.split(1)])
-            else:
-                moments = self._encode_clip(x)
-        posterior = DiagonalGaussianDistribution(moments)
-        if not return_dict:
-            return (posterior, )
-        return AutoencoderKLOutput(latent_dist=posterior)
+        return self._posterior(self._sliced(self._encode_clip, x) if moments is None else moments, return_dict)
 
     def _encode_keyframe_tile_parallel(self, x: torch.Tensor) -> torch.Tensor | None:
         """FASTVIDEO_H3_VAE_TILE_PARALLEL: split a keyframe's tiles across the sequence-parallel group.
@@ -1268,13 +1070,8 @@ class AutoencoderKLMiniMaxH3(nn.Module):
         return encode_keyframe_tile_parallel(self, x, get_sp_group())
 
     def decode(self, z: torch.Tensor, return_dict: bool = True) -> DecoderOutput | tuple[torch.Tensor]:
-        if self.use_slicing and z.shape[0] > 1:
-            decoded = torch.cat([self._decode(z_slice) for z_slice in z.split(1)])
-        else:
-            decoded = self._decode(z)
-        if not return_dict:
-            return (decoded, )
-        return DecoderOutput(sample=decoded)
+        decoded = self._sliced(self._decode, z)
+        return DecoderOutput(sample=decoded) if return_dict else (decoded, )
 
     def decode_to_pixels(self, z: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
         """Stream decoded ``[0, 1]`` pixels into a caller-owned CPU buffer.

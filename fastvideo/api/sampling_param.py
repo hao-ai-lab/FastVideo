@@ -13,6 +13,50 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# (flag, value type or argparse action, help). A dict holds the argparse options of any other argument.
+# Unless the dict sets ``default`` or ``dest``, the default is that of the SamplingParam field named like the flag.
+_CLI_ARGS: tuple[tuple[str, Any, str], ...] = (
+    ("--prompt", str, "Text prompt for video generation"),
+    ("--negative-prompt", str, "Negative text prompt for video generation"),
+    ("--prompt-path", str, "Path to a text file containing the prompt"),
+    ("--output-path", str, "Path to save the generated video"),
+    ("--output-video-name", str, "Name of the output video"),
+    ("--num-videos-per-prompt", int, "Number of videos to generate per prompt"),
+    ("--seed", int, "Random seed for generation"),
+    ("--num-frames", int, "Number of frames to generate"),
+    ("--height", int, "Height of generated video"),
+    ("--width", int, "Width of generated video"),
+    ("--fps", int, "Frames per second for saved video"),
+    ("--num-inference-steps", int, "Number of denoising steps"),
+    ("--guidance-scale", float, "Classifier-free guidance scale"),
+    ("--batch-cfg", StoreBoolean, "Evaluate conditional and unconditional CFG branches in one batch"),
+    ("--guidance-rescale", float, "Guidance rescale factor"),
+    ("--use-embedded-guidance", "store_true", "Use embedded guidance scale (FLUX-style) instead of classic CFG"),
+    ("--true-cfg-scale", float, "True CFG scale for FLUX when > 1 (requires negative prompt encoding)"),
+    ("--boundary-ratio", float, "Boundary timestep ratio"),
+    ("--pyramid-num-inference-steps-list", dict(nargs=3,
+                                                type=int), "Denoising steps for the three Helios pyramid stages"),
+    ("--history-sizes", dict(nargs=3, type=int), "Long, mid, and short Helios latent history sizes"),
+    ("--num-latent-frames-per-chunk", int, "Helios autoregressive latent frames per chunk"),
+    ("--keep-first-frame", StoreBoolean, "Keep the first Helios latent frame as prefix conditioning"),
+    ("--is-skip-first-chunk", StoreBoolean, "Skip the first Helios autoregressive chunk"),
+    ("--use-zero-init", StoreBoolean, "Enable Helios CFG zero initialization when supported"),
+    ("--zero-steps", int, "Number of Helios CFG zero-initialization steps"),
+    ("--is-amplify-first-chunk", StoreBoolean, "Use the amplified DMD schedule for the first Helios chunk"),
+    ("--save-video", "store_true", "Whether to save the video to disk"),
+    ("--no-save-video", dict(action="store_false", dest="save_video"), "Don't save the video to disk"),
+    ("--return-frames", dict(action="store_true", default=False), "Whether to return the raw frames"),
+    ("--image-path", str, "Path to input image for image-to-video generation"),
+    ("--video-path", str, "Path to input video for video-to-video generation"),
+    ("--audio-path", str, "Path to input audio for speech-driven generation (Wan S2V)"),
+    ("--t-thresh", float, "Threshold for timestep scheduling in refinement (default: 0.5)"),
+    ("--num-cond-frames", int, "Number of conditioning frames for refinement"),
+    ("--moba-config-path", dict(type=str,
+                                default=None), "Path to a JSON file containing V-MoBA specific configurations."),
+    ("--return-trajectory-latents", "store_true", "Whether to return the trajectory"),
+    ("--return-trajectory-decoded", "store_true", "Whether to return the decoded trajectory"),
+)
+
 
 @dataclass
 class SamplingParam:
@@ -226,18 +270,11 @@ class SamplingParam:
         if sampling_param is not None:
             return sampling_param
 
-        logger.warning(
-            "Couldn't find a preset for %s."
-            " Using the default sampling param.",
-            model_path,
-        )
+        logger.warning("Couldn't find a preset for %s. Using the default sampling param.", model_path)
         return cls()
 
     @classmethod
-    def _from_preset(
-        cls,
-        model_path: str,
-    ) -> SamplingParam | None:
+    def _from_preset(cls, model_path: str) -> SamplingParam | None:
         """Build a SamplingParam from preset defaults.
 
         Returns ``None`` when no preset is configured for
@@ -267,230 +304,13 @@ class SamplingParam:
     @staticmethod
     def add_cli_args(parser: Any) -> Any:
         """Add CLI arguments for SamplingParam fields"""
-        parser.add_argument(
-            "--prompt",
-            type=str,
-            default=SamplingParam.prompt,
-            help="Text prompt for video generation",
-        )
-        parser.add_argument(
-            "--negative-prompt",
-            type=str,
-            default=SamplingParam.negative_prompt,
-            help="Negative text prompt for video generation",
-        )
-        parser.add_argument(
-            "--prompt-path",
-            type=str,
-            default=SamplingParam.prompt_path,
-            help="Path to a text file containing the prompt",
-        )
-        parser.add_argument(
-            "--output-path",
-            type=str,
-            default=SamplingParam.output_path,
-            help="Path to save the generated video",
-        )
-        parser.add_argument(
-            "--output-video-name",
-            type=str,
-            default=SamplingParam.output_video_name,
-            help="Name of the output video",
-        )
-        parser.add_argument(
-            "--num-videos-per-prompt",
-            type=int,
-            default=SamplingParam.num_videos_per_prompt,
-            help="Number of videos to generate per prompt",
-        )
-        parser.add_argument(
-            "--seed",
-            type=int,
-            default=SamplingParam.seed,
-            help="Random seed for generation",
-        )
-        parser.add_argument(
-            "--num-frames",
-            type=int,
-            default=SamplingParam.num_frames,
-            help="Number of frames to generate",
-        )
-        parser.add_argument(
-            "--height",
-            type=int,
-            default=SamplingParam.height,
-            help="Height of generated video",
-        )
-        parser.add_argument(
-            "--width",
-            type=int,
-            default=SamplingParam.width,
-            help="Width of generated video",
-        )
-        parser.add_argument(
-            "--fps",
-            type=int,
-            default=SamplingParam.fps,
-            help="Frames per second for saved video",
-        )
-        parser.add_argument(
-            "--num-inference-steps",
-            type=int,
-            default=SamplingParam.num_inference_steps,
-            help="Number of denoising steps",
-        )
-        parser.add_argument(
-            "--guidance-scale",
-            type=float,
-            default=SamplingParam.guidance_scale,
-            help="Classifier-free guidance scale",
-        )
-        parser.add_argument(
-            "--batch-cfg",
-            action=StoreBoolean,
-            default=SamplingParam.batch_cfg,
-            help="Evaluate conditional and unconditional CFG branches in one batch",
-        )
-        parser.add_argument(
-            "--guidance-rescale",
-            type=float,
-            default=SamplingParam.guidance_rescale,
-            help="Guidance rescale factor",
-        )
-        parser.add_argument(
-            "--use-embedded-guidance",
-            action="store_true",
-            default=SamplingParam.use_embedded_guidance,
-            help="Use embedded guidance scale (FLUX-style) instead of classic CFG",
-        )
-        parser.add_argument(
-            "--true-cfg-scale",
-            type=float,
-            default=SamplingParam.true_cfg_scale,
-            help="True CFG scale for FLUX when > 1 (requires negative prompt encoding)",
-        )
-        parser.add_argument(
-            "--boundary-ratio",
-            type=float,
-            default=SamplingParam.boundary_ratio,
-            help="Boundary timestep ratio",
-        )
-        parser.add_argument(
-            "--pyramid-num-inference-steps-list",
-            nargs=3,
-            type=int,
-            default=SamplingParam.pyramid_num_inference_steps_list,
-            help="Denoising steps for the three Helios pyramid stages",
-        )
-        parser.add_argument(
-            "--history-sizes",
-            nargs=3,
-            type=int,
-            default=SamplingParam.history_sizes,
-            help="Long, mid, and short Helios latent history sizes",
-        )
-        parser.add_argument(
-            "--num-latent-frames-per-chunk",
-            type=int,
-            default=SamplingParam.num_latent_frames_per_chunk,
-            help="Helios autoregressive latent frames per chunk",
-        )
-        parser.add_argument(
-            "--keep-first-frame",
-            action=StoreBoolean,
-            default=SamplingParam.keep_first_frame,
-            help="Keep the first Helios latent frame as prefix conditioning",
-        )
-        parser.add_argument(
-            "--is-skip-first-chunk",
-            action=StoreBoolean,
-            default=SamplingParam.is_skip_first_chunk,
-            help="Skip the first Helios autoregressive chunk",
-        )
-        parser.add_argument(
-            "--use-zero-init",
-            action=StoreBoolean,
-            default=SamplingParam.use_zero_init,
-            help="Enable Helios CFG zero initialization when supported",
-        )
-        parser.add_argument(
-            "--zero-steps",
-            type=int,
-            default=SamplingParam.zero_steps,
-            help="Number of Helios CFG zero-initialization steps",
-        )
-        parser.add_argument(
-            "--is-amplify-first-chunk",
-            action=StoreBoolean,
-            default=SamplingParam.is_amplify_first_chunk,
-            help="Use the amplified DMD schedule for the first Helios chunk",
-        )
-        parser.add_argument(
-            "--save-video",
-            action="store_true",
-            default=SamplingParam.save_video,
-            help="Whether to save the video to disk",
-        )
-        parser.add_argument(
-            "--no-save-video",
-            action="store_false",
-            dest="save_video",
-            help="Don't save the video to disk",
-        )
-        parser.add_argument(
-            "--return-frames",
-            action="store_true",
-            default=False,
-            help="Whether to return the raw frames",
-        )
-        parser.add_argument(
-            "--image-path",
-            type=str,
-            default=SamplingParam.image_path,
-            help="Path to input image for image-to-video generation",
-        )
-        parser.add_argument(
-            "--video-path",
-            type=str,
-            default=SamplingParam.video_path,
-            help="Path to input video for video-to-video generation",
-        )
-        parser.add_argument(
-            "--audio-path",
-            type=str,
-            default=SamplingParam.audio_path,
-            help="Path to input audio for speech-driven generation (Wan S2V)",
-        )
-        parser.add_argument(
-            "--t-thresh",
-            type=float,
-            default=SamplingParam.t_thresh,
-            help="Threshold for timestep scheduling in refinement (default: 0.5)",
-        )
-        parser.add_argument(
-            "--num-cond-frames",
-            type=int,
-            default=SamplingParam.num_cond_frames,
-            help="Number of conditioning frames for refinement",
-        )
-        parser.add_argument(
-            "--moba-config-path",
-            type=str,
-            default=None,
-            help="Path to a JSON file containing V-MoBA specific configurations.",
-        )
-        parser.add_argument(
-            "--return-trajectory-latents",
-            action="store_true",
-            default=SamplingParam.return_trajectory_latents,
-            help="Whether to return the trajectory",
-        )
-        parser.add_argument(
-            "--return-trajectory-decoded",
-            action="store_true",
-            default=SamplingParam.return_trajectory_decoded,
-            help="Whether to return the decoded trajectory",
-        )
+        for flag, spec, help_text in _CLI_ARGS:
+            options = dict(spec) if isinstance(spec, dict) else {
+                "type" if spec in (str, int, float) else "action": spec
+            }
+            if "default" not in options and "dest" not in options:
+                options["default"] = getattr(SamplingParam, flag[2:].replace("-", "_"))
+            parser.add_argument(flag, help=help_text, **options)
         return parser
 
 

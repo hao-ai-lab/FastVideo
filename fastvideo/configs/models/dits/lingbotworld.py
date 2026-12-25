@@ -8,6 +8,12 @@ def is_blocks(n: str, m) -> bool:
     return "blocks" in n and str.isdigit(n.split(".")[-1])
 
 
+def _wan_attention_rules(attn: str, target: str) -> dict[str, str]:
+    """Native Wan names (``blocks.N.self_attn.q``) of one attention layer -> FastVideo names (``blocks.N.to_q``)."""
+    names = (("q", "to_q"), ("k", "to_k"), ("v", "to_v"), ("o", "to_out"), ("norm_q", "norm_q"), ("norm_k", "norm_k"))
+    return {rf"^blocks\.(\d+)\.{attn}\.{src}\.(.*)$": rf"blocks.\1.{target}{dst}.\2" for src, dst in names}
+
+
 @dataclass
 class LingBotWorldArchConfig(DiTArchConfig):
     _fsdp_shard_conditions: list = field(default_factory=lambda: [is_blocks])
@@ -24,19 +30,9 @@ class LingBotWorldArchConfig(DiTArchConfig):
             r"^time_embedding\.2\.(.*)$": r"condition_embedder.time_embedder.mlp.fc_out.\1",
             r"^time_projection\.1\.(.*)$": r"condition_embedder.time_modulation.linear.\1",
             r"^blocks\.(\d+)\.modulation$": r"blocks.\1.scale_shift_table",
-            r"^blocks\.(\d+)\.self_attn\.q\.(.*)$": r"blocks.\1.to_q.\2",
-            r"^blocks\.(\d+)\.self_attn\.k\.(.*)$": r"blocks.\1.to_k.\2",
-            r"^blocks\.(\d+)\.self_attn\.v\.(.*)$": r"blocks.\1.to_v.\2",
-            r"^blocks\.(\d+)\.self_attn\.o\.(.*)$": r"blocks.\1.to_out.\2",
-            r"^blocks\.(\d+)\.self_attn\.norm_q\.(.*)$": r"blocks.\1.norm_q.\2",
-            r"^blocks\.(\d+)\.self_attn\.norm_k\.(.*)$": r"blocks.\1.norm_k.\2",
+            **_wan_attention_rules("self_attn", ""),
             r"^blocks\.(\d+)\.norm3\.(.*)$": r"blocks.\1.self_attn_residual_norm.norm.\2",
-            r"^blocks\.(\d+)\.cross_attn\.q\.(.*)$": r"blocks.\1.attn2.to_q.\2",
-            r"^blocks\.(\d+)\.cross_attn\.k\.(.*)$": r"blocks.\1.attn2.to_k.\2",
-            r"^blocks\.(\d+)\.cross_attn\.v\.(.*)$": r"blocks.\1.attn2.to_v.\2",
-            r"^blocks\.(\d+)\.cross_attn\.o\.(.*)$": r"blocks.\1.attn2.to_out.\2",
-            r"^blocks\.(\d+)\.cross_attn\.norm_q\.(.*)$": r"blocks.\1.attn2.norm_q.\2",
-            r"^blocks\.(\d+)\.cross_attn\.norm_k\.(.*)$": r"blocks.\1.attn2.norm_k.\2",
+            **_wan_attention_rules("cross_attn", "attn2."),
             r"^blocks\.(\d+)\.ffn\.0\.(.*)$": r"blocks.\1.ffn.fc_in.\2",
             r"^blocks\.(\d+)\.ffn\.2\.(.*)$": r"blocks.\1.ffn.fc_out.\2",
             r"^blocks\.(\d+)\.cam_injector_layer1\.(.*)$": r"blocks.\1.cam_conditioner.cam_injector.fc_in.\2",

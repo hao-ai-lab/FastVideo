@@ -50,8 +50,11 @@ def _record_batchsize_timing(attn_metadata, start_ts: float) -> None:
     if now - last_logging_time <= batchsize_logging_interval:
         return
     last_logging_time = now
-    summary = [(size, len(samples), round(torch.quantile(torch.tensor(samples), q=0.5).item(), 2))
-               for size, samples in batchsize_forward_time.items() if len(samples) > 1]
+    summary = [
+        (size, len(samples), round(torch.quantile(torch.tensor(samples), q=0.5).item(), 2))
+        for size, samples in batchsize_forward_time.items()
+        if len(samples) > 1  # a single sample can be a cudagraph / profiling run
+    ]
     summary.sort(key=lambda item: item[1], reverse=True)
     if summary:
         logger.info("Batchsize forward time stats (batchsize, count, median_time(ms)): %s", summary)
@@ -59,6 +62,10 @@ def _record_batchsize_timing(attn_metadata, start_ts: float) -> None:
 
 @contextmanager
 def set_forward_context(current_timestep, attn_metadata, forward_batch: Optional["ForwardBatch"] = None):
+    """A context manager that stores the current forward context,
+    can be attention metadata, etc.
+    Here we can inject common logic for every model forward pass.
+    """
     global forward_start_time, _forward_context
     measure = track_batchsize and attn_metadata is not None
     if measure:

@@ -1,4 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
+"""NVFP4 quantization-aware *training* linear method (straight-through estimator).
+
+The inference ``nvfp4_qat`` config quantizes each weight once at load time and has no
+gradient path. Here the weight stays a trainable bf16/fp32 master that ``_LinearFWD4BWD16Fn``
+fake-quantizes to FP4 on every forward, with a full-precision backward, so no
+``convert_model_to_fp4`` is needed. Wan-style prefixes use the ``nvfp4_qat`` projection
+profile; LTX-2 prefixes use the exact curated target set from its ``NVFP4`` deployment config.
+"""
 import logging
 from typing import Any
 

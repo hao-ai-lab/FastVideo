@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""
-LTX-2 denoising stage using the native sigma schedule.
-"""
+"""LTX-2 denoising stage using the native sigma schedule."""
 
 from __future__ import annotations
 
@@ -14,7 +12,7 @@ import torch
 from tqdm.auto import tqdm
 
 import fastvideo.envs as envs
-from fastvideo.attention.backends.video_sparse_attn import (VideoSparseAttentionMetadataBuilder)
+from fastvideo.attention.backends.video_sparse_attn import VideoSparseAttentionMetadataBuilder
 from fastvideo.attention.selector import component_attention_backend
 from fastvideo.fastvideo_args import FastVideoArgs
 from fastvideo.forward_context import set_forward_context
@@ -84,21 +82,14 @@ def _ltx2_sigmas(
     sigma_shift = tokens * mm + b
 
     numerator = math.exp(sigma_shift)
-    sigmas = torch.where(
-        sigmas != 0,
-        numerator / (numerator + (1 / sigmas - 1)),
-        torch.zeros_like(sigmas),
-    )
+    sigmas = torch.where(sigmas != 0, numerator / (numerator + (1 / sigmas - 1)), torch.zeros_like(sigmas))
 
     if stretch:
         non_zero_mask = sigmas != 0
-        non_zero_sigmas = sigmas[non_zero_mask]
-        one_minus_z = 1.0 - non_zero_sigmas
+        one_minus_z = 1.0 - sigmas[non_zero_mask]
         scale_factor = one_minus_z[-1] / (1.0 - terminal)
-        stretched = 1.0 - (one_minus_z / scale_factor)
         sigmas = sigmas.clone()
-        sigmas[non_zero_mask] = stretched
-
+        sigmas[non_zero_mask] = 1.0 - (one_minus_z / scale_factor)
     return sigmas
 
 
@@ -114,16 +105,12 @@ def _ltx2_first_frame_keyframes_mask(
         raise ValueError(
             "LTX-2 keyframe mask requires a positive latent frame count that divides the video token count: "
             f"tokens={token_count}, frames={latent_frames}")
-    tokens_per_frame = token_count // latent_frames
     mask = torch.zeros((batch_size, token_count, 1), device=device, dtype=torch.float32)
-    mask[:, :tokens_per_frame] = 1.0
+    mask[:, :token_count // latent_frames] = 1.0
     return mask
 
 
-def _distilled_subset_sigmas(
-    steps: int,
-    device: torch.device,
-) -> tuple[torch.Tensor, list[int]]:
+def _distilled_subset_sigmas(steps: int, device: torch.device) -> tuple[torch.Tensor, list[int]]:
     """Select distilled sigma values for a requested denoising step count.
 
     For steps < 8, choose indices that minimize the largest adjacent sigma
@@ -133,42 +120,18 @@ def _distilled_subset_sigmas(
     if steps < 1 or steps > max_steps:
         raise ValueError(f"Distilled subset supports steps in [1, {max_steps}], got {steps}.")
 
-    max_index = len(DISTILLED_SIGMA_VALUES) - 1
     if steps == max_steps:
-        full_indices = list(range(max_index + 1))
-        full_sigmas = torch.tensor(
-            DISTILLED_SIGMA_VALUES,
-            dtype=torch.float32,
-            device=device,
-        )
-        return full_sigmas, full_indices
+        return torch.tensor(DISTILLED_SIGMA_VALUES, dtype=torch.float32, device=device), list(range(max_steps + 1))
 
-    interior_count = steps - 1
-    best_key: tuple[float, float, float] | None = None
-    best_indices: tuple[int, ...] | None = None
+    def score(indices: tuple[int, ...]) -> tuple[float, float, float]:
+        values = [DISTILLED_SIGMA_VALUES[index] for index in indices]
+        gaps = [hi - lo for hi, lo in zip(values, values[1:], strict=False)]
+        return max(gaps), gaps[-1], sum(gap * gap for gap in gaps)
 
-    for interior in combinations(range(1, max_index), interior_count):
-        candidate = (0, *interior, max_index)
-        gaps = [
-            DISTILLED_SIGMA_VALUES[lo] - DISTILLED_SIGMA_VALUES[hi]
-            for lo, hi in zip(candidate, candidate[1:], strict=False)
-        ]
-        key = (max(gaps), gaps[-1], sum(gap * gap for gap in gaps))
-        if best_key is None or key < best_key:
-            best_key = key
-            best_indices = candidate
-
-    if best_indices is None:
-        raise RuntimeError("Failed to construct distilled subset schedule.")
-
-    base_sigmas = torch.tensor(
-        DISTILLED_SIGMA_VALUES,
-        dtype=torch.float32,
-        device=device,
-    )
-    subset_indices = torch.tensor(best_indices, dtype=torch.long, device=device)
-    subset_sigmas = base_sigmas.index_select(0, subset_indices)
-    return subset_sigmas, list(best_indices)
+    # min() keeps the first of equally good candidates.
+    best = min(((0, *interior, max_steps) for interior in combinations(range(1, max_steps), steps - 1)), key=score)
+    sigmas = torch.tensor([DISTILLED_SIGMA_VALUES[index] for index in best], dtype=torch.float32, device=device)
+    return sigmas, list(best)
 
 
 def _ltx2_euler_ancestral_step(
@@ -195,19 +158,37 @@ def _ltx2_euler_ancestral_step(
     if eta > 0 and noise is None:
         raise ValueError("LTX-2 ancestral Euler sampling requires noise when eta > 0.")
 
-    sample_float = sample.float()
-    denoised_float = denoised_sample.float()
-    downstep_ratio = 1.0 + (sigma_next / sigma - 1.0) * eta
-    sigma_down = sigma_next * downstep_ratio
-
+    sigma_down = sigma_next * (1.0 + (sigma_next / sigma - 1.0) * eta)
     sigma_down_ratio = sigma_down / sigma
-    sample_next = sigma_down_ratio * sample_float + (1.0 - sigma_down_ratio) * denoised_float
+    sample_next = sigma_down_ratio * sample.float() + (1.0 - sigma_down_ratio) * denoised_sample.float()
     if eta > 0:
         alpha_next = 1.0 - sigma_next
         alpha_down = 1.0 - sigma_down
         renoise_coeff = (sigma_next**2 - sigma_down**2 * alpha_next**2 / alpha_down**2).clamp(min=0).sqrt()
         sample_next = ((alpha_next / alpha_down) * sample_next + noise.float() * s_noise * renoise_coeff)
     return sample_next.to(sample.dtype)
+
+
+def _randn_ltx2_audio_latents(shape: AudioLatentShape, transformer, generator, device: torch.device,
+                              dtype: torch.dtype) -> torch.Tensor:
+    """Sample audio noise in token order and return it in the native [B, C, T, mel] layout."""
+    patch_shape = (shape.batch, shape.frames, shape.channels * shape.mel_bins)
+    noise = torch.randn(patch_shape, generator=generator, device=device, dtype=dtype)
+    if hasattr(transformer, "audio_patchifier"):
+        return transformer.audio_patchifier.unpatchify(noise, shape)
+    return noise.view(shape.batch, shape.frames, shape.channels, shape.mel_bins).permute(0, 2, 1, 3).contiguous()
+
+
+def _rescale_guided(guided: torch.Tensor, positive: torch.Tensor, rescale_scale: float) -> torch.Tensor:
+    """Guidance rescaling (prevents saturation)."""
+    if rescale_scale > 0:
+        guided = guided * (rescale_scale * (positive.std() / guided.std()) + (1 - rescale_scale))
+    return guided
+
+
+def _euler_step(sample: torch.Tensor, denoised: torch.Tensor, sigma: torch.Tensor, dt: torch.Tensor) -> torch.Tensor:
+    velocity = ((sample.float() - denoised.float()) / sigma).to(sample.dtype)
+    return (sample.float() + velocity.float() * dt).to(sample.dtype)
 
 
 class LTX2DenoisingStage(PipelineStage):
@@ -229,6 +210,89 @@ class LTX2DenoisingStage(PipelineStage):
         self.force_guidance_scale = force_guidance_scale
         self.initial_audio_latents_key = initial_audio_latents_key
 
+    def _resolve_sigmas(self, num_inference_steps: int, device: torch.device,
+                        fastvideo_args: FastVideoArgs) -> torch.Tensor:
+        if self.sigmas_override is not None:
+            sigmas = torch.tensor(self.sigmas_override, device=device, dtype=torch.float32)
+            logger.info("[LTX2] Using override sigma schedule, %s", self.sigmas_override)
+            return sigmas
+
+        # Use distilled hardcoded schedule (or subsets) when enabled.
+        use_distilled_sigmas = (fastvideo_args.ltx2_use_distilled_sigmas
+                                and envs.FASTVIDEO_LTX2_USE_DISTILLED_SIGMAS.get())
+        max_distilled_steps = len(DISTILLED_SIGMA_VALUES) - 1
+        if not (use_distilled_sigmas and num_inference_steps <= max_distilled_steps):
+            sigmas = _ltx2_sigmas(steps=num_inference_steps, latent=None, device=device)
+            logger.info("[LTX2] Using computed sigma schedule, "
+                        "num_inference_steps=%s", num_inference_steps)
+            return sigmas
+
+        sigmas, distilled_indices = _distilled_subset_sigmas(steps=num_inference_steps, device=device)
+        if num_inference_steps == max_distilled_steps:
+            logger.info("[LTX2] Using official distilled sigma schedule")
+        else:
+            gaps = sigmas[:-1] - sigmas[1:]
+            logger.info(
+                "[LTX2] Using distilled sigma subset for %d steps "
+                "(indices=%s max_gap=%.6f tail_gap=%.6f)",
+                num_inference_steps,
+                distilled_indices,
+                float(gaps.max().item()),
+                float(gaps[-1].item()),
+            )
+        return sigmas
+
+    def _sample_audio_latents(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs,
+                              latents: torch.Tensor) -> torch.Tensor:
+        """Load the initial audio latents from ``ltx2_audio_latent_path``, or sample (and save) them."""
+        fps_value = batch.fps
+        if isinstance(fps_value, list):
+            fps_value = fps_value[0] if fps_value else None
+        if fps_value is None:
+            fps_value = 1.0
+        # Allow audio to span a longer duration than video so
+        # audio conditioning can overlap more without shrinking
+        # the newly-generated audio region.
+        audio_num_frames = batch.extra.get("audio_num_frames", batch.num_frames)
+        audio_shape = AudioLatentShape.from_duration(
+            batch=latents.shape[0],
+            duration=float(audio_num_frames) / float(fps_value),
+            channels=DEFAULT_LTX2_AUDIO_CHANNELS,
+            mel_bins=DEFAULT_LTX2_AUDIO_MEL_BINS,
+            sample_rate=DEFAULT_LTX2_AUDIO_SAMPLE_RATE,
+            hop_length=DEFAULT_LTX2_AUDIO_HOP_LENGTH,
+            audio_latent_downsample_factor=DEFAULT_LTX2_AUDIO_DOWNSAMPLE,
+        )
+        audio_latent_path = fastvideo_args.ltx2_audio_latent_path
+        if audio_latent_path:
+            audio_latents = self._load_audio_latents(audio_latent_path,
+                                                     device=latents.device,
+                                                     dtype=latents.dtype,
+                                                     expected_shape=tuple(audio_shape))
+            if audio_latents is not None:
+                return audio_latents
+
+        generator = None
+        if fastvideo_args.ltx2_initial_latent_path and batch.seed is not None:
+            generator = torch.Generator(device=latents.device).manual_seed(batch.seed)
+        elif batch.generator is not None:
+            generator = batch.generator[0] if isinstance(batch.generator, list) else batch.generator
+        if generator is not None and generator.device.type != latents.device.type:
+            generator = torch.Generator(device=latents.device)
+            if batch.seed is not None:
+                generator.manual_seed(batch.seed)
+        audio_latents = _randn_ltx2_audio_latents(audio_shape, self.transformer, generator, latents.device,
+                                                  latents.dtype)
+        if audio_latent_path and fastvideo_args.is_output_rank:
+            self._save_audio_latents(audio_latent_path, audio_latents)
+        return audio_latents
+
+    def _run_transformer(self, pass_name: str, **kwargs) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """One guidance pass; returns the denoised (video, audio) pair."""
+        with _nvtx_range(f"ltx2.denoise.pass.{pass_name}"):
+            outputs = self.transformer(**kwargs)
+        return outputs if isinstance(outputs, tuple) else (outputs, None)
+
     def forward(
         self,
         batch: ForwardBatch,
@@ -246,17 +310,8 @@ class LTX2DenoisingStage(PipelineStage):
         if video_clean_latent is not None and video_denoise_mask is not None:
             if not torch.is_tensor(video_clean_latent) or not torch.is_tensor(video_denoise_mask):
                 raise TypeError("LTX-2 i2v conditioning tensors must be Tensors.")
-            video_clean_latent = video_clean_latent.to(
-                device=latents.device,
-                dtype=latents.dtype,
-            )
-            video_denoise_mask = video_denoise_mask.to(
-                device=latents.device,
-                dtype=torch.float32,
-            )
-
-        prompt_embeds = batch.prompt_embeds[0]
-        prompt_mask = None
+            video_clean_latent = video_clean_latent.to(device=latents.device, dtype=latents.dtype)
+            video_denoise_mask = video_denoise_mask.to(device=latents.device, dtype=torch.float32)
 
         num_inference_steps = (self.num_inference_steps_override
                                if self.num_inference_steps_override is not None else batch.num_inference_steps)
@@ -266,82 +321,29 @@ class LTX2DenoisingStage(PipelineStage):
         effective_guidance_scale = batch.guidance_scale
         use_cfg = batch.do_classifier_free_guidance
         if self.force_guidance_scale is not None:
-            effective_guidance_scale = float(self.force_guidance_scale)
-            cfg_scale_video = effective_guidance_scale
-            cfg_scale_audio = effective_guidance_scale
+            effective_guidance_scale = cfg_scale_video = cfg_scale_audio = float(self.force_guidance_scale)
             use_cfg = effective_guidance_scale > 1.0
 
+        # Text conditioning must be on the same device as latents.
+        prompt_embeds = batch.prompt_embeds[0].to(latents.device)
         neg_prompt_embeds = None
-        neg_prompt_mask = None
         if use_cfg:
-            if batch.negative_prompt_embeds is not None and batch.negative_prompt_embeds:
-                neg_prompt_embeds = batch.negative_prompt_embeds[0]
+            if batch.negative_prompt_embeds:
+                neg_prompt_embeds = batch.negative_prompt_embeds[0].to(latents.device)
             else:
                 logger.warning("[LTX2] CFG requested but negative_prompt_embeds missing; "
                                "falling back to no-CFG for this stage.")
                 use_cfg = False
 
-        # Ensure text conditioning is on the same device as latents.
-        if prompt_embeds.device != latents.device:
-            prompt_embeds = prompt_embeds.to(latents.device)
-        if prompt_mask is not None and prompt_mask.device != latents.device:
-            prompt_mask = prompt_mask.to(latents.device)
-        if neg_prompt_embeds is not None and neg_prompt_embeds.device != latents.device:
-            neg_prompt_embeds = neg_prompt_embeds.to(latents.device)
-        if neg_prompt_mask is not None and neg_prompt_mask.device != latents.device:
-            neg_prompt_mask = neg_prompt_mask.to(latents.device)
-
         target_dtype = torch.bfloat16
-        autocast_enabled = (target_dtype != torch.float32) and not fastvideo_args.disable_autocast
+        autocast_enabled = not fastvideo_args.disable_autocast
+        sigmas = self._resolve_sigmas(num_inference_steps, latents.device, fastvideo_args)
 
-        if self.sigmas_override is not None:
-            sigmas = torch.tensor(
-                self.sigmas_override,
-                device=latents.device,
-                dtype=torch.float32,
-            )
-            logger.info("[LTX2] Using override sigma schedule, %s", self.sigmas_override)
-        else:
-            # Use distilled hardcoded schedule (or subsets) when enabled.
-            use_distilled_sigmas = (fastvideo_args.ltx2_use_distilled_sigmas
-                                    and envs.FASTVIDEO_LTX2_USE_DISTILLED_SIGMAS.get())
-            max_distilled_steps = len(DISTILLED_SIGMA_VALUES) - 1
-            if use_distilled_sigmas and num_inference_steps <= max_distilled_steps:
-                sigmas, distilled_indices = _distilled_subset_sigmas(
-                    steps=num_inference_steps,
-                    device=latents.device,
-                )
-                if num_inference_steps == max_distilled_steps:
-                    logger.info("[LTX2] Using official distilled sigma schedule")
-                else:
-                    gaps = sigmas[:-1] - sigmas[1:]
-                    logger.info(
-                        "[LTX2] Using distilled sigma subset for %d steps "
-                        "(indices=%s max_gap=%.6f tail_gap=%.6f)",
-                        num_inference_steps,
-                        distilled_indices,
-                        float(gaps.max().item()),
-                        float(gaps[-1].item()),
-                    )
-            else:
-                sigmas = _ltx2_sigmas(
-                    steps=num_inference_steps,
-                    latent=None,
-                    device=latents.device,
-                )
-                logger.info("[LTX2] Using computed sigma schedule, "
-                            "num_inference_steps=%s", num_inference_steps)
         video_shape = VideoLatentShape.from_torch_shape(latents.shape)
-        if hasattr(self.transformer, "patchifier"):
-            token_count = self.transformer.patchifier.get_token_count(video_shape)
-        else:
-            token_count = 1
+        patchifier = getattr(self.transformer, "patchifier", None)
+        token_count = patchifier.get_token_count(video_shape) if hasattr(self.transformer, "patchifier") else 1
 
-        timestep_template = torch.ones(
-            (latents.shape[0], token_count, 1),
-            device=latents.device,
-            dtype=torch.float32,
-        )
+        timestep_template = torch.ones((latents.shape[0], token_count, 1), device=latents.device, dtype=torch.float32)
         keyframes_mask = _ltx2_first_frame_keyframes_mask(
             batch_size=latents.shape[0],
             token_count=token_count,
@@ -349,7 +351,6 @@ class LTX2DenoisingStage(PipelineStage):
             device=latents.device,
         )
         if video_denoise_mask is not None:
-            patchifier = getattr(self.transformer, "patchifier", None)
             if patchifier is not None:
                 mask_patch = patchifier.patchify(video_denoise_mask.to(dtype=latents.dtype))
                 timestep_template = mask_patch.mean(dim=-1).to(torch.float32)
@@ -373,86 +374,15 @@ class LTX2DenoisingStage(PipelineStage):
             audio_clean_latent = audio_clean_latent.to(device=latents.device, dtype=latents.dtype)
         if isinstance(audio_denoise_mask, torch.Tensor):
             audio_denoise_mask = audio_denoise_mask.to(device=latents.device, dtype=torch.float32)
+        if audio_context_p is not None and audio_latents is None:
+            audio_latents = self._sample_audio_latents(batch, fastvideo_args, latents)
         audio_timestep_template = None
         if audio_latents is not None:
-            audio_timestep_template = torch.ones(
-                (latents.shape[0], audio_latents.shape[2], 1),
-                device=latents.device,
-                dtype=torch.float32,
-            )
-        if audio_context_p is not None and audio_latents is None:
-            fps_value = batch.fps
-            if isinstance(fps_value, list):
-                fps_value = fps_value[0] if fps_value else None
-            if fps_value is None:
-                fps_value = 1.0
-            # Allow audio to span a longer duration than video so
-            # audio conditioning can overlap more without shrinking
-            # the newly-generated audio region.
-            audio_num_frames = batch.extra.get("audio_num_frames", batch.num_frames)
-            duration = float(audio_num_frames) / float(fps_value)
-            audio_shape = AudioLatentShape.from_duration(
-                batch=latents.shape[0],
-                duration=duration,
-                channels=DEFAULT_LTX2_AUDIO_CHANNELS,
-                mel_bins=DEFAULT_LTX2_AUDIO_MEL_BINS,
-                sample_rate=DEFAULT_LTX2_AUDIO_SAMPLE_RATE,
-                hop_length=DEFAULT_LTX2_AUDIO_HOP_LENGTH,
-                audio_latent_downsample_factor=DEFAULT_LTX2_AUDIO_DOWNSAMPLE,
-            )
-            expected_shape = (
-                audio_shape.batch,
-                audio_shape.channels,
-                audio_shape.frames,
-                audio_shape.mel_bins,
-            )
-            audio_latent_path = fastvideo_args.ltx2_audio_latent_path
-            audio_latents = self._load_audio_latents(
-                audio_latent_path,
-                device=latents.device,
-                dtype=latents.dtype,
-                expected_shape=expected_shape,
-            ) if audio_latent_path else None
-            if audio_latents is None:
-                audio_generator = None
-                if fastvideo_args.ltx2_initial_latent_path and batch.seed is not None:
-                    audio_generator = torch.Generator(device=latents.device).manual_seed(batch.seed)
-                elif batch.generator is not None:
-                    audio_generator = (batch.generator[0] if isinstance(batch.generator, list) else batch.generator)
-                if audio_generator is not None and audio_generator.device.type != latents.device.type:
-                    if batch.seed is None:
-                        audio_generator = torch.Generator(device=latents.device)
-                    else:
-                        audio_generator = torch.Generator(device=latents.device).manual_seed(batch.seed)
-                audio_patch_shape = (
-                    audio_shape.batch,
-                    audio_shape.frames,
-                    audio_shape.channels * audio_shape.mel_bins,
-                )
-                audio_latents_patch = torch.randn(
-                    audio_patch_shape,
-                    generator=audio_generator,
-                    device=latents.device,
-                    dtype=latents.dtype,
-                )
-                if hasattr(self.transformer, "audio_patchifier"):
-                    audio_latents = self.transformer.audio_patchifier.unpatchify(audio_latents_patch, audio_shape)
-                else:
-                    audio_latents = audio_latents_patch.view(
-                        audio_shape.batch,
-                        audio_shape.frames,
-                        audio_shape.channels,
-                        audio_shape.mel_bins,
-                    ).permute(0, 2, 1, 3).contiguous()
-                if audio_latent_path and fastvideo_args.is_output_rank:
-                    self._save_audio_latents(audio_latent_path, audio_latents)
-            audio_timestep_template = torch.ones(
-                (latents.shape[0], audio_shape.frames, 1),
-                device=latents.device,
-                dtype=torch.float32,
-            )
+            audio_timestep_template = torch.ones((latents.shape[0], audio_latents.shape[2], 1),
+                                                 device=latents.device,
+                                                 dtype=torch.float32)
         # Apply audio conditioning mask (mirrors video i2v approach).
-        if (audio_latents is not None and audio_clean_latent is not None and audio_denoise_mask is not None):
+        if audio_latents is not None and audio_clean_latent is not None and audio_denoise_mask is not None:
             audio_T = audio_latents.shape[2]
             cond_T = audio_clean_latent.shape[2]
             if audio_T != cond_T:
@@ -465,7 +395,7 @@ class LTX2DenoisingStage(PipelineStage):
             else:
                 # audio_denoise_mask: [B, 1, T, 1] → [B, T]
                 # for timestep template.
-                audio_timestep_template = (audio_denoise_mask[:, 0, :, 0])
+                audio_timestep_template = audio_denoise_mask[:, 0, :, 0]
                 audio_latents = apply_ltx2_gaussian_noiser(
                     noise=audio_latents,
                     clean_latent=audio_clean_latent,
@@ -536,7 +466,7 @@ class LTX2DenoisingStage(PipelineStage):
             )
         # Hint runtime FP4 layer gating (single shared transformer path):
         # stage-1 denoising uses "base", stage-2 refine uses "refine".
-        batch.extra["ltx2_fp4_stage_profile"] = ("refine" if self.sigmas_override is not None else "base")
+        batch.extra["ltx2_fp4_stage_profile"] = "refine" if self.sigmas_override is not None else "base"
         attention_backend = component_attention_backend(self.transformer)
         wants_vsa_metadata = attention_backend in (
             AttentionBackendEnum.VIDEO_SPARSE_ATTN,
@@ -548,7 +478,7 @@ class LTX2DenoisingStage(PipelineStage):
         if attention_backend == AttentionBackendEnum.VIDEO_SPARSE_ATTN and not vsa_available:
             logger.warning("The transformer uses VIDEO_SPARSE_ATTN but the VSA kernel "
                            "is unavailable; disabling VSA metadata for this run.")
-        vsa_metadata_builder = (VideoSparseAttentionMetadataBuilder() if use_vsa else None)
+        vsa_metadata_builder = VideoSparseAttentionMetadataBuilder() if use_vsa else None
 
         for step_index in tqdm(range(len(sigmas) - 1)):
             # Stop if interrupted
@@ -559,9 +489,19 @@ class LTX2DenoisingStage(PipelineStage):
             # Per-sample sigma for LTX-2.3 cross-attention AdaLN prompt
             # timestep. Ignored by LTX-2.0 (prompt_adaln is None).
             sigma_batch = sigma.reshape(1).expand(latents.shape[0])
-            timestep = timestep_template * sigma
-            audio_timestep = (audio_timestep_template * sigma if audio_timestep_template is not None else None)
-            latent_model_input = latents.to(target_dtype)
+            positive_inputs = dict(
+                hidden_states=latents.to(target_dtype),
+                encoder_hidden_states=prompt_embeds,
+                encoder_attention_mask=None,
+                timestep=timestep_template * sigma,
+                audio_hidden_states=audio_latents,
+                audio_encoder_hidden_states=audio_context_p,
+                audio_timestep=audio_timestep_template * sigma if audio_timestep_template is not None else None,
+                video_sigma=sigma_batch,
+                audio_sigma=sigma_batch,
+                keyframes_mask=keyframes_mask,
+                video_position_offset_sec=video_position_offset_sec,
+            )
             attn_metadata = None
             if vsa_metadata_builder is not None:
                 attn_metadata = vsa_metadata_builder.build(
@@ -572,135 +512,50 @@ class LTX2DenoisingStage(PipelineStage):
                     device=latents.device,
                 )
 
-            with torch.autocast(
-                    device_type="cuda",
-                    dtype=target_dtype,
-                    enabled=autocast_enabled,
-            ), set_forward_context(
-                    current_timestep=sigma,
-                    attn_metadata=attn_metadata,
-                    forward_batch=batch,
-            ):
+            with torch.autocast(device_type="cuda", dtype=target_dtype,
+                                enabled=autocast_enabled), set_forward_context(current_timestep=sigma,
+                                                                               attn_metadata=attn_metadata,
+                                                                               forward_batch=batch):
                 # Pass 1: Full conditioning (text + cross-modal)
-                with _nvtx_range("ltx2.denoise.pass.pos"):
-                    pos_outputs = self.transformer(
-                        hidden_states=latent_model_input,
-                        encoder_hidden_states=prompt_embeds,
-                        encoder_attention_mask=prompt_mask,
-                        timestep=timestep,
-                        audio_hidden_states=audio_latents,
-                        audio_encoder_hidden_states=audio_context_p,
-                        audio_timestep=audio_timestep,
-                        video_sigma=sigma_batch,
-                        audio_sigma=sigma_batch,
-                        keyframes_mask=keyframes_mask,
-                        video_position_offset_sec=video_position_offset_sec,
-                    )
-                if isinstance(pos_outputs, tuple):
-                    pos_denoised, pos_audio = pos_outputs
-                else:
-                    pos_denoised = pos_outputs
-                    pos_audio = None
+                pos_denoised, pos_audio = self._run_transformer("pos", **positive_inputs)
                 if do_guidance:
                     # Defaults: (pos - pos) = 0 under each scale.
-                    neg_denoised = pos_denoised
-                    neg_audio = pos_audio
-                    mod_denoised = pos_denoised
-                    mod_audio = pos_audio
-                    ptb_denoised = pos_denoised
-                    ptb_audio = pos_audio
+                    neg_denoised, neg_audio = pos_denoised, pos_audio
+                    mod_denoised, mod_audio = pos_denoised, pos_audio
+                    ptb_denoised, ptb_audio = pos_denoised, pos_audio
 
                     # Pass 2: text CFG (negative prompt)
                     if do_cfg_text:
-                        with _nvtx_range("ltx2.denoise.pass.neg"):
-                            neg_outputs = self.transformer(
-                                hidden_states=latent_model_input,
-                                encoder_hidden_states=neg_prompt_embeds,
-                                encoder_attention_mask=neg_prompt_mask,
-                                timestep=timestep,
-                                audio_hidden_states=audio_latents,
-                                audio_encoder_hidden_states=audio_context_n,
-                                audio_timestep=audio_timestep,
-                                video_sigma=sigma_batch,
-                                audio_sigma=sigma_batch,
-                                keyframes_mask=keyframes_mask,
-                                video_position_offset_sec=video_position_offset_sec,
-                            )
-                        if isinstance(neg_outputs, tuple):
-                            neg_denoised, neg_audio = neg_outputs
-                        else:
-                            neg_denoised = neg_outputs
-                            neg_audio = None
+                        negative_inputs = {
+                            **positive_inputs, "encoder_hidden_states": neg_prompt_embeds,
+                            "audio_encoder_hidden_states": audio_context_n
+                        }
+                        neg_denoised, neg_audio = self._run_transformer("neg", **negative_inputs)
 
                     # Pass 3: Modality-isolated (skip cross-modal attn)
                     if do_mod:
-                        with _nvtx_range("ltx2.denoise.pass.modality"):
-                            mod_outputs = self.transformer(
-                                hidden_states=latent_model_input,
-                                encoder_hidden_states=prompt_embeds,
-                                encoder_attention_mask=prompt_mask,
-                                timestep=timestep,
-                                audio_hidden_states=audio_latents,
-                                audio_encoder_hidden_states=audio_context_p,
-                                audio_timestep=audio_timestep,
-                                video_sigma=sigma_batch,
-                                audio_sigma=sigma_batch,
-                                keyframes_mask=keyframes_mask,
-                                skip_cross_modal_attn=True,
-                                video_position_offset_sec=video_position_offset_sec,
-                            )
-                        if isinstance(mod_outputs, tuple):
-                            mod_denoised, mod_audio = mod_outputs
-                        else:
-                            mod_denoised = mod_outputs
-                            mod_audio = None
+                        mod_denoised, mod_audio = self._run_transformer("modality",
+                                                                        skip_cross_modal_attn=True,
+                                                                        **positive_inputs)
 
                     # Pass 4: STG perturbed (skip self-attn in specified blocks)
                     if do_stg:
-                        with _nvtx_range("ltx2.denoise.pass.stg"):
-                            ptb_outputs = self.transformer(
-                                hidden_states=latent_model_input,
-                                encoder_hidden_states=prompt_embeds,
-                                encoder_attention_mask=prompt_mask,
-                                timestep=timestep,
-                                audio_hidden_states=audio_latents,
-                                audio_encoder_hidden_states=audio_context_p,
-                                audio_timestep=audio_timestep,
-                                video_sigma=sigma_batch,
-                                audio_sigma=sigma_batch,
-                                keyframes_mask=keyframes_mask,
-                                skip_video_self_attn_blocks=(stg_blocks_video if do_stg_video else None),
-                                skip_audio_self_attn_blocks=(stg_blocks_audio if do_stg_audio else None),
-                                video_position_offset_sec=video_position_offset_sec,
-                            )
-                        if isinstance(ptb_outputs, tuple):
-                            ptb_denoised, ptb_audio = ptb_outputs
-                        else:
-                            ptb_denoised = ptb_outputs
-                            ptb_audio = None
+                        ptb_denoised, ptb_audio = self._run_transformer(
+                            "stg",
+                            skip_video_self_attn_blocks=stg_blocks_video if do_stg_video else None,
+                            skip_audio_self_attn_blocks=stg_blocks_audio if do_stg_audio else None,
+                            **positive_inputs)
 
                     # Multi-modal guidance formula per stream.
                     vid = (pos_denoised + (cfg_scale_video - 1) * (pos_denoised - neg_denoised) +
                            (modality_scale_video - 1) * (pos_denoised - mod_denoised) + stg_scale_video *
                            (pos_denoised - ptb_denoised))
-                    aud = None
+                    pos_denoised = _rescale_guided(vid, pos_denoised, rescale_scale)
                     if pos_audio is not None:
                         aud = (pos_audio + (cfg_scale_audio - 1) * (pos_audio - neg_audio) +
                                (modality_scale_audio - 1) * (pos_audio - mod_audio) + stg_scale_audio *
                                (pos_audio - ptb_audio))
-
-                    # Guidance rescaling (prevents saturation).
-                    if rescale_scale > 0:
-                        f_v = pos_denoised.std() / vid.std()
-                        f_v = rescale_scale * f_v + (1 - rescale_scale)
-                        vid = vid * f_v
-                        if aud is not None:
-                            f_a = pos_audio.std() / aud.std()
-                            f_a = rescale_scale * f_a + (1 - rescale_scale)
-                            aud = aud * f_a
-
-                    pos_denoised = vid
-                    pos_audio = aud
+                        pos_audio = _rescale_guided(aud, pos_audio, rescale_scale)
 
             if video_clean_latent is not None and video_denoise_mask is not None:
                 pos_denoised = post_process_ltx2_denoised(
@@ -708,18 +563,13 @@ class LTX2DenoisingStage(PipelineStage):
                     denoise_mask=video_denoise_mask,
                     clean_latent=video_clean_latent,
                 )
-            if (audio_clean_latent is not None and audio_denoise_mask is not None and pos_audio is not None):
+            if audio_clean_latent is not None and audio_denoise_mask is not None and pos_audio is not None:
                 pos_audio = post_process_ltx2_denoised(
                     denoised=pos_audio,
                     denoise_mask=audio_denoise_mask,
                     clean_latent=audio_clean_latent,
                 )
 
-            sigma_value = sigma.to(torch.float32) if isinstance(sigma, torch.Tensor) else torch.tensor(
-                float(sigma),
-                device=latents.device,
-                dtype=torch.float32,
-            )
             dt = sigma_next - sigma
             with _nvtx_range("ltx2.denoise.scheduler_update"):
                 if use_ancestral_sampler:
@@ -729,9 +579,9 @@ class LTX2DenoisingStage(PipelineStage):
                     # official loop draws on the patchified latent state, so
                     # sample in token order and unpatchify back to the native
                     # layout (same order as the initial latent draw).
-                    video_noise = None
-                    audio_noise = None
-                    if bool(sigma_next != 0):
+                    renoise = bool(sigma_next != 0)
+                    video_noise = audio_noise = None
+                    if renoise:
                         video_noise = _randn_ltx2_video_latents(
                             shape=tuple(latents.shape),
                             transformer=self.transformer,
@@ -740,48 +590,24 @@ class LTX2DenoisingStage(PipelineStage):
                             dtype=latents.dtype,
                         )
                         if pos_audio is not None and audio_latents is not None:
-                            audio_patchifier = getattr(self.transformer, "audio_patchifier", None)
-                            if audio_patchifier is not None:
-                                audio_noise_shape = AudioLatentShape.from_torch_shape(audio_latents.shape)
-                                audio_patch_shape = (
-                                    audio_noise_shape.batch,
-                                    audio_noise_shape.frames,
-                                    audio_noise_shape.channels * audio_noise_shape.mel_bins,
-                                )
-                                audio_noise_patch = torch.randn(
-                                    audio_patch_shape,
-                                    generator=ancestral_generator,
-                                    device=audio_latents.device,
-                                    dtype=audio_latents.dtype,
-                                )
-                                audio_noise = audio_patchifier.unpatchify(audio_noise_patch, audio_noise_shape)
+                            if getattr(self.transformer, "audio_patchifier", None) is not None:
+                                audio_noise = _randn_ltx2_audio_latents(
+                                    AudioLatentShape.from_torch_shape(audio_latents.shape), self.transformer,
+                                    ancestral_generator, audio_latents.device, audio_latents.dtype)
                             else:
-                                audio_noise = torch.randn(
-                                    audio_latents.shape,
-                                    generator=ancestral_generator,
-                                    device=audio_latents.device,
-                                    dtype=audio_latents.dtype,
-                                )
-                    latents = _ltx2_euler_ancestral_step(
-                        latents,
-                        pos_denoised,
-                        sigma,
-                        sigma_next,
-                        video_noise,
-                    )
+                                audio_noise = torch.randn(audio_latents.shape,
+                                                          generator=ancestral_generator,
+                                                          device=audio_latents.device,
+                                                          dtype=audio_latents.dtype)
+                    latents = _ltx2_euler_ancestral_step(latents, pos_denoised, sigma, sigma_next, video_noise)
                     if pos_audio is not None and audio_latents is not None:
-                        audio_latents = _ltx2_euler_ancestral_step(
-                            audio_latents,
-                            pos_audio,
-                            sigma,
-                            sigma_next,
-                            audio_noise,
-                        )
+                        audio_latents = _ltx2_euler_ancestral_step(audio_latents, pos_audio, sigma, sigma_next,
+                                                                   audio_noise)
                     # Re-apply clean conditioning after stochastic noise.
                     # Skipped on the terminal step (sigma_next == 0): the
                     # denoised output is already mask-corrected above and the
                     # official loop does not re-apply the blend there.
-                    if bool(sigma_next != 0):
+                    if renoise:
                         if video_clean_latent is not None and video_denoise_mask is not None:
                             latents = post_process_ltx2_denoised(
                                 denoised=latents,
@@ -796,16 +622,13 @@ class LTX2DenoisingStage(PipelineStage):
                                 clean_latent=audio_clean_latent,
                             )
                 else:
-                    velocity = ((latents.float() - pos_denoised.float()) / sigma_value).to(latents.dtype)
-                    latents = (latents.float() + velocity.float() * dt).to(latents.dtype)
+                    latents = _euler_step(latents, pos_denoised, sigma, dt)
                     if pos_audio is not None and audio_latents is not None:
-                        audio_velocity = ((audio_latents.float() - pos_audio.float()) / sigma_value).to(
-                            audio_latents.dtype)
-                        audio_latents = (audio_latents.float() + audio_velocity.float() * dt).to(audio_latents.dtype)
+                        audio_latents = _euler_step(audio_latents, pos_audio, sigma, dt)
 
         batch.latents = latents
-        if (batch.return_continuation_state and self.sigmas_override is not None):
-            batch.extra[LTX2_CONTINUATION_STAGE2_LAST_LATENT_KEY] = (latents[:, :, -1:, :, :].detach().clone())
+        if batch.return_continuation_state and self.sigmas_override is not None:
+            batch.extra[LTX2_CONTINUATION_STAGE2_LAST_LATENT_KEY] = latents[:, :, -1:, :, :].detach().clone()
         batch.extra[self.initial_audio_latents_key] = audio_latents
         if self.initial_audio_latents_key != "ltx2_audio_latents":
             batch.extra["ltx2_audio_latents"] = audio_latents
@@ -825,11 +648,9 @@ class LTX2DenoisingStage(PipelineStage):
         path = Path(latent_path)
         if not path.exists():
             return None
-        payload = torch.load(path, map_location=device)
-        if isinstance(payload, dict):
-            latent = (payload.get("audio_latent") or payload.get("latent") or payload.get("audio"))
-        else:
-            latent = payload
+        latent = torch.load(path, map_location=device)
+        if isinstance(latent, dict):
+            latent = latent.get("audio_latent") or latent.get("latent") or latent.get("audio")
         if not torch.is_tensor(latent):
             raise TypeError(f"Expected tensor audio latent in {path}")
         if tuple(latent.shape) != tuple(expected_shape):

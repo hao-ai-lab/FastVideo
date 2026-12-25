@@ -49,6 +49,16 @@ def _fusable_layer_norm(x: torch.Tensor) -> bool:
     return x.dtype == torch.float32 or torch.is_autocast_enabled(x.device.type)
 
 
+def _modulated_layer_norm(norm: nn.LayerNorm, x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor,
+                          fused: bool) -> torch.Tensor:
+    """``norm(x) * (1 + scale) + shift`` with per-sample ``[B, C]`` or shared ``[C]`` tables."""
+    if fused:
+        return layer_norm_modulate(x, 1 + scale, shift, norm.eps)
+    if scale.dim() == 2:
+        scale, shift = scale[:, None], shift[:, None]
+    return norm(x) * (1 + scale) + shift
+
+
 class PAN2SwiGLU(nn.Module):
     """SwiGLU MLP of the text refiner; the fused input projection stores ``[value; gate]``."""
 
@@ -58,59 +68,43 @@ class PAN2SwiGLU(nn.Module):
         self.fc_out = ReplicatedLinear(inner_dim, dim, bias=False, prefix=f"{prefix}.fc_out")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x, _ = self.fc_in(x)
-        value, gate = x.chunk(2, dim=-1)
-        x, _ = self.fc_out(value * F.silu(gate))
-        return x
+        value, gate = self.fc_in(x)[0].chunk(2, dim=-1)
+        return self.fc_out(value * F.silu(gate))[0]
+
+
+def _project_qkv(projection: ReplicatedLinear, x: torch.Tensor,
+                 num_heads: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    query, key, value = projection(x)[0].unflatten(-1, (3, num_heads, -1)).unbind(2)
+    return query, key, value
 
 
 class PAN2RefinerAttention(nn.Module):
     """Text-only self-attention of the refiner; the text is replicated on every sequence-parallel rank."""
 
-    def __init__(self,
-                 dim: int,
-                 num_heads: int,
-                 head_dim: int,
-                 eps: float,
-                 supported_attention_backends: tuple[AttentionBackendEnum, ...] | None = None,
-                 prefix: str = ""):
+    def __init__(self, dim: int, num_heads: int, head_dim: int, eps: float,
+                 supported_attention_backends: tuple[AttentionBackendEnum, ...] | None = None, prefix: str = ""):
         super().__init__()
         self.num_heads = num_heads
         self.to_qkv = ReplicatedLinear(dim, 3 * num_heads * head_dim, bias=False, prefix=f"{prefix}.to_qkv")
         self.norm_q = RMSNorm(head_dim, eps=eps)
         self.norm_k = RMSNorm(head_dim, eps=eps)
         self.to_out = ReplicatedLinear(num_heads * head_dim, dim, bias=False, prefix=f"{prefix}.to_out")
-        self.attn = LocalAttention(num_heads=num_heads,
-                                   head_size=head_dim,
-                                   causal=False,
+        self.attn = LocalAttention(num_heads=num_heads, head_size=head_dim, causal=False,
                                    supported_attention_backends=supported_attention_backends)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        qkv, _ = self.to_qkv(hidden_states)
-        query, key, value = qkv.unflatten(-1, (3, self.num_heads, -1)).unbind(2)
-        query = self.norm_q(query).to(value.dtype)
-        key = self.norm_k(key).to(value.dtype)
-        hidden_states = self.attn(query, key, value)
-        hidden_states, _ = self.to_out(hidden_states.flatten(2))
-        return hidden_states
+        query, key, value = _project_qkv(self.to_qkv, hidden_states, self.num_heads)
+        hidden_states = self.attn(self.norm_q(query).to(value.dtype), self.norm_k(key).to(value.dtype), value)
+        return self.to_out(hidden_states.flatten(2))[0]
 
 
 class PAN2TokenRefinerBlock(nn.Module):
 
-    def __init__(self,
-                 dim: int,
-                 num_heads: int,
-                 head_dim: int,
-                 mlp_ratio: float,
-                 eps: float,
-                 supported_attention_backends: tuple[AttentionBackendEnum, ...] | None = None,
-                 prefix: str = ""):
+    def __init__(self, dim: int, num_heads: int, head_dim: int, mlp_ratio: float, eps: float,
+                 supported_attention_backends: tuple[AttentionBackendEnum, ...] | None = None, prefix: str = ""):
         super().__init__()
         self.norm1 = RMSNorm(dim, eps=eps)
-        self.attn = PAN2RefinerAttention(dim,
-                                         num_heads,
-                                         head_dim,
-                                         eps,
+        self.attn = PAN2RefinerAttention(dim, num_heads, head_dim, eps,
                                          supported_attention_backends=supported_attention_backends,
                                          prefix=f"{prefix}.attn")
         self.norm2 = RMSNorm(dim, eps=eps)
@@ -118,8 +112,7 @@ class PAN2TokenRefinerBlock(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         hidden_states = hidden_states + self.attn(self.norm1(hidden_states))
-        hidden_states = hidden_states + self.ff(self.norm2(hidden_states))
-        return hidden_states
+        return hidden_states + self.ff(self.norm2(hidden_states))
 
 
 class PAN2AdaLayerNormZero(nn.Module):
@@ -135,13 +128,9 @@ class PAN2AdaLayerNormZero(nn.Module):
 
     def forward(self, x: torch.Tensor,
                 temb: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        emb, _ = self.linear(F.silu(temb))
-        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = emb.chunk(6, dim=-1)
-        if self.fused_kernels and _fusable_layer_norm(x):
-            x = layer_norm_modulate(x, 1 + scale_msa, shift_msa, self.norm.eps)
-        else:
-            x = self.norm(x) * (1 + scale_msa[:, None]) + shift_msa[:, None]
-        return x, gate_msa, shift_mlp, scale_mlp, gate_mlp
+        shift_msa, scale_msa, *rest = self.linear(F.silu(temb))[0].chunk(6, dim=-1)
+        fused = self.fused_kernels and _fusable_layer_norm(x)
+        return (_modulated_layer_norm(self.norm, x, scale_msa, shift_msa, fused), *rest)
 
 
 class PAN2AdaLayerNormOut(nn.Module):
@@ -155,11 +144,8 @@ class PAN2AdaLayerNormOut(nn.Module):
         self.norm = nn.LayerNorm(dim, elementwise_affine=False, eps=eps)
 
     def forward(self, x: torch.Tensor, temb: torch.Tensor) -> torch.Tensor:
-        emb, _ = self.linear(F.silu(temb).to(x.dtype))
-        scale, shift = emb.chunk(2, dim=-1)
-        if self.fused_kernels and _fusable_layer_norm(x):
-            return layer_norm_modulate(x, 1 + scale, shift, self.norm.eps)
-        return self.norm(x) * (1 + scale)[:, None, :] + shift[:, None, :]
+        scale, shift = self.linear(F.silu(temb).to(x.dtype))[0].chunk(2, dim=-1)
+        return _modulated_layer_norm(self.norm, x, scale, shift, self.fused_kernels and _fusable_layer_norm(x))
 
 
 class PAN2Attention(nn.Module):
@@ -176,13 +162,8 @@ class PAN2Attention(nn.Module):
     # Set by PAN2Transformer3DModel.set_fused_kernels.
     fused_kernels = False
 
-    def __init__(self,
-                 dim: int,
-                 num_heads: int,
-                 head_dim: int,
-                 eps: float,
-                 supported_attention_backends: tuple[AttentionBackendEnum, ...] | None = None,
-                 prefix: str = ""):
+    def __init__(self, dim: int, num_heads: int, head_dim: int, eps: float,
+                 supported_attention_backends: tuple[AttentionBackendEnum, ...] | None = None, prefix: str = ""):
         super().__init__()
         self.num_heads = num_heads
         inner_dim = num_heads * head_dim
@@ -200,25 +181,15 @@ class PAN2Attention(nn.Module):
         # VSA carries a learned gate on its pooled-compression branch, built only when the VSA-H3 backend resolves so
         # the dense teacher's state dict is unchanged. A sparse student's checkpoint carries the trained gate; one
         # without it gets zeros from the loader (``ALLOWED_NEW_PARAM_PATTERNS``), and the branch contributes nothing.
-        resolved_backend = get_attn_backend(head_dim,
-                                            get_compute_dtype(),
+        resolved_backend = get_attn_backend(head_dim, get_compute_dtype(),
                                             supported_attention_backends=supported_attention_backends)
         use_vsa = resolved_backend.get_name() == "VIDEO_SPARSE_ATTN_H3"
         attention_cls = DistributedAttention_VSA if use_vsa else DistributedAttention
-        self.attn = attention_cls(num_heads=num_heads,
-                                  head_size=head_dim,
-                                  causal=False,
-                                  supported_attention_backends=supported_attention_backends,
-                                  prefix=f"{prefix}.attn")
+        self.attn = attention_cls(num_heads=num_heads, head_size=head_dim, causal=False,
+                                  supported_attention_backends=supported_attention_backends, prefix=f"{prefix}.attn")
         self.to_gate_compress: ReplicatedLinear | None = None
         if use_vsa:
             self.to_gate_compress = ReplicatedLinear(dim, inner_dim, bias=False, prefix=f"{prefix}.to_gate_compress")
-
-    def _project(self, projection: ReplicatedLinear,
-                 hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        qkv, _ = projection(hidden_states)
-        query, key, value = qkv.unflatten(-1, (3, self.num_heads, -1)).unbind(2)
-        return query, key, value
 
     def forward(
         self,
@@ -229,8 +200,9 @@ class PAN2Attention(nn.Module):
         original_text_len: int | None = None,
         local_freqs_cis: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        query, key, value = self._project(self.to_qkv, hidden_states)
-        encoder_query, encoder_key, encoder_value = self._project(self.add_qkv_proj, encoder_hidden_states)
+        query, key, value = _project_qkv(self.to_qkv, hidden_states, self.num_heads)
+        encoder_query, encoder_key, encoder_value = _project_qkv(self.add_qkv_proj, encoder_hidden_states,
+                                                                 self.num_heads)
         if self.fused_kernels and local_freqs_cis is not None:
             # RoPE is per token and per head, so it applies to this rank's shard before the all-to-all as well as to
             # the gathered sequence after it.
@@ -240,32 +212,21 @@ class PAN2Attention(nn.Module):
                                                          self.norm_added_k.weight, self.norm_added_q.variance_epsilon)
             freqs_cis = None
         else:
-            query = self.norm_q(query).to(value.dtype)
-            key = self.norm_k(key).to(value.dtype)
+            query, key = self.norm_q(query).to(value.dtype), self.norm_k(key).to(value.dtype)
             encoder_query = self.norm_added_q(encoder_query).to(encoder_value.dtype)
             encoder_key = self.norm_added_k(encoder_key).to(encoder_value.dtype)
 
-        extra_attention_kwargs: dict[str, Any] = {}
+        if original_text_len is None:
+            attention_kwargs = dict(replicated_q=encoder_query, replicated_k=encoder_key, replicated_v=encoder_value)
+        else:
+            attention_kwargs = dict(secondary_q=encoder_query, secondary_k=encoder_key, secondary_v=encoder_value,
+                                    secondary_seq_len=original_text_len)
         if self.to_gate_compress is not None:
             gate_compress, _ = self.to_gate_compress(hidden_states)
-            extra_attention_kwargs["gate_compress"] = gate_compress.unflatten(-1, (self.num_heads, -1))
-        if original_text_len is None:
-            text_kwargs = dict(replicated_q=encoder_query, replicated_k=encoder_key, replicated_v=encoder_value)
-        else:
-            text_kwargs = dict(secondary_q=encoder_query,
-                               secondary_k=encoder_key,
-                               secondary_v=encoder_value,
-                               secondary_seq_len=original_text_len)
-        hidden_states, encoder_hidden_states = self.attn(query,
-                                                         key,
-                                                         value,
-                                                         original_seq_len,
-                                                         freqs_cis=freqs_cis,
-                                                         **text_kwargs,
-                                                         **extra_attention_kwargs)
-        hidden_states, _ = self.to_out(hidden_states.flatten(2))
-        encoder_hidden_states, _ = self.to_add_out(encoder_hidden_states.flatten(2))
-        return hidden_states, encoder_hidden_states
+            attention_kwargs["gate_compress"] = gate_compress.unflatten(-1, (self.num_heads, -1))
+        hidden_states, encoder_hidden_states = self.attn(query, key, value, original_seq_len, freqs_cis=freqs_cis,
+                                                         **attention_kwargs)
+        return self.to_out(hidden_states.flatten(2))[0], self.to_add_out(encoder_hidden_states.flatten(2))[0]
 
 
 class PAN2TransformerBlock(nn.Module):
@@ -273,33 +234,21 @@ class PAN2TransformerBlock(nn.Module):
     # Set by PAN2Transformer3DModel.set_fused_kernels.
     fused_kernels = False
 
-    def __init__(self,
-                 dim: int,
-                 num_heads: int,
-                 head_dim: int,
-                 mlp_ratio: float,
-                 context_mlp_ratio: float,
-                 eps: float = 1e-6,
-                 supported_attention_backends: tuple[AttentionBackendEnum, ...] | None = None,
+    def __init__(self, dim: int, num_heads: int, head_dim: int, mlp_ratio: float, context_mlp_ratio: float,
+                 eps: float = 1e-6, supported_attention_backends: tuple[AttentionBackendEnum, ...] | None = None,
                  prefix: str = ""):
         super().__init__()
         self.norm1 = PAN2AdaLayerNormZero(dim, eps=eps, prefix=f"{prefix}.norm1")
         self.norm1_context = nn.LayerNorm(dim, elementwise_affine=False, eps=eps)
         self.scale_shift_table_context = nn.Parameter(torch.zeros(6 * dim))
 
-        self.attn = PAN2Attention(dim,
-                                  num_heads,
-                                  head_dim,
-                                  eps,
-                                  supported_attention_backends=supported_attention_backends,
-                                  prefix=f"{prefix}.attn")
+        self.attn = PAN2Attention(dim, num_heads, head_dim, eps,
+                                  supported_attention_backends=supported_attention_backends, prefix=f"{prefix}.attn")
 
         self.norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=eps)
         self.ff = MLP(dim, int(dim * mlp_ratio), act_type="gelu_pytorch_tanh", prefix=f"{prefix}.ff")
         self.norm2_context = nn.LayerNorm(dim, elementwise_affine=False, eps=eps)
-        self.ff_context = MLP(dim,
-                              int(dim * context_mlp_ratio),
-                              act_type="gelu_pytorch_tanh",
+        self.ff_context = MLP(dim, int(dim * context_mlp_ratio), act_type="gelu_pytorch_tanh",
                               prefix=f"{prefix}.ff_context")
 
     def forward(
@@ -313,46 +262,27 @@ class PAN2TransformerBlock(nn.Module):
         local_freqs_cis: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         norm_hidden_states, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.norm1(hidden_states, temb)
-        (
-            context_shift_msa,
-            context_scale_msa,
-            context_gate_msa,
-            context_shift_mlp,
-            context_scale_mlp,
-            context_gate_mlp,
-        ) = self.scale_shift_table_context.to(temb.dtype).chunk(6, dim=-1)
+        (context_shift_msa, context_scale_msa, context_gate_msa, context_shift_mlp, context_scale_mlp,
+         context_gate_mlp) = self.scale_shift_table_context.to(temb.dtype).chunk(6, dim=-1)
         fused = self.fused_kernels and _fusable_layer_norm(encoder_hidden_states)
-        if fused:
-            norm_encoder_hidden_states = layer_norm_modulate(encoder_hidden_states, 1 + context_scale_msa,
-                                                             context_shift_msa, self.norm1_context.eps)
-        else:
-            norm_encoder_hidden_states = (self.norm1_context(encoder_hidden_states) *
-                                          (1 + context_scale_msa) + context_shift_msa)
 
+        def gated_residual(residual: torch.Tensor, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+            # One rounding per gated residual with fused kernels, as PAN2's fused training kernels compute it.
+            return torch.addcmul(residual, x, gate) if fused else residual + x * gate
+
+        norm_encoder_hidden_states = _modulated_layer_norm(self.norm1_context, encoder_hidden_states, context_scale_msa,
+                                                           context_shift_msa, fused)
         attn_output, context_attn_output = self.attn(norm_hidden_states, norm_encoder_hidden_states, freqs_cis,
                                                      original_seq_len, original_text_len, local_freqs_cis)
-        if fused:
-            # One rounding per gated residual, as PAN2's fused training kernels compute it.
-            hidden_states = torch.addcmul(hidden_states, attn_output, gate_msa.unsqueeze(1))
-            encoder_hidden_states = torch.addcmul(encoder_hidden_states, context_attn_output, context_gate_msa)
-            norm_hidden_states = layer_norm_modulate(hidden_states, 1 + scale_mlp, shift_mlp, self.norm2.eps)
-            norm_encoder_hidden_states = layer_norm_modulate(encoder_hidden_states, 1 + context_scale_mlp,
-                                                             context_shift_mlp, self.norm2_context.eps)
-            hidden_states = torch.addcmul(hidden_states, self.ff(norm_hidden_states), gate_mlp.unsqueeze(1))
-            encoder_hidden_states = torch.addcmul(encoder_hidden_states, self.ff_context(norm_encoder_hidden_states),
-                                                  context_gate_mlp)
-            return hidden_states, encoder_hidden_states
+        hidden_states = gated_residual(hidden_states, attn_output, gate_msa.unsqueeze(1))
+        encoder_hidden_states = gated_residual(encoder_hidden_states, context_attn_output, context_gate_msa)
 
-        hidden_states = hidden_states + attn_output * gate_msa.unsqueeze(1)
-        encoder_hidden_states = encoder_hidden_states + context_attn_output * context_gate_msa
-
-        norm_hidden_states = self.norm2(hidden_states) * (1 + scale_mlp[:, None]) + shift_mlp[:, None]
-        norm_encoder_hidden_states = (self.norm2_context(encoder_hidden_states) *
-                                      (1 + context_scale_mlp) + context_shift_mlp)
-
-        hidden_states = hidden_states + self.ff(norm_hidden_states) * gate_mlp.unsqueeze(1)
-        encoder_hidden_states = encoder_hidden_states + self.ff_context(norm_encoder_hidden_states) * context_gate_mlp
-        return hidden_states, encoder_hidden_states
+        ff_output = self.ff(_modulated_layer_norm(self.norm2, hidden_states, scale_mlp, shift_mlp, fused))
+        context_ff_output = self.ff_context(
+            _modulated_layer_norm(self.norm2_context, encoder_hidden_states, context_scale_mlp, context_shift_mlp,
+                                  fused))
+        return (gated_residual(hidden_states, ff_output, gate_mlp.unsqueeze(1)),
+                gated_residual(encoder_hidden_states, context_ff_output, context_gate_mlp))
 
 
 class PAN2Transformer3DModel(BaseDiT):
@@ -381,23 +311,16 @@ class PAN2Transformer3DModel(BaseDiT):
             raise ValueError(f"The number of attention heads ({config.num_attention_heads}) must be divisible by the "
                              f"sequence parallel size ({get_sp_world_size()})")
 
-        self.x_embedder = PatchEmbed(self.patch_size,
-                                     config.in_channels,
-                                     inner_dim,
+        self.x_embedder = PatchEmbed(self.patch_size, config.in_channels, inner_dim,
                                      prefix=f"{config.prefix}.x_embedder")
         self.time_embedder = TimestepEmbedder(inner_dim, act_layer="silu", frequency_embedding_size=256)
 
         self.context_norm = RMSNorm(config.text_embed_dim, eps=1e-5)
-        self.context_proj = ReplicatedLinear(config.text_embed_dim,
-                                             inner_dim,
-                                             bias=True,
+        self.context_proj = ReplicatedLinear(config.text_embed_dim, inner_dim, bias=True,
                                              prefix=f"{config.prefix}.context_proj")
         # Layerwise offload hooks the first nn.ModuleList child, which must be the main blocks.
         self.transformer_blocks = nn.ModuleList([
-            PAN2TransformerBlock(inner_dim,
-                                 config.num_attention_heads,
-                                 config.attention_head_dim,
-                                 config.mlp_ratio,
+            PAN2TransformerBlock(inner_dim, config.num_attention_heads, config.attention_head_dim, config.mlp_ratio,
                                  config.context_mlp_ratio,
                                  supported_attention_backends=self._supported_attention_backends,
                                  prefix=f"{config.prefix}.transformer_blocks.{i}") for i in range(config.num_layers)
@@ -407,12 +330,8 @@ class PAN2Transformer3DModel(BaseDiT):
         refiner_backends = tuple(backend for backend in self._supported_attention_backends
                                  if backend != AttentionBackendEnum.VIDEO_SPARSE_ATTN_H3)
         self.context_refiner = nn.ModuleList([
-            PAN2TokenRefinerBlock(inner_dim,
-                                  config.num_attention_heads,
-                                  config.attention_head_dim,
-                                  config.refiner_mlp_ratio,
-                                  eps=1e-5,
-                                  supported_attention_backends=refiner_backends,
+            PAN2TokenRefinerBlock(inner_dim, config.num_attention_heads, config.attention_head_dim,
+                                  config.refiner_mlp_ratio, eps=1e-5, supported_attention_backends=refiner_backends,
                                   prefix=f"{config.prefix}.context_refiner.{i}")
             for i in range(config.num_refiner_layers)
         ])
@@ -433,11 +352,8 @@ class PAN2Transformer3DModel(BaseDiT):
             self.proj_out = ReplicatedLinear(inner_dim, patch_dim, bias=True, prefix=f"{config.prefix}.proj_out")
         else:
             # ``proj_out`` rows read (C, p_t, p_h, p_w), so the grid goes in front of the channel axis.
-            self.proj_out = PDDReplicatedLinear(inner_dim,
-                                                patch_dim,
-                                                grid_size=self.pdd_steps,
-                                                channel_layout="channel_major",
-                                                bias=True,
+            self.proj_out = PDDReplicatedLinear(inner_dim, patch_dim, grid_size=self.pdd_steps,
+                                                channel_layout="channel_major", bias=True,
                                                 prefix=f"{config.prefix}.proj_out")
 
         self.gradient_checkpointing = False
@@ -454,10 +370,8 @@ class PAN2Transformer3DModel(BaseDiT):
         return {"video": self.proj_out}
 
     def _pdd_linear_for_parameter(self, name: str) -> PDDReplicatedLinear | None:
-        if self.pdd_steps is None:
-            return None
-        head, _, _ = name.rpartition(".")
-        return self.proj_out if head == "proj_out" else None
+        is_head = self.pdd_steps is not None and name.rpartition(".")[0] == "proj_out"
+        return self.proj_out if is_head else None
 
     @property
     def _fastvideo_shard_cache_key_extra(self) -> dict[str, Any] | None:
@@ -471,11 +385,9 @@ class PAN2Transformer3DModel(BaseDiT):
     def inference_export_expected_shape(self, output_key: str, base_shape: tuple[int, ...]) -> tuple[int, ...]:
         """The PDD head shape for a narrow or already-widened base."""
         linear = self._pdd_linear_for_parameter(output_key)
-        if linear is None:
+        if linear is None or int(base_shape[0]) == linear.output_size:
             return tuple(base_shape)
         base_rows = int(base_shape[0])
-        if base_rows == linear.output_size:
-            return tuple(base_shape)
         if base_rows != linear.head_output_size:
             raise ValueError(f"PDD export base tensor {output_key!r} has {base_rows} output rows; expected "
                              f"{linear.head_output_size} single-head rows or {linear.output_size} "
@@ -489,11 +401,7 @@ class PAN2Transformer3DModel(BaseDiT):
 
     @contextlib.contextmanager
     def fuse_pdd_block(
-        self,
-        start: int,
-        end: int,
-        integration_weights: Mapping[str, torch.Tensor],
-        precision_decoding: torch.dtype,
+        self, start: int, end: int, integration_weights: Mapping[str, torch.Tensor], precision_decoding: torch.dtype
     ) -> Iterator[None]:
         """Fuse fine-grid block ``[start, end)`` on the widened head for the enclosed forwards."""
         with fuse_pdd_heads(self.pdd_linears, start, end, integration_weights, precision_decoding):
@@ -533,9 +441,8 @@ class PAN2Transformer3DModel(BaseDiT):
             get_1d_rotary_pos_embed(dim, grid[i].reshape(-1), theta=self.config.rope_theta, use_real=False)
             for i, dim in enumerate(self.rope_axes_dim)
         ]
-        freqs_cos = torch.cat([cos for cos, _ in cos_sin], dim=1).float()
-        freqs_sin = torch.cat([sin for _, sin in cos_sin], dim=1).float()
-        return freqs_cos, freqs_sin
+        return (torch.cat([cos for cos, _ in cos_sin], dim=1).float(),
+                torch.cat([sin for _, sin in cos_sin], dim=1).float())
 
     def forward(self,
                 hidden_states: torch.Tensor,
@@ -549,12 +456,8 @@ class PAN2Transformer3DModel(BaseDiT):
 
         batch_size, _, num_frames, height, width = hidden_states.shape
         p_t, p_h, p_w = self.patch_size
-        post_patch_num_frames = num_frames // p_t
-        post_patch_height = height // p_h
-        post_patch_width = width // p_w
-
-        freqs_cis = self._rotary_pos_embed(post_patch_num_frames, post_patch_height, post_patch_width,
-                                           hidden_states.device)
+        grid = (num_frames // p_t, height // p_h, width // p_w)
+        freqs_cis = self._rotary_pos_embed(*grid, hidden_states.device)
 
         hidden_states = self.x_embedder(hidden_states)
         hidden_states, original_seq_len = sequence_model_parallel_shard(hidden_states, dim=1)
@@ -577,13 +480,12 @@ class PAN2Transformer3DModel(BaseDiT):
             encoder_hidden_states, original_text_len = sequence_model_parallel_shard(encoder_hidden_states, dim=1)
 
         for block in self.transformer_blocks:
-            if torch.is_grad_enabled() and self.gradient_checkpointing:
-                hidden_states, encoder_hidden_states = self._gradient_checkpointing_func(
-                    block, hidden_states, encoder_hidden_states, temb, freqs_cis, original_seq_len, original_text_len,
+            args = (hidden_states, encoder_hidden_states, temb, freqs_cis, original_seq_len, original_text_len,
                     local_freqs_cis)
+            if torch.is_grad_enabled() and self.gradient_checkpointing:
+                hidden_states, encoder_hidden_states = self._gradient_checkpointing_func(block, *args)
             else:
-                hidden_states, encoder_hidden_states = block(hidden_states, encoder_hidden_states, temb, freqs_cis,
-                                                             original_seq_len, original_text_len, local_freqs_cis)
+                hidden_states, encoder_hidden_states = block(*args)
 
         hidden_states = self.norm_out(hidden_states, temb)
         hidden_states = sequence_model_parallel_all_gather_with_unpad(hidden_states, original_seq_len, dim=1)
@@ -591,9 +493,7 @@ class PAN2Transformer3DModel(BaseDiT):
 
         # proj_out emits channels before the patch offsets: (C, p_t, p_h, p_w). A PDD student's fused block keeps that
         # width (``fuse_pdd_block``).
-        hidden_states = hidden_states.reshape(batch_size, post_patch_num_frames, post_patch_height, post_patch_width,
-                                              -1, p_t, p_h, p_w)
-        hidden_states = hidden_states.permute(0, 4, 1, 5, 2, 6, 3, 7)
+        hidden_states = hidden_states.reshape(batch_size, *grid, -1, p_t, p_h, p_w).permute(0, 4, 1, 5, 2, 6, 3, 7)
         return hidden_states.flatten(6, 7).flatten(4, 5).flatten(2, 3)
 
 

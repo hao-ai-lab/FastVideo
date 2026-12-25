@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """NVFP4 linears for the MiniMax-H3 ViT video decoder.
 
-Training and inference share one numeric path, so a decoder distilled with
-quantization-aware training runs at deployment exactly as it was trained:
+Training and inference share one numeric path (the training backward is full
+precision, straight-through):
 
 * activations: per-16 E4M3 block scales under a per-tensor global scale that is
   ``dynamic`` (abs-max of every call), ``unit`` (1.0, the H3 DiT scheme), or
@@ -10,15 +10,13 @@ quantization-aware training runs at deployment exactly as it was trained:
 * weights: the same scheme, quantized once at inference and cached;
 * GEMM: ``flashinfer.mm_fp4`` (``mm_fp4_backend``), bias added in the activation dtype.
 
-Training runs through ``_NVFP4DecoderSTE``, whose forward *is* the inference
-function and whose backward is full precision (straight-through). An optional block Hadamard rotation (the regular
-Hadamard used by the INT8 ConvRot overlay) is folded into the weight along the
-input dimension and applied to the activation at runtime; it is exact in full
-precision and spreads activation outliers before FP4 rounding.
+An optional block Hadamard rotation (the regular Hadamard used by the INT8 ConvRot
+overlay) is folded into the weight along the input dimension and applied to the
+activation at runtime; it is exact in full precision and spreads activation
+outliers before FP4 rounding.
 
-Only the transformer-block linears are replaced. ``proj_in`` (K = 24, not
-FP4-blockable), ``proj_out``, norms, register tokens and attention stay as they
-are.
+Only the transformer-block linears are replaced; ``proj_in`` has K = 24, which is
+not FP4-blockable.
 """
 from __future__ import annotations
 
@@ -32,6 +30,10 @@ import torch.nn.functional as F
 from fastvideo.models.vaes.minimax_h3_int8_convrot import rotate_activation
 
 NVFP4_BLOCK_SIZE = 16
+ACT_SCALES = ("dynamic", "unit", "static")
+FP4_E4M3_RANGE = 448.0 * 6.0
+# ``scripts/distill/minimax_h3_nvfp4_decoder/export_deploy.py`` output.
+NVFP4_DECODER_DEPLOY_FORMAT = "fastvideo_h3_decoder_nvfp4_deploy_v1"
 # Block linears of MiniMaxH3VideoTransformerBlock, relative to ``decoder.``.
 DECODER_BLOCK_LINEAR = re.compile(r"^transformer_blocks\.(\d+)\.(attn\.to_q|attn\.to_k|attn\.to_v|attn\.to_out\.0"
                                   r"|ff\.net\.0\.proj|ff\.net\.2)$")
@@ -42,10 +44,9 @@ def _quantized_weight(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor,
     from fastvideo.layers.fp4linear import _global_sf, _require_flashinfer
     from fastvideo.layers.quantization.nvfp4_config import nvfp4_quantize_fenced
 
-    flashinfer_mod = _require_flashinfer()
+    layout = _require_flashinfer().SfLayout.layout_128x4.value
     global_sf = _global_sf(weight)
-    packed, inv_scale = nvfp4_quantize_fenced(weight, global_sf, flashinfer_mod.SfLayout.layout_128x4.value)
-    return packed, inv_scale, global_sf
+    return (*nvfp4_quantize_fenced(weight, global_sf, layout), global_sf)
 
 
 def mm_fp4_backend(device: torch.device) -> str:
@@ -62,10 +63,6 @@ def mm_fp4_backend(device: torch.device) -> str:
     return "cudnn" if _is_dgx_spark(index) else "cutlass"
 
 
-ACT_SCALES = ("dynamic", "unit", "static")
-FP4_E4M3_RANGE = 448.0 * 6.0
-
-
 def nvfp4_linear_inference(x: torch.Tensor, packed: torch.Tensor, inv_scale: torch.Tensor, global_sf_w: torch.Tensor,
                            bias: torch.Tensor | None, out_features: int,
                            global_sf_x: torch.Tensor | None) -> torch.Tensor:
@@ -74,8 +71,7 @@ def nvfp4_linear_inference(x: torch.Tensor, packed: torch.Tensor, inv_scale: tor
     from fastvideo.layers.quantization.nvfp4_config import nvfp4_quantize_fenced
 
     flashinfer_mod = _require_flashinfer()
-    orig_shape = x.shape
-    x2d = x.reshape(-1, orig_shape[-1]).contiguous()
+    x2d = x.reshape(-1, x.shape[-1]).contiguous()
     if global_sf_x is None:
         global_sf_x = _global_sf(x2d)
     x_fp4, x_inv_scale = nvfp4_quantize_fenced(x2d, global_sf_x, flashinfer_mod.SfLayout.layout_128x4.value)
@@ -94,14 +90,12 @@ def nvfp4_linear_inference(x: torch.Tensor, packed: torch.Tensor, inv_scale: tor
     )
     if bias is not None:
         out.add_(bias.to(x.dtype))
-    return out.reshape(*orig_shape[:-1], out_features)
+    return out.reshape(*x.shape[:-1], out_features)
 
 
 class NVFP4FusedState(NamedTuple):
-    """Everything the fused inference kernels need from one ``NVFP4DecoderLinear``.
-
-    Each tensor is computed with the same expression as ``nvfp4_linear_inference``, so a GEMM
-    fed from here matches the eager linear bit for bit.
+    """Inputs of the fused inference kernels, computed with the same expressions as
+    ``nvfp4_linear_inference``, so a GEMM fed from here matches the eager linear bit for bit.
     """
     packed: torch.Tensor
     inv_scale: torch.Tensor
@@ -116,11 +110,10 @@ class _NVFP4DecoderSTE(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, weight, bias, global_sf_x):  # type: ignore[override]
-        packed = _quantized_weight(weight.detach().to(x.dtype))
-        out = nvfp4_linear_inference(x, *packed, bias, weight.shape[0], global_sf_x)
         ctx.save_for_backward(x, weight)
         ctx.has_bias = bias is not None
-        return out
+        packed = _quantized_weight(weight.detach().to(x.dtype))
+        return nvfp4_linear_inference(x, *packed, bias, weight.shape[0], global_sf_x)
 
     @staticmethod
     def backward(ctx, grad_out):  # type: ignore[override]
@@ -135,21 +128,20 @@ class _NVFP4DecoderSTE(torch.autograd.Function):
 class NVFP4DecoderLinear(nn.Module):
     """Drop-in for an ``nn.Linear`` in the H3 decoder blocks.
 
-    ``weight`` is the full-precision master (already rotated when
-    ``rotation_group`` is set). With gradients enabled the forward is the STE;
-    otherwise the cached packed weight is used, so call ``invalidate()`` after
-    any weight update (the trainer does after each optimizer step).
+    ``weight`` is the full-precision master (already rotated when ``rotation_group`` is set).
+    Without gradients the cached packed weight is used, so call ``invalidate()`` after any
+    weight update (the trainer does after each optimizer step).
 
-    ``act_scale="static"`` uses the persistent ``input_amax`` buffer. Set
-    ``calibrating = True`` to run dynamically while folding each call's
-    abs-max into it.
-
-    ``freeze()`` turns the layer inference-only: the packed weight becomes a
-    buffer and the master ``weight`` is dropped (``weight is None``).
+    ``act_scale="static"`` uses the persistent ``input_amax`` buffer; ``calibrating = True``
+    runs dynamically while folding each call's abs-max into it.
     """
 
-    def __init__(self, weight: torch.Tensor, bias: torch.Tensor | None, rotation_group: int | None,
-                 compute_dtype: torch.dtype, act_scale: str = "dynamic") -> None:
+    def __init__(self,
+                 weight: torch.Tensor,
+                 bias: torch.Tensor | None,
+                 rotation_group: int | None,
+                 compute_dtype: torch.dtype,
+                 act_scale: str = "dynamic") -> None:
         super().__init__()
         out_features, in_features = weight.shape
         if in_features % NVFP4_BLOCK_SIZE:
@@ -158,11 +150,8 @@ class NVFP4DecoderLinear(nn.Module):
             raise ValueError(f"rotation group {rotation_group} does not divide in_features {in_features}")
         if act_scale not in ACT_SCALES:
             raise ValueError(f"act_scale must be one of {ACT_SCALES}, got {act_scale!r}")
-        self.in_features = in_features
-        self.out_features = out_features
-        self.rotation_group = rotation_group
-        self.compute_dtype = compute_dtype
-        self.act_scale = act_scale
+        self.in_features, self.out_features = in_features, out_features
+        self.rotation_group, self.compute_dtype, self.act_scale = rotation_group, compute_dtype, act_scale
         self.calibrating = False
         # Run the master weight densely (bf16) instead of NVFP4; for sensitivity analysis and mixed precision.
         self.dense_bypass = False
@@ -173,7 +162,11 @@ class NVFP4DecoderLinear(nn.Module):
         self._fused: tuple[tuple[int, int], NVFP4FusedState] | None = None
 
     @classmethod
-    def from_linear(cls, linear: nn.Linear, *, rotation_group: int | None, compute_dtype: torch.dtype,
+    def from_linear(cls,
+                    linear: nn.Linear,
+                    *,
+                    rotation_group: int | None,
+                    compute_dtype: torch.dtype,
                     act_scale: str = "dynamic") -> NVFP4DecoderLinear:
         weight = linear.weight.detach().float()
         if rotation_group is not None:
@@ -186,9 +179,8 @@ class NVFP4DecoderLinear(nn.Module):
     def from_packed(cls, packed: torch.Tensor, inv_scale: torch.Tensor, global_sf_w: torch.Tensor,
                     bias: torch.Tensor | None, input_amax: torch.Tensor, *, in_features: int,
                     rotation_group: int | None, compute_dtype: torch.dtype, act_scale: str) -> NVFP4DecoderLinear:
-        """A frozen layer built from already packed tensors (``freeze()``'s buffers), with no master weight.
+        """A frozen layer from ``freeze()``'s buffers; ``packed`` holds two FP4 codes per byte.
 
-        ``packed`` holds two FP4 codes per byte, so its shape is ``[out_features, in_features // 2]``.
         Nothing full-precision is allocated: the constructor's placeholder weight lives on ``meta``.
         """
         out_features = packed.shape[0]
@@ -197,14 +189,17 @@ class NVFP4DecoderLinear(nn.Module):
                              f"got {packed.dtype} {list(packed.shape)}")
         layer = cls(torch.empty(out_features, in_features, device="meta"), None, rotation_group, compute_dtype,
                     act_scale)
-        del layer.weight
-        layer.register_parameter("weight", None)
+        layer._replace_master(packed, inv_scale, global_sf_w)
         layer.bias = nn.Parameter(bias, requires_grad=False) if bias is not None else None
         layer.register_buffer("input_amax", input_amax.to(torch.float32))
-        layer.register_buffer("packed_weight", packed, persistent=False)
-        layer.register_buffer("weight_inv_scale", inv_scale, persistent=False)
-        layer.register_buffer("weight_global_sf", global_sf_w, persistent=False)
         return layer
+
+    def _replace_master(self, packed: torch.Tensor, inv_scale: torch.Tensor, global_sf_w: torch.Tensor) -> None:
+        del self.weight
+        self.register_parameter("weight", None)
+        self.register_buffer("packed_weight", packed, persistent=False)
+        self.register_buffer("weight_inv_scale", inv_scale, persistent=False)
+        self.register_buffer("weight_global_sf", global_sf_w, persistent=False)
 
     @property
     def frozen(self) -> bool:
@@ -213,8 +208,7 @@ class NVFP4DecoderLinear(nn.Module):
     def invalidate(self) -> None:
         if self.frozen:
             raise RuntimeError("a frozen NVFP4DecoderLinear has no master weight to re-quantize")
-        self._packed = None
-        self._fused = None
+        self._packed = self._fused = None
 
     def _packed_weight(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self.frozen:
@@ -227,28 +221,21 @@ class NVFP4DecoderLinear(nn.Module):
     def freeze(self) -> None:
         """Pack the weight once and drop the full-precision master (inference only, irreversible).
 
-        Resident memory falls to the packed FP4 weight and its scales. Outputs are unchanged: the
-        same packed tensors feed the eager GEMM and ``fused_state()``. Buffers are non-persistent,
-        so a frozen layer's ``state_dict()`` holds only ``bias`` and ``input_amax``.
+        Outputs are unchanged. The packed buffers are non-persistent, so a frozen layer's
+        ``state_dict()`` holds only ``bias`` and ``input_amax``.
         """
         if self.frozen:
             return
         if self.dense_bypass or self.calibrating:
             raise RuntimeError("cannot freeze an NVFP4DecoderLinear in dense-bypass or calibration mode")
-        packed, inv_scale, global_sf_w = self._packed_weight()
-        del self.weight
-        self.register_parameter("weight", None)
-        self.register_buffer("packed_weight", packed, persistent=False)
-        self.register_buffer("weight_inv_scale", inv_scale, persistent=False)
-        self.register_buffer("weight_global_sf", global_sf_w, persistent=False)
-        self._packed = None
-        self._fused = None
+        self._replace_master(*self._packed_weight())
+        self._packed = self._fused = None
 
     def fused_state(self) -> NVFP4FusedState | None:
         """Cached inference state for the fused decoder kernels, or None when they cannot reproduce this layer.
 
-        The fused kernels quantize with a precomputed global scale, so a dynamic (per-call abs-max)
-        scale, calibration, and the activation rotation keep the eager path.
+        They quantize with a precomputed global scale, so a dynamic (per-call abs-max) scale,
+        calibration, and the activation rotation keep the eager path.
         """
         if (self.dense_bypass or self.rotation_group is not None or self.calibrating or self.act_scale == "dynamic"
                 or self.compute_dtype != torch.bfloat16 or self.bias is None):
@@ -258,21 +245,18 @@ class NVFP4DecoderLinear(nn.Module):
         version = (self.input_amax._version, packed.data_ptr())
         if self._fused is None or self._fused[0] != version:
             global_sf_x = self._activation_global_sf(self.input_amax)
-            alpha = 1.0 / (global_sf_x * global_sf_w)
-            state = NVFP4FusedState(packed, inv_scale, global_sf_x, alpha, self.bias.detach().to(self.compute_dtype),
-                                    self.out_features)
-            self._fused = (version, state)
+            self._fused = (version,
+                           NVFP4FusedState(packed, inv_scale, global_sf_x, 1.0 / (global_sf_x * global_sf_w),
+                                           self.bias.detach().to(self.compute_dtype), self.out_features))
         return self._fused[1]
 
     def clear_offload_caches(self) -> None:
-        """Drop the packed and fused caches, which are plain attributes and so invisible to offload.
+        """Drop the packed and fused caches when ``pinned_offload`` unloads the module.
 
-        ``pinned_offload`` moves parameters and buffers only; these caches hold device
-        tensors, so without this they stay on the GPU after an unload and accumulate
-        across clips. The data-pointer keys re-create them on the next forward.
+        It moves parameters and buffers only; these are plain attributes holding device tensors, so
+        without this they stay on the GPU after an unload and accumulate across clips.
         """
-        self._packed = None
-        self._fused = None
+        self._packed = self._fused = None
 
     def extra_repr(self) -> str:
         return (f"in_features={self.in_features}, out_features={self.out_features}, "
@@ -305,13 +289,10 @@ class NVFP4DecoderLinear(nn.Module):
 
 
 def nvfp4_decoder_linear_names(decoder: nn.Module, skip_blocks: tuple[int, ...] = ()) -> list[str]:
-    """Names (relative to the decoder) of the block linears to replace."""
-    names = []
-    for name, module in decoder.named_modules():
-        match = DECODER_BLOCK_LINEAR.match(name)
-        if match and type(module) is nn.Linear and int(match.group(1)) not in skip_blocks:
-            names.append(name)
-    return names
+    return [
+        name for name, module in decoder.named_modules() if type(module) is nn.Linear and (
+            match := DECODER_BLOCK_LINEAR.match(name)) and int(match.group(1)) not in skip_blocks
+    ]
 
 
 def convert_decoder_to_nvfp4(decoder: nn.Module,
@@ -320,22 +301,16 @@ def convert_decoder_to_nvfp4(decoder: nn.Module,
                              skip_blocks: tuple[int, ...] = (),
                              compute_dtype: torch.dtype = torch.bfloat16,
                              act_scale: str = "dynamic") -> list[str]:
-    """Replace the decoder's block linears with ``NVFP4DecoderLinear``; return the replaced names."""
     names = nvfp4_decoder_linear_names(decoder, skip_blocks)
     if not names:
         raise ValueError("No MiniMax-H3 decoder block linears found to convert")
     for name in names:
-        parent_name, _, child = name.rpartition(".")
-        parent = decoder.get_submodule(parent_name)
-        original = getattr(parent, child) if not child.isdigit() else parent[int(child)]
-        replacement = NVFP4DecoderLinear.from_linear(original,
+        replacement = NVFP4DecoderLinear.from_linear(decoder.get_submodule(name),
                                                      rotation_group=rotation_group,
                                                      compute_dtype=compute_dtype,
                                                      act_scale=act_scale)
-        if child.isdigit():
-            parent[int(child)] = replacement
-        else:
-            setattr(parent, child, replacement)
+        parent_name, _, child = name.rpartition(".")
+        setattr(decoder.get_submodule(parent_name), child, replacement)
     enable_fused_blocks(decoder)
     return names
 
@@ -359,10 +334,7 @@ def nvfp4_linears(module: nn.Module) -> list[NVFP4DecoderLinear]:
 
 @torch.no_grad()
 def calibrate_static_scales(module: nn.Module, run_batches, margin: float = 1.0) -> int:
-    """Record each NVFP4 linear's activation abs-max over ``run_batches()`` (dynamic numerics while recording).
-
-    ``margin`` > 1 widens the stored range. Returns the number of calibrated linears.
-    """
+    """Record each NVFP4 linear's activation abs-max over ``run_batches()``, widened by ``margin``."""
     layers = nvfp4_linears(module)
     for layer in layers:
         layer.input_amax.zero_()
@@ -380,7 +352,6 @@ def calibrate_static_scales(module: nn.Module, run_batches, margin: float = 1.0)
 
 
 def freeze_nvfp4_linears(module: nn.Module) -> int:
-    """``freeze()`` every NVFP4 linear under ``module`` (inference only); return how many."""
     layers = nvfp4_linears(module)
     for layer in layers:
         layer.freeze()
@@ -390,16 +361,16 @@ def freeze_nvfp4_linears(module: nn.Module) -> int:
 def freeze_nvfp4_linears_on_device(module: nn.Module) -> int:
     """``freeze_nvfp4_linears`` once ``module`` is on an accelerator; 0 when it is not.
 
-    ``_apply_h3_nvfp4_decoder`` cannot freeze a VAE that was built on the CPU,
-    because packing needs the CUDA FP4 kernels. With VAE offload that is every
-    load, so the layers keep their fp32 masters and a plain-attribute packed
-    cache for the whole decode. Freeze at the first CUDA load instead: the packed
-    weight is then a buffer, which is both smaller and movable by ``pinned_offload``.
+    Packing needs the CUDA FP4 kernels, so a VAE built on the CPU (every load with VAE offload)
+    cannot freeze at load. Freezing at the first CUDA load makes the packed weight a buffer,
+    which is both smaller and movable by ``pinned_offload``.
     """
     if not isinstance(module, nn.Module):
         return 0
-    layers = [layer for layer in nvfp4_linears(module)
-              if not layer.frozen and not layer.dense_bypass and not layer.calibrating]
+    layers = [
+        layer for layer in nvfp4_linears(module)
+        if not layer.frozen and not layer.dense_bypass and not layer.calibrating
+    ]
     parameters = next(module.parameters(), None)
     if not layers or parameters is None or parameters.device.type != "cuda":
         return 0
@@ -418,15 +389,11 @@ def keep_evenly_spaced_blocks(decoder: nn.Module, count: int) -> list[int]:
     return indices
 
 
-# ``scripts/distill/minimax_h3_nvfp4_decoder/export_deploy.py`` output.
-NVFP4_DECODER_DEPLOY_FORMAT = "fastvideo_h3_decoder_nvfp4_deploy_v1"
-
-
 def load_nvfp4_decoder_checkpoint(path: str, device: torch.device | str = "cpu") -> dict[str, Any]:
-    """Read an exported NVFP4 decoder (tensors, plain metadata) and check its format.
+    """Read an exported NVFP4 decoder and check its format.
 
-    ``.safetensors`` files may hold bf16 masters (deploy format) or pre-packed NVFP4 weights;
-    packed tensors are read straight onto ``device``. ``.pt`` files are deploy format only.
+    ``.safetensors`` files may hold bf16 masters (deploy format) or pre-packed NVFP4 weights,
+    which are read straight onto ``device``. ``.pt`` files are deploy format only.
     """
     if str(path).endswith(".safetensors"):
         from fastvideo.models.vaes.minimax_h3_nvfp4_checkpoint import read_nvfp4_decoder_safetensors
@@ -445,13 +412,11 @@ def load_nvfp4_decoder_checkpoint(path: str, device: torch.device | str = "cpu")
 def apply_nvfp4_decoder_checkpoint(vae: nn.Module, checkpoint: dict[str, Any], *, freeze: bool) -> dict[str, Any]:
     """Turn a dense ``AutoencoderKLMiniMaxH3``'s decoder into an exported NVFP4 decoder, in place.
 
-    The VAE is depth-cut to the checkpoint's ``student_layers`` blocks when it has more (a light
-    or full VAE can host a shallower student), converted with the checkpoint's NVFP4 settings,
-    and loaded strictly, so an architecture mismatch fails here instead of decoding garbage.
-    ``freeze`` packs the weights and drops the masters (needs the VAE on a CUDA device). A
-    pre-packed checkpoint is always loaded frozen, without materializing any master weight.
-    Sets ``vae.decode_autocast_dtype`` to bf16, the dtype these decoders are trained and
-    validated under. Returns the checkpoint metadata.
+    A deeper VAE is cut to the checkpoint's ``student_layers`` blocks, and loading is strict, so an
+    architecture mismatch fails here instead of decoding garbage. ``freeze`` needs the VAE on a CUDA
+    device; a pre-packed checkpoint is always loaded frozen, without materializing any master weight.
+    ``vae.decode_autocast_dtype`` becomes bf16, the dtype these decoders are trained and validated
+    under. Returns the checkpoint metadata.
     """
     metadata = checkpoint["metadata"]
     decoder = vae.decoder

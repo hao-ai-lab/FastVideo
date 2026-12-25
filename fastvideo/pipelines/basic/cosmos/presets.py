@@ -1,4 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Cosmos model family pipeline presets.
+
+Covers both Cosmos Predict2 and Cosmos Predict2.5, which share the
+same pipeline directory but have distinct model families.
+"""
 from fastvideo.api.presets import InferencePreset, PresetStageSpec
 
 _DENOISE_STAGE = PresetStageSpec(
@@ -8,11 +13,10 @@ _DENOISE_STAGE = PresetStageSpec(
     allowed_overrides=frozenset({"num_inference_steps", "guidance_scale"}),
 )
 
-_DFD_DENOISE_STAGE = PresetStageSpec(
-    name="denoise",
-    kind="denoising",
-    description="Fixed four-step DFD denoising",
-)
+# The DFD checkpoint is a fixed four-step, guidance-free student: the DFD
+# input-validation stage rejects any other step count or guidance scale, so the
+# preset must not advertise those overrides.
+_DFD_DENOISE_STAGE = PresetStageSpec(name="denoise", kind="denoising", description="Fixed four-step DFD denoising")
 
 _DEFAULT_NEGATIVE_PROMPT = ("The video captures a series of frames showing ugly scenes, "
                             "static with no motion, motion blur, over-saturation, shaky "

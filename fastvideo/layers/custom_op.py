@@ -11,7 +11,10 @@ logger = init_logger(__name__)
 
 
 class CustomOp(nn.Module):
-    op_registry: dict[str, type["CustomOp"]] = {}
+    """Base class for custom ops. Dispatches the forward method to the appropriate backend."""
+
+    # All custom ops (classes, indexed by registered name), e.g. op_registry["my_op"].enabled()
+    op_registry: dict[str, type['CustomOp']] = {}
 
     def __init__(self) -> None:
         super().__init__()
@@ -21,14 +24,21 @@ class CustomOp(nn.Module):
         return self._forward_method(*args, **kwargs)
 
     def forward_native(self, *args, **kwargs) -> Any:
+        """PyTorch-native implementation of the forward method.
+        This method is optional. If implemented, it can be used with compilers
+        such as torch.compile or PyTorch XLA. Also, it can be used for testing
+        purposes.
+        """
         raise NotImplementedError
 
     def forward_cuda(self, *args, **kwargs) -> Any:
         raise NotImplementedError
 
     def forward_cpu(self, *args, **kwargs) -> Any:
+        # By default, we assume that CPU ops are compatible with CUDA ops.
         return self.forward_cuda(*args, **kwargs)
 
+    # By default, we assume that TPU and OOT ops are compatible with the PyTorch-native implementation.
     def forward_tpu(self, *args, **kwargs) -> Any:
         return self.forward_native(*args, **kwargs)
 
@@ -36,24 +46,31 @@ class CustomOp(nn.Module):
         return self.forward_native(*args, **kwargs)
 
     def dispatch_forward(self) -> Callable:
+        # FIXME(will): for now, we always use the native implementation, since
+        # forward_cuda is using vllm's custom ops and it doesn't support
+        # backwards. We should add our own custom ops that support backwards.
         return self.forward_native
 
     @classmethod
     def enabled(cls) -> bool:
+        # since we are not using Inductor, we always return True
         return True
 
     @staticmethod
     def default_on() -> bool:
+        """
+        On by default if level < CompilationLevel.PIECEWISE
+        Specifying 'all' or 'none' in custom_op takes precedence.
+        """
         raise NotImplementedError
 
     @classmethod
     def register(cls, name: str) -> Callable:
 
-        def _bind(op_cls: type["CustomOp"]) -> type["CustomOp"]:
-            if name in cls.op_registry:
-                raise AssertionError(f"Duplicate op name: {name}")
+        def decorator(op_cls):
+            assert name not in cls.op_registry, f"Duplicate op name: {name}"
             op_cls.name = name
             cls.op_registry[name] = op_cls
             return op_cls
 
-        return _bind
+        return decorator
