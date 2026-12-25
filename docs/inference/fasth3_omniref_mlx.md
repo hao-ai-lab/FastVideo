@@ -1,4 +1,4 @@
-# FastH3 OmniRef (Ref2VA) on Apple Silicon MLX
+# FastH3 Omni on Apple silicon
 
 FastH3 OmniRef is a reference-conditioned PDD student: a prompt plus ordered
 image/video/audio references become one video+audio clip in the export's fused

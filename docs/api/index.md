@@ -24,6 +24,6 @@ The detailed package reference is generated automatically from the source code.
 
 ## Guides
 
-- [V1 API](../getting_started/v1_api.md)
+- [Python API basics](../getting_started/v1_api.md)
 - [Inference quick start](../inference/inference_quick_start.md)
 - [Training overview](../training/overview.md)

@@ -83,6 +83,11 @@ scheduled builds continue to work with webhook processing disabled.
 
 The workflow runs `.pre-commit-config.yaml` with `--hook-stage manual`.
 
+It uses the `pull_request` event. Hooks such as mypy read settings from the PR's
+own `pyproject.toml`, so the run must have a read-only token and no secrets. Do
+not move it to `pull_request_target`. The first run from a new contributor may
+wait until a maintainer approves it in the PR's checks.
+
 | Hook | Checks |
 |---|---|
 | `yapf` | Python formatting |
@@ -206,6 +211,14 @@ the immutable base SHA under `pull_request_target`; PR code is never executed
 on the GitHub runner. The changed-file list includes both sides of renames. An
 API failure, truncated response, empty list, unknown build input, or unknown
 source path fails closed to all thirteen integration lanes.
+
+GitHub blocks `pull_request_target` in public repositories unless an Actions
+policy allows it. This workflow needs the event because PRs from forks must reach
+`BUILDKITE_API_TOKEN`. Keep an active policy under **Settings > Actions >
+Policies** that targets only `.github/workflows/ci-trigger-full-suite.yml` and
+allows `pull_request_target`, `issue_comment` and `workflow_call`. Without it, runs
+end in `startup_failure` and adding `ready` or pushing to a ready PR does nothing.
+No other workflow should use `pull_request_target`.
 
 A `ready`-labeled PR does not hit Buildkite immediately:
 `ci-trigger-full-suite.yml` first runs `.github/scripts/gate_full_suite.sh`,
@@ -612,9 +625,11 @@ The reusable implementation lives in
 
 | Workflow | Trigger | Publishes |
 |---|---|---|
-| `publish-fastvideo.yml` | `pyproject.toml` changes on `main`, or manual dispatch | `fastvideo` package to PyPI when the version changes |
-| `publish-kernel.yml` | `fastvideo-kernel/pyproject.toml` changes on `main`, or manual dispatch | `fastvideo-kernel` wheels to PyPI when the version changes |
-| `publish-comfyui.yml` | `pyproject.toml` changes on `main`/`master`, or manual dispatch | ComfyUI custom node to the Comfy registry |
+| `publish-fastvideo.yml` | `v*` tag on a `main` commit; PRs and manual dispatch only build and check | `fastvideo` package to PyPI, then a GitHub Release |
+| `publish-kernel.yml` | `fastvideo-kernel/pyproject.toml` changes on `main`, or manual dispatch; PRs that change the version only build the wheels | `fastvideo-kernel` wheels to PyPI when the version changes |
+| `publish-comfyui.yml` | Final `vX.Y.Z` tag, or manual dispatch with a tag | ComfyUI custom node to the Comfy registry |
+
+See [Releasing FastVideo](releasing.md) for the steps.
 
 ## Community Automations
 
