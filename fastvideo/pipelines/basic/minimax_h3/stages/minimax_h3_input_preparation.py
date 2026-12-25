@@ -82,10 +82,10 @@ def resolve_target_canvas(batch: ForwardBatch, vae: Any, default_aspect: tuple[i
     else:
         if not isinstance(batch.height, int) or not isinstance(batch.width, int):
             raise TypeError("MiniMax-H3 `height` and `width` must be integers.")
-        height, width = batch.height, batch.width
-        if height <= 0 or width <= 0 or height % MINIMAX_H3_CANVAS_MULTIPLE or width % MINIMAX_H3_CANVAS_MULTIPLE:
-            raise ValueError(f"MiniMax-H3 `height` and `width` must be positive multiples of "
-                             f"{MINIMAX_H3_CANVAS_MULTIPLE}, got {height}x{width}.")
+        height, width, multiple = batch.height, batch.width, MINIMAX_H3_CANVAS_MULTIPLE
+        if height <= 0 or width <= 0 or height % multiple or width % multiple:
+            raise ValueError(f"MiniMax-H3 `height` and `width` must be positive multiples of {multiple}, "
+                             f"got {height}x{width}.")
 
     ratio = int(vae.spatial_compression_ratio)
     if height % ratio or width % ratio:
@@ -117,9 +117,7 @@ class MiniMaxH3InputPreparationStage(PipelineStage):
         super().__init__()
         if ref2va and audio_vae is None:
             raise ValueError("MiniMax-H3 Ref2VA input preparation requires an audio VAE.")
-        self.vae = vae
-        self.audio_vae = audio_vae
-        self.ref2va = ref2va
+        self.vae, self.audio_vae, self.ref2va = vae, audio_vae, ref2va
 
     def verify_input(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> VerificationResult:
         result = VerificationResult()
@@ -134,44 +132,27 @@ class MiniMaxH3InputPreparationStage(PipelineStage):
     def verify_output(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> VerificationResult:
         result = VerificationResult()
         result.add_check("generator", batch.generator, V.generator_or_list_generators)
-        result.add_check("height", batch.height, V.positive_int)
-        result.add_check("width", batch.width, V.positive_int)
-        result.add_check("num_frames", batch.num_frames, V.positive_int)
-        result.add_check("height_latents", batch.height_latents, V.positive_int)
-        result.add_check("width_latents", batch.width_latents, V.positive_int)
+        for name in ("height", "width", "num_frames", "height_latents", "width_latents"):
+            result.add_check(name, getattr(batch, name), V.positive_int)
         result.add_check(
-            "raw_latent_shape",
-            batch.raw_latent_shape,
+            "raw_latent_shape", batch.raw_latent_shape,
             lambda value: isinstance(value, tuple) and len(value) == 5 and all(
-                isinstance(item, int) and item > 0 for item in value),
-        )
+                isinstance(item, int) and item > 0 for item in value))
         result.add_check("keyframes", batch.extra.get(MINIMAX_H3_KEYFRAMES_KEY), V.is_list)
-        result.add_check(
-            "keyframe_anchors",
-            batch.extra.get(MINIMAX_H3_KEYFRAME_ANCHORS_KEY),
-            lambda value: isinstance(value, tuple),
-        )
+        result.add_check("keyframe_anchors", batch.extra.get(MINIMAX_H3_KEYFRAME_ANCHORS_KEY),
+                         lambda value: isinstance(value, tuple))
         if uses_references(self.ref2va, batch):
             result.add_check(
-                "prepared_references",
-                batch.references,
-                lambda value: isinstance(value, list) and bool(value) and all(
-                    isinstance(reference, MiniMaxH3PreparedReference) for reference in value),
-            )
+                "prepared_references", batch.references, lambda value: isinstance(value, list) and bool(value) and all(
+                    isinstance(reference, MiniMaxH3PreparedReference) for reference in value))
         return result
 
     def _write_target_geometry(self, batch: ForwardBatch, height: int, width: int, ratio: int, num_frames: int) -> None:
-        latent_height = height // ratio
-        latent_width = width // ratio
-        num_latent_frames = video_latent_num_frames(num_frames)
-        latent_channels = int(self.vae.latent_channels)
-
-        batch.height = height
-        batch.width = width
-        batch.num_frames = num_frames
-        batch.height_latents = latent_height
-        batch.width_latents = latent_width
-        batch.raw_latent_shape = (1, latent_channels, num_latent_frames, latent_height, latent_width)
+        latent_size = (height // ratio, width // ratio)
+        raw_latent_shape = (1, int(self.vae.latent_channels), video_latent_num_frames(num_frames), *latent_size)
+        batch.height, batch.width, batch.num_frames = height, width, num_frames
+        batch.height_latents, batch.width_latents = latent_size
+        batch.raw_latent_shape = raw_latent_shape
 
     def _prepare_fl2va(self, batch: ForwardBatch) -> None:
         if batch.references:
@@ -188,8 +169,7 @@ class MiniMaxH3InputPreparationStage(PipelineStage):
                          if image is not None]
         default_aspect = raw_keyframes[0][1].size if raw_keyframes else (16, 9)
         height, width, ratio = resolve_target_canvas(batch, self.vae, default_aspect)
-        num_frames = resolve_target_num_frames(batch.num_frames)
-        self._write_target_geometry(batch, height, width, ratio, num_frames)
+        self._write_target_geometry(batch, height, width, ratio, resolve_target_num_frames(batch.num_frames))
 
         batch.extra[MINIMAX_H3_KEYFRAME_ANCHORS_KEY] = tuple(anchor for anchor, _ in raw_keyframes)
         batch.extra[MINIMAX_H3_KEYFRAMES_KEY] = [
@@ -227,10 +207,8 @@ class MiniMaxH3InputPreparationStage(PipelineStage):
     def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
         del fastvideo_args
         prepare_common_request(batch)
-        if uses_references(self.ref2va, batch):
-            self._prepare_ref2va(batch)
-        else:
-            self._prepare_fl2va(batch)
+        prepare = self._prepare_ref2va if uses_references(self.ref2va, batch) else self._prepare_fl2va
+        prepare(batch)
         return batch
 
 

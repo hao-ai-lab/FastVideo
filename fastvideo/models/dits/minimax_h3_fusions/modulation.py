@@ -18,10 +18,7 @@ else:
     _TRITON_IMPORT_ERROR = None
 
 
-__all__ = [
-    "fused_residual_gate_rmsnorm_modulate",
-    "fused_rmsnorm_modulate",
-]
+__all__ = ["fused_residual_gate_rmsnorm_modulate", "fused_rmsnorm_modulate"]
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _rmsnorm_modulate_kernel = None
@@ -31,62 +28,36 @@ _residual_gate_rmsnorm_modulate_kernel = None
 if triton is not None:
 
     @triton.jit
-    def _rmsnorm_modulate_kernel(
-        out_ptr,
-        x_ptr,
-        weight_ptr,
-        scale_ptr,
-        shift_ptr,
-        index_ptr,
-        n_cols,
-        n_index,
-        eps,
-        stride_x_row,
-        stride_scale_row,
-        stride_shift_row,
-        BLOCK: tl.constexpr,
-    ):
+    def _load_row(pointer, offsets, mask):
+        return tl.load(pointer + offsets, mask=mask, other=0.0).to(tl.float32)
+
+    @triton.jit
+    def _modulate_row(hidden, cols, mask, table_row, weight_ptr, scale_ptr, shift_ptr, n_cols, eps,
+                      stride_scale_row, stride_shift_row):
+        variance = tl.sum(hidden * hidden, axis=0) / n_cols
+        normed = hidden * tl.math.rsqrt(variance + eps)
+        weight = _load_row(weight_ptr, cols, mask)
+        scale = _load_row(scale_ptr, table_row * stride_scale_row + cols, mask)
+        shift = _load_row(shift_ptr, table_row * stride_shift_row + cols, mask)
+        return normed * weight * (1.0 + scale) + shift
+
+    @triton.jit
+    def _rmsnorm_modulate_kernel(out_ptr, x_ptr, weight_ptr, scale_ptr, shift_ptr, index_ptr, n_cols, n_index, eps,
+                                 stride_x_row, stride_scale_row, stride_shift_row, BLOCK: tl.constexpr):
         row = tl.program_id(0).to(tl.int64)
         cols = tl.arange(0, BLOCK)
         mask = cols < n_cols
         x_offsets = row * stride_x_row + cols
         table_row = tl.load(index_ptr + row % n_index).to(tl.int64)
-
-        x = tl.load(x_ptr + x_offsets, mask=mask, other=0.0).to(tl.float32)
-        variance = tl.sum(x * x, axis=0) / n_cols
-        normed = x * tl.math.rsqrt(variance + eps)
-        weight = tl.load(weight_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        scale = tl.load(
-            scale_ptr + table_row * stride_scale_row + cols,
-            mask=mask,
-            other=0.0,
-        ).to(tl.float32)
-        shift = tl.load(
-            shift_ptr + table_row * stride_shift_row + cols,
-            mask=mask,
-            other=0.0,
-        ).to(tl.float32)
-        output = normed * weight * (1.0 + scale) + shift
+        x = _load_row(x_ptr, x_offsets, mask)
+        output = _modulate_row(x, cols, mask, table_row, weight_ptr, scale_ptr, shift_ptr, n_cols, eps,
+                               stride_scale_row, stride_shift_row)
         tl.store(out_ptr + x_offsets, output.to(out_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit
     def _residual_gate_rmsnorm_modulate_kernel(
-        hidden_out_ptr,
-        normed_out_ptr,
-        residual_ptr,
-        branch_ptr,
-        gate_ptr,
-        weight_ptr,
-        scale_ptr,
-        shift_ptr,
-        index_ptr,
-        n_cols,
-        n_index,
-        eps,
-        stride_input_row,
-        stride_gate_row,
-        stride_scale_row,
-        stride_shift_row,
+        hidden_out_ptr, normed_out_ptr, residual_ptr, branch_ptr, gate_ptr, weight_ptr, scale_ptr, shift_ptr,
+        index_ptr, n_cols, n_index, eps, stride_input_row, stride_gate_row, stride_scale_row, stride_shift_row,
         BLOCK: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
@@ -94,41 +65,18 @@ if triton is not None:
         mask = cols < n_cols
         input_offsets = row * stride_input_row + cols
         table_row = tl.load(index_ptr + row % n_index).to(tl.int64)
-
-        residual = tl.load(residual_ptr + input_offsets, mask=mask, other=0.0).to(tl.float32)
-        branch = tl.load(branch_ptr + input_offsets, mask=mask, other=0.0).to(tl.float32)
-        gate = tl.load(
-            gate_ptr + table_row * stride_gate_row + cols,
-            mask=mask,
-            other=0.0,
-        ).to(tl.float32)
+        residual = _load_row(residual_ptr, input_offsets, mask)
+        branch = _load_row(branch_ptr, input_offsets, mask)
+        gate = _load_row(gate_ptr, table_row * stride_gate_row + cols, mask)
         hidden = residual + gate * branch
         tl.store(hidden_out_ptr + input_offsets, hidden.to(hidden_out_ptr.dtype.element_ty), mask=mask)
-
-        variance = tl.sum(hidden * hidden, axis=0) / n_cols
-        normed = hidden * tl.math.rsqrt(variance + eps)
-        weight = tl.load(weight_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        scale = tl.load(
-            scale_ptr + table_row * stride_scale_row + cols,
-            mask=mask,
-            other=0.0,
-        ).to(tl.float32)
-        shift = tl.load(
-            shift_ptr + table_row * stride_shift_row + cols,
-            mask=mask,
-            other=0.0,
-        ).to(tl.float32)
-        output = normed * weight * (1.0 + scale) + shift
+        output = _modulate_row(hidden, cols, mask, table_row, weight_ptr, scale_ptr, shift_ptr, n_cols, eps,
+                               stride_scale_row, stride_shift_row)
         tl.store(normed_out_ptr + input_offsets, output.to(normed_out_ptr.dtype.element_ty), mask=mask)
 
 
-def _validate_contract(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    tables: tuple[torch.Tensor, ...],
-    index: torch.Tensor,
-    eps: float,
-) -> None:
+def _validate_contract(x: torch.Tensor, weight: torch.Tensor, tables: tuple[torch.Tensor, ...], index: torch.Tensor,
+                       eps: float) -> None:
     if x.ndim < 2:
         raise ValueError(f"x must have shape (..., sequence_length, hidden_size), got {tuple(x.shape)}.")
     if x.numel() == 0 or x.shape[-1] == 0:
@@ -203,12 +151,7 @@ def _row_addressable(table: torch.Tensor) -> torch.Tensor:
 
 
 def _fused_rmsnorm_modulate_impl(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    scale: torch.Tensor,
-    shift: torch.Tensor,
-    index: torch.Tensor,
-    eps: float,
+    x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, index: torch.Tensor, eps: float,
 ) -> torch.Tensor:
     _validate_contract(x, weight, (scale, shift), index, eps)
     _require_forward_only(x, weight, scale, shift)
@@ -216,40 +159,21 @@ def _fused_rmsnorm_modulate_impl(
 
     hidden_size = x.shape[-1]
     flat_x = x.reshape(-1, hidden_size).contiguous()
-    weight = weight.contiguous()
-    scale = _row_addressable(scale)
-    shift = _row_addressable(shift)
-    index = index.contiguous()
+    weight, index = weight.contiguous(), index.contiguous()
+    scale, shift = _row_addressable(scale), _row_addressable(shift)
     output = torch.empty_like(flat_x)
     block_size = _next_power_of_two(hidden_size)
     _rmsnorm_modulate_kernel[(flat_x.shape[0], )](
-        output,
-        flat_x,
-        weight,
-        scale,
-        shift,
-        index,
-        hidden_size,
-        index.numel(),
-        eps,
-        flat_x.stride(0),
-        scale.stride(0),
-        shift.stride(0),
-        BLOCK=block_size,
-        num_warps=_num_warps(block_size),
+        output, flat_x, weight, scale, shift, index, hidden_size, index.numel(), eps,
+        flat_x.stride(0), scale.stride(0), shift.stride(0),
+        BLOCK=block_size, num_warps=_num_warps(block_size),
     )
     return output.view_as(x)
 
 
 def _fused_residual_gate_rmsnorm_modulate_impl(
-    residual: torch.Tensor,
-    branch: torch.Tensor,
-    gate: torch.Tensor,
-    weight: torch.Tensor,
-    scale: torch.Tensor,
-    shift: torch.Tensor,
-    index: torch.Tensor,
-    eps: float,
+    residual: torch.Tensor, branch: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor,
+    shift: torch.Tensor, index: torch.Tensor, eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     _validate_residual_branch(residual, branch)
     _validate_contract(residual, weight, (gate, scale, shift), index, eps)
@@ -259,33 +183,16 @@ def _fused_residual_gate_rmsnorm_modulate_impl(
     hidden_size = residual.shape[-1]
     flat_residual = residual.reshape(-1, hidden_size).contiguous()
     flat_branch = branch.reshape(-1, hidden_size).contiguous()
-    weight = weight.contiguous()
-    gate = _row_addressable(gate)
-    scale = _row_addressable(scale)
-    shift = _row_addressable(shift)
-    index = index.contiguous()
+    weight, index = weight.contiguous(), index.contiguous()
+    gate, scale, shift = (_row_addressable(table) for table in (gate, scale, shift))
     hidden = torch.empty_like(flat_residual)
     modulated = torch.empty_like(flat_residual)
     block_size = _next_power_of_two(hidden_size)
     _residual_gate_rmsnorm_modulate_kernel[(flat_residual.shape[0], )](
-        hidden,
-        modulated,
-        flat_residual,
-        flat_branch,
-        gate,
-        weight,
-        scale,
-        shift,
-        index,
-        hidden_size,
-        index.numel(),
-        eps,
-        flat_residual.stride(0),
-        gate.stride(0),
-        scale.stride(0),
-        shift.stride(0),
-        BLOCK=block_size,
-        num_warps=_num_warps(block_size),
+        hidden, modulated, flat_residual, flat_branch, gate, weight, scale, shift, index,
+        hidden_size, index.numel(), eps,
+        flat_residual.stride(0), gate.stride(0), scale.stride(0), shift.stride(0),
+        BLOCK=block_size, num_warps=_num_warps(block_size),
     )
     return hidden.view_as(residual), modulated.view_as(residual)
 
@@ -294,84 +201,42 @@ def _fused_residual_gate_rmsnorm_modulate_impl(
 # public wrappers below keep their strict, actionable input validation; while
 # compiling, these custom-op boundaries avoid tracing into Triton's launcher
 # and let the surrounding H3 block remain one full graph.
-@torch.library.custom_op(
-    "fastvideo::_minimax_h3_rmsnorm_modulate",
-    mutates_args=(),
-    device_types="cuda",
-)
+@torch.library.custom_op("fastvideo::_minimax_h3_rmsnorm_modulate", mutates_args=(), device_types="cuda")
 def _fused_rmsnorm_modulate_op(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    scale: torch.Tensor,
-    shift: torch.Tensor,
-    index: torch.Tensor,
-    eps: float,
+    x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, index: torch.Tensor, eps: float,
 ) -> torch.Tensor:
     return _fused_rmsnorm_modulate_impl(x, weight, scale, shift, index, eps)
 
 
 @torch.library.register_fake("fastvideo::_minimax_h3_rmsnorm_modulate")
 def _fused_rmsnorm_modulate_fake(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    scale: torch.Tensor,
-    shift: torch.Tensor,
-    index: torch.Tensor,
-    eps: float,
+    x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, index: torch.Tensor, eps: float,
 ) -> torch.Tensor:
     del weight, scale, shift, index, eps
     return x.new_empty(x.shape)
 
 
 @torch.library.custom_op(
-    "fastvideo::_minimax_h3_residual_gate_rmsnorm_modulate",
-    mutates_args=(),
-    device_types="cuda",
+    "fastvideo::_minimax_h3_residual_gate_rmsnorm_modulate", mutates_args=(), device_types="cuda",
 )
 def _fused_residual_gate_rmsnorm_modulate_op(
-    residual: torch.Tensor,
-    branch: torch.Tensor,
-    gate: torch.Tensor,
-    weight: torch.Tensor,
-    scale: torch.Tensor,
-    shift: torch.Tensor,
-    index: torch.Tensor,
-    eps: float,
+    residual: torch.Tensor, branch: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor,
+    shift: torch.Tensor, index: torch.Tensor, eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return _fused_residual_gate_rmsnorm_modulate_impl(
-        residual,
-        branch,
-        gate,
-        weight,
-        scale,
-        shift,
-        index,
-        eps,
-    )
+    return _fused_residual_gate_rmsnorm_modulate_impl(residual, branch, gate, weight, scale, shift, index, eps)
 
 
 @torch.library.register_fake("fastvideo::_minimax_h3_residual_gate_rmsnorm_modulate")
 def _fused_residual_gate_rmsnorm_modulate_fake(
-    residual: torch.Tensor,
-    branch: torch.Tensor,
-    gate: torch.Tensor,
-    weight: torch.Tensor,
-    scale: torch.Tensor,
-    shift: torch.Tensor,
-    index: torch.Tensor,
-    eps: float,
+    residual: torch.Tensor, branch: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor,
+    shift: torch.Tensor, index: torch.Tensor, eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     del branch, gate, weight, scale, shift, index, eps
     return residual.new_empty(residual.shape), residual.new_empty(residual.shape)
 
 
 def fused_rmsnorm_modulate(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    scale: torch.Tensor,
-    shift: torch.Tensor,
-    index: torch.Tensor,
-    eps: float,
+    x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, index: torch.Tensor, eps: float,
 ) -> torch.Tensor:
     """Run RMSNorm and row-indexed modulation in one strict Triton kernel.
 
@@ -387,14 +252,8 @@ def fused_rmsnorm_modulate(
 
 
 def fused_residual_gate_rmsnorm_modulate(
-    residual: torch.Tensor,
-    branch: torch.Tensor,
-    gate: torch.Tensor,
-    weight: torch.Tensor,
-    scale: torch.Tensor,
-    shift: torch.Tensor,
-    index: torch.Tensor,
-    eps: float,
+    residual: torch.Tensor, branch: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor,
+    shift: torch.Tensor, index: torch.Tensor, eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fuse residual update, row-indexed gate, RMSNorm, and modulation.
 
@@ -404,22 +263,5 @@ def fused_residual_gate_rmsnorm_modulate(
     _require_forward_only(residual, branch, gate, weight, scale, shift)
     if torch.compiler.is_compiling():
         return torch.ops.fastvideo._minimax_h3_residual_gate_rmsnorm_modulate(
-            residual,
-            branch,
-            gate,
-            weight,
-            scale,
-            shift,
-            index,
-            eps,
-        )
-    return _fused_residual_gate_rmsnorm_modulate_impl(
-        residual,
-        branch,
-        gate,
-        weight,
-        scale,
-        shift,
-        index,
-        eps,
-    )
+            residual, branch, gate, weight, scale, shift, index, eps)
+    return _fused_residual_gate_rmsnorm_modulate_impl(residual, branch, gate, weight, scale, shift, index, eps)

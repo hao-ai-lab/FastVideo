@@ -7,13 +7,11 @@ Reference: https://arxiv.org/pdf/2104.09864.pdf
 
 import torch
 import torch.nn as nn
-from einops import rearrange, repeat
+from einops import rearrange
 
 
 def broadcast(tensors: list[torch.Tensor], dim: int = -1) -> torch.Tensor:
-    """
-    Broadcast and concatenate tensors along a dimension.
-    """
+    """Broadcast and concatenate tensors along a dimension."""
     num_tensors = len(tensors)
     shape_lens = set(len(t.shape) for t in tensors)
     assert len(shape_lens) == 1, "tensors must all have the same number of dimensions"
@@ -36,9 +34,7 @@ def broadcast(tensors: list[torch.Tensor], dim: int = -1) -> torch.Tensor:
 
 
 def rotate_half(x: torch.Tensor) -> torch.Tensor:
-    """
-    Rotate half the hidden dims of the input.
-    """
+    """Map each consecutive pair (a, b) of the last dimension to (-b, a)."""
     x = rearrange(x, "... (d r) -> ... d r", r=2)
     x1, x2 = x.unbind(dim=-1)
     x = torch.stack((-x2, x1), dim=-1)
@@ -46,154 +42,50 @@ def rotate_half(x: torch.Tensor) -> torch.Tensor:
 
 
 class RotaryPositionalEmbedding3D(nn.Module):
-    """
-    3D Rotary Positional Embedding for video transformers.
-    
-    Splits the head dimension across temporal, height, and width dimensions,
-    computing separate rotary embeddings for each and concatenating them.
-    """
+    """Splits the head dimension across temporal, height and width, with separate rotary embeddings for each."""
 
-    def __init__(
-        self,
-        head_dim: int,
-        base: float = 10000.0,
-    ):
-        """
-        Args:
-            head_dim: Dimension of each attention head
-            base: Base value for exponential frequency
-        """
+    def __init__(self, head_dim: int, base: float = 10000.0):
         super().__init__()
         self.head_dim = head_dim
         assert self.head_dim % 8 == 0, "head_dim must be a multiple of 8 for 3D RoPE"
         self.base = base
-
-        # Cache for precomputed frequencies
         self.freqs_dict: dict[tuple, torch.Tensor] = {}
 
     def register_grid_size(self, grid_size: tuple[int, int, int]) -> None:
-        """
-        Precompute and register frequencies for a given grid size.
-        
-        Args:
-            grid_size: (T, H, W) tuple of grid dimensions
-        """
+        """Precompute and cache frequencies for a (T, H, W) grid."""
         if grid_size not in self.freqs_dict:
             self.freqs_dict[grid_size] = self.precompute_freqs_3d(grid_size)
 
+    def _axis_freqs(self, length: int, dim: int) -> torch.Tensor:
+        inv_freq = 1.0 / (self.base**(torch.arange(0, dim, 2)[:(dim // 2)].float() / dim))
+        freqs = torch.einsum("..., f -> ... f", torch.arange(length, dtype=torch.float32), inv_freq)
+        return freqs.repeat_interleave(2, dim=-1)  # Duplicate for complex pair representation
+
     def precompute_freqs_3d(self, grid_size: tuple[int, int, int]) -> torch.Tensor:
-        """
-        Precompute 3D rotary frequencies.
-        
-        Args:
-            grid_size: (num_frames, height, width)
-            
-        Returns:
-            freqs: [T*H*W, head_dim] tensor of frequencies
-        """
+        """Return the [T*H*W, head_dim] frequencies of a (T, H, W) grid."""
         num_frames, height, width = grid_size
-
-        # Split head_dim across 3 dimensions
         # Temporal gets the remainder to ensure exact division
-        dim_t = self.head_dim - 4 * (self.head_dim // 6)
-        dim_h = 2 * (self.head_dim // 6)
-        dim_w = 2 * (self.head_dim // 6)
+        dim_hw = 2 * (self.head_dim // 6)
+        freqs = broadcast([
+            self._axis_freqs(num_frames, self.head_dim - 2 * dim_hw)[:, None, None, :],
+            self._axis_freqs(height, dim_hw)[None, :, None, :],
+            self._axis_freqs(width, dim_hw)[None, None, :, :],
+        ])
+        return freqs.flatten(0, 2)
 
-        # Compute frequency bands for each dimension
-        freqs_t = 1.0 / (self.base**(torch.arange(0, dim_t, 2)[:(dim_t // 2)].float() / dim_t))
-        freqs_h = 1.0 / (self.base**(torch.arange(0, dim_h, 2)[:(dim_h // 2)].float() / dim_h))
-        freqs_w = 1.0 / (self.base**(torch.arange(0, dim_w, 2)[:(dim_w // 2)].float() / dim_w))
-
-        # Create position grids
-        grid_t = torch.arange(num_frames, dtype=torch.float32)
-        grid_h = torch.arange(height, dtype=torch.float32)
-        grid_w = torch.arange(width, dtype=torch.float32)
-
-        # Compute frequencies for each position
-        freqs_t = torch.einsum("..., f -> ... f", grid_t, freqs_t)
-        freqs_h = torch.einsum("..., f -> ... f", grid_h, freqs_h)
-        freqs_w = torch.einsum("..., f -> ... f", grid_w, freqs_w)
-
-        # Duplicate for complex pair representation
-        freqs_t = repeat(freqs_t, "... n -> ... (n r)", r=2)
-        freqs_h = repeat(freqs_h, "... n -> ... (n r)", r=2)
-        freqs_w = repeat(freqs_w, "... n -> ... (n r)", r=2)
-
-        # Broadcast and concatenate across all 3 dimensions
-        freqs = broadcast(
-            [
-                freqs_t[:, None, None, :],  # [T, 1, 1, dim_t]
-                freqs_h[None, :, None, :],  # [1, H, 1, dim_h]
-                freqs_w[None, None, :, :],  # [1, 1, W, dim_w]
-            ],
-            dim=-1,
-        )
-
-        # Flatten spatial dimensions: [T, H, W, head_dim] -> [T*H*W, head_dim]
-        freqs = rearrange(freqs, "T H W D -> (T H W) D")
-
-        return freqs
-
-    def forward(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        grid_size: tuple[int, int, int],
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        Apply 3D rotary positional embedding to queries and keys.
-        
-        Args:
-            q: Query tensor [B, num_heads, seq_len, head_dim]
-            k: Key tensor [B, num_heads, seq_len, head_dim]
-            grid_size: (T, H, W) tuple of grid dimensions
-            
-        Returns:
-            (q_rotated, k_rotated): Rotated query and key tensors
-        """
-        # Register grid size if not cached
-        if grid_size not in self.freqs_dict:
-            self.register_grid_size(grid_size)
-
-        # Get cached frequencies
-        freqs_cis = self.freqs_dict[grid_size].to(q.device)
-
-        # Cast to float32 for precision
+    def forward(self, q: torch.Tensor, k: torch.Tensor, grid_size: tuple[int, int,
+                                                                         int]) -> tuple[torch.Tensor, torch.Tensor]:
+        """Rotate ``q`` and ``k``, each [B, num_heads, T*H*W, head_dim], in float32."""
+        self.register_grid_size(grid_size)
+        freqs = self.freqs_dict[grid_size].to(q.device).float()
+        cos, sin = freqs.cos()[None, None], freqs.sin()[None, None]
         q_, k_ = q.float(), k.float()
-        freqs_cis = freqs_cis.float()
-
-        # Compute cos and sin
-        cos = freqs_cis.cos()
-        sin = freqs_cis.sin()
-
-        # Reshape for broadcasting: [1, 1, seq_len, head_dim]
-        cos = rearrange(cos, "n d -> 1 1 n d")
-        sin = rearrange(sin, "n d -> 1 1 n d")
-
-        # Apply rotation
         q_ = (q_ * cos) + (rotate_half(q_) * sin)
         k_ = (k_ * cos) + (rotate_half(k_) * sin)
-
-        # Cast back to original dtype
         return q_.type_as(q), k_.type_as(k)
 
 
-def apply_rotary_emb_3d(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    rope_module: RotaryPositionalEmbedding3D,
-    grid_size: tuple[int, int, int],
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    Convenience function to apply 3D RoPE.
-    
-    Args:
-        q: Query tensor [B, num_heads, seq_len, head_dim]
-        k: Key tensor [B, num_heads, seq_len, head_dim]
-        rope_module: RotaryPositionalEmbedding3D module
-        grid_size: (T, H, W) grid dimensions
-        
-    Returns:
-        (q_rotated, k_rotated): Rotated tensors
-    """
+def apply_rotary_emb_3d(q: torch.Tensor, k: torch.Tensor, rope_module: RotaryPositionalEmbedding3D,
+                        grid_size: tuple[int, int, int]) -> tuple[torch.Tensor, torch.Tensor]:
+    """Convenience function to apply 3D RoPE."""
     return rope_module(q, k, grid_size)

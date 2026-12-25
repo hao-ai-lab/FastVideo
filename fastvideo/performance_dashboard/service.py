@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pure data transforms for the local performance dashboard.
 
-The functions in this module operate on normalized records from
-``fastvideo/tests/performance/compare_baseline.py``. They intentionally avoid
-network and FastAPI concerns so they can be tested with in-memory fixtures.
+They operate on normalized records from ``fastvideo/tests/performance/compare_baseline.py``
+and intentionally avoid network and FastAPI concerns.
 """
 
 from __future__ import annotations
@@ -31,16 +30,11 @@ COMPARISON_COHORT_KEYS = (
 def parse_timestamp(value: Any) -> datetime | None:
     if not value:
         return None
-    if isinstance(value, datetime):
-        ts = value
-    else:
-        try:
-            ts = datetime.fromisoformat(str(value))
-        except ValueError:
-            return None
-    if ts.tzinfo is None:
-        return ts.replace(tzinfo=timezone.utc)
-    return ts.astimezone(timezone.utc)
+    try:
+        ts = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts.astimezone(timezone.utc)
 
 
 def record_sort_key(record: Record) -> tuple[datetime, str]:
@@ -77,21 +71,15 @@ def record_metadata(record: Record) -> Record:
     return {
         "run_source": record_run_source(record),
         "baseline_eligible": is_baseline_eligible_record(record),
-        "branch": record.get("branch") or "",
-        "pr_number": record.get("pr_number") or "",
-        "test_scope": record.get("test_scope") or "",
-        "build_url": record.get("build_url") or "",
-        "build_id": record.get("build_id") or "",
-        "job_id": record.get("job_id") or "",
+        **{
+            key: record.get(key) or ""
+            for key in ("branch", "pr_number", "test_scope", "build_url", "build_id", "job_id")
+        },
     }
 
 
 def _cohort_metadata_value(value: Any) -> Any:
-    if value is None:
-        return ""
-    if isinstance(value, str) and not value.strip():
-        return ""
-    return value
+    return "" if value is None or (isinstance(value, str) and not value.strip()) else value
 
 
 def _cohort_key_value(value: Any) -> str:
@@ -107,17 +95,14 @@ def _record_has_complete_v2_identity(record: Record) -> bool:
 
 
 def _record_uses_v2_identity(record: Record) -> bool:
-    if str(record.get("result_schema_version") or "") in ("2", "2.0"):
-        return True
-    return any(key in record for key in COMPARISON_COHORT_KEYS)
+    return (str(record.get("result_schema_version") or "") in ("2", "2.0")
+            or any(key in record for key in COMPARISON_COHORT_KEYS))
 
 
 def comparison_cohort_kind(record: Record) -> str:
     if _record_has_complete_v2_identity(record):
         return "v2"
-    if _record_uses_v2_identity(record):
-        return "invalid_v2"
-    return "legacy_v1"
+    return "invalid_v2" if _record_uses_v2_identity(record) else "legacy_v1"
 
 
 def record_dashboard_metadata(record: Record) -> Record:
@@ -134,12 +119,7 @@ def comparison_cohort_key(record: Record) -> CohortKey:
     cohort_kind = comparison_cohort_kind(record)
     if cohort_kind == "v2":
         return ("v2", *(_cohort_key_value(record.get(key)) for key in COMPARISON_COHORT_KEYS))
-    return (
-        cohort_kind,
-        str(record.get("model_id") or "unknown"),
-        str(record.get("gpu_type") or "unknown"),
-        *(_cohort_key_value(record.get(key)) for key in COMPARISON_COHORT_KEYS),
-    )
+    return (cohort_kind, *comparison_sort_key(record))
 
 
 def group_by_comparison_cohort(records: list[Record]) -> dict[CohortKey, list[Record]]:
@@ -162,11 +142,18 @@ def latest_row_sort_key(row: Record) -> tuple[Any, ...]:
 
 
 def baseline_value(records: list[Record], metric_key: str) -> float | None:
-    values = [safe_float(record.get(metric_key)) for record in records]
-    values = [value for value in values if value is not None]
-    if not values:
-        return None
-    return float(statistics.median(values))
+    values = [value for record in records if (value := safe_float(record.get(metric_key))) is not None]
+    return float(statistics.median(values)) if values else None
+
+
+def _record_fields(record: Record) -> Record:
+    return {
+        "timestamp": record.get("timestamp"),
+        "commit_sha": record.get("commit_sha"),
+        **record_metadata(record),
+        **record_comparison_metadata(record),
+        **record_dashboard_metadata(record),
+    }
 
 
 def build_latest_summary(records: list[Record],
@@ -175,28 +162,23 @@ def build_latest_summary(records: list[Record],
                          run_source: str | None = None) -> list[Record]:
     rows: list[Record] = []
     for group in group_by_comparison_cohort(records).values():
-        latest_candidates = group
-        if run_source:
-            latest_candidates = [record for record in group if record_run_source(record) == run_source]
-        if not latest_candidates:
+        candidates = [record for record in group if not run_source or record_run_source(record) == run_source]
+        if not candidates:
             continue
 
-        latest = latest_candidates[-1]
-        model_id = str(latest.get("model_id") or "unknown")
-        gpu_type = str(latest.get("gpu_type") or "unknown")
+        latest = candidates[-1]
         latest_index = next(index for index, record in enumerate(group) if record is latest)
         baseline_pool = [
             record for record in group[:latest_index]
             if record.get("success", True) and is_baseline_eligible_record(record)
         ]
         baseline_records = baseline_pool[-baseline_window:]
-        metric_policies = resolve_metric_policies(latest.get("regression_thresholds"))
 
         metrics: dict[str, Record] = {}
         regressions: list[float] = []
         failing_metrics: list[str] = []
         threshold_exceeded_metrics: list[str] = []
-        for policy in metric_policies:
+        for policy in resolve_metric_policies(latest.get("regression_thresholds")):
             current = safe_float(latest.get(policy.key))
             baseline = baseline_value(baseline_records, policy.key)
             delta = None
@@ -224,25 +206,18 @@ def build_latest_summary(records: list[Record],
             if delta is not None and delta.regressed:
                 failing_metrics.append(policy.key)
 
-        worst_regression = max(regressions) if regressions else None
         success = bool(latest.get("success", True))
-        status = "pass" if success else "fail"
-
         rows.append({
-            "model_id": model_id,
-            "gpu_type": gpu_type,
-            "timestamp": latest.get("timestamp"),
-            "commit_sha": latest.get("commit_sha"),
-            **record_metadata(latest),
-            **record_comparison_metadata(latest),
-            **record_dashboard_metadata(latest),
+            "model_id": str(latest.get("model_id") or "unknown"),
+            "gpu_type": str(latest.get("gpu_type") or "unknown"),
+            **_record_fields(latest),
             "success": success,
             "baseline_n": len(baseline_records),
-            "worst_regression_pct": worst_regression,
+            "worst_regression_pct": max(regressions) if regressions else None,
             "threshold_exceeded_metrics": threshold_exceeded_metrics,
             "failing_metrics": failing_metrics,
             "computed_regression_status": "fail" if failing_metrics else "pass",
-            "status": status,
+            "status": "pass" if success else "fail",
             "metrics": metrics,
         })
 
@@ -253,29 +228,20 @@ def build_trends(records: list[Record]) -> list[Record]:
     trends: list[Record] = []
     for group in group_by_comparison_cohort(records).values():
         latest = group[-1]
-        model_id = str(latest.get("model_id") or "unknown")
-        gpu_type = str(latest.get("gpu_type") or "unknown")
-        points = []
-        for record in group:
-            metric_policies = resolve_metric_policies(record.get("regression_thresholds"))
-            point = {
-                "timestamp": record.get("timestamp"),
-                "commit_sha": record.get("commit_sha"),
-                **record_metadata(record),
-                **record_comparison_metadata(record),
-                **record_dashboard_metadata(record),
+        trends.append({
+            "model_id":
+            str(latest.get("model_id") or "unknown"),
+            "gpu_type":
+            str(latest.get("gpu_type") or "unknown"),
+            **record_comparison_metadata(latest),
+            **record_dashboard_metadata(latest),
+            "points": [{
+                **_record_fields(record),
                 "success": bool(record.get("success", True)),
                 "metrics": {
                     policy.key: safe_float(record.get(policy.key))
-                    for policy in metric_policies
+                    for policy in resolve_metric_policies(record.get("regression_thresholds"))
                 },
-            }
-            points.append(point)
-        trends.append({
-            "model_id": model_id,
-            "gpu_type": gpu_type,
-            **record_comparison_metadata(latest),
-            **record_dashboard_metadata(latest),
-            "points": points,
+            } for record in group],
         })
     return sorted(trends, key=comparison_sort_key)

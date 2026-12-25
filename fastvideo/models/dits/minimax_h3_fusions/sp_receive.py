@@ -6,8 +6,8 @@ import triton.language as tl
 
 from fastvideo.distributed.async_collectives import PeerSlices
 
-from .value_quant import _left_four
-from .swiglu_quant import _rcp
+from .value_quant import _aten_sum, _sage_rows, _sage_scale_index, _sage_tokens
+
 
 @triton.jit
 def _receive_all(Payload, Scale, Inverse, Valid, Out, Pool, Codes, Scales, QCodes, QScales, ROWS: tl.constexpr,
@@ -45,47 +45,13 @@ def _receive_all(Payload, Scale, Inverse, Valid, Out, Pool, Codes, Scales, QCode
             tl.store(Out + (projection * S + token[:, None]) * H * D + col[None, :], x, store_mask)
         acc = acc + x
         if projection == 2:
-            maximum = tl.max(tl.abs(x), 0)
-            sf = (maximum * (1.0 / 6.0)).to(tl.float8e4nv)
-            inverse = tl.where(sf.to(tl.float32) == 0, 0, _rcp(sf.to(tl.float32)))
-            scaled = x * inverse[None, :]
-            pair = tl.trans(tl.reshape(scaled, (8, 2, BLOCK)), (0, 2, 1))
-            lo, hi = tl.split(pair)
-            codes = tl.inline_asm_elementwise('''{
-                .reg .b8 q;
-                cvt.rn.satfinite.e2m1x2.f32 q, $1, $2;
-                mov.b32 $0, {q,q,q,q};
-            }''',
-                                              constraints='=r,f,f',
-                                              args=[hi, lo],
-                                              dtype=tl.uint8,
-                                              is_pure=True,
-                                              pack=1)
-            qrow = tl.arange(0, 8)
-            offset = (col[None, :] * (S // 2) + tile * 32 + i * 8 + qrow[:, None])
+            codes, sf = _sage_tokens(x, BLOCK)
+            offset = col[None, :] * (S // 2) + tile * 32 + i * 8 + tl.arange(0, 8)[:, None]
             tl.store(Codes + offset, codes, col[None, :] < H * D)
-            group = tile * 4 + i
-            dim = col % D
-            offset = (head * D * (S // 16) + (dim // 64) * 64 * (S // 16) + (group // 4) * 256 + group % 4 +
-                      (dim % 64 // 16) * 4 + (dim % 16) * 16)
+            offset = head * D * (S // 16) + _sage_scale_index(col % D, tile * 4 + i, S)
             tl.store(Scales + offset, sf, col < H * D)
         elif projection == 0:
-            groups = tl.reshape(x, (16, BLOCK // 16, 16))
-            maximum = tl.max(tl.abs(groups), 2)
-            sf = (maximum * (1.0 / 6.0)).to(tl.float8e4nv)
-            inverse = tl.where(sf.to(tl.float32) == 0, 0, _rcp(sf.to(tl.float32)))
-            quant = tl.reshape(groups * inverse[:, :, None], (16, BLOCK // 2, 2))
-            lo, hi = tl.split(quant)
-            packed_q = tl.inline_asm_elementwise('''{
-                .reg .b8 q;
-                cvt.rn.satfinite.e2m1x2.f32 q, $1, $2;
-                mov.b32 $0, {q,q,q,q};
-            }''',
-                                                 constraints='=r,f,f',
-                                                 args=[hi, lo],
-                                                 dtype=tl.uint8,
-                                                 is_pure=True,
-                                                 pack=1)
+            packed_q, sf = _sage_rows(x, 16, BLOCK)
             qrow = token - START
             qseq: tl.constexpr = S - START
             qcol = tl.program_id(0) * (BLOCK // 2) + tl.arange(0, BLOCK // 2)
@@ -94,18 +60,10 @@ def _receive_all(Payload, Scale, Inverse, Valid, Out, Pool, Codes, Scales, QCode
                      (qrow[:, None] >= 0) & (qcol[None, :] < H * D // 2))
             group = tl.program_id(0) * (BLOCK // 16) + tl.arange(0, BLOCK // 16)
             qhead, qdim = group // (D // 16), group % (D // 16)
-            offset = ((qrow[:, None] // 64) * 512 + (qdim[None, :] // 4) * 256 + qdim[None, :] % 4 +
-                      (qrow[:, None] % 64 // 16) * 4 + (qrow[:, None] % 16) * 16)
-            tl.store(QScales + qhead[None, :] * qseq * (D // 16) + offset, sf,
-                     (qrow[:, None] >= 0) & (group[None, :] < H * D // 16))
-    even, odd = tl.split(tl.reshape(tl.trans(acc), (BLOCK, 4, 2, 2)))
-    y0, y2 = tl.split(even)
-    y1, y3 = tl.split(odd)
-    y0, y1 = _left_four(y0, BLOCK), _left_four(y1, BLOCK)
-    y2, y3 = _left_four(y2, BLOCK), _left_four(y3, BLOCK)
-    total = (y0 + y2) + (y1 + y3)
+            offset = qhead[None, :] * qseq * (D // 16) + _sage_scale_index(qrow[:, None], qdim[None, :], D)
+            tl.store(QScales + offset, sf, (qrow[:, None] >= 0) & (group[None, :] < H * D // 16))
     count = tl.load(Valid + tile).to(tl.float32)
-    mean = tl.div_rn(total, count)
+    mean = tl.div_rn(_aten_sum(acc, BLOCK), count)
     tl.store(Pool + (projection * (S // 64) + tile) * H * D + col, mean, col < H * D)
 
 
@@ -132,13 +90,13 @@ def unpack_pool_quantize_fp8(
     """
     pair = payload if isinstance(payload, PeerSlices) else None
     payload = pair.template if pair is not None else payload
-    start, block = query_start, 256
-    _, _, rows, heads, dim = payload.shape
+    start, block, seq = query_start, 256, inverse.numel()
+    _, projections, rows, heads, dim = payload.shape
     assert payload.dtype == torch.float8_e4m3fn and scale.dtype == torch.float32
-    assert payload.shape[1] == 3 and dim == 128 and output.dtype == torch.bfloat16
-    assert inverse.numel() % 128 == 0 and 0 <= start < inverse.numel() and start % 128 == 0
-    assert output.shape == (3, inverse.numel(), heads, dim) and scale.shape == payload.shape[:-1]
-    assert valid.shape == (inverse.numel() // 64,)
+    assert projections == 3 and dim == 128 and output.dtype == torch.bfloat16
+    assert seq % 128 == 0 and 0 <= start < seq and start % 128 == 0
+    assert output.shape == (3, seq, heads, dim) and scale.shape == payload.shape[:-1]
+    assert valid.shape == (seq // 64,)
     assert all(t.is_contiguous() for t in (payload, scale, inverse, valid, output))
     assert inverse.dtype in (torch.int32, torch.int64) and valid.dtype in (torch.int32, torch.int64)
     assert all(t.device == payload.device for t in (scale, inverse, valid, output))
@@ -151,7 +109,6 @@ def unpack_pool_quantize_fp8(
                 or prefix_output.shape[2:] != (heads, dim) or prefix_output.dtype != torch.bfloat16
                 or prefix_output.device != payload.device or not prefix_output.is_contiguous()):
             raise ValueError("Prefix values require a tile inverse and contiguous BF16 [1, valid, heads, 128] output")
-    seq = inverse.numel()
     if query_rows is not None and not 0 <= query_rows <= seq:
         raise ValueError("BF16 query rows must lie within the tile sequence")
     pool = torch.empty((3, seq // 64, heads, dim), device=payload.device, dtype=torch.float32)
@@ -159,11 +116,11 @@ def unpack_pool_quantize_fp8(
     scales = torch.empty((1, heads, dim, seq // 16), device=payload.device, dtype=torch.float8_e4m3fn)
     qcodes = torch.empty((1, heads, seq - start, dim // 2), device=payload.device, dtype=torch.uint8)
     qscales = torch.empty((1, heads, seq - start, dim // 16), device=payload.device, dtype=torch.float8_e4m3fn)
+    local, remote, rank = (payload, payload, 0) if pair is None else (pair.local, pair.remote, pair.rank)
     _receive_all[(triton.cdiv(heads * dim, block), seq // 64, 3)](
-        pair.local if pair is not None else payload, scale, inverse, valid, output, pool, codes, scales, qcodes, qscales,
-        rows, seq, heads, dim, block, start, Remote=pair.remote if pair is not None else payload,
-        PAIR=pair is not None, RANK=pair.rank if pair is not None else 0,
-        QUERY_ROWS=-1 if query_rows is None else query_rows, PrefixOut=prefix_output, PrefixInverse=prefix_inverse,
-        PREFIX_VALUES=prefix_values is not None, STORE_KEYS=store_keys, num_warps=4,
+        local, scale, inverse, valid, output, pool, codes, scales, qcodes, qscales, rows, seq, heads, dim, block, start,
+        Remote=remote, PAIR=pair is not None, RANK=rank, QUERY_ROWS=-1 if query_rows is None else query_rows,
+        PrefixOut=prefix_output, PrefixInverse=prefix_inverse, PREFIX_VALUES=prefix_values is not None,
+        STORE_KEYS=store_keys, num_warps=4,
     )
     return pool.permute(0, 2, 1, 3), (codes, scales), (qcodes, qscales)

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import json
 import math
@@ -70,43 +71,37 @@ _MINIMAX_H3_EXACT_KERNEL_NAMES = frozenset({"rope", "modulate", "swiglu"})
 _MINIMAX_H3_MK_MODE = "mk"
 
 
-def _enabled_minimax_h3_fusions(value: str | None = None) -> frozenset[str]:
-    """Parse the independently switchable inference fusion set."""
-    raw = envs.FASTVIDEO_MINIMAX_H3_FUSIONS.get() if value is None else value
+def _parse_kernel_names(raw: str, names: frozenset[str], label: str, tier: str | None = None) -> frozenset[str]:
     normalized = raw.strip().lower()
     if normalized in {"", "0", "none"}:
         return frozenset()
     if normalized in {"1", "all"}:
-        return _MINIMAX_H3_FUSION_NAMES
-    if normalized == _MINIMAX_H3_MK_MODE:
+        return names
+    if tier is not None and normalized == tier:
         # ``mk`` is a whole-tier mode: every fusion is on, and each fused call
         # site dispatches to the MotionKernel kernel instead of the Sol one.
-        return _MINIMAX_H3_FUSION_NAMES | {_MINIMAX_H3_MK_MODE}
+        return names | {tier}
     enabled = frozenset(item.strip() for item in normalized.split(",") if item.strip())
-    if _MINIMAX_H3_MK_MODE in enabled:
-        raise ValueError(f"'{_MINIMAX_H3_MK_MODE}' is a whole-tier mode and cannot be combined with individual "
-                         f"fusions: {sorted(enabled - {_MINIMAX_H3_MK_MODE})}")
-    unknown = enabled - _MINIMAX_H3_FUSION_NAMES
+    if tier is not None and tier in enabled:
+        raise ValueError(f"'{tier}' is a whole-tier mode and cannot be combined with individual "
+                         f"fusions: {sorted(enabled - {tier})}")
+    unknown = enabled - names
     if unknown:
-        supported = ",".join(sorted(_MINIMAX_H3_FUSION_NAMES))
-        raise ValueError(f"Unknown MiniMax H3 fusion(s) {sorted(unknown)}; expected a subset of {supported}.")
+        raise ValueError(f"Unknown MiniMax H3 {label} {sorted(unknown)}; "
+                         f"expected a subset of {','.join(sorted(names))}.")
     return enabled
+
+
+def _enabled_minimax_h3_fusions(value: str | None = None) -> frozenset[str]:
+    """Parse the independently switchable inference fusion set."""
+    return _parse_kernel_names(envs.FASTVIDEO_MINIMAX_H3_FUSIONS.get() if value is None else value,
+                               _MINIMAX_H3_FUSION_NAMES, "fusion(s)", _MINIMAX_H3_MK_MODE)
 
 
 def _enabled_minimax_h3_exact_kernels(value: str | None = None) -> frozenset[str]:
     """Parse the bit-exact kernel set (``FASTVIDEO_MINIMAX_H3_EXACT_KERNELS``)."""
-    raw = envs.FASTVIDEO_MINIMAX_H3_EXACT_KERNELS.get() if value is None else value
-    normalized = raw.strip().lower()
-    if normalized in {"", "0", "none"}:
-        return frozenset()
-    if normalized in {"1", "all"}:
-        return _MINIMAX_H3_EXACT_KERNEL_NAMES
-    enabled = frozenset(item.strip() for item in normalized.split(",") if item.strip())
-    unknown = enabled - _MINIMAX_H3_EXACT_KERNEL_NAMES
-    if unknown:
-        supported = ",".join(sorted(_MINIMAX_H3_EXACT_KERNEL_NAMES))
-        raise ValueError(f"Unknown MiniMax H3 exact kernel(s) {sorted(unknown)}; expected a subset of {supported}.")
-    return enabled
+    return _parse_kernel_names(envs.FASTVIDEO_MINIMAX_H3_EXACT_KERNELS.get() if value is None else value,
+                               _MINIMAX_H3_EXACT_KERNEL_NAMES, "exact kernel(s)")
 
 
 def _can_run_minimax_h3_fusion(tensor: torch.Tensor) -> bool:
@@ -117,6 +112,48 @@ def _can_run_minimax_h3_fusion(tensor: torch.Tensor) -> bool:
     hitting the strict wrappers' hard RuntimeError mid-forward.
     """
     return HAVE_TRITON and tensor.is_cuda and not torch.is_grad_enabled()
+
+
+def _eager_inference() -> bool:
+    return not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+
+
+def _sp_world_size() -> int:
+    return get_sp_world_size() if model_parallel_is_initialized() else 1
+
+
+def _shard(tensor: torch.Tensor, dim: int) -> torch.Tensor:
+    return sequence_model_parallel_shard(tensor, dim=dim)[0]
+
+
+def _linear(in_features: int, out_features: int, quant_config: QuantizationConfig | None, prefix: str,
+            bias: bool = False) -> ReplicatedLinear:
+    return ReplicatedLinear(in_features, out_features, bias=bias, quant_config=quant_config, prefix=prefix)
+
+
+def _inv_freq(rope_freq_dim: int, rope_theta: float, device: torch.device | None = None) -> torch.Tensor:
+    return 1.0 / (rope_theta**(torch.arange(0, 2 * rope_freq_dim, 2, device=device, dtype=torch.float32) /
+                               (2 * rope_freq_dim)))
+
+
+def _eager_modulate(normed: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor,
+                    indices: torch.Tensor) -> torch.Tensor:
+    return normed * (1.0 + scale.index_select(0, indices)) + shift.index_select(0, indices)
+
+
+def _prequantized_input_scale(layer: nn.Module, activation: torch.Tensor, width_multiple: int) -> torch.Tensor | None:
+    """NVFP4 activation scale known before the forward, or None when ordinary preparation is needed."""
+    method = getattr(layer, "quant_method", None)
+    if (type(method) is not NVFP4QuantizeMethod or not method.wants_prequantized_input()
+            or activation.dtype != torch.bfloat16 or activation.shape[-1] % width_multiple
+            or torch.cuda.get_device_capability(activation.device)[0] < 10):
+        return None
+    scale = method._static_activation_global_sf()
+    if scale is None:
+        scale = getattr(layer, "_nvfp4_input_global_sf", None)
+    if scale is None and not method._dynamic_activation_scale():
+        scale = method.x_global_sf
+    return scale
 
 
 def _wants_prequantized_linear(linear: nn.Module) -> bool:
@@ -143,9 +180,7 @@ class MiniMaxH3RotaryPosEmbed(nn.Module):
 
     def __init__(self, rope_freq_dim: int, rope_theta: float) -> None:
         super().__init__()
-        inv_freq = 1.0 / (rope_theta**(torch.arange(0, 2 * rope_freq_dim, 2, dtype=torch.float32) /
-                                       (2 * rope_freq_dim)))
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self.register_buffer("inv_freq", _inv_freq(rope_freq_dim, rope_theta), persistent=False)
 
     def forward(self, position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Build rotary tensors on the device that owns the packed positions."""
@@ -164,33 +199,13 @@ class MiniMaxH3FeedForward(nn.Module):
     """Bias-free H3 SwiGLU with value-first packed halves."""
 
     def __init__(
-        self,
-        hidden_size: int,
-        ffn_dim: int,
-        quant_config: QuantizationConfig | None = None,
-        prefix: str = "",
-        fuse_swiglu: bool = False,
-        exact_swiglu: bool = False,
-        mk_swiglu: bool = False,
+        self, hidden_size: int, ffn_dim: int, quant_config: QuantizationConfig | None = None, prefix: str = "",
+        fuse_swiglu: bool = False, exact_swiglu: bool = False, mk_swiglu: bool = False,
     ) -> None:
         super().__init__()
-        self.fc_in = ReplicatedLinear(
-            hidden_size,
-            2 * ffn_dim,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.fc_in",
-        )
-        self.fc_out = ReplicatedLinear(
-            ffn_dim,
-            hidden_size,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.fc_out",
-        )
-        self.fuse_swiglu = fuse_swiglu
-        self.exact_swiglu = exact_swiglu
-        self.mk_swiglu = mk_swiglu
+        self.fc_in = _linear(hidden_size, 2 * ffn_dim, quant_config, f"{prefix}.fc_in")
+        self.fc_out = _linear(ffn_dim, hidden_size, quant_config, f"{prefix}.fc_out")
+        self.fuse_swiglu, self.exact_swiglu, self.mk_swiglu = fuse_swiglu, exact_swiglu, mk_swiglu
         self.use_mxfp8 = isinstance(self.fc_in.quant_method, MXFP8QuantizeMethod) and isinstance(
             self.fc_out.quant_method, MXFP8QuantizeMethod)
         # Inference-only token chunking: the 2 * ffn_dim intermediate is ~5.3x the block input
@@ -199,8 +214,7 @@ class MiniMaxH3FeedForward(nn.Module):
 
     def _should_chunk(self, hidden_states: torch.Tensor) -> bool:
         tokens = hidden_states.shape[-2] if hidden_states.dim() > 1 else 0
-        return bool(self.chunk_tokens and tokens > self.chunk_tokens and not torch.is_grad_enabled()
-                    and not torch.compiler.is_compiling()
+        return bool(self.chunk_tokens and tokens > self.chunk_tokens and _eager_inference()
                     and hidden_states.numel() == tokens * hidden_states.shape[-1])
 
     def forward(self, hidden_states: torch.Tensor,
@@ -231,15 +245,13 @@ class MiniMaxH3FeedForward(nn.Module):
         if pre_quantized is None:
             hidden_states, _ = self.fc_in(hidden_states)
         else:
-            hidden_states = self.fc_in.quant_method.apply(
-                self.fc_in, hidden_states, self.fc_in.bias, pre_quantized=pre_quantized,
-            )
-        if (self.fuse_swiglu and _can_run_minimax_h3_fusion(hidden_states)
-                and not torch.compiler.is_compiling()):
-            quantized = self._quantized_swiglu_output(hidden_states)
-            if quantized is not None:
-                return quantized
+            hidden_states = self.fc_in.quant_method.apply(self.fc_in, hidden_states, self.fc_in.bias,
+                                                          pre_quantized=pre_quantized)
         if self.fuse_swiglu and _can_run_minimax_h3_fusion(hidden_states):
+            if not torch.compiler.is_compiling():
+                quantized = self._quantized_swiglu_output(hidden_states)
+                if quantized is not None:
+                    return quantized
             if self.mk_swiglu and mk_kernels.HAVE_TRITON and not torch.compiler.is_compiling():
                 hidden_states = mk_kernels.swiglu(hidden_states)
             else:
@@ -254,121 +266,59 @@ class MiniMaxH3FeedForward(nn.Module):
 
     def input_quantization_scale(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         """Static scale for a fused producer, or None when ordinary preparation is needed."""
-        method = getattr(self.fc_in, "quant_method", None)
-        if (self.chunk_tokens or type(method) is not NVFP4QuantizeMethod
-                or not method.wants_prequantized_input() or hidden_states.dtype != torch.bfloat16
-                or hidden_states.shape[-1] % 64 or torch.cuda.get_device_capability(hidden_states.device)[0] < 10):
-            return None
-        scale = method._static_activation_global_sf()
-        if scale is None:
-            scale = getattr(self.fc_in, "_nvfp4_input_global_sf", None)
-        if scale is None and not method._dynamic_activation_scale():
-            scale = method.x_global_sf
-        return scale
+        return None if self.chunk_tokens else _prequantized_input_scale(self.fc_in, hidden_states, 64)
 
     def _quantized_swiglu_output(self, packed: torch.Tensor) -> torch.Tensor | None:
         """Fuse BF16 SwiGLU with compatible static/unit-scale NVFP4 preparation."""
         layer = self.fc_out
-        method = getattr(layer, "quant_method", None)
-        if (type(method) is not NVFP4QuantizeMethod or not method.wants_prequantized_input()
-                or packed.dtype != torch.bfloat16 or packed.shape[-1] % 128 or not packed.is_contiguous()
-                or torch.cuda.get_device_capability(packed.device)[0] < 10):
+        scale = _prequantized_input_scale(layer, packed, 128) if packed.is_contiguous() else None
+        if scale is None:
             return None
-        scale = method._static_activation_global_sf()
-        if scale is None:
-            scale = getattr(layer, "_nvfp4_input_global_sf", None)
-        if scale is None:
-            if method._dynamic_activation_scale():
-                return None
-            scale = method.x_global_sf
         from fastvideo.models.dits.minimax_h3_fusions.swiglu_quant import swiglu_quantize_nvfp4
 
         pre = swiglu_quantize_nvfp4(packed, scale)
         # apply(pre_quantized=...) reads only this view's shape. The BF16
         # SwiGLU activation itself is never allocated or written.
         shape_view = packed[..., :packed.shape[-1] // 2]
-        return method.apply(layer, shape_view, layer.bias, pre_quantized=pre)
+        return layer.quant_method.apply(layer, shape_view, layer.bias, pre_quantized=pre)
 
 
 class MiniMaxH3Attention(nn.Module):
     """Full self-attention over one sequence-parallel packed document."""
 
     def __init__(
-        self,
-        hidden_size: int,
-        num_attention_heads: int,
-        attention_head_dim: int,
-        qk_norm_eps: float,
-        supported_attention_backends: tuple[AttentionBackendEnum, ...],
-        quant_config: QuantizationConfig | None,
-        prefix: str,
-        fuse_qknorm_rope: bool = False,
-        fa4_packed_varlen: bool = False,
-        cudnn_sdpa: bool = False,
-        exact_rope: bool = False,
-        mk_qkv: bool = False,
-        vsa_fp4: dict[str, Any] | None = None,
+        self, hidden_size: int, num_attention_heads: int, attention_head_dim: int, qk_norm_eps: float,
+        supported_attention_backends: tuple[AttentionBackendEnum, ...], quant_config: QuantizationConfig | None,
+        prefix: str, fuse_qknorm_rope: bool = False, fa4_packed_varlen: bool = False, cudnn_sdpa: bool = False,
+        exact_rope: bool = False, mk_qkv: bool = False, vsa_fp4: dict[str, Any] | None = None,
         bf16_attention: bool = False,
     ) -> None:
         super().__init__()
         self.num_attention_heads = num_attention_heads
         self.attention_head_dim = attention_head_dim
         inner_dim = num_attention_heads * attention_head_dim
-        self.to_q = ReplicatedLinear(
-            hidden_size,
-            inner_dim,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.to_q",
-        )
-        self.to_k = ReplicatedLinear(
-            hidden_size,
-            inner_dim,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.to_k",
-        )
-        self.to_v = ReplicatedLinear(
-            hidden_size,
-            inner_dim,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.to_v",
-        )
+        self.to_q = _linear(hidden_size, inner_dim, quant_config, f"{prefix}.to_q")
+        self.to_k = _linear(hidden_size, inner_dim, quant_config, f"{prefix}.to_k")
+        self.to_v = _linear(hidden_size, inner_dim, quant_config, f"{prefix}.to_v")
         self.norm_q = nn.RMSNorm(attention_head_dim, eps=qk_norm_eps)
         self.norm_k = nn.RMSNorm(attention_head_dim, eps=qk_norm_eps)
-        self.to_out = ReplicatedLinear(
-            inner_dim,
-            hidden_size,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.to_out",
-        )
-        self.fuse_qknorm_rope = fuse_qknorm_rope
-        self.exact_rope = exact_rope
-        self.mk_qkv = mk_qkv
+        self.to_out = _linear(inner_dim, hidden_size, quant_config, f"{prefix}.to_out")
+        self.fuse_qknorm_rope, self.exact_rope, self.mk_qkv = fuse_qknorm_rope, exact_rope, mk_qkv
         # VSA carries a learned gate on its pooled-compression branch. The H3
         # checkpoint has no such weight, so the loader zero-initializes it
         # (ALLOWED_NEW_PARAM_PATTERNS) and the branch is exactly disabled
         # until finetuned. Built only when VSA-H3 actually resolves, keeping
         # the FLASH/SDPA paths and their state_dict untouched.
-        resolved_backend = get_attn_backend(attention_head_dim,
-                                            get_compute_dtype(),
+        resolved_backend = get_attn_backend(attention_head_dim, get_compute_dtype(),
                                             supported_attention_backends=supported_attention_backends)
         use_vsa = resolved_backend.get_name() == "VIDEO_SPARSE_ATTN_H3"
         attention_cls = DistributedAttention_VSA if use_vsa else DistributedAttention
         # Blocks listed in FASTVIDEO_NVFP4_FA4_BF16_BLOCKS opt out of the process-wide NVFP4 FA4 Q/K quantization.
         precision_args: dict[str, Any] = {"nvfp4_fa4": False} if bf16_attention else {}
         self.distributed_attention = attention_cls(
-            num_heads=num_attention_heads,
-            head_size=attention_head_dim,
-            causal=False,
-            supported_attention_backends=supported_attention_backends,
-            prefix=prefix,
-            fa4_packed_varlen=fa4_packed_varlen,
-            cudnn_sdpa=cudnn_sdpa,
-            **precision_args,
-        )
+            num_heads=num_attention_heads, head_size=attention_head_dim, causal=False,
+            supported_attention_backends=supported_attention_backends, prefix=prefix,
+            fa4_packed_varlen=fa4_packed_varlen, cudnn_sdpa=cudnn_sdpa, **precision_args)
         # Opt-in inference route: VSA-H3 selection on the block-sparse FP4
         # kernel (see minimax_h3_vsa_fp4); grad and compile keep the generic path.
         self._layer_idx = layer_idx_from_prefix(prefix, default=-1)
@@ -384,23 +334,15 @@ class MiniMaxH3Attention(nn.Module):
         self._gate_compress_active: bool | None = None
         self._gate_compress_training = False
         if use_vsa:
-            self.to_gate_compress = ReplicatedLinear(
-                hidden_size,
-                inner_dim,
-                bias=False,
-                quant_config=quant_config,
-                prefix=f"{prefix}.to_gate_compress",
-            )
+            self.to_gate_compress = _linear(hidden_size, inner_dim, quant_config, f"{prefix}.to_gate_compress")
 
     def _gate_active(self) -> bool:
         """True when the compression gate can contribute.
 
-        The zero-initialized (not-yet-finetuned) gate makes the whole branch
-        a guaranteed zero — a full GEMM plus a third more all-to-all/tile
-        traffic per layer for nothing — so test the loaded weight once and
-        cache the answer. Trainable model roles keep this branch active even
-        during no-grad rollouts: their weights can change after an update.
-        Under grad it always runs so gradients can reach an initially zero gate.
+        A zero-initialized (not-yet-finetuned) gate costs a full GEMM plus a third more all-to-all/tile traffic per
+        layer for nothing, so test the loaded weight once and cache the answer. Trainable model roles keep this branch
+        active even during no-grad rollouts: their weights can change after an update. Under grad it always runs so
+        gradients can reach an initially zero gate.
         """
         if torch.is_grad_enabled() or getattr(self, "_gate_compress_training", False):
             return True
@@ -414,33 +356,20 @@ class MiniMaxH3Attention(nn.Module):
         return self._gate_compress_active
 
     def _resolve_gate_compress_for_compile(self) -> None:
-        """Resolve the inference-only compression-gate branch eagerly.
+        """Resolve the inference-only compression-gate branch before ``fullgraph=True`` capture.
 
-        Regional compilation wraps each transformer block with
-        ``fullgraph=True``. Resolving the loaded weight before capture keeps
-        the GPU-to-host bool conversion and the cache mutation out of every
-        compiled block graph. Grad-enabled forwards ignore this cached value
-        in ``_gate_active`` so training can still learn from a zero gate.
+        This keeps the GPU-to-host bool conversion and the cache mutation out of every compiled block graph.
         """
-        if self.to_gate_compress is None:
+        if self.to_gate_compress is None or self._gate_compress_active is not None:
             return
-        if self._gate_compress_active is None:
-            weight = self.to_gate_compress.weight
-            if weight is None:
-                # Packed NVFP4 gate: any nonzero E2M1 magnitude (bits 0x7 of
-                # either nibble) makes the branch live.
-                packed = self.to_gate_compress._nvfp4_weight
-                self._gate_compress_active = bool((packed & 0x77).any())
-                return
-            # bool() on a DTensor reduction resolves collectively, so every
-            # rank caches the same answer.
-            self._gate_compress_active = bool((weight != 0).any())
+        weight = self.to_gate_compress.weight
+        # Packed NVFP4 gate: any nonzero E2M1 magnitude (bits 0x7 of either nibble) makes the branch live.
+        live = weight != 0 if weight is not None else self.to_gate_compress._nvfp4_weight & 0x77
+        # bool() on a DTensor reduction resolves collectively, so every rank caches the same answer.
+        self._gate_compress_active = bool(live.any())
 
     @staticmethod
-    def _apply_rotary_emb(
-        hidden_states: torch.Tensor,
-        rotary_emb: tuple[torch.Tensor, torch.Tensor],
-    ) -> torch.Tensor:
+    def _apply_rotary_emb(hidden_states: torch.Tensor, rotary_emb: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
         """Rotate the RoPE prefix while preserving the rest of each attention head."""
         cos, sin = rotary_emb
         rotary_dim = cos.shape[-1]
@@ -458,13 +387,17 @@ class MiniMaxH3Attention(nn.Module):
             return exact_kernels.rope_prefix(hidden_states, rotary_emb)
         return self._apply_rotary_emb(hidden_states, rotary_emb)
 
+    def _project_out(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        with STAGES.span("out_proj"):
+            hidden_states, _ = self.to_out(hidden_states)
+        return hidden_states
+
     def input_quantization_scale(
         self, hidden_states: torch.Tensor, rotary_emb: tuple[torch.Tensor, torch.Tensor] | None,
     ) -> torch.Tensor | None:
         """Allow producer quantization only when this call will use the shared FP4 route."""
         fine_override = getattr(getattr(self.distributed_attention, "attn_impl", None), "fine_attention_override", None)
-        if (not self._vsa_fp4 or fine_override is not None or rotary_emb is None
-                or torch.is_grad_enabled() or torch.compiler.is_compiling()
+        if (not self._vsa_fp4 or fine_override is not None or rotary_emb is None or not _eager_inference()
                 or not hidden_states.is_cuda or hidden_states.dtype != torch.bfloat16
                 or torch.cuda.get_device_capability(hidden_states.device)[0] < 10):
             return None
@@ -476,10 +409,7 @@ class MiniMaxH3Attention(nn.Module):
         return _shared_qkv_gate_scale(self, hidden_states)
 
     def forward(
-        self,
-        hidden_states: torch.Tensor,
-        rotary_emb: tuple[torch.Tensor, torch.Tensor] | None,
-        original_seq_len: int,
+        self, hidden_states: torch.Tensor, rotary_emb: tuple[torch.Tensor, torch.Tensor] | None, original_seq_len: int,
         attn_metadata: AttentionMetadata | None = None,
         pre_quantized: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
@@ -487,69 +417,61 @@ class MiniMaxH3Attention(nn.Module):
         # Sol-Attn (opt-in) replaces the whole-sequence attention of a refine step; it needs the full sequence on
         # this rank, so sequence-parallel runs keep the dense path.
         sol_step = None
-        if (_sol_attn_mode() is not None and rotary_emb is not None and not torch.is_grad_enabled()
-                and not torch.compiler.is_compiling()
-                and (not model_parallel_is_initialized() or get_sp_world_size() == 1)):
+        if (_sol_attn_mode() is not None and rotary_emb is not None and _eager_inference()
+                and _sp_world_size() == 1):
             sol_step = get_forward_context().current_timestep
         sol_sparse = (sol_step is not None and _sol_sink_tokens() < (original_seq_len or 0)
                       and _sol_sparse_step(int(sol_step)))
-        if (self._vsa_fp4 and fine_override is None and rotary_emb is not None and not torch.is_grad_enabled()
-                and not torch.compiler.is_compiling()):
+        if self._vsa_fp4 and fine_override is None and rotary_emb is not None and _eager_inference():
             meta = get_forward_context().attn_metadata
             # Exempt mode lists the first prefix tile for every query, which the
             # FP4 kernel relies on to start each row from a finite running max.
             if isinstance(meta, MiniMaxH3VSAMetadata) and meta.exempt and not meta.pad_tokens:
                 use_fused_rope = self.fuse_qknorm_rope and _can_run_minimax_h3_fusion(hidden_states)
-                if not model_parallel_is_initialized() or get_sp_world_size() == 1:
+                if _sp_world_size() == 1:
                     hidden_states = vsa_fp4_attention(self, hidden_states, rotary_emb, meta, use_fused_rope,
                                                        pre_quantized=pre_quantized)
                 else:
                     hidden_states = vsa_fp4_attention_sp(self, hidden_states, rotary_emb, meta, use_fused_rope,
                                                          get_sp_group(), pre_quantized=pre_quantized)
+                if not isinstance(hidden_states, tuple):
+                    return self._project_out(hidden_states)
                 with STAGES.span("out_proj"):
-                    if isinstance(hidden_states, tuple):
-                        shape_view, prepared = hidden_states
-                        hidden_states = self.to_out.quant_method.apply(
-                            self.to_out, shape_view, self.to_out.bias, pre_quantized=prepared,
-                        )
-                    else:
-                        hidden_states, _ = self.to_out(hidden_states)
+                    shape_view, prepared = hidden_states
+                    hidden_states = self.to_out.quant_method.apply(self.to_out, shape_view, self.to_out.bias,
+                                                                   pre_quantized=prepared)
                 return hidden_states
         if pre_quantized is not None:
             raise RuntimeError("Prequantized H3 attention input requires the eager FP4 VSA route")
-        if (self._vsa_tile_first and hidden_states.is_cuda and rotary_emb is not None
-                and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
-                and (not model_parallel_is_initialized() or get_sp_world_size() == 1)):
+        if (self._vsa_tile_first and hidden_states.is_cuda and rotary_emb is not None and _eager_inference()
+                and _sp_world_size() == 1):
             meta = get_forward_context().attn_metadata
             if isinstance(meta, MiniMaxH3VSAMetadata) and meta.tile_elems == 64 and not meta.pad_tokens:
                 use_fused_rope = self.fuse_qknorm_rope and _can_run_minimax_h3_fusion(hidden_states)
                 hidden_states = vsa_tile_first_attention(self, hidden_states, rotary_emb, meta, use_fused_rope)
-                with STAGES.span("out_proj"):
-                    hidden_states, _ = self.to_out(hidden_states)
-                return hidden_states
+                return self._project_out(hidden_states)
         gate_linear = (self.to_gate_compress if self.to_gate_compress is not None and self._gate_active() else None)
         with STAGES.span("qkv_proj"):
             # q/k/v and the VSA gate see the same activations; share compatible input quantization.
             from fastvideo.models.dits.minimax_h3_vsa_fp4 import _shared_input_projections
             projections = (self.to_q, self.to_k, self.to_v) + ((gate_linear, ) if gate_linear is not None else ())
-            if not torch.is_grad_enabled() and not torch.compiler.is_compiling():
+            if _eager_inference():
                 projected = _shared_input_projections(projections, hidden_states)
             else:
                 projected = [projection(hidden_states)[0] for projection in projections]
             query, key, value, *gate_out = projected
             gate_compress = gate_out[0] if gate_out else None
             del projected, gate_out
-        query = query.unflatten(-1, (self.num_attention_heads, self.attention_head_dim))
-        key = key.unflatten(-1, (self.num_attention_heads, self.attention_head_dim))
-        value = value.unflatten(-1, (self.num_attention_heads, self.attention_head_dim))
+        head_shape = (self.num_attention_heads, self.attention_head_dim)
+        query = query.unflatten(-1, head_shape)
+        key = key.unflatten(-1, head_shape)
+        value = value.unflatten(-1, head_shape)
         if (self.fuse_qknorm_rope and rotary_emb is not None and _can_run_minimax_h3_fusion(query)):
             cos, sin = rotary_emb
-            cos = cos.to(query.dtype)
-            sin = sin.to(query.dtype)
+            cos, sin = cos.to(query.dtype), sin.to(query.dtype)
             if (self.mk_qkv and mk_kernels.HAVE_TRITON and not torch.compiler.is_compiling()
-                    and self.norm_q.eps == _MK_NORM_EPS
-                    and self.norm_k.eps == _MK_NORM_EPS and type(self.distributed_attention) is DistributedAttention
-                    and not sol_sparse
+                    and self.norm_q.eps == _MK_NORM_EPS and self.norm_k.eps == _MK_NORM_EPS
+                    and type(self.distributed_attention) is DistributedAttention and not sol_sparse
                     and not (self.to_gate_compress is not None and self._gate_active())):
                 # One launch replaces the two Sol QK-norm/RoPE kernels and the
                 # ``torch.cat`` stack: the prologue writes a contiguous
@@ -560,9 +482,7 @@ class MiniMaxH3Attention(nn.Module):
                     hidden_states, _ = self.distributed_attention.forward_stacked(
                         qkv, original_seq_len=original_seq_len, attn_metadata=attn_metadata)
                 hidden_states = hidden_states.flatten(2, 3).type_as(qkv)
-                with STAGES.span("out_proj"):
-                    hidden_states, _ = self.to_out(hidden_states)
-                return hidden_states
+                return self._project_out(hidden_states)
             query = fused_qknorm_rope(query, self.norm_q.weight, cos, sin, self.norm_q.eps)
             key = fused_qknorm_rope(key, self.norm_k.weight, cos, sin, self.norm_k.eps)
         else:
@@ -576,78 +496,40 @@ class MiniMaxH3Attention(nn.Module):
             with STAGES.span("attention"):
                 hidden_states = _sol_attention(query, key, value, int(sol_step))
             hidden_states = hidden_states.flatten(2, 3).type_as(query)
-            with STAGES.span("out_proj"):
-                hidden_states, _ = self.to_out(hidden_states)
-            return hidden_states
+            return self._project_out(hidden_states)
 
         # H3 rotates only 96/128 channels, which the generic `freqs_cis`
         # branch cannot express. Apply it above, then pass no RoPE here.
         extra_attention_kwargs = {}
         if gate_compress is not None:
-            extra_attention_kwargs["gate_compress"] = gate_compress.unflatten(
-                -1, (self.num_attention_heads, self.attention_head_dim))
+            extra_attention_kwargs["gate_compress"] = gate_compress.unflatten(-1, head_shape)
         with STAGES.span("attention"):
             hidden_states, _ = self.distributed_attention(
-                query,
-                key,
-                value,
-                original_seq_len=original_seq_len,
-                freqs_cis=None,
-                attn_metadata=attn_metadata,
-                **extra_attention_kwargs,
-            )
+                query, key, value, original_seq_len=original_seq_len, freqs_cis=None, attn_metadata=attn_metadata,
+                **extra_attention_kwargs)
         hidden_states = hidden_states.flatten(2, 3).type_as(query)
-        with STAGES.span("out_proj"):
-            hidden_states, _ = self.to_out(hidden_states)
-        return hidden_states
+        return self._project_out(hidden_states)
 
 
 class MiniMaxH3TokenRefinerBlock(nn.Module):
     """Plain pre-norm Transformer block for the projected text stream."""
 
     def __init__(
-        self,
-        hidden_size: int,
-        num_attention_heads: int,
-        attention_head_dim: int,
-        ffn_dim: int,
-        norm_eps: float,
-        qk_norm_eps: float,
-        supported_attention_backends: tuple[AttentionBackendEnum, ...],
-        quant_config: QuantizationConfig | None,
-        prefix: str,
+        self, hidden_size: int, num_attention_heads: int, attention_head_dim: int, ffn_dim: int, norm_eps: float,
+        qk_norm_eps: float, supported_attention_backends: tuple[AttentionBackendEnum, ...],
+        quant_config: QuantizationConfig | None, prefix: str,
     ) -> None:
         super().__init__()
         self.norm1 = nn.RMSNorm(hidden_size, eps=norm_eps)
-        self.attn = MiniMaxH3Attention(
-            hidden_size,
-            num_attention_heads,
-            attention_head_dim,
-            qk_norm_eps,
-            supported_attention_backends,
-            quant_config,
-            prefix=f"{prefix}.attn",
-        )
+        self.attn = MiniMaxH3Attention(hidden_size, num_attention_heads, attention_head_dim, qk_norm_eps,
+                                       supported_attention_backends, quant_config, prefix=f"{prefix}.attn")
         self.norm2 = nn.RMSNorm(hidden_size, eps=norm_eps)
-        self.ff = MiniMaxH3FeedForward(
-            hidden_size,
-            ffn_dim,
-            quant_config=quant_config,
-            prefix=f"{prefix}.ff",
-        )
+        self.ff = MiniMaxH3FeedForward(hidden_size, ffn_dim, quant_config=quant_config, prefix=f"{prefix}.ff")
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        original_seq_len: int,
-        attn_metadata: AttentionMetadata | None = None,
-    ) -> torch.Tensor:
-        hidden_states = hidden_states + self.attn(
-            self.norm1(hidden_states),
-            None,
-            original_seq_len,
-            attn_metadata=attn_metadata,
-        )
+    def forward(self, hidden_states: torch.Tensor, original_seq_len: int,
+                attn_metadata: AttentionMetadata | None = None) -> torch.Tensor:
+        hidden_states = hidden_states + self.attn(self.norm1(hidden_states), None, original_seq_len,
+                                                  attn_metadata=attn_metadata)
         return hidden_states + self.ff(self.norm2(hidden_states))
 
 
@@ -655,41 +537,22 @@ class MiniMaxH3TokenRefiner(nn.Module):
     """Two-block text refiner used before packing the modalities."""
 
     def __init__(
-        self,
-        hidden_size: int,
-        num_attention_heads: int,
-        attention_head_dim: int,
-        ffn_dim: int,
-        num_layers: int,
-        norm_eps: float,
-        qk_norm_eps: float,
-        final_norm_eps: float,
-        supported_attention_backends: tuple[AttentionBackendEnum, ...],
-        quant_config: QuantizationConfig | None,
+        self, hidden_size: int, num_attention_heads: int, attention_head_dim: int, ffn_dim: int, num_layers: int,
+        norm_eps: float, qk_norm_eps: float, final_norm_eps: float,
+        supported_attention_backends: tuple[AttentionBackendEnum, ...], quant_config: QuantizationConfig | None,
         prefix: str,
     ) -> None:
         super().__init__()
         self.refiner_blocks = nn.ModuleList([
             MiniMaxH3TokenRefinerBlock(
-                hidden_size,
-                num_attention_heads,
-                attention_head_dim,
-                ffn_dim,
-                norm_eps,
-                qk_norm_eps,
-                supported_attention_backends,
-                quant_config,
-                prefix=f"{prefix}.refiner_blocks.{index}",
+                hidden_size, num_attention_heads, attention_head_dim, ffn_dim, norm_eps, qk_norm_eps,
+                supported_attention_backends, quant_config, prefix=f"{prefix}.refiner_blocks.{index}",
             ) for index in range(num_layers)
         ])
         self.final_norm = nn.RMSNorm(hidden_size, eps=final_norm_eps)
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        original_seq_len: int,
-        attn_metadata: AttentionMetadata | None = None,
-    ) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, original_seq_len: int,
+                attn_metadata: AttentionMetadata | None = None) -> torch.Tensor:
         for block in self.refiner_blocks:
             hidden_states = block(hidden_states, original_seq_len, attn_metadata=attn_metadata)
         return self.final_norm(hidden_states)
@@ -699,23 +562,14 @@ class MiniMaxH3AdaLayerNormModulation(nn.Module):
     """Produce six modulation tables for every `(timestep, modality)` pair."""
 
     def __init__(
-        self,
-        time_embed_dim: int,
-        hidden_size: int,
-        quant_config: QuantizationConfig | None = None,
-        prefix: str = "",
+        self, time_embed_dim: int, hidden_size: int, quant_config: QuantizationConfig | None = None, prefix: str = "",
         apply_silu: bool = True,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
         self.apply_silu = apply_silu
-        self.linear = ReplicatedLinear(
-            time_embed_dim,
-            6 * hidden_size * MINIMAX_H3_MODALITY_NUM,
-            bias=True,
-            quant_config=quant_config,
-            prefix=f"{prefix}.linear",
-        )
+        self.linear = _linear(time_embed_dim, 6 * hidden_size * MINIMAX_H3_MODALITY_NUM, quant_config,
+                              f"{prefix}.linear", bias=True)
 
     def enable_host_cache(self, table: dict | None = None, *, keep_resident: bool = False) -> None:
         """Keep the projection in pinned host memory and cache its output per timestep set.
@@ -776,112 +630,54 @@ class MiniMaxH3AdaLayerNormOut(nn.Module):
     """Final RMSNorm with per-timestep row modulation."""
 
     def __init__(
-        self,
-        hidden_size: int,
-        time_embed_dim: int,
-        eps: float,
-        quant_config: QuantizationConfig | None = None,
-        prefix: str = "",
-        apply_silu: bool = True,
+        self, hidden_size: int, time_embed_dim: int, eps: float, quant_config: QuantizationConfig | None = None,
+        prefix: str = "", apply_silu: bool = True,
     ) -> None:
         super().__init__()
         self.norm = nn.RMSNorm(hidden_size, eps=eps)
         self.apply_silu = apply_silu
-        self.linear = ReplicatedLinear(
-            time_embed_dim,
-            2 * hidden_size,
-            bias=True,
-            quant_config=quant_config,
-            prefix=f"{prefix}.linear",
-        )
+        self.linear = _linear(time_embed_dim, 2 * hidden_size, quant_config, f"{prefix}.linear", bias=True)
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        temb: torch.Tensor,
-        timestep_indices: torch.Tensor,
-    ) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, temb: torch.Tensor, timestep_indices: torch.Tensor) -> torch.Tensor:
         if self.apply_silu:
             temb = F.silu(temb)
         shift_scale, _ = self.linear(temb.to(self.linear.weight.dtype))
         shift, scale = shift_scale.chunk(2, dim=-1)
-        hidden_states = self.norm(hidden_states)
-        return hidden_states * (1.0 + scale.index_select(0, timestep_indices)) + shift.index_select(0, timestep_indices)
+        return _eager_modulate(self.norm(hidden_states), scale, shift, timestep_indices)
 
 
 class MiniMaxH3TransformerBlock(nn.Module):
     """Packed self-attention and feed-forward branches with row-indexed AdaLN."""
 
     def __init__(
-        self,
-        hidden_size: int,
-        num_attention_heads: int,
-        attention_head_dim: int,
-        ffn_dim: int,
-        time_embed_dim: int,
-        norm_eps: float,
-        qk_norm_eps: float,
-        supported_attention_backends: tuple[AttentionBackendEnum, ...],
-        quant_config: QuantizationConfig | None,
-        prefix: str,
-        adaln_apply_silu: bool = True,
-        fuse_modulate: bool = False,
-        fuse_qknorm_rope: bool = False,
-        fuse_swiglu: bool = False,
-        fa4_packed_varlen: bool = False,
-        cudnn_sdpa: bool = False,
-        exact_kernels: frozenset[str] = frozenset(),
-        vsa_fp4: dict[str, Any] | None = None,
-        mk_tier: bool = False,
-        bf16_attention: bool = False,
+        self, hidden_size: int, num_attention_heads: int, attention_head_dim: int, ffn_dim: int, time_embed_dim: int,
+        norm_eps: float, qk_norm_eps: float, supported_attention_backends: tuple[AttentionBackendEnum, ...],
+        quant_config: QuantizationConfig | None, prefix: str, adaln_apply_silu: bool = True,
+        fuse_modulate: bool = False, fuse_qknorm_rope: bool = False, fuse_swiglu: bool = False,
+        fa4_packed_varlen: bool = False, cudnn_sdpa: bool = False, exact_kernels: frozenset[str] = frozenset(),
+        vsa_fp4: dict[str, Any] | None = None, mk_tier: bool = False, bf16_attention: bool = False,
     ) -> None:
         super().__init__()
         self.norm1 = nn.RMSNorm(hidden_size, eps=norm_eps)
         self.attn = MiniMaxH3Attention(
-            hidden_size,
-            num_attention_heads,
-            attention_head_dim,
-            qk_norm_eps,
-            supported_attention_backends,
-            quant_config,
-            prefix=f"{prefix}.attn",
-            fuse_qknorm_rope=fuse_qknorm_rope,
-            fa4_packed_varlen=fa4_packed_varlen,
-            cudnn_sdpa=cudnn_sdpa,
-            exact_rope="rope" in exact_kernels,
-            vsa_fp4=vsa_fp4,
-            mk_qkv=mk_tier,
-            bf16_attention=bf16_attention,
-        )
+            hidden_size, num_attention_heads, attention_head_dim, qk_norm_eps, supported_attention_backends,
+            quant_config, prefix=f"{prefix}.attn", fuse_qknorm_rope=fuse_qknorm_rope,
+            fa4_packed_varlen=fa4_packed_varlen, cudnn_sdpa=cudnn_sdpa, exact_rope="rope" in exact_kernels,
+            vsa_fp4=vsa_fp4, mk_qkv=mk_tier, bf16_attention=bf16_attention)
         self.norm2 = nn.RMSNorm(hidden_size, eps=norm_eps)
         self.ff = MiniMaxH3FeedForward(
-            hidden_size,
-            ffn_dim,
-            quant_config=quant_config,
-            prefix=f"{prefix}.ff",
-            fuse_swiglu=fuse_swiglu,
-            exact_swiglu="swiglu" in exact_kernels,
-            mk_swiglu=mk_tier,
-        )
+            hidden_size, ffn_dim, quant_config=quant_config, prefix=f"{prefix}.ff", fuse_swiglu=fuse_swiglu,
+            exact_swiglu="swiglu" in exact_kernels, mk_swiglu=mk_tier)
         self.adaln_proj = MiniMaxH3AdaLayerNormModulation(
-            time_embed_dim,
-            hidden_size,
-            quant_config=quant_config,
-            prefix=f"{prefix}.adaln_proj",
-            apply_silu=adaln_apply_silu,
-        )
+            time_embed_dim, hidden_size, quant_config=quant_config, prefix=f"{prefix}.adaln_proj",
+            apply_silu=adaln_apply_silu)
         self.fuse_modulate = fuse_modulate
         self.exact_modulate = "modulate" in exact_kernels
         self.mk_tier = mk_tier
 
     def forward(
-        self,
-        hidden_states: torch.Tensor,
-        temb: torch.Tensor,
-        adaln_indices: torch.Tensor,
-        rotary_emb: tuple[torch.Tensor, torch.Tensor],
-        original_seq_len: int,
-        *,
+        self, hidden_states: torch.Tensor, temb: torch.Tensor, adaln_indices: torch.Tensor,
+        rotary_emb: tuple[torch.Tensor, torch.Tensor], original_seq_len: int, *,
         _attention_prepared: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         _next_block: MiniMaxH3TransformerBlock | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
@@ -890,54 +686,44 @@ class MiniMaxH3TransformerBlock(nn.Module):
                 t.to(hidden_states.dtype) for t in self.adaln_proj(temb))
 
         use_modulate_fusion = self.fuse_modulate and _can_run_minimax_h3_fusion(hidden_states)
+        eager_fusion = use_modulate_fusion and not torch.compiler.is_compiling()
+        use_mk = eager_fusion and self.mk_tier and mk_kernels.HAVE_TRITON
         # The bit-exact kernels replace only the eager expressions below.
         use_exact_modulate = (not use_modulate_fusion and self.exact_modulate and adaln_indices.is_contiguous()
                               and exact_kernels.supports_rowwise(hidden_states, shift_msa, scale_msa, gate_msa,
                                                                  shift_mlp, scale_mlp, gate_mlp))
         attn_quantized = _attention_prepared
         attn_scale = (self.attn.input_quantization_scale(hidden_states, rotary_emb)
-                      if attn_quantized is None and use_modulate_fusion and not torch.compiler.is_compiling() else None)
+                      if attn_quantized is None and eager_fusion else None)
         if attn_quantized is not None:
             norm_hidden_states = hidden_states
         elif attn_scale is not None:
             from fastvideo.models.dits.minimax_h3_fusions.modulation_quant import modulate_quantize_nvfp4
 
             with nvtx_range("minimax_h3.transformer_block.modulate_quant_fusion"):
-                attn_quantized = modulate_quantize_nvfp4(
-                    hidden_states, self.norm1.weight, scale_msa, shift_msa, adaln_indices,
-                    self.norm1.eps, attn_scale,
-                )
+                attn_quantized = modulate_quantize_nvfp4(hidden_states, self.norm1.weight, scale_msa, shift_msa,
+                                                         adaln_indices, self.norm1.eps, attn_scale)
             norm_hidden_states = hidden_states  # Shape only; QKV and the gate consume attn_quantized.
         elif use_modulate_fusion:
-            if (self.mk_tier and mk_kernels.HAVE_TRITON and not torch.compiler.is_compiling()
-                    and self.norm1.eps == _MK_NORM_EPS):
+            if use_mk and self.norm1.eps == _MK_NORM_EPS:
                 if _attention_wants_prequantized(self.attn):
                     norm_hidden_states, _pq_values, _pq_scales = mk_kernels.rmsnorm_modulate(
-                        hidden_states, self.norm1.weight, scale_msa, shift_msa, adaln_indices,
-                        prequantize=True)
+                        hidden_states, self.norm1.weight, scale_msa, shift_msa, adaln_indices, prequantize=True)
                     norm_hidden_states._mxfp8_prequantized = (_pq_values, _pq_scales, None)
                 else:
                     norm_hidden_states = mk_kernels.rmsnorm_modulate(hidden_states, self.norm1.weight, scale_msa,
                                                                      shift_msa, adaln_indices)
             else:
                 with nvtx_range("minimax_h3.transformer_block.modulate_fusion"):
-                    norm_hidden_states = fused_rmsnorm_modulate(
-                        hidden_states,
-                        self.norm1.weight,
-                        scale_msa,
-                        shift_msa,
-                        adaln_indices,
-                        self.norm1.eps,
-                    )
+                    norm_hidden_states = fused_rmsnorm_modulate(hidden_states, self.norm1.weight, scale_msa,
+                                                                shift_msa, adaln_indices, self.norm1.eps)
         elif use_exact_modulate:
             with nvtx_range("minimax_h3.transformer_block.exact_modulate"):
                 norm_hidden_states = exact_kernels.modulate(self.norm1(hidden_states), scale_msa, shift_msa,
                                                             adaln_indices)
         else:
             with nvtx_range("minimax_h3.transformer_block.no_modulate_fusion"):
-                norm_hidden_states = self.norm1(hidden_states)
-                norm_hidden_states = norm_hidden_states * (
-                    1.0 + scale_msa.index_select(0, adaln_indices)) + shift_msa.index_select(0, adaln_indices)
+                norm_hidden_states = _eager_modulate(self.norm1(hidden_states), scale_msa, shift_msa, adaln_indices)
         with nvtx_range("minimax_h3.transformer_block.self_attention"):
             attention_output = (self.attn(norm_hidden_states, rotary_emb, original_seq_len,
                                           pre_quantized=attn_quantized) if attn_quantized is not None
@@ -946,21 +732,18 @@ class MiniMaxH3TransformerBlock(nn.Module):
         # overlaps three full-width activations during the residual fusion.
         del norm_hidden_states
         ff_quantized = None
-        ff_scale = (self.ff.input_quantization_scale(hidden_states)
-                    if use_modulate_fusion and not torch.compiler.is_compiling() else None)
+        ff_scale = self.ff.input_quantization_scale(hidden_states) if eager_fusion else None
         if ff_scale is not None:
             from fastvideo.models.dits.minimax_h3_fusions.modulation_quant import residual_modulate_quantize_nvfp4
 
             with nvtx_range("minimax_h3.transformer_block.modulate_quant_fusion"):
                 hidden_states, ff_quantized = residual_modulate_quantize_nvfp4(
-                    hidden_states, attention_output, gate_msa, self.norm2.weight, scale_mlp,
-                    shift_mlp, adaln_indices, self.norm2.eps, ff_scale,
-                )
+                    hidden_states, attention_output, gate_msa, self.norm2.weight, scale_mlp, shift_mlp, adaln_indices,
+                    self.norm2.eps, ff_scale)
             # The following NVFP4 projection consumes only this tensor's shape.
             norm_hidden_states = hidden_states
         elif use_modulate_fusion:
-            if (self.mk_tier and mk_kernels.HAVE_TRITON and not torch.compiler.is_compiling()
-                    and self.norm2.eps == _MK_NORM_EPS):
+            if use_mk and self.norm2.eps == _MK_NORM_EPS:
                 if _wants_prequantized_linear(self.ff.fc_in) and not self.ff._should_chunk(hidden_states):
                     hidden_states, norm_hidden_states, _pq_values, _pq_scales = (
                         mk_kernels.residual_gate_rmsnorm_modulate(
@@ -974,15 +757,8 @@ class MiniMaxH3TransformerBlock(nn.Module):
             else:
                 with nvtx_range("minimax_h3.transformer_block.modulate_fusion"):
                     hidden_states, norm_hidden_states = fused_residual_gate_rmsnorm_modulate(
-                        hidden_states,
-                        attention_output,
-                        gate_msa,
-                        self.norm2.weight,
-                        scale_mlp,
-                        shift_mlp,
-                        adaln_indices,
-                        self.norm2.eps,
-                    )
+                        hidden_states, attention_output, gate_msa, self.norm2.weight, scale_mlp, shift_mlp,
+                        adaln_indices, self.norm2.eps)
         elif use_exact_modulate:
             with nvtx_range("minimax_h3.transformer_block.exact_modulate"):
                 hidden_states = exact_kernels.gate_residual(hidden_states, gate_msa, attention_output, adaln_indices)
@@ -991,14 +767,12 @@ class MiniMaxH3TransformerBlock(nn.Module):
         else:
             with nvtx_range("minimax_h3.transformer_block.no_modulate_fusion"):
                 hidden_states = hidden_states + gate_msa.index_select(0, adaln_indices) * attention_output
-                norm_hidden_states = self.norm2(hidden_states)
-                norm_hidden_states = norm_hidden_states * (
-                    1.0 + scale_mlp.index_select(0, adaln_indices)) + shift_mlp.index_select(0, adaln_indices)
+                norm_hidden_states = _eager_modulate(self.norm2(hidden_states), scale_mlp, shift_mlp, adaln_indices)
         del attention_output
         with nvtx_range("minimax_h3.transformer_block.feed_forward"), STAGES.span("feed_forward"):
             feed_forward_output = (self.ff(norm_hidden_states, pre_quantized=ff_quantized)
                                    if ff_quantized is not None else self.ff(norm_hidden_states))
-        if use_modulate_fusion and not torch.compiler.is_compiling():
+        if eager_fusion:
             if _next_block is not None and _next_block.fuse_modulate:
                 next_quant_scale = _next_block.attn.input_quantization_scale(hidden_states, rotary_emb)
                 if next_quant_scale is not None:
@@ -1009,11 +783,9 @@ class MiniMaxH3TransformerBlock(nn.Module):
                     next_shift, next_scale, *_ = _next_block.adaln_proj(temb)
                     return residual_modulate_quantize_nvfp4(
                         hidden_states, feed_forward_output, gate_mlp, _next_block.norm1.weight,
-                        next_scale.to(hidden_states.dtype), next_shift.to(hidden_states.dtype),
-                        adaln_indices, _next_block.norm1.eps, next_quant_scale,
-                        round_residual_before_norm=True,
-                    )
-            if self.mk_tier and mk_kernels.HAVE_TRITON and not torch.compiler.is_compiling():
+                        next_scale.to(hidden_states.dtype), next_shift.to(hidden_states.dtype), adaln_indices,
+                        _next_block.norm1.eps, next_quant_scale, round_residual_before_norm=True)
+            if use_mk:
                 return mk_kernels.gated_residual(hidden_states, gate_mlp, feed_forward_output, adaln_indices)
             return _gated_residual(hidden_states, gate_mlp, adaln_indices, feed_forward_output)
         if use_exact_modulate:
@@ -1035,14 +807,8 @@ class MiniMaxH3Transformer3DModel(BaseDiT):
     param_names_mapping = _CFG.param_names_mapping
     reverse_param_names_mapping = _CFG.reverse_param_names_mapping
     lora_param_names_mapping = _CFG.lora_param_names_mapping
-    _keep_in_fp32_modules = frozenset({
-        "proj_in",
-        "audio_proj_in",
-        "time_embedder",
-        "proj_out",
-        "audio_proj_out",
-        "rope",
-    })
+    _keep_in_fp32_modules = frozenset(
+        {"proj_in", "audio_proj_in", "time_embedder", "proj_out", "audio_proj_out", "rope"})
 
     def _get_parameter_dtype(self, name: str, default_dtype: torch.dtype) -> torch.dtype:
         """Keep the released input, timestep, and output projections in FP32.
@@ -1090,7 +856,7 @@ class MiniMaxH3Transformer3DModel(BaseDiT):
                 logger.warning(
                     "FASTVIDEO_MINIMAX_H3_EXACT_KERNELS requested %s but Triton is unavailable; "
                     "every forward stays on the eager path.", ",".join(sorted(self.enabled_exact_kernels)))
-        sp_world_size = get_sp_world_size() if model_parallel_is_initialized() else 1
+        sp_world_size = _sp_world_size()
         if arch.num_attention_heads % sp_world_size:
             raise ValueError(f"MiniMax H3 attention heads ({arch.num_attention_heads}) must be divisible by "
                              f"sequence parallel size ({sp_world_size}).")
@@ -1101,40 +867,15 @@ class MiniMaxH3Transformer3DModel(BaseDiT):
         self.patch_size = tuple(int(value) for value in arch.patch_size)
         video_patch_dim = arch.in_channels * math.prod(arch.patch_size)
 
-        self.proj_in = ReplicatedLinear(
-            video_patch_dim,
-            arch.hidden_size,
-            bias=True,
-            quant_config=config.quant_config,
-            prefix=f"{config.prefix}.proj_in",
-        )
-        self.audio_proj_in = ReplicatedLinear(
-            arch.audio_in_channels,
-            arch.hidden_size,
-            bias=True,
-            quant_config=config.quant_config,
-            prefix=f"{config.prefix}.audio_proj_in",
-        )
-        self.context_embedder = ReplicatedLinear(
-            arch.text_dim,
-            arch.hidden_size,
-            bias=True,
-            quant_config=config.quant_config,
-            prefix=f"{config.prefix}.context_embedder",
-        )
-        self.time_proj = Timesteps(
-            num_channels=arch.freq_dim,
-            flip_sin_to_cos=True,
-            downscale_freq_shift=0,
-        )
-        self.time_embedder = MLP(
-            arch.freq_dim,
-            arch.time_embed_hidden_dim,
-            arch.time_embed_dim,
-            act_type="silu",
-            quant_config=config.quant_config,
-            prefix=f"{config.prefix}.time_embedder",
-        )
+        def linear(in_features: int, out_features: int, name: str) -> ReplicatedLinear:
+            return _linear(in_features, out_features, config.quant_config, f"{config.prefix}.{name}", bias=True)
+
+        self.proj_in = linear(video_patch_dim, arch.hidden_size, "proj_in")
+        self.audio_proj_in = linear(arch.audio_in_channels, arch.hidden_size, "audio_proj_in")
+        self.context_embedder = linear(arch.text_dim, arch.hidden_size, "context_embedder")
+        self.time_proj = Timesteps(num_channels=arch.freq_dim, flip_sin_to_cos=True, downscale_freq_shift=0)
+        self.time_embedder = MLP(arch.freq_dim, arch.time_embed_hidden_dim, arch.time_embed_dim, act_type="silu",
+                                 quant_config=config.quant_config, prefix=f"{config.prefix}.time_embedder")
         self.adaln_rank: int | None = arch.adaln_rank
         if self.adaln_rank is not None and config.uniform_parameter_dtype:
             raise ValueError(
@@ -1145,13 +886,8 @@ class MiniMaxH3Transformer3DModel(BaseDiT):
                 "checkpoint instead, then re-fit the basis with "
                 "scripts/checkpoint_conversion/convert_minimax_h3_adaln_rank.py.")
         adaln_dim = self.adaln_rank or arch.time_embed_dim
-        self.adaln_basis = ReplicatedLinear(
-            arch.time_embed_dim,
-            self.adaln_rank,
-            bias=False,
-            quant_config=None,
-            prefix=f"{config.prefix}.adaln_basis",
-        ) if self.adaln_rank else None
+        self.adaln_basis = (_linear(arch.time_embed_dim, self.adaln_rank, None, f"{config.prefix}.adaln_basis")
+                            if self.adaln_rank else None)
 
         self.rope = MiniMaxH3RotaryPosEmbed(arch.rope_freq_dim, arch.rope_theta)
         # per-generation caches for loop-invariant work (see _rotary_for /
@@ -1160,21 +896,13 @@ class MiniMaxH3Transformer3DModel(BaseDiT):
         self._reduced_rope_cache: tuple | None = None
         self._text_cache: tuple | None = None
         self.token_refiner = MiniMaxH3TokenRefiner(
-            arch.hidden_size,
-            arch.num_attention_heads,
-            arch.attention_head_dim,
-            arch.ffn_dim,
-            arch.num_refiner_layers,
-            arch.norm_eps,
-            arch.qk_norm_eps,
-            arch.final_norm_eps,
+            arch.hidden_size, arch.num_attention_heads, arch.attention_head_dim, arch.ffn_dim,
+            arch.num_refiner_layers, arch.norm_eps, arch.qk_norm_eps, arch.final_norm_eps,
             # The refiner attends over the text stream only; the packed-sequence
             # VSA backend must never be selected for it.
             tuple(backend for backend in self.supported_attention_backends
                   if backend != AttentionBackendEnum.VIDEO_SPARSE_ATTN_H3),
-            config.quant_config,
-            prefix=f"{config.prefix}.token_refiner",
-        )
+            config.quant_config, prefix=f"{config.prefix}.token_refiner")
         bf16_blocks = parse_block_indices(envs.FASTVIDEO_NVFP4_FA4_BF16_BLOCKS.get())
         unknown_blocks = sorted(index for index in bf16_blocks if index >= arch.num_layers)
         if unknown_blocks:
@@ -1182,15 +910,8 @@ class MiniMaxH3Transformer3DModel(BaseDiT):
                              "transformer_blocks")
         self.transformer_blocks = nn.ModuleList([
             MiniMaxH3TransformerBlock(
-                arch.hidden_size,
-                arch.num_attention_heads,
-                arch.attention_head_dim,
-                arch.ffn_dim,
-                adaln_dim,
-                arch.norm_eps,
-                arch.qk_norm_eps,
-                self.supported_attention_backends,
-                config.quant_config,
+                arch.hidden_size, arch.num_attention_heads, arch.attention_head_dim, arch.ffn_dim, adaln_dim,
+                arch.norm_eps, arch.qk_norm_eps, self.supported_attention_backends, config.quant_config,
                 prefix=f"{config.prefix}.transformer_blocks.{index}",
                 adaln_apply_silu=self.adaln_rank is None,
                 fuse_modulate="modulate" in self.enabled_fusions,
@@ -1205,13 +926,8 @@ class MiniMaxH3Transformer3DModel(BaseDiT):
             ) for index in range(arch.num_layers)
         ])
         self.norm_out = MiniMaxH3AdaLayerNormOut(
-            arch.hidden_size,
-            adaln_dim,
-            arch.final_norm_eps,
-            quant_config=config.quant_config,
-            prefix=f"{config.prefix}.norm_out",
-            apply_silu=self.adaln_rank is None,
-        )
+            arch.hidden_size, adaln_dim, arch.final_norm_eps, quant_config=config.quant_config,
+            prefix=f"{config.prefix}.norm_out", apply_silu=self.adaln_rank is None)
         # Parallel Decoding Distillation (PDD) students widen both output
         # projections to ``pdd_steps`` heads, one per interval of a fixed fine
         # time grid. The sampler fuses one block of heads per forward
@@ -1224,22 +940,11 @@ class MiniMaxH3Transformer3DModel(BaseDiT):
 
     def _output_projection(self, hidden_size: int, output_size: int, config: MiniMaxH3Config,
                            name: str) -> ReplicatedLinear:
+        prefix = f"{config.prefix}.{name}"
         if self.pdd_steps is None:
-            return ReplicatedLinear(
-                hidden_size,
-                output_size,
-                bias=True,
-                quant_config=config.quant_config,
-                prefix=f"{config.prefix}.{name}",
-            )
-        return PDDReplicatedLinear(
-            hidden_size,
-            output_size,
-            grid_size=self.pdd_steps,
-            bias=True,
-            quant_config=config.quant_config,
-            prefix=f"{config.prefix}.{name}",
-        )
+            return _linear(hidden_size, output_size, config.quant_config, prefix, bias=True)
+        return PDDReplicatedLinear(hidden_size, output_size, grid_size=self.pdd_steps, bias=True,
+                                   quant_config=config.quant_config, prefix=prefix)
 
     @property
     def pdd_linears(self) -> dict[str, PDDReplicatedLinear]:
@@ -1256,33 +961,22 @@ class MiniMaxH3Transformer3DModel(BaseDiT):
         if self.pdd_steps is None:
             return None
         head, _, _ = name.rpartition(".")
-        if head in self._PDD_HEAD_NAMES:
-            return getattr(self, head)
-        return None
-
+        return getattr(self, head) if head in self._PDD_HEAD_NAMES else None
 
     @property
     def _fastvideo_shard_cache_key_extra(self) -> dict[str, Any] | None:
         """Keep widened-head shards out of the base model's shard cache entry."""
         return self.inference_config_overrides() or None
 
-
     def inference_config_overrides(self) -> dict[str, Any]:
         """Extra ``config.json`` keys a deployable checkpoint of this model needs."""
-        if self.pdd_steps is None:
-            return {}
-        return {"pdd_steps": self.pdd_steps}
-
+        return {} if self.pdd_steps is None else {"pdd_steps": self.pdd_steps}
 
     def inference_export_expected_shape(self, output_key: str, base_shape: tuple[int, ...]) -> tuple[int, ...]:
         """Return the PDD head shape for narrow or already-widened bases.
 
-        A continued PDD run may use an earlier exported PDD checkpoint as its
-        ``init_from`` model.  In that case the exporter's base component
-        already carries the same widened heads, so applying the grid factor a
-        second time would reject the live DCP state.  Accept either the
-        released single-head width or this transformer's exact grid width and
-        fail closed for every other structural shape.
+        A continued PDD run may start from an exported PDD checkpoint whose heads are already widened. Accept the
+        released single-head width or this transformer's exact grid width and fail closed for every other shape.
         """
         linear = self._pdd_linear_for_parameter(output_key)
         if linear is None:
@@ -1297,21 +991,14 @@ class MiniMaxH3Transformer3DModel(BaseDiT):
             )
         return (linear.output_size, *tuple(base_shape[1:]))
 
-
     def preprocess_loaded_weight(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
         """Expand narrow teacher heads; resumed wide heads pass through unchanged."""
         linear = self._pdd_linear_for_parameter(name)
         return tensor if linear is None else linear.expand_loaded_tensor(name, tensor)
 
-
     @contextlib.contextmanager
-    def fuse_pdd_block(
-        self,
-        start: int,
-        end: int,
-        integration_weights: Mapping[str, torch.Tensor],
-        precision_decoding: torch.dtype,
-    ) -> Iterator[None]:
+    def fuse_pdd_block(self, start: int, end: int, integration_weights: Mapping[str, torch.Tensor],
+                       precision_decoding: torch.dtype) -> Iterator[None]:
         """Fuse fine-grid block ``[start, end)`` on both widened heads for the enclosed forwards."""
         with fuse_pdd_heads(self.pdd_linears, start, end, integration_weights, precision_decoding):
             yield
@@ -1329,15 +1016,9 @@ class MiniMaxH3Transformer3DModel(BaseDiT):
     def prepare_for_compile(self) -> None:
         """Pipeline hook, called once right before torch.compile wraps the blocks.
 
-        Resolve each loaded VSA compression gate eagerly and tensorize its
-        layer identity so repeated blocks share one Dynamo graph. Generic and
-        training compile retain their established attention dispatch; only
-        the inference loader's separate ``prepare_for_regional_compile`` hook
-        may preselect the inference-only ptx_blackwell path.
-
-        The inference-only Triton fusions expose fake-backed custom operators,
-        so Dynamo can keep them active as opaque nodes inside each fullgraph
-        block instead of tracing into their launcher implementation.
+        Resolve each loaded VSA compression gate eagerly and tensorize its layer identity so repeated blocks share one
+        Dynamo graph. Only the inference loader's ``prepare_for_regional_compile`` hook may preselect the
+        inference-only ptx_blackwell path; generic and training compile keep their attention dispatch.
         """
         gate_states: list[bool] = []
         prepared_vsa_impls = 0
@@ -1352,24 +1033,18 @@ class MiniMaxH3Transformer3DModel(BaseDiT):
                 prepare_vsa(self._compile_setup_device(attention))
                 prepared_vsa_impls += 1
         if gate_states:
-            logger.info(
-                "Resolved MiniMax H3 VSA compression gates before torch.compile: %d active, %d inactive",
-                sum(gate_states),
-                len(gate_states) - sum(gate_states),
-            )
+            logger.info("Resolved MiniMax H3 VSA compression gates before torch.compile: %d active, %d inactive",
+                        sum(gate_states), len(gate_states) - sum(gate_states))
         if prepared_vsa_impls:
             logger.info("Prepared %d MiniMax H3 VSA layer indices for torch.compile", prepared_vsa_impls)
         if self.enabled_fusions:
             logger.info(
                 "MiniMax H3 inference fusions remain active under torch.compile through custom-op boundaries: %s",
-                ",".join(sorted(self.enabled_fusions)),
-            )
+                ",".join(sorted(self.enabled_fusions)))
 
     def prepare_for_regional_compile(self) -> str | None:
         """Resolve state used only by inference regional fullgraph compile."""
         self.prepare_for_compile()
-        from fastvideo.layers.quantization.nvfp4_config import NVFP4QuantizeMethod
-
         # Lazy policy resolution inside capture guards on each layer's unique prefix and mutates the first graph.
         for module in self.modules():
             method = getattr(module, "quant_method", None)
@@ -1401,35 +1076,18 @@ class MiniMaxH3Transformer3DModel(BaseDiT):
             return shard.clone(memory_format=torch.contiguous_format)
         return shard
 
-    def materialize_non_persistent_buffers(
-        self,
-        device: torch.device,
-        dtype: torch.dtype | None = None,
-    ) -> None:
-        """Rebuild analytic RoPE state on the checkpoint loader device.
-
-        RoPE frequencies are absent from the checkpoint, so meta-device model
-        construction and device moves must derive the buffer from architecture
-        fields before the first forward pass.
-        """
+    def materialize_non_persistent_buffers(self, device: torch.device, dtype: torch.dtype | None = None) -> None:
+        """Rebuild the RoPE frequencies, which checkpoints lack, after meta-device construction or a device move."""
         del dtype
         if self.rope.inv_freq.is_meta or self.rope.inv_freq.device != device:
             arch = self.config.arch_config
-            inv_freq = 1.0 / (arch.rope_theta
-                              **(torch.arange(0, 2 * arch.rope_freq_dim, 2, device=device, dtype=torch.float32) /
-                                 (2 * arch.rope_freq_dim)))
-            self.rope._buffers["inv_freq"] = inv_freq
+            self.rope._buffers["inv_freq"] = _inv_freq(arch.rope_freq_dim, arch.rope_theta, device)
 
-    def _rotary_for(self,
-                    position_ids: torch.Tensor,
-                    dtype: torch.dtype,
+    def _rotary_for(self, position_ids: torch.Tensor, dtype: torch.dtype,
                     cache_name: str = "_rope_cache") -> tuple[torch.Tensor, torch.Tensor]:
-        """cos/sin depend only on positions; the denoising stage holds one
-        position_ids tensor for the whole loop, so cache per layout and
-        pre-cast once instead of rebuilding every step and re-casting in
-        every block. Holding the source tensor keeps the identity check safe
-        against id reuse. Token reduction keeps its pair positions in a
-        second slot so the two layouts do not evict each other."""
+        """Cache pre-cast cos/sin per layout; the denoising stage holds one position_ids tensor for the whole loop.
+        Holding the source tensor keeps the identity check safe against id reuse. Token reduction keeps its pair
+        positions in a second slot so the two layouts do not evict each other."""
         if torch.compiler.is_compiling():
             cos, sin = self.rope(position_ids)
             return cos.to(dtype), sin.to(dtype)
@@ -1452,13 +1110,10 @@ class MiniMaxH3Transformer3DModel(BaseDiT):
         """
         with nvtx_range("minimax_h3.token_reduction.pool"):
             if sp_world_size > 1:
-                packed_hidden_states = sequence_model_parallel_all_gather_with_unpad(packed_hidden_states,
-                                                                                      sequence_length,
-                                                                                      dim=1)
+                packed_hidden_states = sequence_model_parallel_all_gather_with_unpad(
+                    packed_hidden_states, sequence_length, dim=1)
             pooled = pool_token_pairs(packed_hidden_states, plan)
-            reduced = pooled
-            if sp_world_size > 1:
-                reduced = self._block_input(sequence_model_parallel_shard(pooled, dim=1)[0])
+            reduced = self._block_input(_shard(pooled, 1)) if sp_world_size > 1 else pooled
         return reduced, (packed_hidden_states, pooled)
 
     def _leave_token_reduction(self, packed_hidden_states: torch.Tensor, saved: tuple[torch.Tensor, torch.Tensor],
@@ -1467,12 +1122,11 @@ class MiniMaxH3Transformer3DModel(BaseDiT):
         original, pooled = saved
         with nvtx_range("minimax_h3.token_reduction.expand"):
             if sp_world_size > 1:
-                packed_hidden_states = sequence_model_parallel_all_gather_with_unpad(packed_hidden_states,
-                                                                                      plan.reduced_length,
-                                                                                      dim=1)
+                packed_hidden_states = sequence_model_parallel_all_gather_with_unpad(
+                    packed_hidden_states, plan.reduced_length, dim=1)
             restored = expand_token_pairs(original, packed_hidden_states, pooled, plan)
             if sp_world_size > 1:
-                restored = self._block_input(sequence_model_parallel_shard(restored, dim=1)[0])
+                restored = self._block_input(_shard(restored, 1))
         return restored
 
     def attach_step_splice(self, late: nn.Module, from_step: int) -> None:
@@ -1493,7 +1147,6 @@ class MiniMaxH3Transformer3DModel(BaseDiT):
         """
         tables = None
         if table_path:
-            import ast
             raw = torch.load(table_path, map_location="cpu")
             tables = {int(i): {ast.literal_eval(k): v for k, v in blk.items()} for i, blk in raw.items()}
         for index, block in enumerate(self.transformer_blocks):
@@ -1524,50 +1177,32 @@ class MiniMaxH3Transformer3DModel(BaseDiT):
         torch.save({repr(k): v.detach().cpu() for k, v in first.items()}, path + ".inputs")
         logger.info("Dumped AdaLN modulation tables (%d entries) to %s", entries, path)
 
-    def _refined_text(
-        self,
-        encoder_hidden_states: torch.Tensor,
-        text_attn_metadata: AttentionMetadata | None = None,
-    ) -> torch.Tensor:
-        """The prompt embedding is constant across the denoising loop and the
-        refiner blocks are timestep-free, so refine once per generation
-        (saves two transformer blocks and four collectives per step). Skipped
-        under grad (training needs the graph) and under compile."""
-        cacheable = not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+    def _refined_text(self, encoder_hidden_states: torch.Tensor,
+                      text_attn_metadata: AttentionMetadata | None = None) -> torch.Tensor:
+        """The prompt embedding is constant across the denoising loop and the refiner blocks are timestep-free, so
+        refine once per generation. Skipped under grad (training needs the graph) and under compile."""
+        cacheable = _eager_inference()
         if (cacheable and self._text_cache is not None and self._text_cache[0] is encoder_hidden_states
                 and self._text_cache[1].device == encoder_hidden_states.device
                 and self._text_cache[2] is text_attn_metadata):
             return self._text_cache[1]
         text_embeds, _ = self.context_embedder(encoder_hidden_states.to(self.context_embedder.weight.dtype))
         text_original_seq_len = text_embeds.shape[1]
-        sp_world_size = get_sp_world_size() if model_parallel_is_initialized() else 1
+        sp_world_size = _sp_world_size()
         if sp_world_size > 1:
-            text_embeds = self._block_input(sequence_model_parallel_shard(text_embeds, dim=1)[0])
+            text_embeds = self._block_input(_shard(text_embeds, 1))
         text_embeds = self.token_refiner(text_embeds, text_original_seq_len, attn_metadata=text_attn_metadata)
         if sp_world_size > 1:
-            text_embeds = sequence_model_parallel_all_gather_with_unpad(
-                text_embeds,
-                text_original_seq_len,
-                dim=1,
-            )
+            text_embeds = sequence_model_parallel_all_gather_with_unpad(text_embeds, text_original_seq_len, dim=1)
         if cacheable:
             self._text_cache = (encoder_hidden_states, text_embeds, text_attn_metadata)
         return text_embeds
 
     def forward(
-        self,
-        hidden_states: torch.Tensor,
-        audio_hidden_states: torch.Tensor,
-        encoder_hidden_states: torch.Tensor,
-        timestep: torch.Tensor,
-        timestep_indices: torch.Tensor,
-        token_tags: torch.Tensor,
-        position_ids: torch.Tensor,
-        video_indices: torch.Tensor,
-        audio_indices: torch.Tensor,
-        text_indices: torch.Tensor,
-        text_attn_metadata: AttentionMetadata | None = None,
-        token_reduction: MiniMaxH3TokenReduction | None = None,
+        self, hidden_states: torch.Tensor, audio_hidden_states: torch.Tensor, encoder_hidden_states: torch.Tensor,
+        timestep: torch.Tensor, timestep_indices: torch.Tensor, token_tags: torch.Tensor, position_ids: torch.Tensor,
+        video_indices: torch.Tensor, audio_indices: torch.Tensor, text_indices: torch.Tensor,
+        text_attn_metadata: AttentionMetadata | None = None, token_reduction: MiniMaxH3TokenReduction | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Predict video and audio velocities from one caller-defined packed layout.
 
@@ -1604,7 +1239,7 @@ class MiniMaxH3Transformer3DModel(BaseDiT):
         audio_embeds, _ = self.audio_proj_in(audio_hidden_states.to(self.audio_proj_in.weight.dtype))
         text_embeds = self._refined_text(encoder_hidden_states, text_attn_metadata=text_attn_metadata)
         rotary_emb = self._rotary_for(position_ids, text_embeds.dtype)
-        sp_world_size = get_sp_world_size() if model_parallel_is_initialized() else 1
+        sp_world_size = _sp_world_size()
 
         # Real text/video/audio indices partition the prefix; optional capacity
         # rows trail it and have no input/output modality indices. Fail closed
@@ -1621,9 +1256,8 @@ class MiniMaxH3Transformer3DModel(BaseDiT):
             metadata_padding = getattr(packed_sequence if packed_sequence is not None else metadata, "pad_tokens", 0)
             if metadata_padding != pad_tokens:
                 raise ValueError("H3 capacity padding requires matching masked attention metadata")
-            packed_hidden_states = text_embeds.new_zeros((text_embeds.shape[0], sequence_length, text_embeds.shape[-1]))
-        else:
-            packed_hidden_states = text_embeds.new_empty((text_embeds.shape[0], sequence_length, text_embeds.shape[-1]))
+        allocate = text_embeds.new_zeros if pad_tokens else text_embeds.new_empty
+        packed_hidden_states = allocate((text_embeds.shape[0], sequence_length, text_embeds.shape[-1]))
         packed_hidden_states.index_copy_(1, text_indices, text_embeds)
         packed_hidden_states.index_copy_(1, video_indices, video_embeds.to(text_embeds.dtype))
         packed_hidden_states.index_copy_(1, audio_indices, audio_embeds.to(text_embeds.dtype))
@@ -1643,16 +1277,13 @@ class MiniMaxH3Transformer3DModel(BaseDiT):
             reduced_adaln_indices = adaln_indices.index_select(0, token_reduction.first)
 
         if sp_world_size > 1:
-            packed_hidden_states = self._block_input(sequence_model_parallel_shard(packed_hidden_states, dim=1)[0])
-            rotary_cos, _ = sequence_model_parallel_shard(rotary_emb[0], dim=0)
-            rotary_sin, _ = sequence_model_parallel_shard(rotary_emb[1], dim=0)
-            adaln_indices, _ = sequence_model_parallel_shard(adaln_indices, dim=0)
-            local_timestep_indices, _ = sequence_model_parallel_shard(local_timestep_indices, dim=0)
-            rotary_emb = (rotary_cos, rotary_sin)
+            packed_hidden_states = self._block_input(_shard(packed_hidden_states, 1))
+            rotary_emb = (_shard(rotary_emb[0], 0), _shard(rotary_emb[1], 0))
+            adaln_indices = _shard(adaln_indices, 0)
+            local_timestep_indices = _shard(local_timestep_indices, 0)
             if reduced_rotary_emb is not None:
-                reduced_rotary_emb = (sequence_model_parallel_shard(reduced_rotary_emb[0], dim=0)[0],
-                                      sequence_model_parallel_shard(reduced_rotary_emb[1], dim=0)[0])
-                reduced_adaln_indices, _ = sequence_model_parallel_shard(reduced_adaln_indices, dim=0)
+                reduced_rotary_emb = (_shard(reduced_rotary_emb[0], 0), _shard(reduced_rotary_emb[1], 0))
+                reduced_adaln_indices = _shard(reduced_adaln_indices, 0)
 
         if getattr(self, "_adaln_host_cache", False):
             # One host read per forward keys every block's modulation cache by the timestep values.
@@ -1710,22 +1341,15 @@ class MiniMaxH3Transformer3DModel(BaseDiT):
                     if cross_block:
                         next_block = (self.transformer_blocks[block_index + 1]
                                       if block_index + 1 < len(self.transformer_blocks) else None)
-                        result = block(
-                            packed_hidden_states, temb, adaln_indices, rotary_emb, original_seq_len,
-                            _attention_prepared=attention_prepared, _next_block=next_block,
-                        )
+                        result = block(packed_hidden_states, temb, adaln_indices, rotary_emb, original_seq_len,
+                                       _attention_prepared=attention_prepared, _next_block=next_block)
                         if isinstance(result, tuple):
                             packed_hidden_states, attention_prepared = result
                         else:
                             packed_hidden_states, attention_prepared = result, None
                     else:
-                        packed_hidden_states = block(
-                            packed_hidden_states,
-                            temb,
-                            block_adaln_indices,
-                            block_rotary_emb,
-                            block_seq_len,
-                        )
+                        packed_hidden_states = block(packed_hidden_states, temb, block_adaln_indices,
+                                                     block_rotary_emb, block_seq_len)
             if reduction_saved is not None:
                 assert token_reduction is not None
                 packed_hidden_states = self._leave_token_reduction(packed_hidden_states, reduction_saved,
@@ -1735,11 +1359,8 @@ class MiniMaxH3Transformer3DModel(BaseDiT):
             if forward_context is not None:
                 forward_context.attn_metadata = full_attn_metadata
 
-        packed_hidden_states = self.norm_out(
-            packed_hidden_states,
-            temb,
-            local_timestep_indices,
-        ).to(self.proj_out.weight.dtype)
+        packed_hidden_states = self.norm_out(packed_hidden_states, temb,
+                                             local_timestep_indices).to(self.proj_out.weight.dtype)
         video_output, _ = self.proj_out(packed_hidden_states)
         audio_output, _ = self.audio_proj_out(packed_hidden_states)
         if sp_world_size > 1:

@@ -20,6 +20,7 @@ Single sequence-parallel rank only (the compression indexes the whole packed seq
 from __future__ import annotations
 
 import contextlib
+import math
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -69,14 +70,11 @@ class CompressionSpec:
 
 def compressed_grid(mode: str, grid: tuple[int, int, int]) -> tuple[int, int, int]:
     frames, height, width = grid
-    if mode == "pair_x":
-        return frames, height, (width + 1) // 2
-    return frames, (height + 1) // 2, (width + 1) // 2
+    return frames, height if mode == "pair_x" else (height + 1) // 2, (width + 1) // 2
 
 
 def token_reduction(mode: str, grid: tuple[int, int, int]) -> float:
-    sub = compressed_grid(mode, grid)
-    return (grid[0] * grid[1] * grid[2]) / (sub[0] * sub[1] * sub[2])
+    return math.prod(grid) / math.prod(compressed_grid(mode, grid))
 
 
 def _pad_to_even(x: torch.Tensor, dims: tuple[int, ...]) -> torch.Tensor:
@@ -94,38 +92,22 @@ def grid_ops(mode: str, grid: tuple[int, int, int]) -> tuple[Callable, Callable,
     """
     frames, height, width = grid
     sub = compressed_grid(mode, grid)
-    index = torch.arange(frames * height * width).reshape(frames, height, width)
+    step_h = 1 if mode == "pair_x" else 2
+    keep = torch.arange(frames * height * width).reshape(frames, height, width)[:, ::step_h, ::2].reshape(-1)
 
-    def as_grid(rows: torch.Tensor) -> torch.Tensor:
-        return rows.reshape(rows.shape[0], frames, height, width, rows.shape[-1])
-
-    if mode == "subsample":
-        keep = index[:, ::2, ::2].reshape(-1)
-
-        def compress(rows: torch.Tensor) -> torch.Tensor:
-            return as_grid(rows)[:, :, ::2, ::2].reshape(rows.shape[0], -1, rows.shape[-1])
-
-    elif mode == "pair_x":
-        keep = index[:, :, ::2].reshape(-1)
-
-        def compress(rows: torch.Tensor) -> torch.Tensor:
-            g = _pad_to_even(as_grid(rows), (3, ))
-            pair = g.float().unflatten(3, (-1, 2)).mean(dim=4)
-            return pair.to(rows.dtype).reshape(rows.shape[0], -1, rows.shape[-1])
-
-    else:  # pool2x2
-        keep = index[:, ::2, ::2].reshape(-1)
-
-        def compress(rows: torch.Tensor) -> torch.Tensor:
-            g = _pad_to_even(as_grid(rows), (2, 3))
-            pooled = g.float().unflatten(3, (-1, 2)).unflatten(2, (-1, 2)).mean(dim=(3, 5))
-            return pooled.to(rows.dtype).reshape(rows.shape[0], -1, rows.shape[-1])
-
-    repeat_h = 1 if mode == "pair_x" else 2
+    def compress(rows: torch.Tensor) -> torch.Tensor:
+        g = rows.reshape(rows.shape[0], frames, height, width, rows.shape[-1])
+        if mode == "subsample":
+            g = g[:, :, ::2, ::2]
+        elif mode == "pair_x":
+            g = _pad_to_even(g, (3, )).float().unflatten(3, (-1, 2)).mean(dim=4)
+        else:  # pool2x2
+            g = _pad_to_even(g, (2, 3)).float().unflatten(3, (-1, 2)).unflatten(2, (-1, 2)).mean(dim=(3, 5))
+        return g.to(rows.dtype).reshape(rows.shape[0], -1, rows.shape[-1])
 
     def expand(delta: torch.Tensor) -> torch.Tensor:
         d = delta.reshape(delta.shape[0], *sub, delta.shape[-1])
-        if repeat_h == 2:
+        if step_h == 2:
             d = d.repeat_interleave(2, dim=2)[:, :, :height]
         d = d.repeat_interleave(2, dim=3)[:, :, :, :width]
         return d.reshape(delta.shape[0], -1, delta.shape[-1])
@@ -209,18 +191,16 @@ class TokenCompression:
     def _enter(self, hidden: torch.Tensor, adaln: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor]) -> None:
         assert self._grid is not None and self._ops is not None
         compress, _, keep = self._ops
-        num_video = self._grid[0] * self._grid[1] * self._grid[2]
+        num_video = math.prod(self._grid)
         num_prefix = hidden.shape[1] - num_video
         if num_prefix < 0 or adaln.shape[0] != hidden.shape[1]:
             raise ValueError("token compression needs the whole packed sequence on one rank "
                              f"(hidden {tuple(hidden.shape)}, adaln {tuple(adaln.shape)}, video {num_video})")
         rows = torch.cat((torch.arange(num_prefix), keep + num_prefix)).to(hidden.device)
-        self._state = _Forward(full=hidden,
-                               compressed_in=torch.cat((hidden[:, :num_prefix], compress(hidden[:, num_prefix:])), dim=1),
-                               adaln=adaln.index_select(0, rows),
-                               rotary=(rotary[0].index_select(0, rows), rotary[1].index_select(0, rows)),
-                               seq_len=int(rows.numel()),
-                               num_prefix=num_prefix)
+        self._state = _Forward(
+            full=hidden, compressed_in=torch.cat((hidden[:, :num_prefix], compress(hidden[:, num_prefix:])), dim=1),
+            adaln=adaln.index_select(0, rows), rotary=(rotary[0].index_select(0, rows), rotary[1].index_select(0, rows)),
+            seq_len=int(rows.numel()), num_prefix=num_prefix)
 
     def _post(self, module: nn.Module, args: tuple[Any, ...], output: torch.Tensor) -> torch.Tensor | None:
         if not self.active:
@@ -234,16 +214,14 @@ class TokenCompression:
         return restored
 
     def _attn_pre(self, module: nn.Module, args: tuple[Any, ...], kwargs: Any = None) -> None:
-        if not self.active:
-            return
-        context = get_forward_context()
-        self._saved_metadata = context.attn_metadata
-        context.attn_metadata = self._metadata
+        if self.active:
+            context = get_forward_context()
+            self._saved_metadata = context.attn_metadata
+            context.attn_metadata = self._metadata
 
     def _attn_post(self, module: nn.Module, args: tuple[Any, ...], output: Any) -> None:
-        if not self.active:
-            return
-        get_forward_context().attn_metadata = self._saved_metadata
+        if self.active:
+            get_forward_context().attn_metadata = self._saved_metadata
 
 
 def block_flops_share(spec: CompressionSpec | None, grid: tuple[int, int, int], num_blocks: int, num_other_tokens: int,
@@ -259,9 +237,7 @@ def block_flops_share(spec: CompressionSpec | None, grid: tuple[int, int, int], 
 
     def cost(tokens_video: float) -> float:
         n = tokens_video + num_other_tokens
-        linear = 13.4 * d * d * n
-        attn = 2.0 * 2.0 * d * n * (attn_keep * tokens_video + num_other_tokens)
-        return linear + attn
+        return 13.4 * d * d * n + 2.0 * 2.0 * d * n * (attn_keep * tokens_video + num_other_tokens)
 
     full = cost(video)
     if spec is None:

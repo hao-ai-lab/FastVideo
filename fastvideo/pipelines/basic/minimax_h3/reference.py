@@ -34,6 +34,11 @@ MINIMAX_H3_MAX_REFERENCE_IMAGES = 9
 MINIMAX_H3_MAX_REFERENCE_VIDEOS = 3
 MINIMAX_H3_MAX_REFERENCE_AUDIOS = 3
 MINIMAX_H3_MAX_REFERENCES = 12
+_REFERENCE_LIMITS = {
+    "image": MINIMAX_H3_MAX_REFERENCE_IMAGES,
+    "video": MINIMAX_H3_MAX_REFERENCE_VIDEOS,
+    "audio": MINIMAX_H3_MAX_REFERENCE_AUDIOS,
+}
 # A continuation clip ends on a causal-VAE chunk boundary: 2, 7 or 12 latent frames.
 MINIMAX_H3_CONTINUATION_FRAMES = (5, 22, 39)
 # ForwardBatch.extra key for the decoded continuation clip, set by input preparation.
@@ -61,10 +66,11 @@ class MiniMaxH3Reference:
             raise ValueError("A MiniMax-H3 reference requires a media source.")
         if self.media_type not in ("image", "video", "audio", "continuation"):
             raise ValueError(f"Unsupported MiniMax-H3 reference type: {self.media_type!r}.")
-        if self.soundtrack is not None and self.media_type not in ("video", "continuation"):
+        is_clip = self.media_type in ("video", "continuation")
+        if self.soundtrack is not None and not is_clip:
             raise ValueError("Only a video reference or a continuation clip may carry a separate soundtrack.")
-        if self.fps is not None and (self.media_type not in ("video", "continuation") or isinstance(self.fps, bool)
-                                     or not isinstance(self.fps, Real) or self.fps <= 0):
+        if self.fps is not None and (not is_clip or isinstance(self.fps, bool) or not isinstance(self.fps, Real)
+                                     or self.fps <= 0):
             raise ValueError("Reference `fps` must be positive and is only valid for video and continuation clips.")
         if self.sample_rate is not None and (self.media_type == "image" or isinstance(self.sample_rate, bool)
                                              or not isinstance(self.sample_rate, Integral) or self.sample_rate <= 0):
@@ -88,12 +94,7 @@ class MiniMaxH3PreparedReference:
 
 
 def coerce_reference(reference: Any) -> MiniMaxH3Reference:
-    """One Ref2VA entry: a typed reference, a config mapping, or a bare media path.
-
-    A config file deserializes its request as plain data, so ``inputs.references``
-    reach here as mappings (or, from a hand-written list, as paths). Both mean the
-    same thing as a typed reference.
-    """
+    """One Ref2VA entry: a typed reference, a mapping (as a config file deserializes it), or a bare media path."""
     if isinstance(reference, MiniMaxH3Reference):
         return reference
     if isinstance(reference, Mapping):
@@ -114,16 +115,8 @@ def validate_references(references: list[Any]) -> list[MiniMaxH3Reference]:
     typed_references = [reference for reference in typed if reference.media_type != "continuation"]
     if not typed_references:
         raise ValueError("A MiniMax-H3 continuation needs at least one reference besides its clip.")
-    counts = {
-        media_type: sum(reference.media_type == media_type for reference in typed_references)
-        for media_type in ("image", "video", "audio")
-    }
-    limits = {
-        "image": MINIMAX_H3_MAX_REFERENCE_IMAGES,
-        "video": MINIMAX_H3_MAX_REFERENCE_VIDEOS,
-        "audio": MINIMAX_H3_MAX_REFERENCE_AUDIOS,
-    }
-    for media_type, limit in limits.items():
+    counts = {kind: sum(reference.media_type == kind for reference in typed_references) for kind in _REFERENCE_LIMITS}
+    for media_type, limit in _REFERENCE_LIMITS.items():
         if counts[media_type] > limit:
             raise ValueError(f"MiniMax-H3 accepts at most {limit} {media_type} references.")
     if len(typed_references) > MINIMAX_H3_MAX_REFERENCES:
@@ -144,9 +137,9 @@ def _import_av() -> Any:
 def _decode_audio_stream(av_module: Any, container: Any, stream: Any) -> tuple[torch.Tensor, int]:
     sample_rate = int(stream.codec_context.sample_rate)
     resampler = av_module.audio.resampler.AudioResampler(format="fltp", layout=stream.layout, rate=sample_rate)
-    chunks: list[torch.Tensor] = []
-    for frame in container.decode(stream):
-        chunks.extend(torch.from_numpy(item.to_ndarray()) for item in resampler.resample(frame))
+    chunks = [
+        torch.from_numpy(item.to_ndarray()) for frame in container.decode(stream) for item in resampler.resample(frame)
+    ]
     chunks.extend(torch.from_numpy(item.to_ndarray()) for item in resampler.resample(None))
     if not chunks:
         raise ValueError("The reference audio stream contains no samples.")
@@ -211,13 +204,8 @@ def resolve_reference_image_size(
     if short_edge <= 0:
         raise ValueError(f"A reference-image short edge must be positive, got {short_edge}.")
     scale = short_edge / min(width, height)
-    multiple = MINIMAX_H3_CANVAS_MULTIPLE
-    return (
-        max(multiple,
-            round(height * scale / multiple) * multiple),
-        max(multiple,
-            round(width * scale / multiple) * multiple),
-    )
+    unit = MINIMAX_H3_CANVAS_MULTIPLE
+    return max(unit, round(height * scale / unit) * unit), max(unit, round(width * scale / unit) * unit)
 
 
 def reference_media_to_uint8(media: Any) -> np.ndarray:
@@ -241,10 +229,14 @@ def prepare_reference_image(image: Image.Image, height: int, width: int) -> Imag
     return image if image.size == (width, height) else image.resize((width, height), Image.Resampling.LANCZOS)
 
 
-def resample_reference_frames(frames: np.ndarray, fps: float) -> np.ndarray:
-    """Nearest-resample reference frames onto H3's fixed 24-fps timeline."""
+def _require_rgb_frames(frames: np.ndarray) -> None:
     if frames.ndim != 4 or frames.shape[-1] != 3 or frames.shape[0] == 0:
         raise ValueError(f"A reference video must be non-empty RGB frames, got {tuple(frames.shape)}.")
+
+
+def resample_reference_frames(frames: np.ndarray, fps: float) -> np.ndarray:
+    """Nearest-resample reference frames onto H3's fixed 24-fps timeline."""
+    _require_rgb_frames(frames)
     if fps <= 0:
         raise ValueError(f"A reference video must have a positive frame rate, got {fps}.")
     if fps == MINIMAX_H3_FPS:
@@ -263,15 +255,9 @@ def prepare_reference_frames(
     max_pixels: int = MINIMAX_H3_MAX_PIXELS,
 ) -> np.ndarray:
     """Trim a reference video to the request and resize every RGB frame."""
-    if frames.ndim != 4 or frames.shape[-1] != 3 or frames.shape[0] == 0:
-        raise ValueError(f"A reference video must be non-empty RGB frames, got {tuple(frames.shape)}.")
+    _require_rgb_frames(frames)
     frames = frames[:num_frames]
-    height, width = resolve_canvas_size(
-        frames.shape[2],
-        frames.shape[1],
-        short_edge=short_edge,
-        max_pixels=max_pixels,
-    )
+    height, width = resolve_canvas_size(frames.shape[2], frames.shape[1], short_edge=short_edge, max_pixels=max_pixels)
     if frames.shape[1:3] == (height, width):
         return frames
     return np.stack(
@@ -290,9 +276,10 @@ def sample_reference_video_frames(frames: np.ndarray) -> tuple[list[np.ndarray],
             indices.append(round(cursor))
         cursor += stride
     timestamps = [index / MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS for index in range(len(indices))]
-    timestamps += [timestamps[-1]] * (-len(timestamps) % MINIMAX_H3_QWEN_TEMPORAL_PATCH)
-    block_timestamps = [(timestamps[index] + timestamps[index + MINIMAX_H3_QWEN_TEMPORAL_PATCH - 1]) / 2
-                        for index in range(0, len(timestamps), MINIMAX_H3_QWEN_TEMPORAL_PATCH)]
+    patch = MINIMAX_H3_QWEN_TEMPORAL_PATCH
+    timestamps += [timestamps[-1]] * (-len(timestamps) % patch)
+    block_timestamps = [(timestamps[index] + timestamps[index + patch - 1]) / 2
+                        for index in range(0, len(timestamps), patch)]
     return [frames[index] for index in indices], block_timestamps
 
 
@@ -319,17 +306,10 @@ def prepare_reference_waveform(
     try:
         import torchaudio
     except (ImportError, OSError):
-        from math import gcd
-
         from scipy.signal import resample_poly
 
-        divisor = gcd(sample_rate, target_sample_rate)
-        resampled = resample_poly(
-            waveform.numpy(),
-            up=target_sample_rate // divisor,
-            down=sample_rate // divisor,
-            axis=-1,
-        )
+        divisor = math.gcd(sample_rate, target_sample_rate)
+        resampled = resample_poly(waveform.numpy(), target_sample_rate // divisor, sample_rate // divisor, axis=-1)
         return torch.from_numpy(np.asarray(resampled, dtype=np.float32))
     return torchaudio.transforms.Resample(sample_rate, target_sample_rate)(waveform)
 
@@ -338,16 +318,22 @@ def trim_reference_num_frames(num_frames: int) -> int:
     """Trim video references to the causal VAE's complete chunk geometry."""
     if num_frames < 1:
         raise ValueError(f"A reference video must have at least one frame, got {num_frames}.")
-    return (
-        max(1,
-            (num_frames - MINIMAX_H3_LATENTS_PER_CHUNK) // MINIMAX_H3_FRAMES_PER_CHUNK) * MINIMAX_H3_FRAMES_PER_CHUNK +
-        MINIMAX_H3_LATENTS_PER_CHUNK)
+    chunks = max(1, (num_frames - MINIMAX_H3_LATENTS_PER_CHUNK) // MINIMAX_H3_FRAMES_PER_CHUNK)
+    return chunks * MINIMAX_H3_FRAMES_PER_CHUNK + MINIMAX_H3_LATENTS_PER_CHUNK
 
 
 def _resolve_audio_source(source: Any) -> tuple[torch.Tensor, int | None]:
     if isinstance(source, str | os.PathLike):
         return decode_reference_audio(source)
     return torch.as_tensor(source), None
+
+
+def _decode_clip(source: Any) -> tuple[np.ndarray, float, torch.Tensor | None, int | None]:
+    """RGB frames, their rate, and the container's soundtrack with its rate; in-memory frames are at 24 fps."""
+    if not isinstance(source, str | os.PathLike):
+        return reference_media_to_uint8(source), float(MINIMAX_H3_FPS), None, None
+    frames, fps, soundtrack = decode_reference_video(source)
+    return frames, fps, *(soundtrack if soundtrack is not None else (None, None))
 
 
 def prepare_reference(
@@ -361,9 +347,7 @@ def prepare_reference(
 ) -> MiniMaxH3PreparedReference:
     """Decode and normalize one deferred Ref2VA medium.
 
-    The keyword arguments let a family use its own tier's reference-image short
-    edge and reference-video canvas rule.  MiniMax-H3's released values are the
-    defaults; Pika H3 Flex passes its 480p/768p tier values.
+    The keyword arguments default to MiniMax-H3's released values; Pika H3 Flex passes its 480p/768p tier values.
     """
     if reference.media_type == "continuation":
         raise ValueError("A continuation clip is decoded by prepare_continuation, not as a reference.")
@@ -382,15 +366,7 @@ def prepare_reference(
         return prepared
 
     if reference.media_type == "video":
-        decoded_soundtrack = None
-        decoded_sample_rate = None
-        if isinstance(reference.source, str | os.PathLike):
-            frames, decoded_fps, soundtrack = decode_reference_video(reference.source)
-            if soundtrack is not None:
-                decoded_soundtrack, decoded_sample_rate = soundtrack
-        else:
-            frames = reference_media_to_uint8(reference.source)
-            decoded_fps = float(MINIMAX_H3_FPS)
+        frames, decoded_fps, waveform, source_rate = _decode_clip(reference.source)
         fps = float(reference.fps if reference.fps is not None else decoded_fps)
         prepared.frames = prepare_reference_frames(
             resample_reference_frames(frames, fps),
@@ -398,29 +374,18 @@ def prepare_reference(
             short_edge=reference_canvas_short_edge,
             max_pixels=reference_canvas_max_pixels,
         )
-
         if reference.soundtrack is not None:
             waveform, source_rate = _resolve_audio_source(reference.soundtrack)
-            decoded_soundtrack = waveform
-            decoded_sample_rate = source_rate
-        if decoded_soundtrack is not None:
-            sample_rate = reference.sample_rate or decoded_sample_rate or target_sample_rate
-            prepared.waveform = prepare_reference_waveform(
-                decoded_soundtrack,
-                int(sample_rate),
-                target_sample_rate,
-                max_duration=num_frames / MINIMAX_H3_FPS,
-            )
-            prepared.has_audio = True
-        elif reference.sample_rate is not None:
-            raise ValueError("A silent video reference cannot specify `sample_rate`.")
-        return prepared
+        if waveform is None:
+            if reference.sample_rate is not None:
+                raise ValueError("A silent video reference cannot specify `sample_rate`.")
+            return prepared
+    else:
+        waveform, source_rate = _resolve_audio_source(reference.source)
 
-    waveform, decoded_sample_rate = _resolve_audio_source(reference.source)
-    sample_rate = reference.sample_rate or decoded_sample_rate or target_sample_rate
     prepared.waveform = prepare_reference_waveform(
         waveform,
-        int(sample_rate),
+        int(reference.sample_rate or source_rate or target_sample_rate),
         target_sample_rate,
         max_duration=num_frames / MINIMAX_H3_FPS,
     )
@@ -436,25 +401,14 @@ class MiniMaxH3PreparedContinuation:
     waveform: torch.Tensor | None = None
 
 
-def prepare_continuation(
-    reference: MiniMaxH3Reference,
-    height: int,
-    width: int,
-    target_sample_rate: int,
-) -> MiniMaxH3PreparedContinuation:
+def prepare_continuation(reference: MiniMaxH3Reference, height: int, width: int,
+                         target_sample_rate: int) -> MiniMaxH3PreparedContinuation:
     """Decode a continuation clip, resampled to 24 fps; its frames and canvas must match the contract.
 
     Like a video reference, the clip is a path (its own soundtrack, if any, is used) or in-memory frames, and
     ``soundtrack``/``fps``/``sample_rate`` on the reference override what the file carries.
     """
-    sound: torch.Tensor | None = None
-    sound_rate: int | None = None
-    if isinstance(reference.source, str | os.PathLike):
-        frames, fps, decoded = decode_reference_video(reference.source)
-        if decoded is not None:
-            sound, sound_rate = decoded
-    else:
-        frames, fps = reference_media_to_uint8(reference.source), float(MINIMAX_H3_FPS)
+    frames, fps, sound, sound_rate = _decode_clip(reference.source)
     if reference.soundtrack is not None:
         sound, sound_rate = _resolve_audio_source(reference.soundtrack)
     frames = resample_reference_frames(frames, float(reference.fps if reference.fps is not None else fps))

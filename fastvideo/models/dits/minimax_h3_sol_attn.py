@@ -2,16 +2,9 @@
 """Sol-Attn block-sparse attention for the Open-H3-Regenerate-2K refine.
 
 Wires NVlabs' training-free Sol-Attn (``NVlabs/Sana`` ``techniques/sparse_backends``, Apache-2.0) into MiniMax-H3
-self-attention. It is opt-in through ``FASTVIDEO_H3_SOL_ATTN`` and off by default:
-
-    sol_engine            step 0 dense, steps 1-2 tau 1.0 (NVlabs' default refine preset)
-    sol_engine_fast       every step tau 1.75 (NVlabs' fastest refine preset)
-    sol_engine_tau0       step 0 tau 0.0, steps 1-2 tau 1.0
-    sol_engine_fast_tau0  step 0 tau 0.0, steps 1-2 tau 1.75
-
-``thresh_type="exact"``, and the leading ``[text | condition | audio]`` rows are kept exact as attention sinks
-(NVlabs' ``sink_tokens``), set per request by the refine denoising stage. ``sol_attn`` is imported lazily, so the
-dense path never depends on it.
+self-attention. It is opt-in through ``FASTVIDEO_H3_SOL_ATTN`` and off by default; ``_PRESETS`` lists the presets.
+The leading ``[text | condition | audio]`` rows are kept exact as attention sinks (NVlabs' ``sink_tokens``), set per
+request by the refine denoising stage. ``sol_attn`` is imported lazily, so the dense path never depends on it.
 """
 
 from __future__ import annotations
@@ -27,8 +20,8 @@ logger = init_logger(__name__)
 # ``mean + tau * std`` on its proxy block scores. A step past the end reuses the last entry, so the schedule does
 # not depend on the sequence length or the number of refine steps.
 _PRESETS: dict[str, tuple[float | None, ...]] = {
-    "sol_engine": (None, 1.0, 1.0),
-    "sol_engine_fast": (1.75, 1.75, 1.75),
+    "sol_engine": (None, 1.0, 1.0),  # NVlabs' default refine preset
+    "sol_engine_fast": (1.75, 1.75, 1.75),  # NVlabs' fastest refine preset
     # Step 0 sparse at tau 0.0: on real 2K q/k/v this is 1.6x cuDNN with every block within 0.013-0.043 rel L2 of
     # dense (0.041-0.127 at tau 1.0).
     "sol_engine_tau0": (0.0, 1.0, 1.0),
@@ -97,15 +90,10 @@ def sol_attention(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, s
     if not _announced:
         _announced = True
         _register_gb10_backend()
-        logger.info("Sol-Attn refine attention: preset=%s, B=%d S=%d H=%d, sink rows=%d", mode(), query.shape[0],
-                    query.shape[1], query.shape[2], get_sink_tokens())
-    return sol_attn(query.contiguous(),
-                    key.contiguous(),
-                    value.contiguous(),
-                    thresh_type="exact",
-                    tau=tau(step),
-                    sink_tokens=get_sink_tokens(),
-                    sink_start=0)
+        logger.info("Sol-Attn refine attention: preset=%s, B=%d S=%d H=%d, sink rows=%d", mode(), *query.shape[:3],
+                    get_sink_tokens())
+    return sol_attn(query.contiguous(), key.contiguous(), value.contiguous(), thresh_type="exact", tau=tau(step),
+                    sink_tokens=get_sink_tokens(), sink_start=0)
 
 
 __all__ = ["get_sink_tokens", "mode", "set_sink_tokens", "sol_attention", "sparse_step", "tau"]

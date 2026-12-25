@@ -1,28 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 """NVFP4 linear quantization for supported transformer layer sets.
 
-NVFP4 is NVIDIA's block-scaled FP4 format (e2m1 mantissa, fp32 alpha,
-``layout_128x4`` scale layout, group size 16) — distinct from
-generic FP4 / OCP-FP4 / MX-FP4. We name the public surface ``NVFP4``
-explicitly so downstream callers don't conflate it with other FP4
-variants that may land later (e.g. AMD's MX-FP4 or vendor-neutral
-e3m0).
+NVFP4 is NVIDIA's block-scaled FP4 format (e2m1 mantissa, fp32 alpha, ``layout_128x4``
+scale layout, group size 16) — distinct from generic FP4 / OCP-FP4 / MX-FP4.
 
-The registered config targets the curated LTX-2 deployment set, the
-main MiniMax-H3 transformer-block FFN linears, and the packed MiniMax-H3
-DiT export (``layer_profile="h3_dit"``) covering attention plus FFN.
-
-`flashinfer` is imported lazily inside the call paths that need it.
-This keeps ``import fastvideo`` cheap on hosts where flashinfer is
-not installed; only the actual NVFP4 quantize / matmul ops fail at
-use time, with a clear error.
+`flashinfer` is imported lazily inside the call paths that need it, so ``import fastvideo``
+stays cheap and works on hosts without it; only the NVFP4 ops fail, at use time.
 """
 from __future__ import annotations
 
 import functools
+import json
 import logging
 import os
 import re
+import time
 from typing import Any
 
 import torch
@@ -30,27 +22,16 @@ import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
 import fastvideo.envs as envs
-
-from fastvideo.layers.quantization.base_config import (
-    QuantizationConfig,
-    QuantizeMethodBase,
-)
+from fastvideo.layers.quantization.base_config import QuantizationConfig, QuantizeMethodBase
 from fastvideo.models.utils import set_weight_attrs
 
 logger = logging.getLogger(__name__)
 
 
 def _require_flashinfer() -> tuple[Any, Any, Any]:
-    """Lazy flashinfer import — raised at use time, not import time.
-
-    Returns the bound ``(SfLayout, mm_fp4, nvfp4_quantize)`` triple from
-    flashinfer. Raises ``ImportError`` with an actionable hint if the
-    package is not available.
-    """
+    """Lazily import flashinfer's ``(SfLayout, mm_fp4, nvfp4_quantize)``."""
     try:
-        from flashinfer import (  # type: ignore[import-not-found]
-            SfLayout, mm_fp4, nvfp4_quantize,
-        )
+        from flashinfer import SfLayout, mm_fp4, nvfp4_quantize  # type: ignore[import-not-found]
     except ImportError as exc:  # pragma: no cover - depends on host env
         raise ImportError("NVFP4 quantization requires flashinfer. "
                           "Install with `pip install flashinfer-python`.") from exc
@@ -105,13 +86,11 @@ _H3_MAIN_BLOCK = re.compile(r"(?:^|\.)transformer_blocks\.(\d+)\.")
 def minimax_h3_block_index(prefix: str) -> int | None:
     """Main transformer-block index of a MiniMax-H3 module prefix, or None outside the main blocks."""
     match = _H3_MAIN_BLOCK.search(prefix)
-    return int(match.group(1)) if match is not None else None
+    return int(match.group(1)) if match else None
 
 
 def read_minimax_h3_nvfp4_dit_skip_blocks(path: str) -> tuple[int, ...]:
     """The bf16 main blocks a packed NVFP4H3 export declares (empty for exports that quantize every block)."""
-    import json
-
     from safetensors import safe_open
 
     with safe_open(path, framework="pt", device="cpu") as reader:
@@ -126,7 +105,6 @@ def read_minimax_h3_nvfp4_dit_skip_blocks(path: str) -> tuple[int, ...]:
 
 
 def is_ltx2_nvfp4_linear_prefix(prefix: str) -> bool:
-    """Return whether *prefix* belongs to the LTX-2 NVFP4 deployment set."""
     return prefix in _LTX2_NVFP4_LINEAR_PREFIXES
 
 
@@ -135,12 +113,7 @@ def is_minimax_h3_nvfp4_linear_prefix(prefix: str) -> bool:
 
 
 def is_minimax_h3_nvfp4_dit_linear_prefix(prefix: str) -> bool:
-    """Return whether *prefix* is a MiniMax-H3 DiT attention or FFN linear.
-
-    This is the packed NVFP4H3 export set: ``attn.to_{q,k,v,out}`` and
-    ``ff.{fc_in,fc_out}`` in each main transformer block. Token-refiner,
-    AdaLN, and embedding linears stay dense.
-    """
+    """The packed NVFP4H3 export set; token-refiner, AdaLN and embedding linears stay dense."""
     return _MINIMAX_H3_NVFP4_DIT_PREFIX.search(prefix) is not None
 
 
@@ -179,37 +152,27 @@ _KANDINSKY6_NVFP4_LINEAR = re.compile(
 
 
 def is_kandinsky6_nvfp4_linear_prefix(prefix: str) -> bool:
-    """Recognize native FastVideo module names, with an optional model prefix."""
     return _KANDINSKY6_NVFP4_LINEAR.fullmatch(prefix) is not None
 
 
 def _is_ltx2_refine_only_prefix(prefix: str) -> bool:
-    return any(prefix.endswith(suffix) for suffix in _LTX2_REFINE_ONLY_SUFFIXES)
+    return prefix.endswith(_LTX2_REFINE_ONLY_SUFFIXES)
 
 
 def _get_ltx2_fp4_stage_profile(default: str = "refine") -> str:
-    """Read the active stage profile from the forward context.
+    """Stage profile of the forward context; the FP4 layer set differs between ``base`` and ``refine``.
 
-    Streaming inference flips between ``base`` and ``refine`` between
-    segments; the FP4 layer set differs across the two. Falls back to
-    ``default`` whenever the context is not available — this keeps the
-    op safe to run outside the streaming server (e.g. during eager
-    tests).
+    Falls back to ``default`` without a context, so the op also runs outside the streaming server.
     """
     try:
         from fastvideo.forward_context import get_forward_context
 
-        forward_ctx = get_forward_context()
-        forward_batch = getattr(forward_ctx, "forward_batch", None)
-        if forward_batch is None:
-            return default
-        extra = getattr(forward_batch, "extra", None)
+        forward_batch = getattr(get_forward_context(), "forward_batch", None)
+        extra = None if forward_batch is None else getattr(forward_batch, "extra", None)
         if not isinstance(extra, dict):
             return default
         profile = extra.get("ltx2_fp4_stage_profile", default)
-        if profile in ("base", "refine"):
-            return profile
-        return default
+        return profile if profile in ("base", "refine") else default
     except Exception:
         return default
 
@@ -227,8 +190,7 @@ def nvfp4_quantize_fenced(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """FlashInfer NVFP4 quantization with the DGX Spark (GB10) ordering fence.
 
-    Every FastVideo NVFP4 quantization goes through here, so the GB10
-    workaround covers inference and the QAT straight-through linear alike.
+    Every FastVideo NVFP4 quantization (inference and QAT) must go through here to get the workaround.
     """
     device_index = x.device.index if x.device.index is not None else torch.cuda.current_device()
     spark = _is_dgx_spark(device_index)
@@ -236,15 +198,12 @@ def nvfp4_quantize_fenced(
         raise RuntimeError("NVFP4 activation quantization on DGX Spark requires a completion fence; "
                            "disable CUDA graph capture.")
     SfLayout, _, nvfp4_quantize = _require_flashinfer()
+    layout = SfLayout(sf_layout)
     if not spark:
-        return nvfp4_quantize(x, global_sf, sfLayout=SfLayout(sf_layout), do_shuffle=do_shuffle)
+        return nvfp4_quantize(x, global_sf, sfLayout=layout, do_shuffle=do_shuffle)
     # FlashInfer's PDL kernel reads the global scale before its
     # dependency wait. Fresh dynamic scales require normal ordering.
-    quantized, scales = nvfp4_quantize(x,
-                                       global_sf,
-                                       sfLayout=SfLayout(sf_layout),
-                                       do_shuffle=do_shuffle,
-                                       enable_pdl=False)
+    quantized, scales = nvfp4_quantize(x, global_sf, sfLayout=layout, do_shuffle=do_shuffle, enable_pdl=False)
     # With FlashInfer 0.6.18 and 0.7.0 on GB10, queued activation
     # quantization plus GEMM can diverge: identical seeded H3 requests
     # produce different latents. Completing each quantization on the
@@ -259,34 +218,23 @@ _FLASHINFER_PADS_128X4_SCALES = True
 
 
 def _register_ops_once() -> None:
-    """Register the fastvideo_fp4 torch ops on first import that needs
-    them. Each op binds to flashinfer at call time; this just sets up
-    the dispatcher entries."""
+    """Register the fastvideo_fp4 torch ops. Each op binds to flashinfer at call time."""
     global _OPS_REGISTERED
     if _OPS_REGISTERED:
         return
 
-    @torch.library.custom_op(
-        "fastvideo_fp4::nvfp4_quantize",
-        mutates_args=(),
-        device_types="cuda",
-    )
-    def _nvfp4_quantize_op(
-        x: torch.Tensor,
-        global_sf: torch.Tensor,
-        sf_layout: int,
-        do_shuffle: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    @torch.library.custom_op("fastvideo_fp4::nvfp4_quantize", mutates_args=(), device_types="cuda")
+    def _nvfp4_quantize_op(x: torch.Tensor,
+                           global_sf: torch.Tensor,
+                           sf_layout: int,
+                           do_shuffle: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
         return nvfp4_quantize_fenced(x, global_sf, sf_layout, do_shuffle)
 
     @_nvfp4_quantize_op.register_fake
-    def _nvfp4_quantize_op_fake(
-        x: torch.Tensor,
-        global_sf: torch.Tensor,
-        sf_layout: int,
-        do_shuffle: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        del global_sf
+    def _nvfp4_quantize_op_fake(x: torch.Tensor,
+                                global_sf: torch.Tensor,
+                                sf_layout: int,
+                                do_shuffle: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
         SfLayout, _, _ = _require_flashinfer()
         m, k = x.shape
         quantized = torch.empty((m, (k + 1) // 2), device=x.device, dtype=torch.uint8)
@@ -294,19 +242,13 @@ def _register_ops_once() -> None:
         # tile (128 or 8) and scale columns to 4; linear (and shuffled 128x4)
         # scales are unpadded. ``_nvfp4_quantize`` relies on the 128x4 padding.
         if do_shuffle or sf_layout == SfLayout.layout_linear.value:
-            scales = torch.empty((m, (k + 15) // 16), device=x.device, dtype=torch.uint8)
+            scale_shape = (m, (k + 15) // 16)
         else:
             row_tile = 8 if sf_layout == SfLayout.layout_8x4.value else 128
-            scales = torch.empty((m + (-m) % row_tile, ((k + 15) // 16 + 3) // 4 * 4),
-                                 device=x.device,
-                                 dtype=torch.uint8)
-        return quantized, scales
+            scale_shape = (m + (-m) % row_tile, ((k + 15) // 16 + 3) // 4 * 4)
+        return quantized, torch.empty(scale_shape, device=x.device, dtype=torch.uint8)
 
-    @torch.library.custom_op(
-        "fastvideo_fp4::mm_fp4",
-        mutates_args=(),
-        device_types="cuda",
-    )
+    @torch.library.custom_op("fastvideo_fp4::mm_fp4", mutates_args=(), device_types="cuda")
     def _mm_fp4_op(
         a: torch.Tensor,
         b: torch.Tensor,
@@ -322,23 +264,20 @@ def _register_ops_once() -> None:
     ) -> torch.Tensor:
         _, mm_fp4, _ = _require_flashinfer()
         if a.dtype == torch.float4_e2m1fn_x2:
-            a = a.view(torch.uint8) if a.is_contiguous() else a.contiguous().view(torch.uint8)
+            a = a.contiguous().view(torch.uint8)
         if b.dtype == torch.float4_e2m1fn_x2:
-            b = b.view(torch.uint8) if b.is_contiguous() else b.contiguous().view(torch.uint8)
-
-        return mm_fp4(
-            a,
-            b,
-            a_scale,
-            b_scale,
-            alpha,
-            out_dtype,
-            out,
-            block_size=block_size,
-            use_8x4_sf_layout=use_8x4_sf_layout,
-            backend=backend,
-            use_nvfp4=use_nvfp4,
-        )
+            b = b.contiguous().view(torch.uint8)
+        return mm_fp4(a,
+                      b,
+                      a_scale,
+                      b_scale,
+                      alpha,
+                      out_dtype,
+                      out,
+                      block_size=block_size,
+                      use_8x4_sf_layout=use_8x4_sf_layout,
+                      backend=backend,
+                      use_nvfp4=use_nvfp4)
 
     @_mm_fp4_op.register_fake
     def _mm_fp4_op_fake(
@@ -354,44 +293,32 @@ def _register_ops_once() -> None:
         backend: str = "auto",
         use_nvfp4: bool = True,
     ) -> torch.Tensor:
-        del a_scale, b_scale, alpha, block_size, use_8x4_sf_layout, backend
-        del use_nvfp4
         if out is not None:
             return out
-        out_shape = (*a.shape[:-1], b.shape[1])
-        return torch.empty(out_shape, device=a.device, dtype=out_dtype)
+        return torch.empty((*a.shape[:-1], b.shape[1]), device=a.device, dtype=out_dtype)
 
     _OPS_REGISTERED = True
 
 
-def _nvfp4_quantize(
-    x: torch.Tensor,
-    global_sf: Any,
-    *,
-    sfLayout: Any,
-    do_shuffle: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
+def _nvfp4_quantize(x: torch.Tensor,
+                    global_sf: Any,
+                    *,
+                    sfLayout: Any,
+                    do_shuffle: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+    global _FLASHINFER_PADS_128X4_SCALES
     _register_ops_once()
     SfLayout, _, _ = _require_flashinfer()
-    if isinstance(sfLayout, SfLayout):
-        sf_layout = sfLayout.value
-    elif hasattr(sfLayout, "value"):
-        sf_layout = int(sfLayout.value)
-    else:
-        sf_layout = int(sfLayout)
+    sf_layout = sfLayout.value if isinstance(sfLayout, SfLayout) else int(getattr(sfLayout, "value", sfLayout))
     if not torch.is_tensor(global_sf):
         global_sf = torch.tensor(global_sf, device=x.device, dtype=torch.float32)
     elif global_sf.device != x.device:
         global_sf = global_sf.to(device=x.device)
     if sf_layout == SfLayout.layout_linear.value:
         return torch.ops.fastvideo_fp4.nvfp4_quantize(x, global_sf, sf_layout, do_shuffle)
-    # Sequence-parallel can feed either logical rows or row-padded
-    # rows. Normalize to the kernel tile shape for swizzled layouts
-    # so both paths share a stable quantization contract.
+    # Sequence-parallel can feed logical or row-padded rows; swizzled layouts normalize both to whole tiles.
     row_tile = 8 if sf_layout == SfLayout.layout_8x4.value else 128
     logical_rows = x.shape[0]
     padded_rows = logical_rows + (-logical_rows) % row_tile
-    global _FLASHINFER_PADS_128X4_SCALES
     if sf_layout == SfLayout.layout_128x4.value and not do_shuffle and _FLASHINFER_PADS_128X4_SCALES:
         # FlashInfer pads 128x4 scale factors to whole row tiles itself, and
         # quantizes the logical rows bit for bit like a zero-padded copy, so
@@ -409,21 +336,13 @@ def _nvfp4_quantize(
         logger.warning("FlashInfer returned unpadded 128x4 NVFP4 scales; "
                        "falling back to quantizing a row-padded activation copy.")
         _FLASHINFER_PADS_128X4_SCALES = False
-    x_for_quant = F.pad(x, (0, 0, 0, padded_rows - logical_rows))
-    quantized, scales = torch.ops.fastvideo_fp4.nvfp4_quantize(x_for_quant, global_sf, sf_layout, do_shuffle)
+    x = F.pad(x, (0, 0, 0, padded_rows - logical_rows))
+    quantized, scales = torch.ops.fastvideo_fp4.nvfp4_quantize(x, global_sf, sf_layout, do_shuffle)
     return quantized.narrow(0, 0, logical_rows), scales
 
 
-def _mm_fp4(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    a_scale: torch.Tensor,
-    b_scale: torch.Tensor,
-    alpha: Any,
-    out_dtype: torch.dtype,
-    out: torch.Tensor | None,
-    **kwargs: Any,
-) -> torch.Tensor:
+def _mm_fp4(a: torch.Tensor, b: torch.Tensor, a_scale: torch.Tensor, b_scale: torch.Tensor, alpha: Any,
+            out_dtype: torch.dtype, out: torch.Tensor | None, **kwargs: Any) -> torch.Tensor:
     _register_ops_once()
     block_size = kwargs.pop("block_size", 16)
     use_8x4_sf_layout = kwargs.pop("use_8x4_sf_layout", False)
@@ -443,19 +362,8 @@ def _mm_fp4(
             and envs.FASTVIDEO_NVFP4_MM_ROW_SPLIT.get() != "off" and not torch.compiler.is_compiling()):
         return _mm_fp4_row_split(a, b, a_scale, b_scale, alpha, out_dtype, block_size, use_8x4_sf_layout, backend,
                                  use_nvfp4)
-    return torch.ops.fastvideo_fp4.mm_fp4(
-        a,
-        b,
-        a_scale,
-        b_scale,
-        alpha,
-        out_dtype,
-        out,
-        block_size,
-        use_8x4_sf_layout,
-        backend,
-        use_nvfp4,
-    )
+    return torch.ops.fastvideo_fp4.mm_fp4(a, b, a_scale, b_scale, alpha, out_dtype, out, block_size, use_8x4_sf_layout,
+                                          backend, use_nvfp4)
 
 
 _SPLIT_MIN_ROWS = 16384
@@ -533,7 +441,6 @@ def _mm_fp4_row_split(a, b, a_scale, b_scale, alpha, out_dtype, block_size, use_
     if envs.FASTVIDEO_NVFP4_MM_ROW_SPLIT.get() == "table":
         _SPLIT_CHOICE.setdefault(key, _SPLIT_TABLE.get((a.shape[1], b.shape[1]), 1))
     if key not in _SPLIT_CHOICE:
-        import time
         timings = {}
         for parts in _SPLIT_CANDIDATES:
             _mm_fp4_chunked(*args, parts)
@@ -575,19 +482,10 @@ def _mm_fp4_backend(layer_profile: str | None = None) -> str:
 
 
 def _coerce_fp4_input_dtype(x: torch.Tensor) -> torch.Tensor:
-    """Coerce an activation to a dtype the FP4 linear accepts.
-
-    The pre-attention norm can emit fp32 (e.g. in eager mode, without the
-    torch.compile fusion that keeps it bf16). The FP4 linear emits bf16
-    regardless (see _mm_fp4 out dtype), so cast fp32 -> bf16 rather than
-    failing, matching the sibling fastvideo/layers/fp4linear.py. Non-floating
-    inputs (e.g. int/bool) are a genuine error and are rejected fast.
-    """
+    """Cast other floating dtypes to bf16; the pre-attention norm can emit fp32 in eager mode."""
     if not x.is_floating_point():
         raise TypeError(f"fp4 linear expects floating-point inputs, got {x.dtype}")
-    if x.dtype not in (torch.bfloat16, torch.float16):
-        x = x.to(torch.bfloat16)
-    return x
+    return x if x.dtype in (torch.bfloat16, torch.float16) else x.to(torch.bfloat16)
 
 
 _AMAX_TABLES: dict[str, dict[str, float]] = {}
@@ -595,7 +493,6 @@ _AMAX_TABLES: dict[str, dict[str, float]] = {}
 
 def _load_amax_table(path: str) -> dict[str, float]:
     if path not in _AMAX_TABLES:
-        import json
         with open(path) as f:
             raw = json.load(f)
         _AMAX_TABLES[path] = {k: float(v["all"] if isinstance(v, dict) else v) for k, v in raw.items()}
@@ -616,19 +513,12 @@ class NVFP4QuantizeMethod(QuantizeMethodBase):
         self.x_global_sf = torch.tensor(1.0, device="cuda", dtype=torch.float32)
         self.layer_prefix = layer_prefix
         self._is_refine_only_layer = _is_ltx2_refine_only_prefix(layer_prefix)
-        # Set from NVFP4Config.retain_original_weights in get_quant_method:
-        # True = retain every original bf16 weight; None/False (default) =
-        # purge the purgeable set. Refine-only layers are always retained --
-        # the base stage profile runs them dense by deployment contract.
+        # Set from NVFP4Config.retain_original_weights in get_quant_method.
         self._retain_original_weights: bool | None = None
 
     def create_weights(self, layer: torch.nn.Module, input_size_per_partition: int, output_partition_sizes: list[int],
                        input_size: int, output_size: int, params_dtype: torch.dtype, **extra_weight_attrs):
-        weight = Parameter(torch.empty(
-            sum(output_partition_sizes),
-            input_size_per_partition,
-            dtype=params_dtype,
-        ),
+        weight = Parameter(torch.empty(sum(output_partition_sizes), input_size_per_partition, dtype=params_dtype),
                            requires_grad=False)
         set_weight_attrs(weight, {"input_dim": 1, "output_dim": 0})
         layer.register_parameter("weight", weight)
@@ -657,7 +547,7 @@ class NVFP4QuantizeMethod(QuantizeMethodBase):
             selected = envs.FASTVIDEO_NVFP4_DYNAMIC_ACT.get()
             suffixes = [part.strip() for part in selected.split(",") if part.strip()]
             prefix = self.layer_prefix or ""
-            cached = "all" in suffixes or any(prefix.endswith(suffix) for suffix in suffixes)
+            cached = "all" in suffixes or prefix.endswith(tuple(suffixes))
             self._dynamic_act_cached = cached
         return cached
 
@@ -672,37 +562,25 @@ class NVFP4QuantizeMethod(QuantizeMethodBase):
 
     def quantize_input(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         SfLayout, _, _ = _require_flashinfer()
-        x = _coerce_fp4_input_dtype(x)
-        x_2d = x.view(-1, x.shape[-1])
-        x_fp4, x_scale = _nvfp4_quantize(
-            x_2d,
-            self.x_global_sf,
-            sfLayout=SfLayout.layout_128x4,
-            do_shuffle=False,
-        )
+        x = _coerce_fp4_input_dtype(x).view(-1, x.shape[-1])
+        x_fp4, x_scale = _nvfp4_quantize(x, self.x_global_sf, sfLayout=SfLayout.layout_128x4, do_shuffle=False)
         return x_fp4, x_scale, self.x_global_sf
 
     def wants_prequantized_input(self) -> bool:
-        if not self._is_refine_only_layer:
-            return True
-        stage_profile = _get_ltx2_fp4_stage_profile(default="refine")
-        return stage_profile != "base"
+        return not self._is_refine_only_layer or _get_ltx2_fp4_stage_profile(default="refine") != "base"
 
-    def apply(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        bias: torch.Tensor | None = None,
-        pre_quantized: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
-        | None = None,
-    ) -> torch.Tensor:
+    def apply(self,
+              layer: torch.nn.Module,
+              x: torch.Tensor,
+              bias: torch.Tensor | None = None,
+              pre_quantized: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
         SfLayout, _, _ = _require_flashinfer()
         # The original bf16 weight may have been purged after FP4 conversion
         # (see convert_model_to_nvfp4); the packed FP4 weight keeps the
         # output dim as its first dimension (only K is packed 2-per-byte).
         weight = getattr(layer, "weight", None)
         out_dim = weight.shape[0] if weight is not None else layer._nvfp4_weight.shape[0]
-        original_shape = x.shape
+        out_shape = (*x.shape[:-1], out_dim)
 
         # Stage-aware profile: keep refine-only FP4 layers in dense mode
         # during stage-1 denoising so the base path doesn't pay the
@@ -714,21 +592,18 @@ class NVFP4QuantizeMethod(QuantizeMethodBase):
                                    "but its original weights were purged "
                                    "(NVFP4Config(retain_original_weights=False)). Streaming/two-stage "
                                    "deploys must load with retain_original_weights left unset (auto) or True.")
-            out = (F.linear(x, weight, bias) if torch.cuda.is_available() or bias is None else F.linear(
-                x, weight, bias.to(x.dtype)))
-            return out.view(*original_shape[:-1], out_dim)
+            if bias is not None and not torch.cuda.is_available():
+                bias = bias.to(x.dtype)
+            return F.linear(x, weight, bias).view(out_shape)
         if pre_quantized is not None:
             x_fp4, x_scale, x_global_sf = pre_quantized
-            # FlashInfer fused norm+quant APIs may return 3D tensors for
-            # 3D inputs. mm_fp4 only accepts 2D tensors, so flatten
-            # batch/sequence dims here.
+            # FlashInfer's fused norm+quant APIs may return 3D tensors, but mm_fp4 only accepts 2D ones.
             if x_fp4.dim() > 2:
                 x_fp4 = x_fp4.view(-1, x_fp4.shape[-1])
             if x_scale.dim() > 2:
                 x_scale = x_scale.view(-1, x_scale.shape[-1])
         else:
-            x = _coerce_fp4_input_dtype(x)
-            x = x.view(-1, x.shape[-1])
+            x = _coerce_fp4_input_dtype(x).view(-1, x.shape[-1])
             static_sf = self._static_activation_global_sf()
             if static_sf is None:
                 static_sf = getattr(layer, H3_NVFP4_DIT_INPUT_SF_NAME, None)
@@ -740,45 +615,32 @@ class NVFP4QuantizeMethod(QuantizeMethodBase):
                 x_global_sf = (448.0 * 6.0) / x.abs().amax().float().clamp(min=1e-12)
             else:
                 x_global_sf = self.x_global_sf
-            x_fp4, x_scale = _nvfp4_quantize(
-                x,
-                x_global_sf,
-                sfLayout=SfLayout.layout_128x4,
-                do_shuffle=False,
-            )
+            x_fp4, x_scale = _nvfp4_quantize(x, x_global_sf, sfLayout=SfLayout.layout_128x4, do_shuffle=False)
 
-        weight_fp4 = layer._nvfp4_weight
-        weight_scale = layer._nvfp4_weight_scale
+        weight_fp4, weight_scale = layer._nvfp4_weight, layer._nvfp4_weight_scale
         weight_global_sf = layer._weight_global_sf
-
         if hasattr(layer, "_nvfp4_alpha"):
             alpha = layer._nvfp4_alpha / x_global_sf
         else:
             alpha = 1.0 / (x_global_sf * weight_global_sf)
 
-        out = _mm_fp4(
-            x_fp4,
-            weight_fp4.T,
-            x_scale,
-            weight_scale.T,
-            alpha,
-            torch.bfloat16,
-            None,
-            backend=_mm_fp4_backend(self._layer_profile),
-        )
-
+        out = _mm_fp4(x_fp4,
+                      weight_fp4.T,
+                      x_scale,
+                      weight_scale.T,
+                      alpha,
+                      torch.bfloat16,
+                      None,
+                      backend=_mm_fp4_backend(self._layer_profile))
         if bias is not None:
             out = out + bias
-        out = out.view(*original_shape[:-1], out_dim)
-        return out
+        return out.view(out_shape)
 
 
 class NVFP4Config(QuantizationConfig):
-    """Select NVFP4 for the supported LTX-2 and MiniMax-H3 linear sets.
+    """Select NVFP4 for the supported LTX-2, MiniMax-H3 and Kandinsky 6 linear sets.
 
-    NVFP4 is NVIDIA's block-scaled FP4 (e2m1 mantissa, fp32 alpha,
-    ``layout_128x4`` scale layout, group size 16). LTX-2 uses its curated
-    attention and FFN deployment set. MiniMax-H3's default profile uses only
+    LTX-2 uses its curated attention and FFN deployment set. MiniMax-H3's default profile uses only
     ``fc_in`` and ``fc_out`` in each main transformer-block FFN.
     ``layer_profile="h3_dit"`` expands that to the packed NVFP4H3 DiT set
     (attention ``to_{q,k,v,out}`` plus those FFN linears).
@@ -805,12 +667,9 @@ class NVFP4Config(QuantizationConfig):
                              f"'h3_dit_ffn', 'h3_dit_vsa', or 'kandinsky6', got {layer_profile!r}")
         self.layer_profile = layer_profile
         # Original bf16 ``layer.weight`` retention after FP4 conversion.
-        # Default (None/False): purge the purgeable originals -- every
-        # always-FP4 layer. Refine-only layers (the cross-modal AV
-        # projections) are ALWAYS retained: the ``base`` stage profile runs
-        # them dense by deployment contract, including the distilled
-        # single-stage deploy. True: retain everything (debugging /
-        # pre-purge behavior).
+        # Default (None/False): purge every always-FP4 layer; True: retain
+        # everything (debugging). Refine-only layers are always retained, see
+        # convert_model_to_nvfp4.
         self.retain_original_weights = retain_original_weights
 
     def get_name(self):
@@ -881,77 +740,52 @@ def convert_model_to_nvfp4(model: torch.nn.Module) -> None:
     purged_bytes = 0
     for mod in model.modules():
         qm = getattr(mod, "quant_method", None)
-        if isinstance(qm, NVFP4QuantizeMethod):
-            weight = getattr(mod, "weight", None)
-            if weight is None:
-                continue
-            weight_local = weight.to_local() if isinstance(weight, DTensor) else weight  # type: ignore[arg-type]
-            weight_global_sf = (448 * 6) / weight_local.float().abs().nan_to_num().max()
-            fp4_w, fp4_s = _nvfp4_quantize(
-                weight_local,
-                weight_global_sf,
-                sfLayout=SfLayout.layout_128x4,
-                do_shuffle=False,
-            )
-            weight_global_sf_t = torch.as_tensor(
-                weight_global_sf,
-                device=weight_local.device,
-                dtype=torch.float32,
-            )
-            mod.register_buffer("_nvfp4_weight", fp4_w, persistent=False)
-            mod.register_buffer("_nvfp4_weight_scale", fp4_s, persistent=False)
-            mod.register_buffer(
-                "_weight_global_sf",
-                weight_global_sf_t.to(dtype=torch.bfloat16),
-                persistent=False,
-            )
-            mod.register_buffer(
-                "_nvfp4_alpha",
-                (1.0 / weight_global_sf_t).to(dtype=torch.float32),
-                persistent=False,
-            )
+        if not isinstance(qm, NVFP4QuantizeMethod):
+            continue
+        weight = getattr(mod, "weight", None)
+        if weight is None:
+            continue
+        weight_local = weight.to_local() if isinstance(weight, DTensor) else weight  # type: ignore[arg-type]
+        global_sf = (448 * 6) / weight_local.float().abs().nan_to_num().max()
+        fp4_w, fp4_s = _nvfp4_quantize(weight_local, global_sf, sfLayout=SfLayout.layout_128x4, do_shuffle=False)
+        global_sf = torch.as_tensor(global_sf, device=weight_local.device, dtype=torch.float32)
+        mod.register_buffer("_nvfp4_weight", fp4_w, persistent=False)
+        mod.register_buffer("_nvfp4_weight_scale", fp4_s, persistent=False)
+        mod.register_buffer("_weight_global_sf", global_sf.to(dtype=torch.bfloat16), persistent=False)
+        mod.register_buffer("_nvfp4_alpha", (1.0 / global_sf).to(dtype=torch.float32), persistent=False)
 
-            retain_flag = getattr(qm, "_retain_original_weights", None)
-            # Refine-only layers are NEVER purgeable: the "base" stage profile
-            # runs them dense by deployment contract (the distilled
-            # single-stage deploy included — its forward context is the base
-            # profile, so e.g. audio_to_video_attn routes dense every step).
-            # retain_original_weights therefore only widens retention
-            # (True = keep everything); it cannot narrow it below the
-            # dense-capable set.
-            retain = qm._is_refine_only_layer or retain_flag is True
-            if retain:
-                retained += 1
-            elif isinstance(weight, DTensor):
-                raise RuntimeError("NVFP4 cannot purge FSDP-sharded bf16 weights. Use a packed NVFP4 "
-                                   "export, or convert without FSDP sharding.")
-            else:
-                purged_bytes += weight.numel() * weight.element_size()
-                purged += 1
-                # Preserve weight placement after purge.
-                mod.register_buffer("weight_device",
-                                    torch.empty(0, device=weight.device, dtype=weight.dtype),
-                                    persistent=False)
-                mod.register_parameter("weight", None)
+        # Refine-only layers are NEVER purgeable: the "base" stage profile runs
+        # them dense by deployment contract (the distilled single-stage deploy
+        # included — its forward context is the base profile, so e.g.
+        # audio_to_video_attn routes dense every step). retain_original_weights
+        # can only widen retention.
+        if qm._is_refine_only_layer or getattr(qm, "_retain_original_weights", None) is True:
+            retained += 1
+        elif isinstance(weight, DTensor):
+            raise RuntimeError("NVFP4 cannot purge FSDP-sharded bf16 weights. Use a packed NVFP4 "
+                               "export, or convert without FSDP sharding.")
+        else:
+            purged_bytes += weight.numel() * weight.element_size()
+            purged += 1
+            # Preserve weight placement after purge.
+            placement = torch.empty(0, device=weight.device, dtype=weight.dtype)
+            mod.register_buffer("weight_device", placement, persistent=False)
+            mod.register_parameter("weight", None)
 
     if purged or retained:
         logger.info(
             "NVFP4 weight purge receipt: purged %d original bf16 weight tensors "
             "(%.2f GiB freed); retained %d (refine-only dense fallback or "
-            "retain_original_weights).",
-            purged,
-            purged_bytes / (1 << 30),
-            retained,
-        )
+            "retain_original_weights).", purged, purged_bytes / (1 << 30), retained)
+
+
+def _is_nvfp4_linear(module: torch.nn.Module) -> bool:
+    return isinstance(getattr(module, "quant_method", None), NVFP4QuantizeMethod)
 
 
 def nvfp4_linear_weight_param_names(model: torch.nn.Module) -> set[str]:
     """State-dict names of ``weight`` on layers tagged with ``NVFP4QuantizeMethod``."""
-    names: set[str] = set()
-    for module_name, module in model.named_modules():
-        if isinstance(getattr(module, "quant_method", None), NVFP4QuantizeMethod):
-            names.add(f"{module_name}.weight" if module_name else "weight")
-    return names
+    return {f"{name}.weight" if name else "weight" for name, mod in model.named_modules() if _is_nvfp4_linear(mod)}
 
 
 def _module_by_nvfp4_export_prefix(modules: dict[str, torch.nn.Module], prefix: str) -> torch.nn.Module | None:
@@ -963,11 +797,7 @@ def _module_by_nvfp4_export_prefix(modules: dict[str, torch.nn.Module], prefix: 
     return modules.get(f"minimax_h3.{prefix}")
 
 
-def load_minimax_h3_nvfp4_dit_export(
-    model: torch.nn.Module,
-    path: str,
-    device: torch.device | str,
-) -> int:
+def load_minimax_h3_nvfp4_dit_export(model: torch.nn.Module, path: str, device: torch.device | str) -> int:
     """Load a packed NVFP4H3 DiT export onto already-tagged NVFP4 linears.
 
     Keys are ``<module>::<buffer>`` with the four buffers
@@ -978,10 +808,7 @@ def load_minimax_h3_nvfp4_dit_export(
     from safetensors import safe_open
 
     modules = dict(model.named_modules())
-    tagged = {
-        name
-        for name, module in modules.items() if isinstance(getattr(module, "quant_method", None), NVFP4QuantizeMethod)
-    }
+    tagged = {name for name, module in modules.items() if _is_nvfp4_linear(module)}
     groups: dict[str, dict[str, str]] = {}
     with safe_open(path, framework="pt", device=str(device)) as reader:
         for key in reader.keys():  # noqa: SIM118
@@ -1001,14 +828,12 @@ def load_minimax_h3_nvfp4_dit_export(
             module = _module_by_nvfp4_export_prefix(modules, prefix)
             if module is None:
                 raise ValueError(f"MiniMax-H3 NVFP4 DiT export layer {prefix!r} is not in the model")
-            if not isinstance(getattr(module, "quant_method", None), NVFP4QuantizeMethod):
+            if not _is_nvfp4_linear(module):
                 raise RuntimeError("MiniMax-H3 NVFP4 DiT export layer "
                                    f"{prefix!r} is not an NVFP4 linear; set NVFP4Config(layer_profile='h3_dit')")
             for buffer_name in H3_NVFP4_DIT_BUFFER_NAMES + (H3_NVFP4_DIT_INPUT_SF_NAME, ):
-                if buffer_name not in buffers:
-                    continue
-                tensor = reader.get_tensor(buffers[buffer_name])
-                module.register_buffer(buffer_name, tensor, persistent=False)
+                if buffer_name in buffers:
+                    module.register_buffer(buffer_name, reader.get_tensor(buffers[buffer_name]), persistent=False)
             module.register_parameter("weight", None)
             loaded_names.add(next(name for name, candidate in modules.items() if candidate is module))
 

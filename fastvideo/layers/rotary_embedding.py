@@ -35,16 +35,12 @@ logger = init_logger(__name__)
 
 
 def _rotate_neox(x: torch.Tensor) -> torch.Tensor:
-    x1 = x[..., :x.shape[-1] // 2]
-    x2 = x[..., x.shape[-1] // 2:]
-    return torch.cat((-x2, x1), dim=-1)
+    half = x.shape[-1] // 2
+    return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
 
 
 def _rotate_gptj(x: torch.Tensor) -> torch.Tensor:
-    x1 = x[..., ::2]
-    x2 = x[..., 1::2]
-    x = torch.stack((-x2, x1), dim=-1)
-    return x.flatten(-2)
+    return torch.stack((-x[..., 1::2], x[..., ::2]), dim=-1).flatten(-2)
 
 
 def apply_rotary_emb(
@@ -54,100 +50,57 @@ def apply_rotary_emb(
     use_real_unbind_dim: int = -1,
     sequence_dim: int = 2,
 ) -> torch.Tensor:
-    """
-    Apply rotary embeddings to input tensors using the given frequency tensor. This function applies rotary embeddings
-    to the given query or key 'x' tensors using the provided frequency tensor 'freqs_cis'. The input tensors are
-    reshaped as complex numbers, and the frequency tensor is reshaped for broadcasting compatibility. The resulting
-    tensors contain rotary embeddings and are returned as real tensors.
+    """Apply rotary embeddings to a query or key tensor.
+
     Args:
-        x (`torch.Tensor`):
-            Query or key tensor to apply rotary embeddings. [B, H, S, D] if sequence_dim=2 else [B, S, H, D].
-        freqs_cis (`Tuple[torch.Tensor]`): Precomputed frequency tensor for complex exponentials. ([S, D], [S, D],)
-        sequence_dim: 1 = sequence at dim 1 (cos [1,S,1,D], x [B,S,H,D]); 2 = sequence at dim 2 (cos [1,1,S,D], x [B,H,S,D]).
-    Returns:
-        Tuple[torch.Tensor, torch.Tensor]: Tuple of modified query tensor and key tensor with rotary embeddings.
+        x: [B, H, S, D] if sequence_dim=2, [B, S, H, D] if sequence_dim=1.
+        freqs_cis: ``(cos, sin)``, each [S, D], or one complex tensor if ``use_real`` is False.
+        use_real_unbind_dim: -1 rotates interleaved pairs (flux, cogvideox, hunyuan-dit); -2 rotates halves
+            (Stable Audio, OmniGen, CogView4, Cosmos).
     """
-    if use_real:
-        cos, sin = freqs_cis  # [S, D]
-        cos, sin = cos.to(x.device), sin.to(x.device)
-        if sequence_dim == 2:
-            cos = cos[None, None, :, :]
-            sin = sin[None, None, :, :]
-        elif sequence_dim == 1:
-            cos = cos[None, :, None, :]
-            sin = sin[None, :, None, :]
-        else:
-            raise ValueError(f"sequence_dim must be 1 or 2, got {sequence_dim}")
-
-        if use_real_unbind_dim == -1:
-            # Used for flux, cogvideox, hunyuan-dit
-            x_real, x_imag = x.reshape(*x.shape[:-1], -1, 2).unbind(-1)  # [B, S, H, D//2]
-            x_rotated = torch.stack([-x_imag, x_real], dim=-1).flatten(3)
-        elif use_real_unbind_dim == -2:
-            # Used for Stable Audio, OmniGen, CogView4 and Cosmos
-            x_real, x_imag = x.reshape(*x.shape[:-1], 2, -1).unbind(-2)  # [B, S, H, D//2]
-            x_rotated = torch.cat([-x_imag, x_real], dim=-1)
-        else:
-            raise ValueError(f"`use_real_unbind_dim={use_real_unbind_dim}` but should be -1 or -2.")
-
-        out = (x.float() * cos + x_rotated.float() * sin).to(x.dtype)
-
-        return out
-    else:
+    if not use_real:
         # used for lumina
         x_rotated = torch.view_as_complex(x.float().reshape(*x.shape[:-1], -1, 2))
-        freqs_cis = freqs_cis.unsqueeze(2)
-        x_out = torch.view_as_real(x_rotated * freqs_cis).flatten(3)
+        return torch.view_as_real(x_rotated * freqs_cis.unsqueeze(2)).flatten(3).type_as(x)
 
-        return x_out.type_as(x)
-
-
-def _apply_rotary_emb(
-    x: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    is_neox_style: bool,
-) -> torch.Tensor:
-    """
-    Args:
-        x: [num_tokens, num_heads, head_size]
-        cos: [num_tokens, head_size] or [num_tokens, head_size // 2]
-        sin: [num_tokens, head_size] or [num_tokens, head_size // 2]
-        is_neox_style: Whether to use the Neox-style or GPT-J-style rotary
-            positional embeddings.
-    
-    The function auto-detects whether cos/sin are full or half head_size:
-    - If cos/sin have head_size: use rotate_half style (for HunyuanVideo)
-    - If cos/sin have head_size // 2: use Neox/GPT-J style
-    """
-    head_size = x.shape[-1]
-    rope_dim = cos.shape[-1]
-
-    # Check if cos/sin are full head_dim (rotate_half style) or half (traditional style)
-    if rope_dim == head_size:
-        # Full head_dim - use rotate_half style (HunyuanVideo)
-        # x * cos + rotate_half(x) * sin
-        cos = cos.unsqueeze(-2)  # [num_tokens, 1, head_size]
-        sin = sin.unsqueeze(-2)  # [num_tokens, 1, head_size]
-        # rotate_half: split into pairs, negate and swap
-        x_real, x_imag = x.float().reshape(*x.shape[:-1], -1, 2).unbind(-1)  # [B, H, D//2] each
-        x_rotated = torch.stack([-x_imag, x_real], dim=-1).flatten(-2)  # [B, H, D]
-        return (x.float() * cos + x_rotated * sin).type_as(x)
+    cos, sin = freqs_cis  # [S, D]
+    cos, sin = cos.to(x.device), sin.to(x.device)
+    if sequence_dim == 2:
+        cos, sin = cos[None, None, :, :], sin[None, None, :, :]
+    elif sequence_dim == 1:
+        cos, sin = cos[None, :, None, :], sin[None, :, None, :]
     else:
-        # Half head_dim - use traditional Neox/GPT-J style
-        cos = cos.unsqueeze(-2)
-        sin = sin.unsqueeze(-2)
-        if is_neox_style:
-            x1, x2 = torch.chunk(x, 2, dim=-1)
-        else:
-            x1 = x[..., ::2]
-            x2 = x[..., 1::2]
-        o1 = (x1.float() * cos - x2.float() * sin).type_as(x)
-        o2 = (x2.float() * cos + x1.float() * sin).type_as(x)
-        if is_neox_style:
-            return torch.cat((o1, o2), dim=-1)
-        else:
-            return torch.stack((o1, o2), dim=-1).flatten(-2)
+        raise ValueError(f"sequence_dim must be 1 or 2, got {sequence_dim}")
+
+    if use_real_unbind_dim == -1:
+        x_real, x_imag = x.reshape(*x.shape[:-1], -1, 2).unbind(-1)
+        x_rotated = torch.stack([-x_imag, x_real], dim=-1).flatten(3)
+    elif use_real_unbind_dim == -2:
+        x_real, x_imag = x.reshape(*x.shape[:-1], 2, -1).unbind(-2)
+        x_rotated = torch.cat([-x_imag, x_real], dim=-1)
+    else:
+        raise ValueError(f"`use_real_unbind_dim={use_real_unbind_dim}` but should be -1 or -2.")
+    return (x.float() * cos + x_rotated.float() * sin).to(x.dtype)
+
+
+def _apply_rotary_emb(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, is_neox_style: bool) -> torch.Tensor:
+    """Rotate ``x`` [num_tokens, num_heads, head_size] by cos/sin [num_tokens, rope_dim].
+
+    ``rope_dim == head_size`` uses the rotate_half style (HunyuanVideo); ``head_size // 2`` uses the Neox/GPT-J
+    style selected by ``is_neox_style``.
+    """
+    full_dim = cos.shape[-1] == x.shape[-1]
+    cos, sin = cos.unsqueeze(-2), sin.unsqueeze(-2)
+    if full_dim:
+        x_real, x_imag = x.float().reshape(*x.shape[:-1], -1, 2).unbind(-1)
+        x_rotated = torch.stack([-x_imag, x_real], dim=-1).flatten(-2)
+        return (x.float() * cos + x_rotated * sin).type_as(x)
+    x1, x2 = torch.chunk(x, 2, dim=-1) if is_neox_style else (x[..., ::2], x[..., 1::2])
+    o1 = (x1.float() * cos - x2.float() * sin).type_as(x)
+    o2 = (x2.float() * cos + x1.float() * sin).type_as(x)
+    if is_neox_style:
+        return torch.cat((o1, o2), dim=-1)
+    return torch.stack((o1, o2), dim=-1).flatten(-2)
 
 
 @CustomOp.register("rotary_embedding")
@@ -171,30 +124,20 @@ class RotaryEmbedding(CustomOp):
         self.is_neox_style = is_neox_style
         self.dtype = dtype
 
-        cache = self._compute_cos_sin_cache()
-        cache = cache.to(dtype)
         self.cos_sin_cache: torch.Tensor
-        self.register_buffer("cos_sin_cache", cache, persistent=False)
+        self.register_buffer("cos_sin_cache", self._compute_cos_sin_cache().to(dtype), persistent=False)
 
     def _compute_inv_freq(self, base: int | float) -> torch.Tensor:
-        """Compute the inverse frequency."""
         # NOTE(woosuk): To exactly match the HF implementation, we need to
         # use CPU to compute the cache and then move it to GPU. However, we
         # create the cache on GPU for faster initialization. This may cause
         # a slight numerical difference between the HF implementation and ours.
-        inv_freq = 1.0 / (base**(torch.arange(0, self.rotary_dim, 2, dtype=torch.float) / self.rotary_dim))
-        return inv_freq
+        return 1.0 / (base**(torch.arange(0, self.rotary_dim, 2, dtype=torch.float) / self.rotary_dim))
 
     def _compute_cos_sin_cache(self) -> torch.Tensor:
-        """Compute the cos and sin cache."""
-        inv_freq = self._compute_inv_freq(self.base)
         t = torch.arange(self.max_position_embeddings, dtype=torch.float)
-
-        freqs = torch.einsum("i,j -> ij", t, inv_freq)
-        cos = freqs.cos()
-        sin = freqs.sin()
-        cache = torch.cat((cos, sin), dim=-1)
-        return cache
+        freqs = torch.einsum("i,j -> ij", t, self._compute_inv_freq(self.base))
+        return torch.cat((freqs.cos(), freqs.sin()), dim=-1)
 
     def forward_native(
         self,
@@ -203,88 +146,52 @@ class RotaryEmbedding(CustomOp):
         key: torch.Tensor,
         offsets: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """A PyTorch-native implementation of forward()."""
         if offsets is not None:
             positions = positions + offsets
         positions = positions.flatten()
-        num_tokens = positions.shape[0]
-        cos_sin = self.cos_sin_cache.index_select(0, positions)
-        cos, sin = cos_sin.chunk(2, dim=-1)
+        cos, sin = self.cos_sin_cache.index_select(0, positions).chunk(2, dim=-1)
 
-        query_shape = query.shape
-        query = query.view(num_tokens, -1, self.head_size)
-        query_rot = query[..., :self.rotary_dim]
-        query_pass = query[..., self.rotary_dim:]
-        query_rot = _apply_rotary_emb(query_rot, cos, sin, self.is_neox_style)
-        query = torch.cat((query_rot, query_pass), dim=-1).reshape(query_shape)
+        def rotate(x: torch.Tensor) -> torch.Tensor:
+            tokens = x.view(positions.shape[0], -1, self.head_size)
+            rotated = _apply_rotary_emb(tokens[..., :self.rotary_dim], cos, sin, self.is_neox_style)
+            return torch.cat((rotated, tokens[..., self.rotary_dim:]), dim=-1).reshape(x.shape)
 
-        key_shape = key.shape
-        key = key.view(num_tokens, -1, self.head_size)
-        key_rot = key[..., :self.rotary_dim]
-        key_pass = key[..., self.rotary_dim:]
-        key_rot = _apply_rotary_emb(key_rot, cos, sin, self.is_neox_style)
-        key = torch.cat((key_rot, key_pass), dim=-1).reshape(key_shape)
-        return query, key
+        return rotate(query), rotate(key)
 
     def extra_repr(self) -> str:
-        s = f"head_size={self.head_size}, rotary_dim={self.rotary_dim}"
-        s += f", max_position_embeddings={self.max_position_embeddings}"
-        s += f", base={self.base}, is_neox_style={self.is_neox_style}"
-        return s
+        return (f"head_size={self.head_size}, rotary_dim={self.rotary_dim}"
+                f", max_position_embeddings={self.max_position_embeddings}"
+                f", base={self.base}, is_neox_style={self.is_neox_style}")
 
 
 def _to_tuple(x: int | tuple[int, ...], dim: int = 2) -> tuple[int, ...]:
     if isinstance(x, int):
         return (x, ) * dim
-    elif len(x) == dim:
+    if len(x) == dim:
         return x
-    else:
-        raise ValueError(f"Expected length {dim} or int, but got {x}")
+    raise ValueError(f"Expected length {dim} or int, but got {x}")
 
 
 def get_meshgrid_nd(start: int | tuple[int, ...], *args: int | tuple[int, ...], dim: int = 2) -> torch.Tensor:
-    """
-    Get n-D meshgrid with start, stop and num.
+    """Get an n-D meshgrid of shape [dim, ...].
 
-    Args:
-        start (int or tuple): If len(args) == 0, start is num; If len(args) == 1, start is start, args[0] is stop,
-            step is 1; If len(args) == 2, start is start, args[0] is stop, args[1] is num. For n-dim, start/stop/num
-            should be int or n-tuple. If n-tuple is provided, the meshgrid will be stacked following the dim order in
-            n-tuples.
-        *args: See above.
-        dim (int): Dimension of the meshgrid. Defaults to 2.
-
-    Returns:
-        grid (np.ndarray): [dim, ...]
+    ``(num)`` covers 0..num, ``(start, stop)`` uses step 1, and ``(start, stop, num)`` takes num points without the
+    endpoint. Each is an int or an n-tuple; the grid is stacked in tuple order.
     """
     if len(args) == 0:
-        # start is grid_size
         num = _to_tuple(start, dim=dim)
-        start = (0, ) * dim
-        stop = num
+        start, stop = (0, ) * dim, num
     elif len(args) == 1:
-        # start is start, args[0] is stop, step is 1
-        start = _to_tuple(start, dim=dim)
-        stop = _to_tuple(args[0], dim=dim)
+        start, stop = _to_tuple(start, dim=dim), _to_tuple(args[0], dim=dim)
         num = tuple(stop[i] - start[i] for i in range(dim))
     elif len(args) == 2:
-        # start is start, args[0] is stop, args[1] is num
-        start = _to_tuple(start, dim=dim)  # Left-Top       eg: 12,0
-        stop = _to_tuple(args[0], dim=dim)  # Right-Bottom   eg: 20,32
-        num = _to_tuple(args[1], dim=dim)  # Target Size    eg: 32,124
+        start, stop, num = (_to_tuple(value, dim=dim) for value in (start, *args))
     else:
         raise ValueError(f"len(args) should be 0, 1 or 2, but got {len(args)}")
 
     # PyTorch implement of np.linspace(start[i], stop[i], num[i], endpoint=False)
-    axis_grid = []
-    for i in range(dim):
-        a, b, n = start[i], stop[i], num[i]
-        g = torch.linspace(a, b, n + 1, dtype=torch.float32)[:n]
-        axis_grid.append(g)
-    grid = torch.meshgrid(*axis_grid, indexing="ij")  # dim x [W, H, D]
-    grid = torch.stack(grid, dim=0)  # [dim, W, H, D]
-
-    return grid
+    axis_grid = [torch.linspace(start[i], stop[i], num[i] + 1, dtype=torch.float32)[:num[i]] for i in range(dim)]
+    return torch.stack(torch.meshgrid(*axis_grid, indexing="ij"), dim=0)
 
 
 def get_1d_rotary_pos_embed(
@@ -297,25 +204,10 @@ def get_1d_rotary_pos_embed(
     use_real: bool = True,
     freqs_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    Precompute the frequency tensor for complex exponential (cis) with given dimensions.
-    (Note: `cis` means `cos + i * sin`, where i is the imaginary unit.)
+    """Return 1-D rotary (cos, sin) for ``pos``, each [S, D] if ``use_real`` else [S, D/2].
 
-    This function calculates a frequency tensor with complex exponential using the given dimension 'dim'
-    and the end index 'end'. The 'theta' parameter scales the frequencies.
-
-    Args:
-        dim (int): Dimension of the frequency tensor.
-        pos (int or torch.FloatTensor): Position indices for the frequency tensor. [S] or scalar
-        theta (float, optional): Scaling factor for frequency computation. Defaults to 10000.0.
-        theta_rescale_factor (float, optional): Rescale factor for theta. Defaults to 1.0.
-        interpolation_factor (float, optional): Factor to scale positions. Defaults to 1.0.
-        use_real (bool, optional): If True, output full head_dim with repeated cos/sin for 
-            rotate_half style RoPE. If False, output half head_dim for complex style. Defaults to True.
-
-    Returns:
-        freqs_cos, freqs_sin: Precomputed frequency tensor with real and imaginary parts separately. 
-            Shape is [S, D] if use_real=True, [S, D/2] if use_real=False.
+    ``pos`` is a position tensor [S] or an int S for 0..S-1. ``theta_rescale_factor`` rescales theta and
+    ``interpolation_factor`` scales the positions.
     """
     if isinstance(pos, int):
         pos = torch.arange(pos).float()
@@ -331,19 +223,22 @@ def get_1d_rotary_pos_embed(
 
     freqs = 1.0 / (theta**(torch.arange(0, dim, 2, device=pos.device)[:(dim // 2)].to(dtype) / dim))  # [D/2]
     freqs = torch.outer(pos * interpolation_factor, freqs)  # [S, D/2]
-    freqs_cos = freqs.cos()  # [S, D/2]
-    freqs_sin = freqs.sin()  # [S, D/2]
-
+    freqs_cos, freqs_sin = freqs.cos(), freqs.sin()
     if use_real:
-        # For rotate_half style RoPE (used by HunyuanVideo),
-        # we need to expand cos/sin to full head_dim using repeat_interleave.
-        # The rotate_half operation works on consecutive PAIRS: (x0,x1), (x2,x3)...
-        # so cos/sin must be interleaved: [c0,c0,c1,c1,...] to match the pairing.
-        # Using torch.cat would produce [c0,c1,...,c0,c1,...] which is WRONG.
+        # rotate_half works on consecutive PAIRS: (x0,x1), (x2,x3)..., so cos/sin must be
+        # interleaved: [c0,c0,c1,c1,...]. Using torch.cat would produce [c0,c1,...,c0,c1,...] which is WRONG.
         freqs_cos = freqs_cos.repeat_interleave(2, dim=-1)  # [S, D]
         freqs_sin = freqs_sin.repeat_interleave(2, dim=-1)  # [S, D]
-
     return freqs_cos, freqs_sin
+
+
+def _per_axis(value: float | list[float], ndim: int, name: str) -> list[float]:
+    if isinstance(value, int | float):
+        value = [value] * ndim
+    elif isinstance(value, list) and len(value) == 1:
+        value = value * ndim
+    assert len(value) == ndim, f"len({name}) should equal to len(rope_dim_list)"
+    return value
 
 
 def get_nd_rotary_pos_embed(
@@ -360,81 +255,32 @@ def get_nd_rotary_pos_embed(
     start_frame: int = 0,
     use_real: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    This is a n-d version of precompute_freqs_cis, which is a RoPE for tokens with n-d structure.
-    Supports sequence parallelism by allowing sharding of a specific dimension.
+    """n-D RoPE: (cos, sin) of shape [prod(grid), D] if ``use_real`` else [prod(grid), D/2].
 
     Args:
-        rope_dim_list (list of int): Dimension of each rope. len(rope_dim_list) should equal to n.
-            sum(rope_dim_list) should equal to head_dim of attention layer.
-        start (int | tuple of int | list of int): If len(args) == 0, start is num; If len(args) == 1, start is start,
-            args[0] is stop, step is 1; If len(args) == 2, start is start, args[0] is stop, args[1] is num.
-        *args: See above.
-        theta (float): Scaling factor for frequency computation. Defaults to 10000.0.
-        theta_rescale_factor (float): Rescale factor for theta. Defaults to 1.0.
-        interpolation_factor (float): Factor to scale positions. Defaults to 1.0.
-        shard_dim (int): Which dimension to shard for sequence parallelism. Defaults to 0.
-        sp_rank (int): Rank in the sequence parallel group. Defaults to 0.
-        sp_world_size (int): World size of the sequence parallel group. Defaults to 1.
-        use_real (bool): If True, output full head_dim for rotate_half style. Defaults to True.
-
-    Returns:
-        Tuple[torch.Tensor, torch.Tensor]: (cos, sin) tensors of shape [HW, D] if use_real, [HW, D/2] otherwise
+        rope_dim_list: Dimension of each axis' rope; should sum to the attention head_dim.
+        start, *args: See :func:`get_meshgrid_nd`.
+        theta_rescale_factor, interpolation_factor: One value, or one per axis; see :func:`get_1d_rotary_pos_embed`.
+        shard_dim: The axis split over the ``sp_world_size`` sequence-parallel ranks.
+        start_frame: Offset added to the first axis.
     """
-    # Get the full grid
-    full_grid = get_meshgrid_nd(start, *args, dim=len(rope_dim_list))  # [3, W, H, D] / [2, W, H]
-
+    ndim = len(rope_dim_list)
+    grid = get_meshgrid_nd(start, *args, dim=ndim)  # [3, W, H, D] / [2, W, H]
     if start_frame > 0:
-        full_grid[0] += start_frame
+        grid[0] += start_frame
 
-    # Shard the grid if using sequence parallelism (sp_world_size > 1)
-    assert shard_dim < len(
-        rope_dim_list), f"shard_dim {shard_dim} must be less than number of dimensions {len(rope_dim_list)}"
+    assert shard_dim < ndim, f"shard_dim {shard_dim} must be less than number of dimensions {ndim}"
     if sp_world_size > 1:
-        # Get the shape of the full grid
-        grid_shape = list(full_grid.shape[1:])
+        size = grid.shape[1:][shard_dim]
+        assert size % sp_world_size == 0, (f"Dimension {shard_dim} with size {size} is not divisible "
+                                           f"by sequence parallel world size {sp_world_size}")
+        shard_size = size // sp_world_size
+        grid = grid.narrow(1 + shard_dim % ndim, sp_rank * shard_size, shard_size)
 
-        # Ensure the dimension to shard is divisible by sp_world_size
-        assert grid_shape[shard_dim] % sp_world_size == 0, (
-            f"Dimension {shard_dim} with size {grid_shape[shard_dim]} is not divisible "
-            f"by sequence parallel world size {sp_world_size}")
-
-        # Compute the start and end indices for this rank's shard
-        shard_size = grid_shape[shard_dim] // sp_world_size
-        start_idx = sp_rank * shard_size
-        end_idx = (sp_rank + 1) * shard_size
-
-        # Create slicing indices for each dimension
-        slice_indices = [slice(None) for _ in range(len(grid_shape))]
-        slice_indices[shard_dim] = slice(start_idx, end_idx)
-
-        # Shard the grid
-        # Update grid shape for the sharded dimension
-        grid_shape[shard_dim] = grid_shape[shard_dim] // sp_world_size
-        grid = torch.empty((len(rope_dim_list), ) + tuple(grid_shape), dtype=full_grid.dtype)
-        for i in range(len(rope_dim_list)):
-            grid[i] = full_grid[i][tuple(slice_indices)]
-    else:
-        grid = full_grid
-
-    if isinstance(theta_rescale_factor, int | float):
-        theta_rescale_factor = [theta_rescale_factor] * len(rope_dim_list)
-    elif isinstance(theta_rescale_factor, list) and len(theta_rescale_factor) == 1:
-        theta_rescale_factor = [theta_rescale_factor[0]] * len(rope_dim_list)
-    assert len(theta_rescale_factor) == len(
-        rope_dim_list), "len(theta_rescale_factor) should equal to len(rope_dim_list)"
-
-    if isinstance(interpolation_factor, int | float):
-        interpolation_factor = [interpolation_factor] * len(rope_dim_list)
-    elif isinstance(interpolation_factor, list) and len(interpolation_factor) == 1:
-        interpolation_factor = [interpolation_factor[0]] * len(rope_dim_list)
-    assert len(interpolation_factor) == len(
-        rope_dim_list), "len(interpolation_factor) should equal to len(rope_dim_list)"
-
-    # use 1/ndim of dimensions to encode grid_axis
-    embs = []
-    for i in range(len(rope_dim_list)):
-        emb = get_1d_rotary_pos_embed(
+    theta_rescale_factor = _per_axis(theta_rescale_factor, ndim, "theta_rescale_factor")
+    interpolation_factor = _per_axis(interpolation_factor, ndim, "interpolation_factor")
+    embs = [
+        get_1d_rotary_pos_embed(
             rope_dim_list[i],
             grid[i].reshape(-1),
             theta,
@@ -442,11 +288,10 @@ def get_nd_rotary_pos_embed(
             interpolation_factor=interpolation_factor[i],
             dtype=dtype,
             use_real=use_real,
-        )  # 2 x [WHD, rope_dim_list[i]] or 2 x [WHD, rope_dim_list[i]*2] if use_real
-        embs.append(emb)
-
-    cos = torch.cat([emb[0] for emb in embs], dim=1)  # (WHD, D) or (WHD, D/2)
-    sin = torch.cat([emb[1] for emb in embs], dim=1)  # (WHD, D) or (WHD, D/2)
+        ) for i in range(ndim)
+    ]
+    cos = torch.cat([emb[0] for emb in embs], dim=1)
+    sin = torch.cat([emb[1] for emb in embs], dim=1)
     return cos, sin
 
 
@@ -459,10 +304,7 @@ _ROTARY_POS_EMBED_CACHE_MAXSIZE = 16
 
 
 def _hashable(value: Any) -> Any:
-    """Return a hashable view of a scalar or sequence for use in a cache key."""
-    if isinstance(value, list | tuple):
-        return tuple(value)
-    return value
+    return tuple(value) if isinstance(value, list | tuple) else value
 
 
 def get_rotary_pos_embed(
@@ -479,41 +321,20 @@ def get_rotary_pos_embed(
     start_frame: int = 0,
     use_real: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    Generate rotary positional embeddings for the given sizes.
-    
-    Args:
-        rope_sizes: Tuple of dimensions (t, h, w)
-        hidden_size: Hidden dimension size
-        heads_num: Number of attention heads
-        rope_dim_list: List of dimensions for each axis, or None
-        rope_theta: Base for frequency calculations
-        theta_rescale_factor: Rescale factor for theta. Defaults to 1.0
-        interpolation_factor: Factor to scale positions. Defaults to 1.0
-        shard_dim: Which dimension to shard for sequence parallelism. Defaults to 0.
-        do_sp_sharding: Whether to shard the positional embeddings for sequence parallelism. Defaults to False.
-        use_real: If True, output full head_dim for rotate_half style RoPE. Defaults to True.
-        
-    Returns:
-        Tuple of (cos, sin) tensors for rotary embeddings. Shape [S, D] if use_real, [S, D/2] otherwise.
-    """
+    """Cached (cos, sin) for a (t, h, w) grid, each [S, D] if ``use_real`` else [S, D/2].
 
-    target_ndim = 3
+    ``rope_dim_list=None`` splits the head dimension evenly over the axes. ``do_sp_sharding`` returns only this
+    sequence-parallel rank's part of axis ``shard_dim``. See :func:`get_nd_rotary_pos_embed` for the rest.
+    """
     head_dim = hidden_size // heads_num
-
     if rope_dim_list is None:
-        rope_dim_list = [head_dim // target_ndim for _ in range(target_ndim)]
-
+        rope_dim_list = [head_dim // 3] * 3
     assert sum(rope_dim_list) == head_dim, "sum(rope_dim_list) should equal to head_dim of attention layer"
 
-    # Get SP info
+    sp_rank, sp_world_size = 0, 1
     if do_sp_sharding:
         sp_group = get_sp_group()
-        sp_rank = sp_group.rank_in_group
-        sp_world_size = sp_group.world_size
-    else:
-        sp_rank = 0
-        sp_world_size = 1
+        sp_rank, sp_world_size = sp_group.rank_in_group, sp_group.world_size
 
     # Memoize on every output-affecting argument; the table is constant across
     # denoising steps, so this avoids recomputing the float64 cos/sin tables.
@@ -540,7 +361,7 @@ def get_rotary_pos_embed(
             _ROTARY_POS_EMBED_CACHE[cache_key] = cached
         return cached
 
-    freqs_cos, freqs_sin = get_nd_rotary_pos_embed(
+    freqs = get_nd_rotary_pos_embed(
         rope_dim_list,
         rope_sizes,
         theta=rope_theta,
@@ -560,8 +381,8 @@ def get_rotary_pos_embed(
     # Reached only on a miss, so evict the least-recently-used entry at capacity.
     if len(_ROTARY_POS_EMBED_CACHE) >= _ROTARY_POS_EMBED_CACHE_MAXSIZE:
         _ROTARY_POS_EMBED_CACHE.pop(next(iter(_ROTARY_POS_EMBED_CACHE)))
-    _ROTARY_POS_EMBED_CACHE[cache_key] = (freqs_cos, freqs_sin)
-    return freqs_cos, freqs_sin
+    _ROTARY_POS_EMBED_CACHE[cache_key] = freqs
+    return freqs
 
 
 _ROPE_DICT: dict[tuple, RotaryEmbedding] = {}
@@ -579,21 +400,15 @@ def get_rope(
 ) -> RotaryEmbedding:
     if dtype is None:
         dtype = torch.get_default_dtype()
+    rope_scaling_args = None
     if rope_scaling is not None:
         # Transforms every value that is a list into a tuple for caching calls
-        rope_scaling_tuple = {k: tuple(v) if isinstance(v, list) else v for k, v in rope_scaling.items()}
-        rope_scaling_args = tuple(rope_scaling_tuple.items())
-    else:
-        rope_scaling_args = None
+        rope_scaling_args = tuple((k, tuple(v) if isinstance(v, list) else v) for k, v in rope_scaling.items())
     if partial_rotary_factor < 1.0:
         rotary_dim = int(rotary_dim * partial_rotary_factor)
     key = (head_size, rotary_dim, max_position, base, is_neox_style, rope_scaling_args, dtype)
-    if key in _ROPE_DICT:
-        return _ROPE_DICT[key]
-
-    if rope_scaling is None:
-        rotary_emb = RotaryEmbedding(head_size, rotary_dim, max_position, base, is_neox_style, dtype)
-    else:
-        raise ValueError(f"Unknown RoPE scaling {rope_scaling}")
-    _ROPE_DICT[key] = rotary_emb
-    return rotary_emb
+    if key not in _ROPE_DICT:
+        if rope_scaling is not None:
+            raise ValueError(f"Unknown RoPE scaling {rope_scaling}")
+        _ROPE_DICT[key] = RotaryEmbedding(head_size, rotary_dim, max_position, base, is_neox_style, dtype)
+    return _ROPE_DICT[key]

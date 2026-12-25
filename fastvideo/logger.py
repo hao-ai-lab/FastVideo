@@ -9,7 +9,6 @@ import sys
 from functools import lru_cache, partial
 from logging import Logger
 from logging.config import dictConfig
-from os import path
 from types import MethodType
 from typing import Any, cast
 
@@ -22,13 +21,11 @@ RESET = '\033[0;0m'
 _warned_local_main_process = False
 _warned_main_process = False
 
-_FORMAT = ("%(levelname)s %(asctime)s.%(msecs)03d "
-           "[%(filename)s:%(lineno)d] %(message)s")
+_FORMAT = "%(levelname)s %(asctime)s.%(msecs)03d [%(filename)s:%(lineno)d] %(message)s"
 _DATE_FORMAT = "%m-%d %H:%M:%S"
 
 
 def _default_logging_config() -> dict[str, Any]:
-    """Build the default logging configuration from FASTVIDEO_LOGGING_PREFIX and FASTVIDEO_LOGGING_LEVEL."""
     return {
         "formatters": {
             "fastvideo": {
@@ -80,32 +77,21 @@ def _info(logger: Logger,
           main_process_only: bool = False,
           local_main_process_only: bool = True,
           **kwargs: Any) -> None:
-    """Process-aware INFO level logging function.
-
-    This function controls logging behavior based on the process rank, allowing for
-    selective logging from specific processes in a distributed environment.
+    """Process-aware INFO level logging.
 
     Args:
-        logger: The logger instance to use for logging
-        msg: The message format string to log
-        *args: Format string arguments
         main_process_only: If True, only log if this is the global main process (RANK=0)
         local_main_process_only: If True, only log if this is the local main process (LOCAL_RANK=0)
-        **kwargs: Additional keyword arguments to pass to the logger.log method
-            - stacklevel: Defaults to 2 to show the original caller's location
+        **kwargs: Passed to logger.log; ``stacklevel`` defaults to 2 to show the original caller's location
 
-    Note:
-        - When both main_process_only and local_main_process_only are True,
-          the message will be logged only if both conditions are met
-        - When both are False, the message will be logged from all processes
-        - By default, only logs from processes with LOCAL_RANK=0
-        - Setting the FASTVIDEO_LOG_ALL_PROCESSES env variable to 1 overrides the
-          process-aware behavior entirely and logs from every process. The variable
-          is read at call time, so it can be set after importing fastvideo.
+    When both flags are True, either condition is enough to log; when both are False, every process logs.
+    FASTVIDEO_LOG_ALL_PROCESSES=1 overrides this and logs from every process. It is read at call time, so it
+    can be set after importing fastvideo.
     """
-    # Override the process-aware filtering
+    global _warned_local_main_process, _warned_main_process
+
+    kwargs.setdefault("stacklevel", 2)
     if envs.FASTVIDEO_LOG_ALL_PROCESSES.get():
-        kwargs.setdefault("stacklevel", 2)
         logger.log(logging.INFO, msg, *args, **kwargs)
         return
 
@@ -114,38 +100,22 @@ def _info(logger: Logger,
         local_rank = int(os.environ["LOCAL_RANK"])
         rank = int(os.environ["RANK"])
     except Exception:
-        local_rank = 0
-        rank = 0
+        local_rank = rank = 0
 
-    is_main_process = rank == 0
-    is_local_main_process = local_rank == 0
-
-    if (main_process_only and is_main_process) or (local_main_process_only and is_local_main_process):
-        kwargs.setdefault("stacklevel", 2)
+    if ((main_process_only and rank == 0) or (local_main_process_only and local_rank == 0)
+            or not (main_process_only or local_main_process_only)):
         logger.log(logging.INFO, msg, *args, **kwargs)
-
-    global _warned_local_main_process, _warned_main_process
 
     # Only show process-awareness warnings when actually running distributed
-    if is_distributed:
-        if not _warned_local_main_process and local_main_process_only:
-            logger.warning(
-                '%s By default, logger.info(..) will only log from the local main process. Set logger.info(..., is_local_main_process=False) to log from all processes.%s',
-                GREEN,
-                RESET,
-            )
-            _warned_local_main_process = True
-        if not _warned_main_process and main_process_only:
-            logger.warning(
-                '%s is_main_process_only is set to True, logging only from the main (RANK==0) process.%s',
-                GREEN,
-                RESET,
-            )
-            _warned_main_process = True
-
-    if not main_process_only and not local_main_process_only:
-        kwargs.setdefault("stacklevel", 2)
-        logger.log(logging.INFO, msg, *args, **kwargs)
+    if is_distributed and local_main_process_only and not _warned_local_main_process:
+        logger.warning(
+            '%s By default, logger.info(..) will only log from the local main process. Set logger.info(..., is_local_main_process=False) to log from all processes.%s',
+            GREEN, RESET)
+        _warned_local_main_process = True
+    if is_distributed and main_process_only and not _warned_main_process:
+        logger.warning('%s is_main_process_only is set to True, logging only from the main (RANK==0) process.%s', GREEN,
+                       RESET)
+        _warned_main_process = True
 
 
 class _FastvideoLogger(Logger):
@@ -158,17 +128,11 @@ class _FastvideoLogger(Logger):
     """
 
     def info_once(self, msg: str) -> None:
-        """
-        As :meth:`info`, but subsequent calls with the same message
-        are silently dropped.
-        """
+        """As :meth:`info`, but subsequent calls with the same message are silently dropped."""
         _print_info_once(self, msg)
 
     def warning_once(self, msg: str) -> None:
-        """
-        As :meth:`warning`, but subsequent calls with the same message
-        are silently dropped.
-        """
+        """As :meth:`warning`, but subsequent calls with the same message are silently dropped."""
         _print_warning_once(self, msg)
 
     def info(  # type: ignore[override]
@@ -187,7 +151,6 @@ class _FastvideoLogger(Logger):
 
 
 def _configure_fastvideo_root_logger() -> None:
-    logging_config = dict[str, Any]()
     configure_logging = envs.FASTVIDEO_CONFIGURE_LOGGING.get()
     logging_config_path = envs.FASTVIDEO_LOGGING_CONFIG_PATH.get()
 
@@ -197,18 +160,14 @@ def _configure_fastvideo_root_logger() -> None:
                            "implies FASTVIDEO_CONFIGURE_LOGGING. Please enable "
                            "FASTVIDEO_CONFIGURE_LOGGING or unset FASTVIDEO_LOGGING_CONFIG_PATH.")
 
-    if configure_logging:
-        logging_config = _default_logging_config()
-
+    logging_config = _default_logging_config() if configure_logging else {}
     if logging_config_path:
-        if not path.exists(logging_config_path):
+        if not os.path.exists(logging_config_path):
             raise RuntimeError("Could not load logging config. File does not exist: %s", logging_config_path)
         with open(logging_config_path, encoding="utf-8") as file:
-            custom_config = json.loads(file.read())
-
-        if not isinstance(custom_config, dict):
-            raise ValueError("Invalid logging config. Expected Dict, got %s.", type(custom_config).__name__)
-        logging_config = custom_config
+            logging_config = json.load(file)
+        if not isinstance(logging_config, dict):
+            raise ValueError("Invalid logging config. Expected Dict, got %s.", type(logging_config).__name__)
 
     for formatter in logging_config.get("formatters", {}).values():
         # This provides backwards compatibility after #10134.
@@ -220,65 +179,37 @@ def _configure_fastvideo_root_logger() -> None:
 
 
 def init_logger(name: str) -> _FastvideoLogger:
-    """The main purpose of this function is to ensure that loggers are
-    retrieved in such a way that we can be sure the root fastvideo logger has
-    already been configured."""
-
+    """Get a logger, ensuring that the root fastvideo logger has already been configured."""
     logger = logging.getLogger(name)
-
-    methods_to_patch = {
-        "info_once": _print_info_once,
-        "warning_once": _print_warning_once,
-        "info": _info,
-    }
-
+    methods_to_patch = {"info_once": _print_info_once, "warning_once": _print_warning_once, "info": _info}
     for method_name, method in methods_to_patch.items():
         setattr(logger, method_name, MethodType(method, logger))  # type: ignore[arg-type]
 
     return cast(_FastvideoLogger, logger)
 
 
-# The root logger is initialized when the module is imported.
-# This is thread-safe as the module is only imported once,
-# guaranteed by the Python GIL.
+# Thread-safe: the module is only imported once, guaranteed by the Python GIL.
 _configure_fastvideo_root_logger()
 
 logger = init_logger(__name__)
 
 
 def _trace_calls(log_path, root_dir, frame, event, arg=None):
-    if event in ['call', 'return']:
-        # Extract the filename, line number, function name, and the code object
-        filename = frame.f_code.co_filename
-        lineno = frame.f_lineno
-        func_name = frame.f_code.co_name
-        if not filename.startswith(root_dir):
+    if event in ('call', 'return'):
+        code = frame.f_code
+        if not code.co_filename.startswith(root_dir):
             # only log the functions in the fastvideo root_dir
             return
-        # Log every function call or return
         try:
-            last_frame = frame.f_back
-            if last_frame is not None:
-                last_filename = last_frame.f_code.co_filename
-                last_lineno = last_frame.f_lineno
-                last_func_name = last_frame.f_code.co_name
+            caller = frame.f_back
+            if caller is not None:
+                peer = f"{caller.f_code.co_name} in {caller.f_code.co_filename}:{caller.f_lineno}"
             else:
-                # initial frame
-                last_filename = ""
-                last_lineno = 0
-                last_func_name = ""
+                peer = " in :0"  # initial frame
+            verb, link = ("Call to", "from") if event == 'call' else ("Return from", "to")
             with open(log_path, 'a') as f:
                 ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
-                if event == 'call':
-                    f.write(f"{ts} Call to"
-                            f" {func_name} in {filename}:{lineno}"
-                            f" from {last_func_name} in {last_filename}:"
-                            f"{last_lineno}\n")
-                else:
-                    f.write(f"{ts} Return from"
-                            f" {func_name} in {filename}:{lineno}"
-                            f" to {last_func_name} in {last_filename}:"
-                            f"{last_lineno}\n")
+                f.write(f"{ts} {verb} {code.co_name} in {code.co_filename}:{frame.f_lineno} {link} {peer}\n")
         except NameError:
             # modules are deleted during shutdown
             pass
@@ -286,21 +217,14 @@ def _trace_calls(log_path, root_dir, frame, event, arg=None):
 
 
 def enable_trace_function_call(log_file_path: str, root_dir: str | None = None):
-    """
-    Enable tracing of every function call in code under `root_dir`.
-    This is useful for debugging hangs or crashes.
-    `log_file_path` is the path to the log file.
-    `root_dir` is the root directory of the code to trace. If None, it is the
-    fastvideo root directory.
+    """Log every function call in code under `root_dir` (default: the fastvideo root) to `log_file_path`.
 
-    Note that this call is thread-level, any threads calling this function
-    will have the trace enabled. Other threads will not be affected.
+    This is useful for debugging hangs or crashes. It is thread-level: only the calling thread is traced.
     """
     logger.warning("Function-call tracing is enabled. It will record every"
                    " function executed by Python. This will slow down the code. It "
                    "is suggested to be used for debugging hang or crashes only.")
     logger.info("Trace frame log is saved to %s", log_file_path)
     if root_dir is None:
-        # by default, this is the fastvideo root directory
         root_dir = os.path.dirname(os.path.dirname(__file__))
     sys.settrace(partial(_trace_calls, log_file_path, root_dir))

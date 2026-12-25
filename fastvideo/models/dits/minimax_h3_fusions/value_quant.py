@@ -1,16 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Share the value read between exact tile pooling and transposed Sage FP4 packing.
 
-For BF16 tile-64/128 pooling, ATen uses four accumulators on each of four warp
-rows. Keep that addition order, including the final (0+2)+(1+3) reduction,
-instead of a tree sum. Quantization independently reduces the maximum of
-16 consecutive tokens and uses Sage's transposed 64-row scale layout.
+For BF16 tile-64/128 pooling, ATen uses four accumulators on each of four warp rows. Keep that addition order,
+including the final (0+2)+(1+3) reduction, instead of a tree sum. Quantization independently reduces the maximum of
+16 consecutive tokens and uses Sage's transposed 64-row scale layout. The Sage helpers are shared by the K/Q kernels.
 """
 import torch
 import triton
 import triton.language as tl
 
-from .swiglu_quant import _rcp
+from .swiglu_quant import _pack_fp4, _rcp
 
 
 @triton.jit
@@ -19,6 +18,45 @@ def _left_four(x, BLOCK: tl.constexpr):
     a0, a2 = tl.split(even)
     a1, a3 = tl.split(odd)
     return ((a0 + a1) + a2) + a3
+
+
+@triton.jit
+def _aten_sum(acc, BLOCK: tl.constexpr):
+    # Combine ATen's [4 accumulators x 4 warps, BLOCK] partial sums.
+    even, odd = tl.split(tl.reshape(tl.trans(acc), (BLOCK, 4, 2, 2)))
+    y0, y2 = tl.split(even)
+    y1, y3 = tl.split(odd)
+    y0, y1 = _left_four(y0, BLOCK), _left_four(y1, BLOCK)
+    y2, y3 = _left_four(y2, BLOCK), _left_four(y3, BLOCK)
+    return (y0 + y2) + (y1 + y3)
+
+
+@triton.jit
+def _sage_scale(maximum):
+    sf = (maximum * (1.0 / 6.0)).to(tl.float8e4nv)
+    return sf, tl.where(sf.to(tl.float32) == 0, 0, _rcp(sf.to(tl.float32)))
+
+
+@triton.jit
+def _sage_rows(x, ROWS: tl.constexpr, WIDTH: tl.constexpr):
+    # Q/K layout: groups of 16 features per row.
+    groups = tl.reshape(x, (ROWS, WIDTH // 16, 16))
+    sf, inverse = _sage_scale(tl.max(tl.abs(groups), 2))
+    return _pack_fp4(tl.reshape(groups * inverse[:, :, None], (ROWS, WIDTH // 2, 2))), sf
+
+
+@triton.jit
+def _sage_tokens(x, WIDTH: tl.constexpr):
+    # Transposed V layout: one group of 16 tokens per feature.
+    sf, inverse = _sage_scale(tl.max(tl.abs(x), 0))
+    return _pack_fp4(tl.trans(tl.reshape(x * inverse[None, :], (8, 2, WIDTH)), (0, 2, 1))), sf
+
+
+@triton.jit
+def _sage_scale_index(row, group, WIDTH: tl.constexpr):
+    # Sage's 64-row scale swizzle; the transposed V layout passes (feature, token group, sequence length).
+    return ((row // 64) * (64 * WIDTH // 16) + (group // 4) * 256 + group % 4 + (row % 64 // 16) * 4
+            + (row % 16) * 16)
 
 
 @triton.jit
@@ -39,34 +77,19 @@ def _pool_and_quantize(X, VALID, POOL, CODES, SCALES,
         x = tl.load(X + batch * SB + source[:, None] * SS + head[None, :] * SH + dim[None, :],
                     (col[None, :] < H * D) & (source[:, None] >= 0), other=0).to(tl.float32)
         acc = acc + x
-        maximum = tl.max(tl.abs(x), 0)
-        sf = (maximum * (1.0 / 6.0)).to(tl.float8e4nv)
-        inverse = tl.where(sf.to(tl.float32) == 0, 0, _rcp(sf.to(tl.float32)))
-        scaled = x * inverse[None, :]
-        pair = tl.trans(tl.reshape(scaled, (8, 2, BLOCK)), (0, 2, 1))
-        lo, hi = tl.split(pair)
-        codes = tl.inline_asm_elementwise('''{
-            .reg .b8 q;
-            cvt.rn.satfinite.e2m1x2.f32 q, $1, $2;
-            mov.b32 $0, {q,q,q,q};
-        }''', constraints='=r,f,f', args=[hi, lo], dtype=tl.uint8, is_pure=True, pack=1)
-        qrow = tl.arange(0, 8)
+        codes, sf = _sage_tokens(x, BLOCK)
         offset = (((batch * H + head[None, :]) * D + dim[None, :]) * (S // 2)
-                  + tile * (TILE // 2) + i * 8 + qrow[:, None])
+                  + tile * (TILE // 2) + i * 8 + tl.arange(0, 8)[:, None])
         tl.store(CODES + offset, codes, col[None, :] < H * D)
-        group = tile * (TILE // 16) + i
-        offset = ((batch * H + head) * D * (S // 16) + (dim // 64) * 64 * (S // 16)
-                  + (group // 4) * 256 + group % 4 + (dim % 64 // 16) * 4 + (dim % 16) * 16)
+        offset = (batch * H + head) * D * (S // 16) + _sage_scale_index(dim, tile * (TILE // 16) + i, S)
         tl.store(SCALES + offset, sf, col < H * D)
-    even, odd = tl.split(tl.reshape(tl.trans(acc), (BLOCK, 4, 2, 2)))
-    y0, y2 = tl.split(even)
-    y1, y3 = tl.split(odd)
-    y0, y1 = _left_four(y0, BLOCK), _left_four(y1, BLOCK)
-    y2, y3 = _left_four(y2, BLOCK), _left_four(y3, BLOCK)
-    total = (y0 + y2) + (y1 + y3)
     count = tl.load(VALID + tile).to(tl.float32)
-    mean = tl.div_rn(total, count)
-    tl.store(POOL + ((batch * (S // TILE) + tile) * H * D) + col, mean, col < H * D)
+    tl.store(POOL + ((batch * (S // TILE) + tile) * H * D) + col, tl.div_rn(_aten_sum(acc, BLOCK), count), col < H * D)
+
+
+def _is_row_map(index: torch.Tensor, rows: int, device: torch.device) -> bool:
+    return (index.shape == (rows,) and index.device == device and index.dtype in (torch.int32, torch.int64)
+            and index.is_contiguous())
 
 
 def pool_quantize_values(
@@ -74,8 +97,7 @@ def pool_quantize_values(
 ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
     """Return FP32 tile means and contiguous native FP4 V codes/scales.
 
-    The caller uses 64- or 128-token tiles, with all logical rows present. Values
-    must have unit feature stride and 128-wide heads; token rows and heads
+    All logical rows must be present. Values must have unit feature stride and 128-wide heads; token rows and heads
     may be strided. This is an eager, inference-only Blackwell path.
     """
     if (value.ndim != 4 or not value.is_cuda or value.dtype != torch.bfloat16
@@ -88,12 +110,10 @@ def pool_quantize_values(
         raise ValueError("Value preparation supports 64- and 128-token tiles")
     batch, seq_len, heads, dim = value.shape
     if input_index is not None:
-        if (input_index.ndim != 1 or input_index.numel() % 128 or input_index.device != value.device
-                or input_index.dtype not in (torch.int32, torch.int64) or not input_index.is_contiguous()):
-            raise ValueError("Compact values require a contiguous aligned integer row map")
         seq_len = input_index.numel()
-    if (valid.shape != (seq_len // tile_elems,) or valid.device != value.device or not valid.is_contiguous()
-            or valid.dtype not in (torch.int32, torch.int64)):
+        if seq_len % 128 or not _is_row_map(input_index, seq_len, value.device):
+            raise ValueError("Compact values require a contiguous aligned integer row map")
+    if not _is_row_map(valid, seq_len // tile_elems, value.device):
         raise ValueError("Value preparation requires contiguous integer tile validity counts")
     pooled = torch.empty((batch, seq_len // tile_elems, heads, dim), device=value.device, dtype=torch.float32)
     codes = torch.empty((batch, heads, dim, seq_len // 2), device=value.device, dtype=torch.uint8)
@@ -101,8 +121,8 @@ def pool_quantize_values(
     # Keep wide indexing for large/strided batches without charging small clips
     # for 64-bit vector arithmetic on every packed value.
     span = 1 + sum((size - 1) * stride for size, stride in zip(value.shape, value.stride(), strict=True))
-    block = 128 if input_index is not None else 32
     span = max(span, batch * seq_len * heads * dim)
+    block = 128 if input_index is not None else 32
     _pool_and_quantize[(triton.cdiv(heads * dim, block), seq_len // tile_elems, batch)](
         value, valid, pooled, codes, scales, *value.stride()[:3], seq_len, heads, dim, block, span >= 2**31,
         INPUT_INDEX=input_index, GATHER_INPUT=input_index is not None, TILE=tile_elems, num_warps=4,

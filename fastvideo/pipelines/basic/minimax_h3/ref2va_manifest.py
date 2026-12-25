@@ -20,6 +20,15 @@ MINIMAX_H3_REF2VA_RAW_SCHEMA_VERSION = "minimax_h3_ref2va_raw_v1"
 
 RawReferenceType = Literal["image", "video", "audio", "video_audio"]
 
+# Required and optional non-null keys of each raw reference type.
+_REFERENCE_KEYS: dict[str, tuple[set[str], set[str]]] = {
+    "image": ({"type", "image"}, set()),
+    "video": ({"type", "video"}, {"fps"}),
+    "audio": ({"type", "audio"}, {"sample_rate"}),
+    "video_audio": ({"type", "video", "audio"}, {"fps", "sample_rate"}),
+}
+_SAMPLE_KEYS = {"schema_version", "id", "target", "caption", "references"}
+
 
 @dataclass(frozen=True)
 class MiniMaxH3RawReference:
@@ -49,14 +58,17 @@ def _non_null_keys(value: dict[str, Any]) -> set[str]:
     return {key for key, item in value.items() if item is not None}
 
 
+def _required_text(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise TypeError(f"{label} must be a non-empty string")
+    return value.strip()
+
+
 def _resolve_media_path(value: Any, *, manifest_path: Path, field: str, context: str) -> tuple[str, Path]:
     if not isinstance(value, str) or not value.strip():
         raise TypeError(f"{context} field {field!r} must be a non-empty path string")
     raw_path = value.strip()
-    path = Path(raw_path).expanduser()
-    if not path.is_absolute():
-        path = manifest_path.parent / path
-    path = path.resolve()
+    path = (manifest_path.parent / Path(raw_path).expanduser()).resolve()
     if not path.is_file():
         raise FileNotFoundError(f"{context} field {field!r} does not exist at {path}")
     return raw_path, path
@@ -78,63 +90,27 @@ def _optional_positive_sample_rate(value: Any, *, context: str) -> int | None:
     return int(value)
 
 
-def _parse_reference(
-    entry: Any,
-    *,
-    manifest_path: Path,
-    sample_id: str,
-    index: int,
-) -> MiniMaxH3RawReference:
+def _parse_reference(entry: Any, *, manifest_path: Path, sample_id: str, index: int) -> MiniMaxH3RawReference:
     context = f"Sample {sample_id!r} reference {index}"
     if not isinstance(entry, dict):
         raise TypeError(f"{context} must be a JSON object")
-
     raw_type = entry.get("type")
-    allowed_keys = {
-        "image": ({"type", "image"}, set()),
-        "video": ({"type", "video"}, {"fps"}),
-        "audio": ({"type", "audio"}, {"sample_rate"}),
-        "video_audio": ({"type", "video", "audio"}, {"fps", "sample_rate"}),
-    }
-    if raw_type not in allowed_keys:
+    if raw_type not in _REFERENCE_KEYS:
         raise ValueError(f"{context} type must be image/video/audio/video_audio, got {raw_type!r}")
 
-    required, optional = allowed_keys[raw_type]
+    required, optional = _REFERENCE_KEYS[raw_type]
     entry_keys = _non_null_keys(entry)
-    if not required <= entry_keys or not entry_keys <= required | optional:
+    if not required <= entry_keys <= required | optional:
         raise ValueError(f"{context} type {raw_type!r} requires {sorted(required)} and permits "
                          f"{sorted(optional)}, got non-null fields {sorted(entry_keys)}")
 
-    image_path = None
-    video_path = None
-    audio_path = None
-    if raw_type == "image":
-        _, image_path = _resolve_media_path(
-            entry["image"],
-            manifest_path=manifest_path,
-            field="image",
-            context=context,
-        )
-    if raw_type in {"video", "video_audio"}:
-        _, video_path = _resolve_media_path(
-            entry["video"],
-            manifest_path=manifest_path,
-            field="video",
-            context=context,
-        )
-    if raw_type in {"audio", "video_audio"}:
-        _, audio_path = _resolve_media_path(
-            entry["audio"],
-            manifest_path=manifest_path,
-            field="audio",
-            context=context,
-        )
-
+    paths = {
+        f"{field}_path": _resolve_media_path(entry[field], manifest_path=manifest_path, field=field, context=context)[1]
+        for field in ("image", "video", "audio") if field in required
+    }
     return MiniMaxH3RawReference(
         media_type=raw_type,
-        image_path=image_path,
-        video_path=video_path,
-        audio_path=audio_path,
+        **paths,
         fps=_optional_positive_fps(entry.get("fps"), context=context),
         sample_rate=_optional_positive_sample_rate(entry.get("sample_rate"), context=context),
     )
@@ -151,54 +127,35 @@ def parse_minimax_h3_ref2va_raw_sample(
     if not isinstance(record, dict):
         raise TypeError(f"A record in {manifest_path} must be a JSON object")
 
-    required_fields = {"schema_version", "id", "target", "caption", "references"}
     record_keys = _non_null_keys(record)
-    missing = required_fields - record_keys
-    extra = record_keys - required_fields
+    missing, extra = _SAMPLE_KEYS - record_keys, record_keys - _SAMPLE_KEYS
     if missing or (extra and not allow_extra_fields):
-        raise ValueError(f"A record in {manifest_path} requires exactly {sorted(required_fields)}; "
+        raise ValueError(f"A record in {manifest_path} requires exactly {sorted(_SAMPLE_KEYS)}; "
                          f"missing={sorted(missing)}, extra={sorted(extra)}")
     if record["schema_version"] != MINIMAX_H3_REF2VA_RAW_SCHEMA_VERSION:
         raise ValueError(f"Unsupported raw schema {record['schema_version']!r}; "
                          f"expected {MINIMAX_H3_REF2VA_RAW_SCHEMA_VERSION!r}")
 
-    sample_id = record["id"]
-    if not isinstance(sample_id, str) or not sample_id.strip():
-        raise TypeError("Raw Ref2VA field 'id' must be a non-empty string")
-    sample_id = sample_id.strip()
-
+    sample_id = _required_text(record["id"], "Raw Ref2VA field 'id'")
     target = record["target"]
     if not isinstance(target, dict) or _non_null_keys(target) != {"video"}:
         raise ValueError(f"Sample {sample_id!r} target must contain exactly one non-null 'video' field")
-    target_file, target_video_path = _resolve_media_path(
-        target["video"],
-        manifest_path=manifest_path,
-        field="video",
-        context=f"Sample {sample_id!r} target",
-    )
-
-    caption = record["caption"]
-    if not isinstance(caption, str) or not caption.strip():
-        raise TypeError(f"Sample {sample_id!r} caption must be a non-empty string")
-    caption = caption.strip()
-
+    target_file, target_video_path = _resolve_media_path(target["video"],
+                                                         manifest_path=manifest_path,
+                                                         field="video",
+                                                         context=f"Sample {sample_id!r} target")
+    caption = _required_text(record["caption"], f"Sample {sample_id!r} caption")
     raw_references = record["references"]
     if not isinstance(raw_references, list):
         raise TypeError(f"Sample {sample_id!r} references must be an ordered list")
-    references = tuple(
-        _parse_reference(
-            entry,
-            manifest_path=manifest_path,
-            sample_id=sample_id,
-            index=index,
-        ) for index, entry in enumerate(raw_references))
-
     return MiniMaxH3Ref2VARawSample(
         sample_id=sample_id,
         target_file=target_file,
         target_video_path=target_video_path,
         caption=caption,
-        references=references,
+        references=tuple(
+            _parse_reference(entry, manifest_path=manifest_path, sample_id=sample_id, index=index)
+            for index, entry in enumerate(raw_references)),
     )
 
 
@@ -240,8 +197,8 @@ def load_minimax_h3_ref2va_raw_samples(manifest_path: Path) -> list[MiniMaxH3Ref
     if not records:
         raise ValueError(f"MiniMax H3 raw manifest contains no samples at {manifest_path}")
     samples = [parse_minimax_h3_ref2va_raw_sample(record, manifest_path=manifest_path) for record in records]
-    sample_ids = [sample.sample_id for sample in samples]
-    duplicate_ids = sorted(sample_id for sample_id, count in Counter(sample_ids).items() if count > 1)
+    counts = Counter(sample.sample_id for sample in samples)
+    duplicate_ids = sorted(sample_id for sample_id, count in counts.items() if count > 1)
     if duplicate_ids:
         raise ValueError(f"Manifest {manifest_path} contains duplicate sample ids: {duplicate_ids}")
     return samples
@@ -261,25 +218,16 @@ def build_minimax_h3_references(
             if reference.audio_path is None:
                 raise RuntimeError(f"Validated audio reference {index} has no audio path")
             converted.append(
-                MiniMaxH3Reference(
-                    source=reference.audio_path,
-                    media_type="audio",
-                    sample_rate=reference.sample_rate,
-                ))
+                MiniMaxH3Reference(source=reference.audio_path, media_type="audio", sample_rate=reference.sample_rate))
             continue
         if reference.video_path is None:
             raise RuntimeError(f"Validated video reference {index} has no video path")
         if reference.media_type == "video":
             # A raw type=video is explicitly silent even if its container has
             # a soundtrack. Passing pixels avoids prepare_reference adopting it.
-            frames, decoded_fps, decoded_soundtrack = decode_reference_video(reference.video_path)
-            del decoded_soundtrack
-            converted.append(
-                MiniMaxH3Reference(
-                    source=frames,
-                    media_type="video",
-                    fps=reference.fps if reference.fps is not None else decoded_fps,
-                ))
+            frames, decoded_fps = decode_reference_video(reference.video_path)[:2]
+            fps = reference.fps if reference.fps is not None else decoded_fps
+            converted.append(MiniMaxH3Reference(source=frames, media_type="video", fps=fps))
             continue
         if reference.audio_path is None:
             raise RuntimeError(f"Validated video_audio reference {index} has no audio path")

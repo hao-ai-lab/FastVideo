@@ -7,7 +7,8 @@ import triton.language as tl
 
 from fastvideo.distributed.async_collectives import PeerSlices
 
-from .swiglu_quant import _rcp as rcp
+from .swiglu_quant import _nvfp4_row, _nvfp4_scale_index
+from .value_quant import _sage_rows, _sage_scale_index
 
 
 @triton.jit
@@ -28,28 +29,16 @@ def _unpack_fp8_tiles(Payload, Scale, Inverse, Out, LOCAL_ROWS: tl.constexpr,
     destination = (projection * TILE_ROWS + tile_row) * HEADS * DIM + column
     tl.store(Out + destination, decoded, column < HEADS * DIM)
     if PACK_QUERY and projection == 0 and tile_row >= START:
-        grouped = tl.reshape(decoded.to(tl.float32), (BLOCK // 16, 16))
-        maximum = tl.max(tl.abs(grouped), 1)
-        sf = (maximum * (1.0 / 6.0)).to(tl.float8e4nv)
-        inverse = tl.where(sf.to(tl.float32) == 0, 0, rcp(sf.to(tl.float32)))
-        values = tl.reshape(grouped * inverse[:, None], (BLOCK // 2, 2))
-        lo, hi = tl.split(values)
-        packed = tl.inline_asm_elementwise('''{
-            .reg .b8 q;
-            cvt.rn.satfinite.e2m1x2.f32 q, $1, $2;
-            mov.b32 $0, {q,q,q,q};
-        }''', constraints="=r,f,f", args=[hi, lo], dtype=tl.uint8, is_pure=True, pack=1)
+        packed, sf = _sage_rows(decoded.to(tl.float32), 1, BLOCK)
         qrow = tile_row - START
         qrows: tl.constexpr = TILE_ROWS - START
-        code_col = tl.arange(0, BLOCK // 2)
+        code_col = tl.arange(0, BLOCK // 2)[None, :]
         head, local_code = code_col // (DIM // 2), code_col % (DIM // 2)
-        tl.store(Codes + (head * qrows + qrow) * (DIM // 2) + local_code,
-                  packed, code_col < HEADS * DIM // 2)
-        group = tl.arange(0, BLOCK // 16)
+        tl.store(Codes + (head * qrows + qrow) * (DIM // 2) + local_code, packed, code_col < HEADS * DIM // 2)
+        group = tl.arange(0, BLOCK // 16)[None, :]
         head, local_group = group // (DIM // 16), group % (DIM // 16)
-        swizzled = ((qrow // 64) * (64 * DIM // 16) + (local_group // 4) * 256 + local_group % 4
-                    + (qrow % 64 // 16) * 4 + (qrow % 16) * 16)
-        tl.store(QueryScales + head * qrows * (DIM // 16) + swizzled, sf, group < HEADS * DIM // 16)
+        tl.store(QueryScales + head * qrows * (DIM // 16) + _sage_scale_index(qrow, local_group, DIM), sf,
+                 group < HEADS * DIM // 16)
 
 
 def unpack_fp8_tiles(payload: torch.Tensor, scale: torch.Tensor, inverse: torch.Tensor,
@@ -78,9 +67,9 @@ def unpack_fp8_tiles(payload: torch.Tensor, scale: torch.Tensor, inverse: torch.
         codes, query_scales = output, output
     block = triton.next_power_of_2(heads * dim)
     _unpack_fp8_tiles[(inverse.numel(), 3)](
-        payload, scale, inverse, output, local_rows, inverse.numel(), heads, dim, block,
-        Codes=codes, QueryScales=query_scales, PACK_QUERY=query_start is not None,
-        START=query_start if query_start is not None else 0, num_warps=8 if block >= 2048 else 4,
+        payload, scale, inverse, output, local_rows, inverse.numel(), heads, dim, block, Codes=codes,
+        QueryScales=query_scales, PACK_QUERY=query_start is not None, START=query_start or 0,
+        num_warps=8 if block >= 2048 else 4,
     )
     return output if query_start is None else (output, (codes, query_scales))
 
@@ -88,7 +77,8 @@ def unpack_fp8_tiles(payload: torch.Tensor, scale: torch.Tensor, inverse: torch.
 @triton.jit
 def _unpack_fp8_gate(Payload, Scale, Compressed, Gate, RowTile, Out, Codes, Scales, GlobalScale,
                      ROWS: tl.constexpr, HEADS: tl.constexpr, WORLD: tl.constexpr,
-                     TILES: tl.constexpr, DIM: tl.constexpr, BLOCK: tl.constexpr, QUANTIZED: tl.constexpr, CHUNK: tl.constexpr, CHUNKS: tl.constexpr,
+                     TILES: tl.constexpr, DIM: tl.constexpr, BLOCK: tl.constexpr, QUANTIZED: tl.constexpr,
+                     CHUNK: tl.constexpr, CHUNKS: tl.constexpr,
                      Remote=None, PAIR: tl.constexpr = False, RANK: tl.constexpr = 0):
     row = tl.program_id(0).to(tl.int64)
     column = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -113,18 +103,7 @@ def _unpack_fp8_gate(Payload, Scale, Compressed, Gate, RowTile, Out, Codes, Scal
     if QUANTIZED:
         width: tl.constexpr = WORLD * HEADS * CHUNKS * DIM
         rounded = tl.where(valid, tl.fma(compressed, gate, decoded).to(tl.bfloat16).to(tl.float32), 0.0)
-        grouped = tl.reshape(rounded, (BLOCK // 16, 16))
-        maximum = tl.max(tl.abs(grouped), 1)
-        global_scale = tl.load(GlobalScale)
-        fp4_scale = (global_scale * (maximum * rcp(6.0))).to(tl.float8e4nv)
-        inverse = tl.where(maximum != 0, rcp(fp4_scale.to(tl.float32) * rcp(global_scale)), 0.0)
-        quantized = tl.reshape(grouped * inverse[:, None], (BLOCK // 2, 2))
-        lo, hi = tl.split(quantized)
-        packed = tl.inline_asm_elementwise('''{
-            .reg .b8 q;
-            cvt.rn.satfinite.e2m1x2.f32 q, $1, $2;
-            mov.b32 $0, {q,q,q,q};
-        }''', constraints="=r,f,f", args=[hi, lo], dtype=tl.uint8, is_pure=True, pack=1)
+        packed, fp4_scale = _nvfp4_row(rounded, tl.load(GlobalScale), BLOCK)
         code_column = tl.program_id(1) * (BLOCK // 2) + tl.arange(0, BLOCK // 2)
         code_head = code_column // (DIM // 2)
         full_code_head = (code_head // HEADS) * HEADS * CHUNKS + CHUNK * HEADS + code_head % HEADS
@@ -134,9 +113,8 @@ def _unpack_fp8_gate(Payload, Scale, Compressed, Gate, RowTile, Out, Codes, Scal
         group_head = group // (DIM // 16)
         full_group_head = (group_head // HEADS) * HEADS * CHUNKS + CHUNK * HEADS + group_head % HEADS
         full_group = full_group_head * (DIM // 16) + group % (DIM // 16)
-        scale_tile = (row // 128) * (width // 64) + full_group // 4
-        scale_index = ((scale_tile * 32 + row % 32) * 4 + (row // 32) % 4) * 4 + full_group % 4
-        tl.store(Scales + scale_index, fp4_scale.to(tl.uint8, bitcast=True), group < WORLD * HEADS * DIM // 16)
+        tl.store(Scales + _nvfp4_scale_index(row, full_group, width), fp4_scale.to(tl.uint8, bitcast=True),
+                 group < WORLD * HEADS * DIM // 16)
     else:
         tl.store(Out + destination, tl.fma(compressed, gate, decoded), valid)
 
@@ -186,9 +164,10 @@ def unpack_fp8_gate(payload: torch.Tensor | PeerSlices, scale: torch.Tensor, com
             output = torch.empty_like(gate)
         assert output.shape == gate.shape and output.dtype == gate.dtype and output.is_contiguous()
         codes, fp4_scales, global_scale = output, output, output
+    local, remote, rank = (payload, payload, 0) if pair is None else (pair.local, pair.remote, pair.rank)
     _unpack_fp8_gate[(rows, triton.cdiv(world * heads * dim, 512))](
-        pair.local if pair is not None else payload, scale, compressed, gate, row_tile, output, codes, fp4_scales, global_scale,
-        rows, heads, world, compressed.shape[2], dim, 512, quantized, head_chunk, head_chunks,
-        Remote=pair.remote if pair is not None else payload, PAIR=pair is not None, RANK=pair.rank if pair is not None else 0,
+        local, scale, compressed, gate, row_tile, output, codes, fp4_scales, global_scale, rows, heads, world,
+        compressed.shape[2], dim, 512, quantized, head_chunk, head_chunks,
+        Remote=remote, PAIR=pair is not None, RANK=rank,
     )
     return (codes, fp4_scales, global_scale) if quantized else output

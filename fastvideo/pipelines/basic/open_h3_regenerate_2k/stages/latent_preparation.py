@@ -26,10 +26,7 @@ from fastvideo.pipelines.basic.minimax_h3.stages.minimax_h3_latent_preparation i
     MiniMaxH3LatentPreparationStage,
 )
 from fastvideo.pipelines.basic.minimax_h3.draft_bundle import BUNDLE_EXTRA_KEY, load_draft_bundle
-from fastvideo.pipelines.basic.open_h3_regenerate_2k.draft_latent_cache import (
-    DraftLatentCache,
-    draft_latent_cache_key,
-)
+from fastvideo.pipelines.basic.open_h3_regenerate_2k.draft_latent_cache import DraftLatentCache, draft_latent_cache_key
 from fastvideo.pipelines.basic.open_h3_regenerate_2k.draft_video import load_draft_pixels
 from fastvideo.pipelines.basic.open_h3_regenerate_2k.sampling import mix_initial_state, refine_sigmas
 from fastvideo.pipelines.pipeline_batch_info import ForwardBatch
@@ -38,6 +35,8 @@ from fastvideo.pipelines.stages.validators import VerificationResult
 logger = init_logger(__name__)
 
 DRAFT_FRAME_COUNT = 124
+_TILE_ATTRS = ("use_tiling", "tile_sample_min_height", "tile_sample_min_width", "tile_sample_min_overlap_height",
+               "tile_sample_min_overlap_width")
 
 
 def _parse_encode_tile(tile_spec: str | None) -> tuple[int, int, int, int] | None:
@@ -87,13 +86,8 @@ class Regenerate2KLatentPreparationStage(MiniMaxH3LatentPreparationStage):
         pinned_offload.load(self.vae, device, pin=fastvideo_args.pin_cpu_memory)
         vae = self.vae
         tile_override = _parse_encode_tile(envs.FASTVIDEO_H3_VAE_ENCODE_TILE.get())
-        overridden = tile_override is not None
-        previous_use_tiling = vae.use_tiling
-        previous_height = vae.tile_sample_min_height
-        previous_width = vae.tile_sample_min_width
-        previous_overlap_height = vae.tile_sample_min_overlap_height
-        previous_overlap_width = vae.tile_sample_min_overlap_width
-        if overridden:
+        previous_tiling = {name: getattr(vae, name) for name in _TILE_ATTRS}
+        if tile_override is not None:
             vae.enable_tiling(*tile_override)
         try:
             posterior = vae.encode_pixels(pixels).latent_dist
@@ -101,35 +95,24 @@ class Regenerate2KLatentPreparationStage(MiniMaxH3LatentPreparationStage):
             return vae.normalize_latents(sample.float())[0].to(device)
         finally:
             # The decode path reads the same tile fields, so an encode override must not outlive the encode.
-            if overridden:
-                vae.use_tiling = previous_use_tiling
-                vae.tile_sample_min_height = previous_height
-                vae.tile_sample_min_width = previous_width
-                vae.tile_sample_min_overlap_height = previous_overlap_height
-                vae.tile_sample_min_overlap_width = previous_overlap_width
+            if tile_override is not None:
+                for name, value in previous_tiling.items():
+                    setattr(vae, name, value)
             if fastvideo_args.vae_cpu_offload:
                 pinned_offload.unload(vae)
 
     def _encode_draft_cached(self, video_path: str, device: torch.device,
                              fastvideo_args: FastVideoArgs) -> torch.Tensor:
-        """``_encode_draft`` behind an exact content-keyed cache (draft_latent_cache).
-
-        The encode is a pure function of the draft file, tiling, fixed posterior
-        seed and model bundle, so an identical presentation reuses the encoder's
-        own output bit-for-bit instead of re-encoding (~82 s on the Spark).
-        """
+        """``_encode_draft`` behind an exact content-keyed cache (draft_latent_cache)."""
         cache = self._draft_cache
         if not cache.enabled:
             return self._encode_draft(video_path, device, fastvideo_args)
         # The compiled encoder differs from the eager one at fp32 rounding level, and a batched tile call
         # changes the reduction order, so both are part of the key.
-        tile = envs.FASTVIDEO_H3_VAE_ENCODE_TILE.get()
-        tile_batch = envs.FASTVIDEO_H3_VAE_ENCODE_TILE_BATCH.get()
-        compiled = envs.FASTVIDEO_H3_VAE_COMPILE_ENCODER.get()
-        settings = (tile, tile_batch, compiled)
-        model_path = getattr(fastvideo_args, "model_path", None)
-        seed = MINIMAX_H3_KEYFRAME_ENCODE_SEED
-        key = draft_latent_cache_key(video_path, self.draft_size, settings, model_path, seed)
+        settings = (envs.FASTVIDEO_H3_VAE_ENCODE_TILE.get(), envs.FASTVIDEO_H3_VAE_ENCODE_TILE_BATCH.get(),
+                    envs.FASTVIDEO_H3_VAE_COMPILE_ENCODER.get())
+        key = draft_latent_cache_key(video_path, self.draft_size, settings, getattr(fastvideo_args, "model_path", None),
+                                     MINIMAX_H3_KEYFRAME_ENCODE_SEED)
         cached = cache.get(key)
         if cached is not None:
             logger.info("Open-H3 draft-latent cache hit (%s); skipping the VAE encode", key)
@@ -150,9 +133,7 @@ class Regenerate2KLatentPreparationStage(MiniMaxH3LatentPreparationStage):
 
         The stage loads the bundle from ``batch.video_path``; a configured ``draft_latent_path`` must win over it.
         """
-        if latent_source != batch.video_path:
-            return None
-        return batch.extra.get(BUNDLE_EXTRA_KEY)
+        return batch.extra.get(BUNDLE_EXTRA_KEY) if latent_source == batch.video_path else None
 
     def _load_draft_latent(self, path: str, device: torch.device, bundle: dict | None = None) -> torch.Tensor:
         """Normalized native latent [C, T, h, w] saved by a draft run, standing in for the encoded draft video.
@@ -160,13 +141,11 @@ class Regenerate2KLatentPreparationStage(MiniMaxH3LatentPreparationStage):
         ``path`` holds the bare latent tensor or a draft bundle (``draft_bundle``); ``bundle`` is the copy the
         conditioning stage already loaded for this request.
         """
+        payload = None
         if bundle is None:
             payload = torch.load(path, map_location="cpu", weights_only=True)
             bundle = load_draft_bundle(path) if isinstance(payload, dict) else None
-            tensor = bundle["latent"] if bundle is not None else payload
-        else:
-            tensor = bundle["latent"]
-        tensor = torch.as_tensor(tensor)
+        tensor = torch.as_tensor(payload if bundle is None else bundle["latent"])
         if tensor.ndim == 5 and tensor.shape[0] == 1:
             tensor = tensor[0]
         if tensor.ndim != 4:
@@ -202,24 +181,21 @@ class Regenerate2KLatentPreparationStage(MiniMaxH3LatentPreparationStage):
             raise ValueError(f"Open-H3-Regenerate-2K refines {DRAFT_FRAME_COUNT} frames, got {batch.num_frames}.")
         device = get_local_torch_device()
         patch_size = h3_dit_patch_size(fastvideo_args)
-        _, channels, num_latent_frames, latent_height, latent_width = batch.raw_latent_shape
+        expected = (1, *batch.raw_latent_shape[1:])
 
         latent_source = self._draft_latent_source(batch.video_path)
         if latent_source is None:
             draft = self._encode_draft_cached(batch.video_path, device, fastvideo_args)
         else:
             draft = self._load_draft_latent(latent_source, device, self._bundle_for_source(batch, latent_source))
-        upscaler = self.load_upscaler()
-        upscaled = upscale_latent(upscaler, draft, (batch.height, batch.width))
-        if tuple(upscaled.shape) != (channels, num_latent_frames, latent_height, latent_width):
-            raise ValueError(f"The upscaled latent has shape {tuple(upscaled.shape)}, expected "
-                             f"{(channels, num_latent_frames, latent_height, latent_width)}.")
+        upscaled = upscale_latent(self.load_upscaler(), draft, (batch.height, batch.width))
+        if tuple(upscaled.shape) != expected[1:]:
+            raise ValueError(f"The upscaled latent has shape {tuple(upscaled.shape)}, expected {expected[1:]}.")
         upscaled_rows = patchify_video_latents(upscaled[None], patch_size)
 
         if batch.latents is None:
             noise_rows = self._noise_rows(tuple(upscaled_rows.shape), device, 0 if batch.seed is None else batch.seed)
         else:
-            expected = (1, channels, num_latent_frames, latent_height, latent_width)
             if tuple(batch.latents.shape) != expected:
                 raise ValueError(f"Injected noise must have shape {expected}, got {tuple(batch.latents.shape)}.")
             noise_rows = patchify_video_latents(batch.latents.to(device=device, dtype=torch.float32), patch_size)

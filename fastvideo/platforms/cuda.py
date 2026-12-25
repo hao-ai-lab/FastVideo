@@ -34,41 +34,25 @@ _CUDA_DRIVER_LIBRARY = "nvcuda.dll" if os.name == "nt" else "libcuda.so.1"
 def _cuda_driver_device_is_integrated(device_id: int) -> bool:
     """Query ``CU_DEVICE_ATTRIBUTE_INTEGRATED`` without creating a context.
 
-    ``cuInit`` loads the CUDA driver, while these device-management calls only
-    inspect the logical device ordinal. They neither create nor retain a CUDA
-    context. Driver initialization is not pre-fork safe, so this probe must
-    remain worker-local after process creation and device binding. Using the
-    driver ordinal preserves CUDA_VISIBLE_DEVICES ordering, including UUID and
-    MIG selectors.
+    ``cuInit`` loads the CUDA driver, which is not pre-fork safe, so this probe must
+    remain worker-local after process creation and device binding. Using the driver
+    ordinal preserves CUDA_VISIBLE_DEVICES ordering, including UUID and MIG selectors.
     """
     try:
         driver = ctypes.CDLL(_CUDA_DRIVER_LIBRARY)
+        int_ptr = ctypes.POINTER(ctypes.c_int)
         driver.cuInit.argtypes = [ctypes.c_uint]
         driver.cuInit.restype = ctypes.c_int
-        driver.cuDeviceGet.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+        driver.cuDeviceGet.argtypes = [int_ptr, ctypes.c_int]
         driver.cuDeviceGet.restype = ctypes.c_int
-        driver.cuDeviceGetAttribute.argtypes = [
-            ctypes.POINTER(ctypes.c_int),
-            ctypes.c_int,
-            ctypes.c_int,
-        ]
+        driver.cuDeviceGetAttribute.argtypes = [int_ptr, ctypes.c_int, ctypes.c_int]
         driver.cuDeviceGetAttribute.restype = ctypes.c_int
 
-        if driver.cuInit(0) != _CUDA_SUCCESS:
+        device, is_integrated = ctypes.c_int(), ctypes.c_int()
+        if driver.cuInit(0) != _CUDA_SUCCESS or driver.cuDeviceGet(ctypes.byref(device), device_id) != _CUDA_SUCCESS:
             return False
-
-        device = ctypes.c_int()
-        if driver.cuDeviceGet(ctypes.byref(device), device_id) != _CUDA_SUCCESS:
-            return False
-
-        is_integrated = ctypes.c_int()
-        if driver.cuDeviceGetAttribute(
-                ctypes.byref(is_integrated),
-                _CU_DEVICE_ATTRIBUTE_INTEGRATED,
-                device,
-        ) != _CUDA_SUCCESS:
-            return False
-        return bool(is_integrated.value)
+        status = driver.cuDeviceGetAttribute(ctypes.byref(is_integrated), _CU_DEVICE_ATTRIBUTE_INTEGRATED, device)
+        return status == _CUDA_SUCCESS and bool(is_integrated.value)
     except Exception:
         # Missing/incompatible driver libraries and unavailable devices must
         # preserve the established discrete-memory offload policy.
@@ -81,20 +65,17 @@ torch.backends.cuda.enable_cudnn_sdp(False)
 
 
 def device_id_to_physical_device_id(device_id: int) -> int:
-    if "CUDA_VISIBLE_DEVICES" in os.environ:
-        device_ids = os.environ["CUDA_VISIBLE_DEVICES"].split(",")
-        if device_ids == [""]:
-            msg = ("CUDA_VISIBLE_DEVICES is set to empty string, which means"
-                   " GPU support is disabled. If you are using ray, please unset"
-                   " the environment variable `CUDA_VISIBLE_DEVICES` inside the"
-                   " worker/actor. "
-                   "Check https://github.com/vllm-project/vllm/issues/8402 for"
-                   " more information.")
-            raise RuntimeError(msg)
-        physical_device_id = device_ids[device_id]
-        return int(physical_device_id)
-    else:
+    if "CUDA_VISIBLE_DEVICES" not in os.environ:
         return device_id
+    device_ids = os.environ["CUDA_VISIBLE_DEVICES"].split(",")
+    if device_ids == [""]:
+        raise RuntimeError("CUDA_VISIBLE_DEVICES is set to empty string, which means"
+                           " GPU support is disabled. If you are using ray, please unset"
+                           " the environment variable `CUDA_VISIBLE_DEVICES` inside the"
+                           " worker/actor. "
+                           "Check https://github.com/vllm-project/vllm/issues/8402 for"
+                           " more information.")
+    return int(device_ids[device_id])
 
 
 def with_nvml_context(fn: Callable[_P, _R]) -> Callable[_P, _R]:
@@ -160,17 +141,12 @@ class CudaPlatformBase(Platform):
 
     @classmethod
     def get_torch_device(cls):
-        """
-        Return torch.cuda
-        """
         return torch.cuda
 
     @classmethod
     def get_attn_backend_cls(cls, selected_backend: AttentionBackendEnum | None, head_size: int,
                              dtype: torch.dtype) -> str:
         # TODO(will): maybe come up with a more general interface for local attention
-        # if distributed is False, we always try to use Flash attn
-
         logger.info("Trying FASTVIDEO_ATTENTION_BACKEND=%s", envs.FASTVIDEO_ATTENTION_BACKEND.get())
         logger.info("Selected backend: %s", selected_backend)
         if selected_backend == AttentionBackendEnum.FLASHINFER:
@@ -188,14 +164,12 @@ class CudaPlatformBase(Platform):
                 if prefill_backend == "cudnn":
                     from flashinfer.prefill import cudnn_batch_prefill_with_kv_cache  # noqa: F401
 
-                from fastvideo.attention.backends.flashinfer import (  # noqa: F401
-                    FlashInferBackend)
+                from fastvideo.attention.backends.flashinfer import FlashInferBackend  # noqa: F401
             except ImportError as e:
-                cudnn_hint = ""
-                if prefill_backend == "cudnn":
-                    cudnn_hint = (" The cuDNN prefill path also needs "
-                                  "`cudnn_batch_prefill_with_kv_cache`; install "
-                                  "`flashinfer-python>=0.6.18` or use the default single path.")
+                cudnn_hint = (" The cuDNN prefill path also needs "
+                              "`cudnn_batch_prefill_with_kv_cache`; install "
+                              "`flashinfer-python>=0.6.18` or use the default single path."
+                              if prefill_backend == "cudnn" else "")
                 raise ImportError("FLASHINFER selected but flashinfer-python is not importable. "
                                   "Install the FastVideo Linux dependencies or "
                                   f"`uv pip install flashinfer-python`.{cudnn_hint}") from e
@@ -211,10 +185,8 @@ class CudaPlatformBase(Platform):
             try:
                 from sageattention import sageattn  # noqa: F401
 
-                from fastvideo.attention.backends.sage_attn import (  # noqa: F401
-                    SageAttentionBackend)
+                from fastvideo.attention.backends.sage_attn import SageAttentionBackend  # noqa: F401
                 logger.info("Using Sage Attention backend.")
-
                 return "fastvideo.attention.backends.sage_attn.SageAttentionBackend"
             except ImportError as e:
                 logger.info(e)
@@ -223,10 +195,8 @@ class CudaPlatformBase(Platform):
             try:
                 from sageattn3 import sageattn3_blackwell  # noqa: F401
 
-                from fastvideo.attention.backends.sage_attn3 import (  # noqa: F401
-                    SageAttention3Backend)
+                from fastvideo.attention.backends.sage_attn3 import SageAttention3Backend  # noqa: F401
                 logger.info("Using Sage Attention 3 backend.")
-
                 return "fastvideo.attention.backends.sage_attn3.SageAttention3Backend"
             except ImportError as e:
                 logger.info(e)
@@ -265,10 +235,8 @@ class CudaPlatformBase(Platform):
             try:
                 from fastvideo_kernel import video_sparse_attn  # noqa: F401
 
-                from fastvideo.attention.backends.video_sparse_attn import (  # noqa: F401
-                    VideoSparseAttentionBackend)
+                from fastvideo.attention.backends.video_sparse_attn import VideoSparseAttentionBackend  # noqa: F401
                 logger.info("Using Video Sparse Attention backend.")
-
                 return "fastvideo.attention.backends.video_sparse_attn.VideoSparseAttentionBackend"
             except ImportError as e:
                 logger.error("Failed to import Video Sparse Attention backend: %s", str(e))
@@ -277,11 +245,9 @@ class CudaPlatformBase(Platform):
                                   "https://hao-ai-lab.github.io/FastVideo/video_sparse_attention/installation ") from e
         elif selected_backend == AttentionBackendEnum.VIDEO_SPARSE_ATTN_H3:
             try:
-                from fastvideo_kernel.block_sparse_attn_256 import (  # noqa: F401
-                    block_sparse_attn_256_bshd)
+                from fastvideo_kernel.block_sparse_attn_256 import block_sparse_attn_256_bshd  # noqa: F401
 
                 logger.info("Using MiniMax-H3 Video Sparse Attention backend.")
-
                 return "fastvideo.attention.backends.video_sparse_attn_h3.MiniMaxH3VSABackend"
             except ImportError as e:
                 logger.error("Failed to import H3 Video Sparse Attention backend: %s", str(e))
@@ -290,10 +256,8 @@ class CudaPlatformBase(Platform):
                                   "FASTVIDEO_ATTENTION_BACKEND.") from e
         elif selected_backend == AttentionBackendEnum.BSA_ATTN:
             try:
-                from fastvideo.attention.backends.bsa_attn import (  # noqa: F401
-                    BSAAttentionBackend)
+                from fastvideo.attention.backends.bsa_attn import BSAAttentionBackend  # noqa: F401
                 logger.info("Using BSA Attention backend.")
-
                 return "fastvideo.attention.backends.bsa_attn.BSAAttentionBackend"
             except ImportError as e:
                 logger.error("Failed to import BSA Attention backend: %s", str(e))
@@ -301,30 +265,24 @@ class CudaPlatformBase(Platform):
         elif selected_backend == AttentionBackendEnum.VMOBA_ATTN:
             try:
                 from fastvideo_kernel import moba_attn_varlen  # noqa: F401
-                from fastvideo.attention.backends.vmoba import (  # noqa: F401
-                    VMOBAAttentionBackend)
+                from fastvideo.attention.backends.vmoba import VMOBAAttentionBackend  # noqa: F401
                 logger.info("Using Video MOBA Attention backend.")
-
                 return "fastvideo.attention.backends.vmoba.VMOBAAttentionBackend"
             except ImportError as e:
                 logger.error("Failed to import Video MoBA Attention backend: %s", str(e))
                 raise ImportError("Video MoBA Attention backend is not installed. ") from e
         elif selected_backend == AttentionBackendEnum.SLA_ATTN:
             try:
-                from fastvideo.attention.backends.sla import (  # noqa: F401
-                    SLAAttentionBackend)
+                from fastvideo.attention.backends.sla import SLAAttentionBackend  # noqa: F401
                 logger.info("Using SLA (Sparse-Linear Attention) backend.")
-
                 return "fastvideo.attention.backends.sla.SLAAttentionBackend"
             except ImportError as e:
                 logger.error("Failed to import SLA Attention backend: %s", str(e))
                 raise ImportError("SLA Attention backend is not available. ") from e
         elif selected_backend == AttentionBackendEnum.SAGE_SLA_ATTN:
             try:
-                from fastvideo.attention.backends.sla import (  # noqa: F401
-                    SageSLAAttentionBackend)
+                from fastvideo.attention.backends.sla import SageSLAAttentionBackend  # noqa: F401
                 logger.info("Using SageSLA (Quantized Sparse-Linear Attention) backend.")
-
                 return "fastvideo.attention.backends.sla.SageSLAAttentionBackend"
             except ImportError as e:
                 logger.error("Failed to import SageSLA Attention backend: %s", str(e))
@@ -333,49 +291,31 @@ class CudaPlatformBase(Platform):
         elif selected_backend == AttentionBackendEnum.TORCH_SDPA:
             logger.info("Using Torch SDPA backend.")
             return "fastvideo.attention.backends.sdpa.SDPABackend"
-        elif selected_backend == AttentionBackendEnum.FLASH_ATTN or selected_backend is None:
-            pass
-        elif selected_backend:
+        elif selected_backend and selected_backend != AttentionBackendEnum.FLASH_ATTN:
             raise ValueError(f"Invalid attention backend for {cls.device_name}")
 
-        target_backend = AttentionBackendEnum.FLASH_ATTN
+        flash_attn_ok = False
         if not cls.has_device_capability(80):
-            logger.info("Cannot use FlashAttention-2 backend for Volta and Turing "
-                        "GPUs.")
-            target_backend = AttentionBackendEnum.TORCH_SDPA
+            logger.info("Cannot use FlashAttention-2 backend for Volta and Turing GPUs.")
         elif dtype not in (torch.float16, torch.bfloat16):
-            logger.info("Cannot use FlashAttention-2 backend for dtype other than "
-                        "torch.float16 or torch.bfloat16.")
-            target_backend = AttentionBackendEnum.TORCH_SDPA
-
-        # FlashAttn is valid for the model, checking if the package is
-        # installed.
-        if target_backend == AttentionBackendEnum.FLASH_ATTN:
+            logger.info("Cannot use FlashAttention-2 backend for dtype other than torch.float16 or torch.bfloat16.")
+        else:
             try:
                 import flash_attn  # noqa: F401
 
-                from fastvideo.attention.backends.flash_attn import (  # noqa: F401
-                    FlashAttentionBackend)
+                from fastvideo.attention.backends.flash_attn import FlashAttentionBackend
 
-                supported_sizes = \
-                    FlashAttentionBackend.get_supported_head_sizes()
-                if head_size not in supported_sizes:
+                flash_attn_ok = head_size in FlashAttentionBackend.get_supported_head_sizes()
+                if not flash_attn_ok:
                     logger.info("Cannot use FlashAttention-2 backend for head size %d.", head_size)
-                    target_backend = AttentionBackendEnum.TORCH_SDPA
             except ImportError:
-                logger.info("Cannot use FlashAttention-2 backend because the "
-                            "flash_attn package is not found. "
-                            "Make sure that flash_attn was built and installed "
-                            "(on by default).")
-                target_backend = AttentionBackendEnum.TORCH_SDPA
+                logger.info("Cannot use FlashAttention-2 backend because the flash_attn package is not found. "
+                            "Make sure that flash_attn was built and installed (on by default).")
 
-        if target_backend == AttentionBackendEnum.TORCH_SDPA:
+        if not flash_attn_ok:
             logger.info("Using Torch SDPA backend.")
-
             return "fastvideo.attention.backends.sdpa.SDPABackend"
-
         logger.info("Using Flash Attention backend.")
-
         return "fastvideo.attention.backends.flash_attn.FlashAttentionBackend"
 
     @classmethod
@@ -394,8 +334,7 @@ class NvmlCudaPlatform(CudaPlatformBase):
     @with_nvml_context
     def get_device_capability(cls, device_id: int = 0) -> DeviceCapability | None:
         try:
-            physical_device_id = device_id_to_physical_device_id(device_id)
-            handle = pynvml.nvmlDeviceGetHandleByIndex(physical_device_id)
+            handle = pynvml.nvmlDeviceGetHandleByIndex(device_id_to_physical_device_id(device_id))
             major, minor = pynvml.nvmlDeviceGetCudaComputeCapability(handle)
             return DeviceCapability(major=major, minor=minor)
         except RuntimeError:
@@ -404,11 +343,7 @@ class NvmlCudaPlatform(CudaPlatformBase):
     @classmethod
     @lru_cache(maxsize=8)
     @with_nvml_context
-    def has_device_capability(
-        cls,
-        capability: tuple[int, int] | int,
-        device_id: int = 0,
-    ) -> bool:
+    def has_device_capability(cls, capability: tuple[int, int] | int, device_id: int = 0) -> bool:
         try:
             return bool(super().has_device_capability(capability, device_id))
         except RuntimeError:
@@ -418,47 +353,36 @@ class NvmlCudaPlatform(CudaPlatformBase):
     @lru_cache(maxsize=8)
     @with_nvml_context
     def get_device_name(cls, device_id: int = 0) -> str:
-        physical_device_id = device_id_to_physical_device_id(device_id)
-        return cls._get_physical_device_name(physical_device_id)
+        return cls._get_physical_device_name(device_id_to_physical_device_id(device_id))
 
     @classmethod
     @lru_cache(maxsize=8)
     @with_nvml_context
     def get_device_uuid(cls, device_id: int = 0) -> str:
-        physical_device_id = device_id_to_physical_device_id(device_id)
-        handle = pynvml.nvmlDeviceGetHandleByIndex(physical_device_id)
+        handle = pynvml.nvmlDeviceGetHandleByIndex(device_id_to_physical_device_id(device_id))
         return str(pynvml.nvmlDeviceGetUUID(handle))
 
     @classmethod
     @lru_cache(maxsize=8)
     @with_nvml_context
     def get_device_total_memory(cls, device_id: int = 0) -> int:
-        physical_device_id = device_id_to_physical_device_id(device_id)
-        handle = pynvml.nvmlDeviceGetHandleByIndex(physical_device_id)
+        handle = pynvml.nvmlDeviceGetHandleByIndex(device_id_to_physical_device_id(device_id))
         return int(pynvml.nvmlDeviceGetMemoryInfo(handle).total)
 
     @classmethod
     @with_nvml_context
     def is_full_nvlink(cls, physical_device_ids: list[int]) -> bool:
-        """
-        query if the set of gpus are fully connected by nvlink (1 hop)
-        """
+        """Query whether the gpus are fully connected by nvlink (1 hop)."""
         handles = [pynvml.nvmlDeviceGetHandleByIndex(i) for i in physical_device_ids]
         for i, handle in enumerate(handles):
-            for j, peer_handle in enumerate(handles):
-                if i < j:
-                    try:
-                        p2p_status = pynvml.nvmlDeviceGetP2PStatus(
-                            handle,
-                            peer_handle,
-                            pynvml.NVML_P2P_CAPS_INDEX_NVLINK,
-                        )
-                        if p2p_status != pynvml.NVML_P2P_STATUS_OK:
-                            return False
-                    except pynvml.NVMLError:
-                        logger.exception("NVLink detection failed. This is normal if"
-                                         " your machine has no NVLink equipped.")
+            for peer_handle in handles[i + 1:]:
+                try:
+                    p2p_status = pynvml.nvmlDeviceGetP2PStatus(handle, peer_handle, pynvml.NVML_P2P_CAPS_INDEX_NVLINK)
+                    if p2p_status != pynvml.NVML_P2P_STATUS_OK:
                         return False
+                except pynvml.NVMLError:
+                    logger.exception("NVLink detection failed. This is normal if your machine has no NVLink equipped.")
+                    return False
         return True
 
     @classmethod
@@ -472,13 +396,10 @@ class NvmlCudaPlatform(CudaPlatformBase):
         device_ids: int = pynvml.nvmlDeviceGetCount()
         if device_ids > 1:
             device_names = [cls._get_physical_device_name(i) for i in range(device_ids)]
-            if (len(set(device_names)) > 1 and os.environ.get("CUDA_DEVICE_ORDER") != "PCI_BUS_ID"):
+            if len(set(device_names)) > 1 and os.environ.get("CUDA_DEVICE_ORDER") != "PCI_BUS_ID":
                 logger.warning(
-                    "Detected different devices in the system: %s. Please"
-                    " make sure to set `CUDA_DEVICE_ORDER=PCI_BUS_ID` to "
-                    "avoid unexpected behavior.",
-                    ", ".join(device_names),
-                )
+                    "Detected different devices in the system: %s. Please make sure to set "
+                    "`CUDA_DEVICE_ORDER=PCI_BUS_ID` to avoid unexpected behavior.", ", ".join(device_names))
 
 
 class NonNvmlCudaPlatform(CudaPlatformBase):
@@ -494,8 +415,7 @@ class NonNvmlCudaPlatform(CudaPlatformBase):
 
     @classmethod
     def get_device_total_memory(cls, device_id: int = 0) -> int:
-        device_props = torch.cuda.get_device_properties(device_id)
-        return int(device_props.total_memory)
+        return int(torch.cuda.get_device_properties(device_id).total_memory)
 
     @classmethod
     def is_full_nvlink(cls, physical_device_ids: list[int]) -> bool:
@@ -506,17 +426,14 @@ class NonNvmlCudaPlatform(CudaPlatformBase):
 
 # Autodetect either NVML-enabled or non-NVML platform
 # based on whether NVML is available.
-nvml_available = False
 try:
-    try:
-        pynvml.nvmlInit()
-        nvml_available = True
-    except Exception:
-        # On Jetson, NVML is not supported.
-        nvml_available = False
-finally:
-    if nvml_available:
-        pynvml.nvmlShutdown()
+    pynvml.nvmlInit()
+    nvml_available = True
+except Exception:
+    # On Jetson, NVML is not supported.
+    nvml_available = False
+if nvml_available:
+    pynvml.nvmlShutdown()
 
 CudaPlatform = NvmlCudaPlatform if nvml_available else NonNvmlCudaPlatform
 

@@ -31,7 +31,6 @@ from fastvideo.pipelines.basic.minimax_h3.packing import (
 )
 from fastvideo.pipelines.basic.minimax_h3.reference import (
     MINIMAX_H3_PREPARED_CONTINUATION_KEY,
-    MiniMaxH3PreparedContinuation,
     MiniMaxH3PreparedReference,
     trim_reference_num_frames,
 )
@@ -64,8 +63,7 @@ def _video_geometry(batch: ForwardBatch) -> tuple[int, int, int, int]:
 
 
 def _sample_visual_posterior(posterior: Any) -> torch.Tensor:
-    generator = torch.Generator("cpu").manual_seed(MINIMAX_H3_KEYFRAME_ENCODE_SEED)
-    return posterior.sample(generator=generator)
+    return posterior.sample(generator=torch.Generator("cpu").manual_seed(MINIMAX_H3_KEYFRAME_ENCODE_SEED))
 
 
 def _video_latent_channels(fastvideo_args: FastVideoArgs) -> int:
@@ -73,10 +71,7 @@ def _video_latent_channels(fastvideo_args: FastVideoArgs) -> int:
 
 
 def _audio_latent_channels(fastvideo_args: FastVideoArgs) -> int:
-    return h3_latent_channels(
-        getattr(fastvideo_args.pipeline_config, "audio_vae_config", None),
-        "audio_vae_config",
-    )
+    return h3_latent_channels(getattr(fastvideo_args.pipeline_config, "audio_vae_config", None), "audio_vae_config")
 
 
 class MiniMaxH3LatentPreparationStage(PipelineStage):
@@ -84,19 +79,9 @@ class MiniMaxH3LatentPreparationStage(PipelineStage):
 
     performance_component_metric = "vae_encode_time_s"
 
-    def __init__(
-        self,
-        vae: Any,
-        audio_vae: Any,
-        scheduler: Any,
-        *,
-        ref2va: bool = False,
-    ) -> None:
+    def __init__(self, vae: Any, audio_vae: Any, scheduler: Any, *, ref2va: bool = False) -> None:
         super().__init__()
-        self.vae = vae
-        self.audio_vae = audio_vae
-        self.scheduler = scheduler
-        self.ref2va = ref2va
+        self.vae, self.audio_vae, self.scheduler, self.ref2va = vae, audio_vae, scheduler, ref2va
         self._keyframe_memo = ContentMemo()
 
     def verify_input(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> VerificationResult:
@@ -115,9 +100,27 @@ class MiniMaxH3LatentPreparationStage(PipelineStage):
         result.add_check("audio_latents", batch.audio_latents, V.with_dims(2))
         return result
 
+    def _normalized_video_latents(self, posterior: Any) -> torch.Tensor:
+        """The seeded sample's normalized CPU latents (fp16 round trip kept for parity with the seeded references)."""
+        return self.vae.normalize_latents(_sample_visual_posterior(posterior).to(torch.float16).float()).cpu()
+
+    def _encode_waveform(self, waveform: torch.Tensor, device: torch.device) -> torch.Tensor:
+        """One stereo track's normalized latents, ``[channel, time, latent]``."""
+        posterior = self.audio_vae.encode(waveform.to(device)[:, None]).latent_dist
+        return self.audio_vae.normalize_latents(posterior.mode().float()).cpu().transpose(1, 2)
+
+    def _condition_rows(self, clean_rows: torch.Tensor, shapes: tuple[tuple[int, int, int], ...],
+                        fastvideo_args: FastVideoArgs, generator: Any, device: torch.device) -> torch.Tensor:
+        """Noise-augment packed condition rows whose latents have ``shapes``."""
+        noise = keyframe_condition_noise(shapes,
+                                         h3_dit_patch_size(fastvideo_args),
+                                         _video_latent_channels(fastvideo_args),
+                                         generator=generator,
+                                         device=device)
+        return self.scheduler.scale_noise(clean_rows.to(device), MINIMAX_H3_KEYFRAME_NOISE_AUG, noise)
+
     def _encode_keyframe_latents(self, image, device: torch.device) -> torch.Tensor:
-        """Encode one keyframe image to normalized latents (fp16 round-trip
-        preserved for parity with the seeded references)."""
+        """Encode one keyframe image to normalized latents."""
         if not self._keyframe_memo.enabled:
             # The key hashes pixels, so a disabled memo must not pay for building it.
             return self._encode_keyframe_latents_uncached(image, device)
@@ -127,20 +130,13 @@ class MiniMaxH3LatentPreparationStage(PipelineStage):
     def _encode_keyframe_latents_uncached(self, image, device: torch.device) -> torch.Tensor:
         pixels = torch.from_numpy(np.asarray(image).copy()).permute(2, 0, 1)[None, :, None]
         pixels = pixels.to(device=device, dtype=torch.float32).div_(255.0)
-        posterior = self.vae.encode_keyframe(self.vae.normalize_pixels(pixels)).latent_dist
-        return self.vae.normalize_latents(_sample_visual_posterior(posterior).to(torch.float16).float()).cpu()
+        return self._normalized_video_latents(self.vae.encode_keyframe(self.vae.normalize_pixels(pixels)).latent_dist)
 
-    def _encode_visual_rows(
-        self,
-        references: list[MiniMaxH3PreparedReference],
-        device: torch.device,
-        fastvideo_args: FastVideoArgs,
-    ) -> list[torch.Tensor]:
+    def _encode_visual_rows(self, references: list[MiniMaxH3PreparedReference], device: torch.device,
+                            fastvideo_args: FastVideoArgs) -> list[torch.Tensor]:
         patch_size = h3_dit_patch_size(fastvideo_args)
-        # Reference encode runs on every rank (all ranks hold identical
-        # prepared references), so clip-parallel encode keeps participation
-        # uniform by construction: each rank encodes a clip subset and the
-        # all-gather leaves the identical full posterior everywhere.
+        # Every rank holds identical prepared references, so clip-parallel encode keeps participation uniform: each
+        # rank encodes a clip subset and the all-gather leaves the identical full posterior everywhere.
         parallel_group = None
         if fastvideo_args.vae_parallel_encode and model_parallel_is_initialized():
             sp_group = get_sp_group()
@@ -161,54 +157,28 @@ class MiniMaxH3LatentPreparationStage(PipelineStage):
                     raise ValueError("MiniMax-H3 reference video frames are missing.")
                 frames = reference.frames[:trim_reference_num_frames(reference.frames.shape[0])]
                 pixels = torch.from_numpy(np.ascontiguousarray(frames)).permute(3, 0, 1, 2)[None]
-                if parallel_group is not None:
-                    posterior = encode_pixels_parallel(self.vae, pixels, parallel_group).latent_dist
-                else:
-                    posterior = self.vae.encode_pixels(pixels).latent_dist
-                latents = self.vae.normalize_latents(_sample_visual_posterior(posterior).to(
-                    torch.float16).float()).cpu()
-            reference.num_latent_frames = int(latents.shape[2])
-            reference.latent_height = int(latents.shape[3])
-            reference.latent_width = int(latents.shape[4])
+                encoded = (self.vae.encode_pixels(pixels) if parallel_group is None else encode_pixels_parallel(
+                    self.vae, pixels, parallel_group))
+                latents = self._normalized_video_latents(encoded.latent_dist)
+            reference.num_latent_frames, reference.latent_height, reference.latent_width = map(int, latents.shape[2:])
             rows.append(patchify_video_latents(latents, patch_size))
         return rows
 
-    def _encode_continuation_video(self, continuation: MiniMaxH3PreparedContinuation) -> torch.Tensor:
-        """The clip's normalized video latents, sampled as a reference video's are."""
-        pixels = torch.from_numpy(np.ascontiguousarray(continuation.frames)).permute(3, 0, 1, 2)[None]
-        posterior = self.vae.encode_pixels(pixels).latent_dist
-        return self.vae.normalize_latents(_sample_visual_posterior(posterior).to(torch.float16).float()).cpu()
-
-    def _encode_continuation_audio(self, continuation: MiniMaxH3PreparedContinuation,
-                                   device: torch.device) -> torch.Tensor:
-        """The clip soundtrack's normalized latents as channel-major rows, encoded as a reference track is."""
-        posterior = self.audio_vae.encode(continuation.waveform.to(device)[:, None]).latent_dist
-        latents = self.audio_vae.normalize_latents(posterior.mode().float()).cpu().transpose(1, 2)
-        return latents.reshape(-1, self.audio_vae.latent_channels)
-
-    def _encode_audio_rows(
-        self,
-        references: list[MiniMaxH3PreparedReference],
-        device: torch.device,
-    ) -> list[torch.Tensor]:
+    def _encode_audio_rows(self, references: list[MiniMaxH3PreparedReference],
+                           device: torch.device) -> list[torch.Tensor]:
         rows: list[torch.Tensor] = []
         for reference in references:
             if not reference.has_audio:
                 continue
             if reference.waveform is None:
                 raise ValueError("MiniMax-H3 reference waveform is missing.")
-            posterior = self.audio_vae.encode(reference.waveform.to(device)[:, None]).latent_dist
-            latents = self.audio_vae.normalize_latents(posterior.mode().float()).cpu().transpose(1, 2)
+            latents = self._encode_waveform(reference.waveform, device)
             reference.num_audio_latents = int(latents.shape[1])
             rows.append(latents.reshape(-1, self.audio_vae.latent_channels))
         return rows
 
-    def _encode_fl2va_conditions(
-        self,
-        batch: ForwardBatch,
-        fastvideo_args: FastVideoArgs,
-        device: torch.device,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    def _encode_fl2va_conditions(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs,
+                                 device: torch.device) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """Encode keyframes while reusing the video VAE's host-weight cache."""
         keyframes = batch.extra.get(MINIMAX_H3_KEYFRAMES_KEY, [])
         if not isinstance(keyframes, list):
@@ -222,39 +192,20 @@ class MiniMaxH3LatentPreparationStage(PipelineStage):
         vae_device = get_local_torch_device()
         pinned_offload.load(self.vae, vae_device, pin=fastvideo_args.pin_cpu_memory)
         try:
-            clean_rows: list[torch.Tensor] = []
-            for image in keyframes:
-                clean_rows.append(
-                    patchify_video_latents(self._encode_keyframe_latents(image, vae_device),
-                                           h3_dit_patch_size(fastvideo_args)))
+            clean_rows = [
+                patchify_video_latents(self._encode_keyframe_latents(image, vae_device),
+                                       h3_dit_patch_size(fastvideo_args)) for image in keyframes
+            ]
         finally:
             if fastvideo_args.vae_cpu_offload:
                 pinned_offload.unload(self.vae)
 
         _, _, latent_height, latent_width = _video_geometry(batch)
         shapes = ((1, latent_height, latent_width), ) * len(keyframes)
-        noise = keyframe_condition_noise(
-            shapes,
-            h3_dit_patch_size(fastvideo_args),
-            _video_latent_channels(fastvideo_args),
-            generator=batch.generator,
-            device=device,
-        )
-        return (
-            self.scheduler.scale_noise(
-                torch.cat(clean_rows).to(device),
-                MINIMAX_H3_KEYFRAME_NOISE_AUG,
-                noise,
-            ),
-            None,
-        )
+        return self._condition_rows(torch.cat(clean_rows), shapes, fastvideo_args, batch.generator, device), None
 
-    def _encode_ref2va_conditions(
-        self,
-        batch: ForwardBatch,
-        fastvideo_args: FastVideoArgs,
-        device: torch.device,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    def _encode_ref2va_conditions(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs,
+                                  device: torch.device) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Encode reference media while reusing the video and audio VAE host caches."""
         references = list(batch.references or [])
         if not references or not all(isinstance(item, MiniMaxH3PreparedReference) for item in references):
@@ -267,7 +218,8 @@ class MiniMaxH3LatentPreparationStage(PipelineStage):
         try:
             video_rows = self._encode_visual_rows(references, vae_device, fastvideo_args)
             if continuation is not None:
-                continuation_video = self._encode_continuation_video(continuation)
+                pixels = torch.from_numpy(np.ascontiguousarray(continuation.frames)).permute(3, 0, 1, 2)[None]
+                continuation_video = self._normalized_video_latents(self.vae.encode_pixels(pixels).latent_dist)
         finally:
             if fastvideo_args.vae_cpu_offload:
                 pinned_offload.unload(self.vae)
@@ -280,7 +232,8 @@ class MiniMaxH3LatentPreparationStage(PipelineStage):
             try:
                 audio_rows = self._encode_audio_rows(references, audio_device)
                 if has_continuation_audio:
-                    continuation_audio = self._encode_continuation_audio(continuation, audio_device)
+                    continuation_audio = self._encode_waveform(continuation.waveform, audio_device).reshape(
+                        -1, self.audio_vae.latent_channels)
             finally:
                 if fastvideo_args.vae_cpu_offload:
                     pinned_offload.unload(self.audio_vae)
@@ -289,49 +242,27 @@ class MiniMaxH3LatentPreparationStage(PipelineStage):
             raise ValueError("MiniMax-H3 Ref2VA requires at least one visual reference.")
         shapes = tuple((reference.num_latent_frames, reference.latent_height, reference.latent_width)
                        for reference in references if reference.media_type != "audio")
-        noise = keyframe_condition_noise(
-            shapes,
-            h3_dit_patch_size(fastvideo_args),
-            _video_latent_channels(fastvideo_args),
-            generator=batch.generator,
-            device=device,
-        )
-        video_conditions = self.scheduler.scale_noise(
-            torch.cat(video_rows).to(device),
-            MINIMAX_H3_KEYFRAME_NOISE_AUG,
-            noise,
-        )
+        video_conditions = self._condition_rows(torch.cat(video_rows), shapes, fastvideo_args, batch.generator, device)
         batch.extra.pop(_CONTINUATION_LAYOUT_KEY, None)
         if continuation_video is not None:
             # The clip's rows follow the references' and carry the same noise augmentation, drawn from a generator of
             # its own so the target noise does not depend on whether a clip is present.
-            patch_size = h3_dit_patch_size(fastvideo_args)
-            clip_noise = keyframe_condition_noise(
-                (tuple(int(size) for size in continuation_video.shape[2:]), ),
-                patch_size,
-                _video_latent_channels(fastvideo_args),
-                generator=torch.Generator("cpu").manual_seed(MINIMAX_H3_KEYFRAME_ENCODE_SEED + 1),
-                device=device,
-            )
-            clip_rows = self.scheduler.scale_noise(
-                patchify_video_latents(continuation_video, patch_size).to(device),
-                MINIMAX_H3_KEYFRAME_NOISE_AUG,
-                clip_noise,
-            )
+            clip_shape = (int(continuation_video.shape[2]), int(continuation_video.shape[3]),
+                          int(continuation_video.shape[4]))
+            clip_rows = self._condition_rows(
+                patchify_video_latents(continuation_video, h3_dit_patch_size(fastvideo_args)), (clip_shape, ),
+                fastvideo_args,
+                torch.Generator("cpu").manual_seed(MINIMAX_H3_KEYFRAME_ENCODE_SEED + 1), device)
             video_conditions = torch.cat((video_conditions, clip_rows))
+            clip_audio_latents = 0
             if continuation_audio is not None:
                 audio_rows.append(continuation_audio)
-            clip_audio_latents = (0 if continuation_audio is None else continuation_audio.shape[0] //
-                                  MINIMAX_H3_AUDIO_CHANNELS)
-            batch.extra[_CONTINUATION_LAYOUT_KEY] = MiniMaxH3ContinuationLayout(num_latent_frames=int(
-                continuation_video.shape[2]),
-                                                                                num_audio_latents=clip_audio_latents)
+                clip_audio_latents = continuation_audio.shape[0] // MINIMAX_H3_AUDIO_CHANNELS
+            batch.extra[_CONTINUATION_LAYOUT_KEY] = MiniMaxH3ContinuationLayout(clip_shape[0], clip_audio_latents)
         audio_conditions = torch.cat(audio_rows).to(device) if audio_rows else None
 
         for reference in references:
-            reference.image = None
-            reference.frames = None
-            reference.waveform = None
+            reference.image = reference.frames = reference.waveform = None
         return video_conditions, audio_conditions
 
     def _build_layout(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> MiniMaxH3PackedLayout:
@@ -343,50 +274,37 @@ class MiniMaxH3LatentPreparationStage(PipelineStage):
             raise TypeError("MiniMax-H3 num_frames must be an integer.")
         num_audio_latents = audio_latent_num_frames(batch.num_frames)
         if uses_references(self.ref2va, batch):
-            references = list(batch.references or [])
-            return build_ref2va_packed_sequence(
-                text_token_tags,
-                references,
-                num_frames,
-                height,
-                width,
-                num_audio_latents,
-                h3_dit_patch_size(fastvideo_args),
-                continuation=batch.extra.pop(_CONTINUATION_LAYOUT_KEY, None),
-            )
+            return build_ref2va_packed_sequence(text_token_tags,
+                                                list(batch.references or []),
+                                                num_frames,
+                                                height,
+                                                width,
+                                                num_audio_latents,
+                                                h3_dit_patch_size(fastvideo_args),
+                                                continuation=batch.extra.pop(_CONTINUATION_LAYOUT_KEY, None))
         anchors = batch.extra.get(MINIMAX_H3_KEYFRAME_ANCHORS_KEY, ())
         if not isinstance(anchors, tuple):
             raise TypeError("MiniMax-H3 keyframe anchors must be a tuple.")
-        return build_packed_sequence(
-            text_token_tags,
-            num_frames,
-            height,
-            width,
-            num_audio_latents,
-            h3_dit_patch_size(fastvideo_args),
-            anchors,
-        )
+        return build_packed_sequence(text_token_tags, num_frames, height, width, num_audio_latents,
+                                     h3_dit_patch_size(fastvideo_args), anchors)
 
     @torch.no_grad()
     def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
         video_noise = batch.latents
         audio_noise = batch.audio_latents
         device = get_local_torch_device()
-        if uses_references(self.ref2va, batch):
-            condition_video, condition_audio = self._encode_ref2va_conditions(batch, fastvideo_args, device)
-        else:
-            condition_video, condition_audio = self._encode_fl2va_conditions(batch, fastvideo_args, device)
+        encode_conditions = (self._encode_ref2va_conditions
+                             if uses_references(self.ref2va, batch) else self._encode_fl2va_conditions)
+        condition_video, condition_audio = encode_conditions(batch, fastvideo_args, device)
 
         layout = self._build_layout(batch, fastvideo_args)
         video_channels, num_frames, height, width = _video_geometry(batch)
         expected_video_shape = (1, video_channels, num_frames, height, width)
         if video_noise is None:
-            video_noise = randn_tensor(
-                expected_video_shape,
-                generator=batch.generator,
-                device=device,
-                dtype=torch.float32,
-            )
+            video_noise = randn_tensor(expected_video_shape,
+                                       generator=batch.generator,
+                                       device=device,
+                                       dtype=torch.float32)
         elif tuple(video_noise.shape) != expected_video_shape:
             raise ValueError(f"MiniMax-H3 injected video latents must have shape {expected_video_shape}, "
                              f"got {tuple(video_noise.shape)}.")
@@ -397,12 +315,10 @@ class MiniMaxH3LatentPreparationStage(PipelineStage):
         audio_channels = _audio_latent_channels(fastvideo_args)
         expected_audio_shape = (MINIMAX_H3_AUDIO_CHANNELS, audio_channels, num_audio_latents)
         if audio_noise is None:
-            audio_rows = randn_tensor(
-                (num_audio_latents * MINIMAX_H3_AUDIO_CHANNELS, audio_channels),
-                generator=batch.generator,
-                device=device,
-                dtype=torch.float32,
-            )
+            audio_rows = randn_tensor((num_audio_latents * MINIMAX_H3_AUDIO_CHANNELS, audio_channels),
+                                      generator=batch.generator,
+                                      device=device,
+                                      dtype=torch.float32)
         else:
             if tuple(audio_noise.shape) != expected_audio_shape:
                 raise ValueError(f"MiniMax-H3 injected audio latents must have shape {expected_audio_shape}, "

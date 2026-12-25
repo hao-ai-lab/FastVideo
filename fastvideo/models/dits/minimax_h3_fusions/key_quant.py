@@ -10,8 +10,23 @@ import triton.language as tl
 
 from fastvideo.distributed.async_collectives import PeerSlices
 
-from .swiglu_quant import _rcp
-from .value_quant import _left_four
+from .tile_pool import _tile_sum
+from .value_quant import _is_row_map, _sage_rows, _sage_scale_index
+
+
+@triton.jit
+def _fp8_round_trip(x):
+    # Symmetric E4M3 round trip with one scale per row.
+    scale = tl.max(tl.abs(x), 1) / 448.0
+    inv = tl.where(scale == 0, 0, 1.0 / scale)
+    x = tl.minimum(tl.maximum(x * inv[:, None], -448.0), 448.0).to(tl.float8e4nv).to(tl.float32)
+    return x * scale[:, None]
+
+
+@triton.jit
+def _sage_key_row(row):
+    rem = row % 32
+    return row // 32 * 32 + (rem // 8) * 2 + (rem % 8 // 2) * 8 + rem % 2
 
 
 @triton.jit
@@ -27,8 +42,7 @@ def _smooth_pack(K, V, MEAN, INV, K4, S4, K8, V8, KB: tl.constexpr, KS: tl.const
     batch = tl.program_id(1)
     head = tl.program_id(2)
     col = tl.arange(0, 128)
-    rem = row % 32
-    permuted = row // 32 * 32 + (rem // 8) * 2 + (rem % 8 // 2) * 8 + rem % 2
+    permuted = _sage_key_row(row)
     source = row if POOL_KEYS else permuted
     destination4 = permuted if POOL_KEYS else row
     mask = row[:, None] < N
@@ -49,61 +63,30 @@ def _smooth_pack(K, V, MEAN, INV, K4, S4, K8, V8, KB: tl.constexpr, KS: tl.const
         key = tl.load(K + batch * KB + source[:, None] * KS + head * KH + col[None, :],
                       mask, other=0).to(tl.float32)
     if POOL_KEYS:
-        raw = tl.trans(tl.reshape(key, (R // 16, 16, 128)), (1, 2, 0))
-        if R == 64:
-            even, odd = tl.split(tl.reshape(raw, (16, 128, 2, 2)))
-            x0, x2 = tl.split(even)
-            x1, x3 = tl.split(odd)
-            acc = ((x0 + x1) + x2) + x3
-        else:
-            even, odd = tl.split(tl.reshape(raw, (16, 128, 4, 2)))
-            x04, x26 = tl.split(tl.reshape(even, (16, 128, 2, 2)))
-            x15, x37 = tl.split(tl.reshape(odd, (16, 128, 2, 2)))
-            x0, x4 = tl.split(x04)
-            x1, x5 = tl.split(x15)
-            x2, x6 = tl.split(x26)
-            x3, x7 = tl.split(x37)
-            acc = ((((((x0 + x1) + x2) + x3) + x4) + x5) + x6) + x7
-        even, odd = tl.split(tl.reshape(tl.trans(acc), (128, 4, 2, 2)))
-        y0, y2 = tl.split(even)
-        y1, y3 = tl.split(odd)
-        y0, y1 = _left_four(y0, 128), _left_four(y1, 128)
-        y2, y3 = _left_four(y2, 128), _left_four(y3, 128)
-        total = (y0 + y2) + (y1 + y3)
         tile = tl.program_id(0)
         count = tl.load(TILE_VALID + tile).to(tl.float32)
-        tl.store(POOL + ((batch * (N // R) + tile) * H + head) * 128 + col, tl.div_rn(total, count))
+        tl.store(POOL + ((batch * (N // R) + tile) * H + head) * 128 + col, tl.div_rn(_tile_sum(key, R), count))
     mean = tl.load(MEAN + (batch * H + head) * 128 + col).to(tl.float32)
     key = (key - mean[None, :]).to(tl.bfloat16).to(tl.float32)
-    groups = tl.reshape(key, (R, 8, 16))
-    maximum = tl.max(tl.abs(groups), 2)
-    sf = (maximum * (1.0 / 6.0)).to(tl.float8e4nv)
-    inv4 = tl.where(sf.to(tl.float32) == 0, 0, _rcp(sf.to(tl.float32)))
-    q = tl.reshape(groups * inv4[:, :, None], (R, 64, 2))
-    lo, hi = tl.split(q)
-    packed = tl.inline_asm_elementwise('''{
-        .reg .b8 q;
-        cvt.rn.satfinite.e2m1x2.f32 q,$1,$2;
-        mov.b32 $0,{q,q,q,q};
-    }''', constraints='=r,f,f', args=[hi, lo], dtype=tl.uint8, is_pure=True, pack=1)
+    packed, sf = _sage_rows(key, R, 128)
     c4 = tl.arange(0, 64)
     tl.store(K4 + ((batch * H + head) * N + destination4[:, None]) * 64 + c4[None, :], packed, mask)
-    g = tl.arange(0, 8)
-    si = ((destination4[:, None] // 64) * 512 + (g[None, :] // 4) * 256 + g[None, :] % 4
-          + (destination4[:, None] % 64 // 16) * 4 + (destination4[:, None] % 16) * 16)
-    tl.store(S4 + (batch * H + head) * N * 8 + si, sf, mask)
+    tl.store(S4 + (batch * H + head) * N * 8 + _sage_scale_index(destination4[:, None], tl.arange(0, 8)[None, :], 128),
+             sf, mask)
     if PREPARE_PREFIX:
         destination = tl.load(INV + source, row < N, other=-1).to(tl.int64)
         valid = mask & (destination[:, None] >= 0)
-        scale8 = tl.max(tl.abs(key), 1) / 448.0
-        inv8 = tl.where(scale8 == 0, 0, 1.0 / scale8)
-        key8 = tl.minimum(tl.maximum(key * inv8[:, None], -448.0), 448.0).to(tl.float8e4nv).to(tl.float32)
         offset = ((batch * VALID + destination[:, None]) * H + head) * 128 + col[None, :]
-        tl.store(K8 + offset, key8 * scale8[:, None], valid)
+        tl.store(K8 + offset, _fp8_round_trip(key), valid)
         if COPY_VALUES:
             value_source = tl.load(VALUE_INDEX + source, row < N, other=-1) if GATHER_VALUE else source
             value = tl.load(V + batch * VB + value_source[:, None] * VS + head * VH + col[None, :], valid, other=0)
             tl.store(V8 + offset, value, valid)
+
+
+def _is_token_mean(mean: torch.Tensor, k: torch.Tensor) -> bool:
+    return (mean.shape == (k.shape[0], 1, k.shape[2], 128) and mean.dtype == k.dtype and mean.device == k.device
+            and mean.is_contiguous())
 
 
 def _prepare_keys(
@@ -118,15 +101,12 @@ def _prepare_keys(
             or (value_index is None and k.shape != v.shape) or k.shape[-1] != 128 or k.shape[1] % 128
             or k.stride(-1) != 1 or v.stride(-1) != 1):
         raise ValueError("Key quantization requires CUDA BF16 BSHD with 128-wide heads and padded token rows")
-    if (mean.shape != (k.shape[0], 1, k.shape[2], 128) or mean.dtype != k.dtype
-            or mean.device != k.device or not mean.is_contiguous()):
+    if not _is_token_mean(mean, k):
         raise ValueError("Key quantization requires a contiguous BF16 token mean")
     if (inverse.shape != (k.shape[1],) or inverse.device != k.device
             or inverse.dtype not in (torch.int32, torch.int64)):
         raise ValueError("Key quantization requires an integer inverse row map on the input device")
-    if value_index is not None and (value_index.shape != (k.shape[1],) or value_index.device != v.device
-                                    or value_index.dtype not in (torch.int32, torch.int64)
-                                    or not value_index.is_contiguous()):
+    if value_index is not None and not _is_row_map(value_index, k.shape[1], v.device):
         raise ValueError("Compact prefix values require an integer tile-to-packed row map")
     if torch.is_grad_enabled():
         raise RuntimeError("Key quantization is inference-only")
@@ -142,12 +122,12 @@ def _prepare_keys(
     if pool_valid is not None:
         if tile_elems not in (64, 128):
             raise ValueError("Key pooling supports 64- and 128-token tiles")
-        if (pool_valid.shape != (rows // tile_elems,) or pool_valid.device != k.device
-                or pool_valid.dtype not in (torch.int32, torch.int64) or not pool_valid.is_contiguous()):
+        if not _is_row_map(pool_valid, rows // tile_elems, k.device):
             raise ValueError("Key pooling requires contiguous integer tile validity counts")
         pooled = torch.empty((batch, rows // tile_elems, heads, 128), device=k.device, dtype=torch.float32)
-    key_input, remote = k, k
-    transport_scale, tile_inverse, local_rows, rank, pair = None, None, 0, 0, None
+    key_input = remote = k
+    transport_scale = tile_inverse = pair = None
+    local_rows = rank = 0
     if received_keys is not None:
         payload, transport_scale, tile_inverse = received_keys
         pair = payload if isinstance(payload, PeerSlices) else None
@@ -158,16 +138,14 @@ def _prepare_keys(
                 or template.device != k.device or not template.is_contiguous()
                 or transport_scale.shape != template.shape[:-1] or transport_scale.dtype != torch.float32
                 or transport_scale.device != k.device or not transport_scale.is_contiguous()
-                or tile_inverse.shape != (rows,) or tile_inverse.dtype not in (torch.int32, torch.int64)
-                or tile_inverse.device != k.device or not tile_inverse.is_contiguous()):
+                or not _is_row_map(tile_inverse, rows, k.device)):
             raise ValueError("Received keys require FP8 QKV, FP32 scales, an inverse row map and prepared prefix values")
         if pair is not None and (template.shape[0] != 2 or pair.rank not in (0, 1)
                 or any(t.shape != template.shape[1:] or t.dtype != template.dtype
                        or t.device != template.device or not t.is_contiguous() for t in (pair.local, pair.remote))):
             raise ValueError("Direct-local received keys require matching contiguous two-rank peer slices")
-        key_input = pair.local if pair is not None else template
-        remote = pair.remote if pair is not None else template
-        local_rows, rank = template.shape[2], pair.rank if pair is not None else 0
+        key_input, remote, rank = (template, template, 0) if pair is None else (pair.local, pair.remote, pair.rank)
+        local_rows = template.shape[2]
     block = tile_elems if pooled is not None else 4
     _smooth_pack[(triton.cdiv(rows, block), batch, heads)](
         key_input, v, mean, inverse, k4, s4, k8, v8, *k.stride()[:3], *v.stride()[:3],
@@ -216,8 +194,7 @@ def quantize_smoothed_keys_only(k: torch.Tensor, mean: torch.Tensor) -> tuple[to
     if (not k.is_cuda or k.dtype != torch.bfloat16 or k.ndim != 4 or k.shape[-1] != 128
             or k.shape[1] % 128 or k.stride(-1) != 1):
         raise ValueError("Key-only preparation requires CUDA BF16 head-128 with padded token rows")
-    if (mean.shape != (k.shape[0], 1, k.shape[2], 128) or mean.dtype != k.dtype
-            or mean.device != k.device or not mean.is_contiguous()):
+    if not _is_token_mean(mean, k):
         raise ValueError("Key-only preparation requires a contiguous BF16 token mean")
     if torch.is_grad_enabled() or torch.compiler.is_compiling():
         raise RuntimeError("Key-only preparation requires eager inference")

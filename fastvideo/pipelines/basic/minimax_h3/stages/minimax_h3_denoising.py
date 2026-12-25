@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import math
 from typing import Any
 
 import torch
@@ -17,17 +18,11 @@ from fastvideo.forward_context import set_forward_context
 from fastvideo.hooks.activation_trace import trace_step
 from fastvideo.layers.pdd import PDDModalitySchedule, PDDSamplingPlan, build_pdd_sampling_plan
 from fastvideo.logger import init_logger
-from fastvideo.models.dits.minimax_h3_token_reduction import (
-    MiniMaxH3TokenReduction,
-    build_token_reduction,
-    reduced_token_width,
-)
+from fastvideo.models.dits.minimax_h3_token_reduction import (MiniMaxH3TokenReduction, build_token_reduction,
+                                                              reduced_token_width)
 from fastvideo.profiler import nvtx_range, profiler_region
-from fastvideo.pipelines.basic.minimax_h3.packing import (
-    MINIMAX_H3_KEYFRAME_NOISE_AUG,
-    MiniMaxH3PackedLayout,
-    build_row_timesteps,
-)
+from fastvideo.pipelines.basic.minimax_h3.packing import (MINIMAX_H3_KEYFRAME_NOISE_AUG, MiniMaxH3PackedLayout,
+                                                          build_row_timesteps)
 from fastvideo.pipelines.basic.minimax_h3.stages.minimax_h3_latent_preparation import MINIMAX_H3_LAYOUT_KEY
 from fastvideo.pipelines.basic.minimax_h3.vsa_guard import refuse_zero_initialized_h3_vsa
 from fastvideo.pipelines.lazy_module import is_lazy_module
@@ -38,6 +33,9 @@ from fastvideo.pipelines.stages.validators import VerificationResult
 from fastvideo.utils import get_compute_dtype
 
 logger = init_logger(__name__)
+
+# Dense row counts and sparse (frames, height, width) latent regions, in packed order.
+_Segments = tuple[int | tuple[int, int, int], ...]
 
 
 def scale_pdd_initial_noise(video_rows: torch.Tensor, audio_rows: torch.Tensor, layout: MiniMaxH3PackedLayout,
@@ -51,12 +49,7 @@ def scale_pdd_initial_noise(video_rows: torch.Tensor, audio_rows: torch.Tensor, 
 
 
 def _h3_vsa_metadata_builder(transformer: Any, fastvideo_args: FastVideoArgs) -> Any:
-    """Builder instance when the transformer resolved to VSA-H3, else None.
-
-    Resolves through the same selector record the attention layers used
-    (``component_attention_backend``) instead of introspecting module
-    internals, mirroring the generic DenoisingStage.
-    """
+    """Builder instance when the transformer resolved to VSA-H3 (same selector record as its layers), else None."""
     dit_config = fastvideo_args.pipeline_config.dit_config
     backend = get_attn_backend(
         head_size=dit_config.attention_head_dim,
@@ -64,26 +57,24 @@ def _h3_vsa_metadata_builder(transformer: Any, fastvideo_args: FastVideoArgs) ->
         supported_attention_backends=dit_config._supported_attention_backends,
         requested=component_attention_backend(transformer),
     )
-    if backend.get_name() != "VIDEO_SPARSE_ATTN_H3":
-        return None
-    return backend.get_builder_cls()()
+    return backend.get_builder_cls()() if backend.get_name() == "VIDEO_SPARSE_ATTN_H3" else None
 
 
-def _h3_vsa_single_region_segments(
-    layout: MiniMaxH3PackedLayout,
-    patch_size: tuple[int, int, int],
-) -> tuple[int | tuple[int, int, int], ...]:
+def _target_token_grid(layout: MiniMaxH3PackedLayout, patch_size: tuple[int, int, int]) -> tuple[int, int, int]:
+    return (layout.num_video_latent_frames // patch_size[0], layout.latent_height // patch_size[1],
+            layout.latent_width // patch_size[2])
+
+
+def _h3_vsa_single_region_segments(layout: MiniMaxH3PackedLayout, patch_size: tuple[int, int, int]) -> _Segments:
     """VSA-H3 packed segments with the generated video as the only sparse region.
 
-    Returns ``(text rows, condition rows, audio rows, target video latent
-    shape)`` for ``MiniMaxH3VSAMetadataBuilder.build``, validated against the
-    layout; every conditioning row stays dense.
+    Returns ``(text rows, condition rows, audio rows, target video latent shape)`` for
+    ``MiniMaxH3VSAMetadataBuilder.build``; every conditioning row stays dense.
     """
     n_text = int(layout.text_indices.numel())
     n_cond = int(layout.num_condition_video_rows)
     n_audio = int(layout.audio_indices.numel())
-    n_video = ((layout.num_video_latent_frames // patch_size[0]) * (layout.latent_height // patch_size[1]) *
-               (layout.latent_width // patch_size[2]))
+    n_video = math.prod(_target_token_grid(layout, patch_size))
     if n_text + n_cond + n_audio + n_video != layout.real_sequence_length:
         raise ValueError("VSA-H3 supports the standard [text|cond|audio|video] packing only; "
                          f"segments ({n_text}, {n_cond}, {n_audio}) + video {n_video} do not sum to "
@@ -91,17 +82,11 @@ def _h3_vsa_single_region_segments(
     return n_text, n_cond, n_audio, (layout.num_video_latent_frames, layout.latent_height, layout.latent_width)
 
 
-def _h3_vsa_ref2va_segments(
-    layout: MiniMaxH3PackedLayout,
-    patch_size: tuple[int, int, int],
-) -> tuple[int | tuple[int, int, int], ...]:
+def _h3_vsa_ref2va_segments(layout: MiniMaxH3PackedLayout, patch_size: tuple[int, int, int]) -> _Segments:
     """VSA-H3 packed segments of a Ref2VA layout with every reference video as a sparse region.
 
-    Returns the segments for ``MiniMaxH3VSAMetadataBuilder.build`` in true
-    packed order, ``[text | reference spans... | target audio | target
-    video]``: each reference VIDEO is a region (its latent shape); text,
-    every reference's audio rows, image references, and the target audio are
-    dense row counts; the target video is the last region.
+    In true packed order, ``[text | reference spans... | target audio | target video]``: only reference videos and the
+    target video (the last region) are sparse; every other span is a dense row count.
     """
     if not layout.reference_segments:
         raise ValueError("Ref2VA VSA sparsification needs per-reference spans on the layout; "
@@ -109,19 +94,14 @@ def _h3_vsa_ref2va_segments(
     cursor = int(layout.text_indices.numel())
     segments: list[int | tuple[int, int, int]] = [cursor]
     for kind, rows, latent_shape in layout.reference_segments:
-        rows = int(rows)
-        if kind == "video":
-            segments.append((int(latent_shape[0]), int(latent_shape[1]), int(latent_shape[2])))
-        else:
-            # audio rows and single-frame image latents stay dense
-            segments.append(rows)
-        cursor += rows
+        # audio rows and single-frame image latents stay dense
+        segments.append((int(latent_shape[0]), int(latent_shape[1]),
+                         int(latent_shape[2])) if kind == "video" else int(rows))
+        cursor += int(rows)
     n_target_audio = int(layout.audio_indices.numel()) - int(layout.num_condition_audio_rows)
-    segments.append(n_target_audio)
     cursor += n_target_audio
-    segments.append((layout.num_video_latent_frames, layout.latent_height, layout.latent_width))
-    n_target_video = ((layout.num_video_latent_frames // patch_size[0]) * (layout.latent_height // patch_size[1]) *
-                      (layout.latent_width // patch_size[2]))
+    segments += [n_target_audio, (layout.num_video_latent_frames, layout.latent_height, layout.latent_width)]
+    n_target_video = math.prod(_target_token_grid(layout, patch_size))
     if cursor + n_target_video != layout.real_sequence_length:
         raise ValueError(f"Ref2VA reference spans {layout.reference_segments} + target segments do not tile the "
                          f"packed sequence: reached row {cursor} + video {n_target_video} != "
@@ -129,17 +109,13 @@ def _h3_vsa_ref2va_segments(
     return tuple(segments)
 
 
-def _h3_token_reduction_plan(
-    layout: MiniMaxH3PackedLayout,
-    patch_size: tuple[int, int, int],
-    schedule: MiniMaxH3TokenReductionSchedule,
-) -> MiniMaxH3TokenReduction:
+def _h3_token_reduction_plan(layout: MiniMaxH3PackedLayout, patch_size: tuple[int, int, int],
+                             schedule: MiniMaxH3TokenReductionSchedule) -> MiniMaxH3TokenReduction:
     """Pair rows of the generated video, which every H3 packing places last in row-major ``(t, h, w)`` order."""
     if layout.pad_tokens:
         raise ValueError("MiniMax-H3 token reduction does not support capacity padding rows.")
-    grid = (layout.num_video_latent_frames // patch_size[0], layout.latent_height // patch_size[1],
-            layout.latent_width // patch_size[2])
-    num_target_rows = grid[0] * grid[1] * grid[2]
+    grid = _target_token_grid(layout, patch_size)
+    num_target_rows = math.prod(grid)
     video_start = layout.sequence_length - num_target_rows
     target_rows = layout.video_indices[layout.num_condition_video_rows:]
     if target_rows.numel() != num_target_rows or not torch.equal(target_rows.cpu(),
@@ -148,14 +124,26 @@ def _h3_token_reduction_plan(
     return build_token_reduction(layout.position_ids, video_start, grid, schedule)
 
 
-def _h3_token_reduced_segments(
-    segments: tuple[int | tuple[int, int, int], ...],
-    patch_size: tuple[int, int, int],
-) -> tuple[int | tuple[int, int, int], ...]:
+def _h3_token_reduced_segments(segments: _Segments, patch_size: tuple[int, int, int]) -> _Segments:
     """VSA-H3 segments of the reduced sequence: the generated video (last region) at half token width."""
     frames, height, width = segments[-1]  # type: ignore[misc]
-    reduced_width = reduced_token_width(width // patch_size[2]) * patch_size[2]
-    return (*segments[:-1], (frames, height, reduced_width))
+    return (*segments[:-1], (frames, height, reduced_token_width(width // patch_size[2]) * patch_size[2]))
+
+
+def _step_target_rows(scheduler: Any, rows: torch.Tensor, velocity: torch.Tensor, timestep: torch.Tensor,
+                      start: int) -> None:
+    """Advance the target rows in place; the conditioning rows before ``start`` stay as they are."""
+    rows[start:] = scheduler.step(velocity[0, start:].float(), timestep, rows[start:], return_dict=False)[0]
+
+
+@dataclasses.dataclass(frozen=True)
+class _VSAPlan:
+    """Per-request VSA-H3 settings shared by the full-length and the token-reduced metadata builds."""
+
+    builder: Any
+    segments: _Segments
+    build_kwargs: dict[str, Any]
+    dense_first_n: int
 
 
 class MiniMaxH3DenoisingStage(PipelineStage):
@@ -169,14 +157,12 @@ class MiniMaxH3DenoisingStage(PipelineStage):
         self.scheduler = scheduler
         self.audio_scheduler = audio_scheduler
 
-    def _set_shifted_schedule(
-        self,
-        steps: list[int],
-        grid_points: int,
-        device: torch.device,
-        *,
-        label: str = "MiniMax-H3 DMD",
-    ) -> None:
+    def _set_shifted_schedule(self,
+                              steps: list[int],
+                              grid_points: int,
+                              device: torch.device,
+                              *,
+                              label: str = "MiniMax-H3 DMD") -> None:
         """Build one modality-shifted sigma grid from explicit clean-time rungs."""
         if (not steps or any(type(step) is not int or not 0 < step <= 1000 for step in steps)
                 or any(left <= right for left, right in zip(steps, steps[1:], strict=False))):
@@ -196,23 +182,17 @@ class MiniMaxH3DenoisingStage(PipelineStage):
         """Run the trained rungs, shifting the shared noise clock once per modality."""
         self._set_shifted_schedule(steps, grid_points, device, label="MiniMax-H3 DMD")
 
-    def _configure_schedules(
-        self,
-        batch: ForwardBatch,
-        fastvideo_args: FastVideoArgs,
-        device: torch.device,
-    ) -> PDDSamplingPlan | None:
+    def _configure_schedules(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs,
+                             device: torch.device) -> PDDSamplingPlan | None:
         """Install this checkpoint's sigma schedules and return a PDD plan, if any.
 
-        Families with a fixed sampler (Pika H3 Flex) override this hook; the
-        default keeps MiniMax-H3's PDD and DMD checkpoint contracts.
+        Families with a fixed sampler (Pika H3 Flex) override this hook.
         """
         dmd_steps = fastvideo_args.pipeline_config.dmd_denoising_steps
         pdd_plan = self._pdd_sampling_plan(fastvideo_args, device)
         if pdd_plan is not None:
-            # One runtime step fuses one block of heads into their weighted
-            # mean velocity; the ordinary Euler step over the block's two node
-            # sigmas then applies the block's total increment per modality.
+            # One runtime step fuses one block of heads into their weighted mean velocity; the ordinary Euler step over
+            # the block's two node sigmas then applies the block's total increment per modality.
             self.scheduler.set_timesteps(sigmas=pdd_plan.node_sigmas["video"].to(torch.float32), device=device)
             self.audio_scheduler.set_timesteps(sigmas=pdd_plan.node_sigmas["audio"].to(torch.float32), device=device)
             logger.info("MiniMax-H3 PDD denoising: %d fused block(s) %s over a %d-interval fine grid.",
@@ -227,10 +207,8 @@ class MiniMaxH3DenoisingStage(PipelineStage):
     def _pdd_sampling_plan(self, fastvideo_args: FastVideoArgs, device: torch.device) -> PDDSamplingPlan | None:
         """The fused-block plan of a PDD checkpoint, or None for any other checkpoint.
 
-        ``pdd_step_indices`` is the checkpoint's trained partition, which
-        ``MiniMaxH3PipelineConfig.resolve_checkpoint_settings`` read and checked
-        against the transformer's ``pdd_steps``. Each modality's node sigmas
-        come from its own scheduler shift on the shared base clock.
+        ``pdd_step_indices`` is the checkpoint's trained partition, already checked against the transformer's
+        ``pdd_steps``. Each modality's node sigmas come from its own scheduler shift on the shared base clock.
         """
         indices = getattr(fastvideo_args.pipeline_config, "pdd_step_indices", None)
         if indices is None:
@@ -245,8 +223,49 @@ class MiniMaxH3DenoisingStage(PipelineStage):
         """Fuse runtime step *index*'s block of heads inside both widened output projections."""
         if plan is None:
             return contextlib.nullcontext()
-        block_start, block_end = plan.block(index)
-        return self.transformer.fuse_pdd_block(block_start, block_end, plan.integration_weights, torch.float32)
+        return self.transformer.fuse_pdd_block(*plan.block(index), plan.integration_weights, torch.float32)
+
+    def _vsa_plan(self, batch: ForwardBatch, layout: MiniMaxH3PackedLayout, fastvideo_args: FastVideoArgs,
+                  device: torch.device) -> _VSAPlan | None:
+        builder = _h3_vsa_metadata_builder(self.transformer, fastvideo_args)
+        if builder is None:
+            return None
+        patch_size = fastvideo_args.pipeline_config.dit_config.patch_size
+        # Per-request knobs: sweeps flip these between generate_video calls without respawning workers.
+        mode = batch.extra.get("vsa_mode", "exempt")
+        if mode not in ("exempt", "compete"):
+            raise ValueError(f"vsa_mode must be 'exempt' or 'compete', got {mode!r}.")
+        # PDD checkpoints set a reference keep rate: each reference video is then its own sparse region keeping that
+        # fraction of its tiles. Without one, every conditioning row stays dense.
+        ref_keep_rate = getattr(fastvideo_args.pipeline_config, "vsa_ref_keep_rate", None)
+        build_segments = (_h3_vsa_single_region_segments
+                          if ref_keep_rate is None or not layout.reference_segments else _h3_vsa_ref2va_segments)
+        segments = build_segments(layout, patch_size)
+        dense_layers = tuple(batch.extra.get("vsa_dense_layers", ()))
+        dense_first_n = int(batch.extra.get("vsa_dense_first_n_steps", 0))
+        # Run-level tile geometry (256 default, 64 = native Triton path, 128 = ptx_blackwell); the builder validates
+        # the value against VSA_H3_TILE_SHAPES.
+        tile_size = int(fastvideo_args.VSA_tile_size)
+        if ref_keep_rate is not None:
+            run_sparsity = float(batch.VSA_sparsity)
+            effect = (
+                "VSA_sparsity=0 keeps every region dense" if run_sparsity <= 0.0 else
+                f"each reference keeps {ref_keep_rate:g} of its tiles and the target keeps {1.0 - run_sparsity:g}")
+            logger.info("MiniMax-H3 VSA-H3: %d reference video region(s); %s; %d-token tiles.",
+                        sum(isinstance(segment, tuple) for segment in segments) - 1, effect, tile_size)
+        return _VSAPlan(
+            builder=builder,
+            segments=segments,
+            build_kwargs={
+                "patch_size": patch_size,
+                "device": device,
+                "exempt": mode == "exempt",
+                "dense_layers": dense_layers,
+                "tile_size": tile_size,
+                "ref_keep_rate": ref_keep_rate,
+            },
+            dense_first_n=dense_first_n,
+        )
 
     def verify_input(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> VerificationResult:
         result = VerificationResult()
@@ -291,16 +310,15 @@ class MiniMaxH3DenoisingStage(PipelineStage):
             raise ValueError("MiniMax-H3 video and audio schedules must have the same number of intervals.")
 
         row_timestep_plan = []
-        for video_timestep, audio_timestep in zip(video_timesteps, audio_timesteps, strict=True):
+        steps = list(zip(video_timesteps, audio_timesteps, strict=True))
+        for video_timestep, audio_timestep in steps:
             video_value = float(video_timestep.item())
-            audio_value = float(audio_timestep.item())
-            unique, inverse = build_row_timesteps(
-                layout,
-                video_timestep=video_value,
-                audio_timestep=audio_value,
-                condition_video_timestep=max(video_value, MINIMAX_H3_KEYFRAME_NOISE_AUG),
-                condition_audio_timestep=1.0,
-            )
+            unique, inverse = build_row_timesteps(layout,
+                                                  video_timestep=video_value,
+                                                  audio_timestep=float(audio_timestep.item()),
+                                                  condition_video_timestep=max(video_value,
+                                                                               MINIMAX_H3_KEYFRAME_NOISE_AUG),
+                                                  condition_audio_timestep=1.0)
             row_timestep_plan.append((unique.to(device), inverse.to(device)))
         batch.timesteps = video_timesteps
 
@@ -311,64 +329,26 @@ class MiniMaxH3DenoisingStage(PipelineStage):
         text_indices = layout.text_indices.to(device)
         prompt_embeds = batch.prompt_embeds[0].to(device)
 
-        vsa_metadata_builder = _h3_vsa_metadata_builder(self.transformer, fastvideo_args)
-        if vsa_metadata_builder is not None:
-            vsa_patch_size = fastvideo_args.pipeline_config.dit_config.patch_size
-            # Per-request knobs (sweeps flip these between generate_video calls
-            # without respawning workers); mode None defers to the env default.
-            vsa_mode = batch.extra.get("vsa_mode", "exempt")
-            if vsa_mode not in ("exempt", "compete"):
-                raise ValueError(f"vsa_mode must be 'exempt' or 'compete', got {vsa_mode!r}.")
-            vsa_exempt = vsa_mode == "exempt"
-            # PDD checkpoints set a reference keep rate: each reference video is
-            # then its own sparse region keeping that fraction of its tiles.
-            # Without one, every conditioning row stays dense.
-            vsa_ref_keep_rate = getattr(fastvideo_args.pipeline_config, "vsa_ref_keep_rate", None)
-            if vsa_ref_keep_rate is None or not layout.reference_segments:
-                vsa_packed_segments = _h3_vsa_single_region_segments(layout, vsa_patch_size)
-            else:
-                vsa_packed_segments = _h3_vsa_ref2va_segments(layout, vsa_patch_size)
-            vsa_dense_layers = tuple(batch.extra.get("vsa_dense_layers", ()))
-            vsa_dense_first_n = int(batch.extra.get("vsa_dense_first_n_steps", 0))
-            # Run-level tile geometry (256 default, 64 = native Triton path,
-            # 128 = ptx_blackwell), plumbed like the run-level sparsity; the
-            # builder validates the value against VSA_H3_TILE_SHAPES.
-            vsa_tile_size = int(fastvideo_args.VSA_tile_size)
-            if vsa_ref_keep_rate is not None:
-                num_reference_regions = sum(isinstance(segment, tuple) for segment in vsa_packed_segments) - 1
-                run_sparsity = float(batch.VSA_sparsity)
-                if run_sparsity <= 0.0:
-                    effect = "VSA_sparsity=0 keeps every region dense"
-                else:
-                    effect = (f"each reference keeps {vsa_ref_keep_rate:g} of its tiles and the target keeps "
-                              f"{1.0 - run_sparsity:g}")
-                logger.info("MiniMax-H3 VSA-H3: %d reference video region(s); %s; %d-token tiles.",
-                            num_reference_regions, effect, vsa_tile_size)
-
-        token_reduction_schedule = MiniMaxH3TokenReductionSchedule.from_options(
-            getattr(fastvideo_args, "h3_token_reduction", {}))
+        vsa = self._vsa_plan(batch, layout, fastvideo_args, device)
+        reduction = MiniMaxH3TokenReductionSchedule.from_options(getattr(fastvideo_args, "h3_token_reduction", {}))
         token_reduction = None
-        reduced_vsa_metadata_builder = None
-        reduced_vsa_packed_segments: tuple[int | tuple[int, int, int], ...] = ()
-        if token_reduction_schedule is not None:
+        reduced_vsa_builder = None
+        reduced_vsa_segments: _Segments = ()
+        if reduction is not None:
             dit_patch_size = fastvideo_args.pipeline_config.dit_config.patch_size
-            token_reduction = _h3_token_reduction_plan(layout, dit_patch_size, token_reduction_schedule).to(device)
+            token_reduction = _h3_token_reduction_plan(layout, dit_patch_size, reduction).to(device)
             logger.info(
                 "MiniMax-H3 token reduction: %d -> %d rows in blocks %d:%d (%d:%d for the first %d step(s)), "
-                "update scale %g.", token_reduction.sequence_length, token_reduction.reduced_length,
-                token_reduction_schedule.begin, token_reduction_schedule.end, token_reduction_schedule.begin,
-                token_reduction_schedule.early_end, token_reduction_schedule.early_steps,
-                token_reduction_schedule.update_scale)
-            if (token_reduction_schedule.early_steps >= len(video_timesteps)
-                    and token_reduction_schedule.early_end != token_reduction_schedule.end):
+                "update scale %g.", token_reduction.sequence_length, token_reduction.reduced_length, reduction.begin,
+                reduction.end, reduction.begin, reduction.early_end, reduction.early_steps, reduction.update_scale)
+            if reduction.early_steps >= len(video_timesteps) and reduction.early_end != reduction.end:
                 logger.warning(
                     "MiniMax-H3 token reduction: the early interval covers all %d forwards, so every forward "
-                    "reduces blocks %d:%d.", len(video_timesteps), token_reduction_schedule.begin,
-                    token_reduction_schedule.early_end)
-            if vsa_metadata_builder is not None:
+                    "reduces blocks %d:%d.", len(video_timesteps), reduction.begin, reduction.early_end)
+            if vsa is not None:
                 # Its own builder, so each sequence length keeps its own tile buffers.
-                reduced_vsa_metadata_builder = _h3_vsa_metadata_builder(self.transformer, fastvideo_args)
-                reduced_vsa_packed_segments = _h3_token_reduced_segments(vsa_packed_segments, vsa_patch_size)
+                reduced_vsa_builder = _h3_vsa_metadata_builder(self.transformer, fastvideo_args)
+                reduced_vsa_segments = _h3_token_reduced_segments(vsa.segments, vsa.build_kwargs["patch_size"])
 
         try:
             if full_cpu_offload:
@@ -378,59 +358,36 @@ class MiniMaxH3DenoisingStage(PipelineStage):
             if pdd_plan is not None:
                 scale_pdd_initial_noise(batch.latents, batch.audio_latents, layout, pdd_plan)
 
-            # The stage range groups the complete denoising loop while the
-            # indexed model ranges retain timing detail for every H3 block.
             with profiler_region("inference_denoising"), nvtx_range("minimax_h3.dit"):
-                for index, (video_timestep,
-                            audio_timestep) in enumerate(zip(video_timesteps, audio_timesteps, strict=True)):
+                for index, (video_timestep, audio_timestep) in enumerate(steps):
                     # Stop if interrupted
                     if getattr(self, "interrupt", False):
                         break
                     unique_timesteps, timestep_indices = row_timestep_plan[index]
                     attn_metadata = None
-                    step_token_reduction = None
-                    if token_reduction is not None:
-                        assert token_reduction_schedule is not None
-                        step_token_reduction = dataclasses.replace(token_reduction,
-                                                                   end=token_reduction_schedule.end_for_step(index))
-                    if vsa_metadata_builder is not None:
-                        # Optional schedule: run the first N steps dense (sparsity 0
-                        # selects every tile — parity-proven ≡ dense ≤2e-4); early
-                        # steps set global structure and are the most damage-prone.
-                        vsa_sparsity = 0.0 if index < vsa_dense_first_n else float(batch.VSA_sparsity)
-                        attn_metadata = vsa_metadata_builder.build(
-                            current_timestep=index,
-                            patch_size=vsa_patch_size,
-                            VSA_sparsity=vsa_sparsity,
-                            packed_segments=vsa_packed_segments,
-                            device=device,
-                            exempt=vsa_exempt,
-                            dense_layers=vsa_dense_layers,
-                            tile_size=vsa_tile_size,
-                            ref_keep_rate=vsa_ref_keep_rate,
-                        )
-                        if step_token_reduction is not None:
-                            assert reduced_vsa_metadata_builder is not None
-                            reduced_attn_metadata = reduced_vsa_metadata_builder.build(
-                                current_timestep=index,
-                                patch_size=vsa_patch_size,
-                                VSA_sparsity=vsa_sparsity,
-                                packed_segments=reduced_vsa_packed_segments,
-                                device=device,
-                                exempt=vsa_exempt,
-                                dense_layers=vsa_dense_layers,
-                                tile_size=vsa_tile_size,
-                                ref_keep_rate=vsa_ref_keep_rate,
-                            )
-                            step_token_reduction = dataclasses.replace(step_token_reduction,
-                                                                       attn_metadata=reduced_attn_metadata)
                     # Only pass the argument when reducing, so transformers without it keep working.
-                    reduction_kwargs = {} if step_token_reduction is None else {"token_reduction": step_token_reduction}
-                    # Under torch.compile(mode="reduce-overhead") each denoising
-                    # step must be marked, or cudagraph trees flag cross-step
-                    # reuse of pooled outputs as "accessing tensor output of
-                    # CUDAGraphs that has been overwritten" (surfaces at sp=1;
-                    # sp>1 is masked by collective-induced graph breaks).
+                    reduction_kwargs = {}
+                    if token_reduction is not None:
+                        assert reduction is not None
+                        reduction_kwargs["token_reduction"] = dataclasses.replace(token_reduction,
+                                                                                  end=reduction.end_for_step(index))
+                    if vsa is not None:
+                        # Optional schedule: run the first N steps dense (sparsity 0 selects every tile — parity-proven
+                        # ≡ dense ≤2e-4); early steps set global structure and are the most damage-prone.
+                        build_kwargs = vsa.build_kwargs | {
+                            "current_timestep": index,
+                            "VSA_sparsity": 0.0 if index < vsa.dense_first_n else float(batch.VSA_sparsity),
+                        }
+                        attn_metadata = vsa.builder.build(packed_segments=vsa.segments, **build_kwargs)
+                        if token_reduction is not None:
+                            assert reduced_vsa_builder is not None
+                            reduction_kwargs["token_reduction"] = dataclasses.replace(
+                                reduction_kwargs["token_reduction"],
+                                attn_metadata=reduced_vsa_builder.build(packed_segments=reduced_vsa_segments,
+                                                                        **build_kwargs))
+                    # Under torch.compile(mode="reduce-overhead") each denoising step must be marked, or cudagraph trees
+                    # flag cross-step reuse of pooled outputs as "accessing tensor output of CUDAGraphs that has been
+                    # overwritten" (surfaces at sp=1; sp>1 is masked by collective-induced graph breaks).
                     torch.compiler.cudagraph_mark_step_begin()
                     with self._pdd_head_fusion(
                             pdd_plan,
@@ -453,20 +410,10 @@ class MiniMaxH3DenoisingStage(PipelineStage):
                             **reduction_kwargs,
                         )
 
-                    video_start = layout.num_condition_video_rows
-                    audio_start = layout.num_condition_audio_rows
-                    batch.latents[video_start:] = self.scheduler.step(
-                        video_velocity[0, video_start:].float(),
-                        video_timestep,
-                        batch.latents[video_start:],
-                        return_dict=False,
-                    )[0]
-                    batch.audio_latents[audio_start:] = self.audio_scheduler.step(
-                        audio_velocity[0, audio_start:].float(),
-                        audio_timestep,
-                        batch.audio_latents[audio_start:],
-                        return_dict=False,
-                    )[0]
+                    _step_target_rows(self.scheduler, batch.latents, video_velocity, video_timestep,
+                                      layout.num_condition_video_rows)
+                    _step_target_rows(self.audio_scheduler, batch.audio_latents, audio_velocity, audio_timestep,
+                                      layout.num_condition_audio_rows)
                     batch.step_index = index
                     batch.timestep = video_timestep
         finally:

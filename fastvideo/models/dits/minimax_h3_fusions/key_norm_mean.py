@@ -10,6 +10,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .query_pool import _norm_rope
+
 
 @triton.jit
 def _gather_normalize_partials(
@@ -27,23 +29,7 @@ def _gather_normalize_partials(
         source = tl.load(Index + row, row < ROWS, other=-1)
         offset = ((batch * INPUT_ROWS + source) * HEADS + head) * 128 + cols
         x = tl.load(X + offset, (row < ROWS) & (source >= 0), other=0).to(tl.float32)
-        squared = x * x
-        # Original four-warp normalization order, independent of this launch's layout.
-        for shift in tl.static_range(5):
-            other = tl.gather(squared, tl.broadcast_to(cols ^ (16 >> shift), (16, 128)), axis=1)
-            squared = squared + other
-        for shift in tl.static_range(2):
-            other = tl.gather(squared, tl.broadcast_to(cols ^ (64 >> shift), (16, 128)), axis=1)
-            squared = squared + other
-        variance = tl.gather(squared, tl.full((16, 1), 0, tl.int32), axis=1) / 128
-        normalized = x * tl.rsqrt(variance + EPS) * tl.load(W + cols).to(tl.float32)
-        partner = tl.where(cols < ROTARY // 2, cols + ROTARY // 2, cols - ROTARY // 2)
-        partner_normalized = tl.gather(normalized, tl.broadcast_to(partner, (16, 128)), axis=1)
-        rotated = tl.where(cols < ROTARY // 2, -partner_normalized, partner_normalized)
-        rotary_mask = (row < ROWS) & (cols < ROTARY)
-        cos = tl.load(C + row * ROTARY + cols, rotary_mask, other=1).to(tl.float32)
-        sin = tl.load(S + row * ROTARY + cols, rotary_mask, other=0).to(tl.float32)
-        output = tl.where(cols < ROTARY, normalized * cos + rotated * sin, normalized).to(tl.bfloat16)
+        output = _norm_rope(x, W, C, S, row, row < ROWS, EPS, ROTARY, 16).to(tl.bfloat16)
         tl.store(Y + ((batch * ROWS + row) * HEADS + head) * 128 + cols, output, row < ROWS)
         # Mean consumes the stored BF16 values, not the normalization accumulator.
         accumulators = accumulators + tl.where(row < ROWS, output.to(tl.float32), 0.0)
@@ -66,14 +52,11 @@ def _finish_mean(Partial, Mean, HEADS: tl.constexpr, ROWS: tl.constexpr, CTAS: t
     s0 = tl.full((128,), 0, tl.float32)
     s1, s2, s3 = s0, s0, s0
     for i in tl.static_range(tl.cdiv(CTAS, 4)):
-        s0 = s0 + tl.load(Partial + ((batch * CTAS + i * 4) * HEADS + head) * 128 + cols,
-                          i * 4 < CTAS, other=0)
-        s1 = s1 + tl.load(Partial + ((batch * CTAS + i * 4 + 1) * HEADS + head) * 128 + cols,
-                          i * 4 + 1 < CTAS, other=0)
-        s2 = s2 + tl.load(Partial + ((batch * CTAS + i * 4 + 2) * HEADS + head) * 128 + cols,
-                          i * 4 + 2 < CTAS, other=0)
-        s3 = s3 + tl.load(Partial + ((batch * CTAS + i * 4 + 3) * HEADS + head) * 128 + cols,
-                          i * 4 + 3 < CTAS, other=0)
+        base = Partial + ((batch * CTAS + i * 4) * HEADS + head) * 128 + cols
+        s0 = s0 + tl.load(base, i * 4 < CTAS, other=0)
+        s1 = s1 + tl.load(base + HEADS * 128, i * 4 + 1 < CTAS, other=0)
+        s2 = s2 + tl.load(base + HEADS * 256, i * 4 + 2 < CTAS, other=0)
+        s3 = s3 + tl.load(base + HEADS * 384, i * 4 + 3 < CTAS, other=0)
     tl.store(Mean + (batch * HEADS + head) * 128 + cols, ((s0 + s2) + (s1 + s3)) * (1.0 / ROWS))
 
 
