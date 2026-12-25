@@ -40,7 +40,8 @@ class MatrixGame2CausalDMDPipeline(LoRAPipeline, ComposedPipelineBase):
 
         img_enc, img_proc = self.get_module("image_encoder", None), self.get_module("image_processor", None)
         if img_enc is not None and img_proc is not None:
-            self.add_stage("image_encoding_stage", MatrixGame2ImageEncodingStage(image_encoder=img_enc, image_processor=img_proc))
+            self.add_stage("image_encoding_stage",
+                           MatrixGame2ImageEncodingStage(image_encoder=img_enc, image_processor=img_proc))
 
         scheduler = self.get_module("scheduler")
         transformer = self.get_module("transformer", None)
@@ -83,7 +84,7 @@ class MatrixGame2CausalDMDPipeline(LoRAPipeline, ComposedPipelineBase):
         if end_idx > start_idx:
             decoder = self._stage_name_mapping["decoding_stage"]
             frames, self._vae_cache = decoder.streaming_decode(
-                batch.latents[:, :, start_idx:end_idx],
+                batch.latents[:, :, start_idx:end_idx, :, :],
                 ctx.fastvideo_args,
                 cache=self._vae_cache,
                 is_first_chunk=(start_idx == 0),
@@ -100,7 +101,8 @@ class MatrixGame2CausalDMDPipeline(LoRAPipeline, ComposedPipelineBase):
         self._vae_cache = None
 
 
-# Legacy HF model_index.json alias.
+# Legacy alias for HF model_index.json files that still declare
+# ``"_class_name": "MatrixGameCausalDMDPipeline"``.
 class MatrixGameCausalDMDPipeline(MatrixGame2CausalDMDPipeline):
     pass
 

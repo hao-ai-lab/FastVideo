@@ -65,28 +65,20 @@ def _parse_int(name: str, value: str) -> int:
 
 def _slurm_local_world_size(environ: Mapping[str, str]) -> int | None:
     """Resolve a uniform Slurm tasks-per-node value when one is available."""
-    value, source = _first_env_value(
-        environ,
-        "SLURM_NTASKS_PER_NODE",
-        "SLURM_STEP_TASKS_PER_NODE",
-        "SLURM_TASKS_PER_NODE",
-    )
+    value, source = _first_env_value(environ, "SLURM_NTASKS_PER_NODE", "SLURM_STEP_TASKS_PER_NODE",
+                                     "SLURM_TASKS_PER_NODE")
     if value is None or source is None:
         return None
+    # Heterogeneous encodings such as ``4(x2),2`` do not identify the
+    # current node's task count. Device-count validation still applies.
     match = re.fullmatch(r"\s*(\d+)(?:\(x\d+\))?\s*", value)
-    if match is None:
-        # Heterogeneous encodings such as ``4(x2),2`` do not identify the
-        # current node's task count. Device-count validation still applies.
-        return None
-    return _parse_int(source, match.group(1))
+    return None if match is None else _parse_int(source, match.group(1))
 
 
 def read_external_launcher_environ() -> dict[str, str]:
     """Return the launcher variables that :func:`resolve_external_launcher_env` reads.
 
-    Each name is read explicitly rather than handing over the whole process
-    environment (docs/contributing/env_vars.md): torchrun's identity variables
-    and Slurm's per-task ``SLURM_*`` identity for native ``srun`` launches.
+    Each name is read explicitly instead of passing on the whole environment (docs/contributing/env_vars.md).
     """
     values = {
         "RANK": os.environ.get("RANK"),
@@ -112,15 +104,9 @@ def resolve_external_launcher_env(environ: Mapping[str, str]) -> ExternalLaunche
     world_size_value, world_size_source = _first_env_value(environ, "WORLD_SIZE", "SLURM_NTASKS")
     master_addr, _ = _first_env_value(environ, "MASTER_ADDR")
     master_port_value, _ = _first_env_value(environ, "MASTER_PORT")
-    missing = []
-    if rank_value is None:
-        missing.append("RANK (or SLURM_PROCID)")
-    if world_size_value is None:
-        missing.append("WORLD_SIZE (or SLURM_NTASKS)")
-    if master_addr is None:
-        missing.append("MASTER_ADDR")
-    if master_port_value is None:
-        missing.append("MASTER_PORT")
+    required = ((rank_value, "RANK (or SLURM_PROCID)"), (world_size_value, "WORLD_SIZE (or SLURM_NTASKS)"),
+                (master_addr, "MASTER_ADDR"), (master_port_value, "MASTER_PORT"))
+    missing = [label for value, label in required if value is None]
     if missing:
         raise RuntimeError("External-launcher inference requires the launcher to provide "
                            f"{missing}. Launch with torchrun/srun and an env:// rendezvous.")
@@ -133,23 +119,17 @@ def resolve_external_launcher_env(environ: Mapping[str, str]) -> ExternalLaunche
     master_port = _parse_int("MASTER_PORT", master_port_value)
 
     local_rank_value, local_rank_source = _first_env_value(environ, "LOCAL_RANK", "SLURM_LOCALID")
-    if local_rank_value is None:
-        if world_size == 1:
-            local_rank = 0
-        else:
-            raise RuntimeError("External-launcher inference requires LOCAL_RANK (torchrun) "
-                               "or SLURM_LOCALID (srun) so each process can select its GPU.")
-    else:
-        assert local_rank_source is not None
+    if local_rank_value is not None and local_rank_source is not None:
         local_rank = _parse_int(local_rank_source, local_rank_value)
-
-    local_world_size_value, local_world_size_source = _first_env_value(environ, "LOCAL_WORLD_SIZE")
-    local_world_size: int | None
-    if local_world_size_value is not None:
-        assert local_world_size_source is not None
-        local_world_size = _parse_int(local_world_size_source, local_world_size_value)
+    elif world_size == 1:
+        local_rank = 0
     else:
-        local_world_size = _slurm_local_world_size(environ)
+        raise RuntimeError("External-launcher inference requires LOCAL_RANK (torchrun) "
+                           "or SLURM_LOCALID (srun) so each process can select its GPU.")
+
+    local_world_size_value, _ = _first_env_value(environ, "LOCAL_WORLD_SIZE")
+    local_world_size = (_slurm_local_world_size(environ) if local_world_size_value is None else _parse_int(
+        "LOCAL_WORLD_SIZE", local_world_size_value))
 
     if world_size < 1:
         raise ValueError(f"WORLD_SIZE must be >= 1, got {world_size}.")
@@ -168,68 +148,56 @@ def resolve_external_launcher_env(environ: Mapping[str, str]) -> ExternalLaunche
             f"LOCAL_RANK must be in [0, WORLD_SIZE); got LOCAL_RANK={local_rank}, WORLD_SIZE={world_size}.")
     if not 1 <= master_port <= 65535:
         raise ValueError(f"MASTER_PORT must be in [1, 65535], got {master_port}.")
-    return ExternalLauncherEnv(
-        rank=rank,
-        local_rank=local_rank,
-        world_size=world_size,
-        local_world_size=local_world_size,
-        master_addr=master_addr,
-        master_port=master_port,
-    )
+    return ExternalLauncherEnv(rank, local_rank, world_size, local_world_size, master_addr, master_port)
 
 
 class ExternalLauncherExecutor(Executor):
     """Run this externally launched process's single worker inline."""
 
     def _init_executor(self) -> None:
-        env_ctx = resolve_external_launcher_env(read_external_launcher_environ())
-        if self.fastvideo_args.num_gpus != env_ctx.world_size:
+        ctx = resolve_external_launcher_env(read_external_launcher_environ())
+        if self.fastvideo_args.num_gpus != ctx.world_size:
             raise ValueError(
                 f"num_gpus={self.fastvideo_args.num_gpus} does not match the external launcher's "
-                f"WORLD_SIZE={env_ctx.world_size}. Pass num_gpus equal to the total number of launched processes.")
+                f"WORLD_SIZE={ctx.world_size}. Pass num_gpus equal to the total number of launched processes.")
 
         if torch.cuda.is_available():
             visible_device_count = torch.cuda.device_count()
-            if env_ctx.local_rank >= visible_device_count:
+            if ctx.local_rank >= visible_device_count:
                 raise ValueError(
-                    f"LOCAL_RANK={env_ctx.local_rank} cannot select from the {visible_device_count} "
+                    f"LOCAL_RANK={ctx.local_rank} cannot select from the {visible_device_count} "
                     "process-visible CUDA device(s). Configure launcher GPU visibility so each process can address "
                     "its local rank before model loading.")
 
-        # get_local_torch_device() reads LOCAL_RANK from the environment.
-        # Normalize both torchrun and native Slurm names before
-        # Worker.init_device() performs any accelerator or process-group work.
-        envs.set_external("RANK", str(env_ctx.rank))
-        envs.set_external("WORLD_SIZE", str(env_ctx.world_size))
-        envs.set_external("LOCAL_RANK", str(env_ctx.local_rank))
-        if env_ctx.local_world_size is not None:
-            envs.set_external("LOCAL_WORLD_SIZE", str(env_ctx.local_world_size))
+        # get_local_torch_device() reads LOCAL_RANK, so normalize torchrun and Slurm names before Worker.init_device().
+        envs.set_external("RANK", str(ctx.rank))
+        envs.set_external("WORLD_SIZE", str(ctx.world_size))
+        envs.set_external("LOCAL_RANK", str(ctx.local_rank))
+        if ctx.local_world_size is not None:
+            envs.set_external("LOCAL_WORLD_SIZE", str(ctx.local_world_size))
 
-        # Downstream Worker initialization must preserve the launcher's
-        # global rank/world rather than deriving a local multiprocess layout.
+        # Worker initialization must keep the launcher's global rank/world, not derive a local multiprocess layout.
         self.fastvideo_args.distributed_executor_backend = EXTERNAL_LAUNCHER_BACKEND
-        self.fastvideo_args.is_output_rank = env_ctx.rank == 0
-        self.rank = env_ctx.rank
-        self.world_size = env_ctx.world_size
+        self.fastvideo_args.is_output_rank = ctx.rank == 0
+        self.rank = ctx.rank
+        self.world_size = ctx.world_size
         self.shutting_down = False
 
-        logger.info(
-            "External-launcher executor: rank=%d local_rank=%d world_size=%d "
-            "(env:// rendezvous at %s:%s)",
-            env_ctx.rank,
-            env_ctx.local_rank,
-            env_ctx.world_size,
-            env_ctx.master_addr,
-            env_ctx.master_port,
-            local_main_process_only=False,
-        )
+        logger.info("External-launcher executor: rank=%d local_rank=%d world_size=%d "
+                    "(env:// rendezvous at %s:%s)",
+                    ctx.rank,
+                    ctx.local_rank,
+                    ctx.world_size,
+                    ctx.master_addr,
+                    ctx.master_port,
+                    local_main_process_only=False)
 
-        wrapper = WorkerWrapperBase(fastvideo_args=self.fastvideo_args, rpc_rank=env_ctx.rank)
-        all_kwargs: list[dict[str, Any]] = [{} for _ in range(env_ctx.world_size)]
-        all_kwargs[env_ctx.rank] = {
+        wrapper = WorkerWrapperBase(fastvideo_args=self.fastvideo_args, rpc_rank=ctx.rank)
+        all_kwargs: list[dict[str, Any]] = [{} for _ in range(ctx.world_size)]
+        all_kwargs[ctx.rank] = {
             "fastvideo_args": self.fastvideo_args,
-            "local_rank": env_ctx.local_rank,
-            "rank": env_ctx.rank,
+            "local_rank": ctx.local_rank,
+            "rank": ctx.rank,
             "distributed_init_method": "env://",
         }
         self.worker = wrapper
@@ -262,20 +230,16 @@ class ExternalLauncherExecutor(Executor):
     def _bind_worker_device(self) -> None:
         """Bind the request thread to this worker's CUDA device.
 
-        VideoGenerator executes forwards in a fresh thread. CUDA device
-        selection is thread-local, so the inline executor must repeat the
-        binding performed by Worker.init_device() before request-thread CUDA
-        work begins.
+        VideoGenerator executes forwards in a fresh thread and CUDA device selection is
+        thread-local, so repeat the binding performed by Worker.init_device().
         """
-
         device = getattr(self.worker, "device", None)
         if device is not None and device.type == "cuda" and torch.cuda.is_available():
             torch.cuda.set_device(device)
 
     def execute_forward(self, forward_batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
         self._bind_worker_device()
-        # Worker.execute_forward already strips non-output-rank payloads; this
-        # executor only stamps the peak-memory reading and rebuilds the batch.
+        # Worker.execute_forward already strips non-output-rank payloads.
         output_batch = self.worker.execute_forward(forward_batch, fastvideo_args)
 
         logging_info = output_batch.logging_info if envs.FASTVIDEO_STAGE_LOGGING.get() else None
@@ -302,13 +266,10 @@ class ExternalLauncherExecutor(Executor):
     ) -> list[Any]:
         """Execute a control call locally and return rank-ordered world results.
 
-        Every launcher process must enter this method with the same call. A
-        local exception is gathered before any rank raises, so ordinary
-        control-plane failures are reported consistently instead of leaving a
-        successful peer behind. Per-call timeouts are unsupported; the
-        process-group timeout and launcher failure policy bound hard failures.
+        Every launcher process must enter this method with the same call. A local exception is gathered
+        before any rank raises, so a failure is reported on all ranks instead of leaving a peer behind.
+        Per-call timeouts are unsupported; the process-group timeout and launcher failure policy bound hard failures.
         """
-
         if timeout is not None:
             raise NotImplementedError(
                 "ExternalLauncherExecutor.collective_rpc does not support per-call timeouts; "
@@ -317,23 +278,12 @@ class ExternalLauncherExecutor(Executor):
         self._bind_worker_device()
         try:
             response = self.worker.execute_method(method, *args, **(kwargs or {}))
-            local_status: dict[str, Any] = {
-                "ok": True,
-                "rank": self.rank,
-                "response": response,
-            }
+            local_status: dict[str, Any] = {"ok": True, "rank": self.rank, "response": response}
         except Exception as error:
-            local_status = {
-                "ok": False,
-                "rank": self.rank,
-                "error_type": type(error).__name__,
-                "error": str(error),
-            }
+            local_status = {"ok": False, "rank": self.rank, "error_type": type(error).__name__, "error": str(error)}
 
-        statuses: list[dict[str, Any] | None]
-        if self.world_size == 1:
-            statuses = [local_status]
-        else:
+        statuses: list[dict[str, Any] | None] = [local_status]
+        if self.world_size > 1:
             statuses = [None] * self.world_size
             torch.distributed.all_gather_object(statuses, local_status, group=get_world_group().cpu_group)
 
@@ -352,34 +302,26 @@ class ExternalLauncherExecutor(Executor):
         strength: float = 1.0,
         accumulate: bool = False,
     ) -> None:
-        responses = self.collective_rpc(
-            "set_lora_adapter",
-            kwargs={
-                "lora_nickname": lora_nickname,
-                "lora_path": lora_path,
-                "strength": strength,
-                "accumulate": accumulate,
-            },
-        )
-        for rank, response in enumerate(responses):
-            if response["status"] != "lora_adapter_set":
-                raise RuntimeError(f"Rank {rank} failed to set LoRA adapter to {lora_path}")
+        self._check_lora_rpc("set_lora_adapter",
+                             "lora_adapter_set",
+                             lambda rank, _: f"Rank {rank} failed to set LoRA adapter to {lora_path}",
+                             kwargs={
+                                 "lora_nickname": lora_nickname,
+                                 "lora_path": lora_path,
+                                 "strength": strength,
+                                 "accumulate": accumulate,
+                             })
 
     def unmerge_lora_weights(self) -> None:
-        responses = self.collective_rpc("unmerge_lora_weights")
-        for rank, response in enumerate(responses):
-            if response["status"] != "lora_adapter_unmerged":
-                raise RuntimeError(f"Rank {rank} failed to unmerge LoRA weights")
+        self._check_lora_rpc("unmerge_lora_weights", "lora_adapter_unmerged",
+                             lambda rank, _: f"Rank {rank} failed to unmerge LoRA weights")
 
     def merge_lora_weights(self) -> None:
-        responses = self.collective_rpc("merge_lora_weights")
-        for rank, response in enumerate(responses):
-            if response["status"] != "lora_adapter_merged":
-                raise RuntimeError(f"Rank {rank} failed to merge LoRA weights")
+        self._check_lora_rpc("merge_lora_weights", "lora_adapter_merged",
+                             lambda rank, _: f"Rank {rank} failed to merge LoRA weights")
 
     def set_log_queue(self, log_queue: Queue | None) -> None:
-        # The worker is in this process, so its logs already reach the local
-        # handlers and do not need forwarding through a multiprocessing queue.
+        # The worker is in this process, so its logs already reach the local handlers.
         del log_queue
 
     def clear_log_queue(self) -> None:

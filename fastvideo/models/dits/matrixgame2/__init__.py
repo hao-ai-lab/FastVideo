@@ -1,14 +1,14 @@
-# SPDX-License-Identifier: Apache-2.0
+from .model import MatrixGame2WanModel, MatrixGame2TransformerBlock
+from .causal_model import CausalMatrixGame2WanModel, CausalMatrixGame2TransformerBlock
 from .action_module import ActionModule
-from .causal_model import CausalMatrixGame2TransformerBlock, CausalMatrixGame2WanModel
-from .model import MatrixGame2TransformerBlock, MatrixGame2WanModel
 
 __all__ = [
-    "ActionModule",
-    "CausalMatrixGame2TransformerBlock",
-    "CausalMatrixGame2WanModel",
-    "MatrixGame2TransformerBlock",
     "MatrixGame2WanModel",
+    "MatrixGame2TransformerBlock",
+    "CausalMatrixGame2WanModel",
+    "CausalMatrixGame2TransformerBlock",
+    "ActionModule",
 ]
 
+# Entry point for model registry
 EntryClass = [MatrixGame2WanModel, CausalMatrixGame2WanModel]

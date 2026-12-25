@@ -21,23 +21,25 @@ class SessionState(enum.Enum):
     REJECTED = "rejected"
 
 
-_TERMINAL_STATES = frozenset(
-    {SessionState.COMPLETE, SessionState.ERROR, SessionState.TIMEOUT, SessionState.REJECTED}
-)
+_TERMINAL_STATES = frozenset({SessionState.COMPLETE, SessionState.ERROR, SessionState.TIMEOUT, SessionState.REJECTED})
 
 _ALLOWED_EDGES: dict[SessionState, frozenset[SessionState]] = {
-    SessionState.INITIALIZING: frozenset(
-        {SessionState.QUEUED, SessionState.GPU_BINDING, SessionState.REJECTED, SessionState.ERROR}
-    ),
-    SessionState.QUEUED: frozenset(
-        {SessionState.GPU_BINDING, SessionState.ERROR, SessionState.TIMEOUT, SessionState.REJECTED}
-    ),
-    SessionState.GPU_BINDING: frozenset({SessionState.ACTIVE, SessionState.ERROR, SessionState.TIMEOUT}),
-    SessionState.ACTIVE: frozenset({SessionState.ACTIVE, SessionState.COMPLETE, SessionState.ERROR, SessionState.TIMEOUT}),
-    SessionState.COMPLETE: frozenset(),
-    SessionState.ERROR: frozenset(),
-    SessionState.TIMEOUT: frozenset(),
-    SessionState.REJECTED: frozenset(),
+    SessionState.INITIALIZING:
+    frozenset({SessionState.QUEUED, SessionState.GPU_BINDING, SessionState.REJECTED, SessionState.ERROR}),
+    SessionState.QUEUED:
+    frozenset({SessionState.GPU_BINDING, SessionState.ERROR, SessionState.TIMEOUT, SessionState.REJECTED}),
+    SessionState.GPU_BINDING:
+    frozenset({SessionState.ACTIVE, SessionState.ERROR, SessionState.TIMEOUT}),
+    SessionState.ACTIVE:
+    frozenset({SessionState.ACTIVE, SessionState.COMPLETE, SessionState.ERROR, SessionState.TIMEOUT}),
+    SessionState.COMPLETE:
+    frozenset(),
+    SessionState.ERROR:
+    frozenset(),
+    SessionState.TIMEOUT:
+    frozenset(),
+    SessionState.REJECTED:
+    frozenset(),
 }
 
 
@@ -87,6 +89,7 @@ class Session:
 
 
 class SessionManager:
+
     def __init__(self, *, segment_cap: int, session_timeout_seconds: int, max_sessions: int = 1) -> None:
         self._segment_cap = segment_cap
         self._session_timeout_seconds = session_timeout_seconds
@@ -126,8 +129,7 @@ class SessionManager:
     def reap_timed_out(self, now: float | None = None) -> list[str]:
         ts = time.monotonic() if now is None else now
         return [
-            sid
-            for sid, sess in self._sessions.items()
+            sid for sid, sess in self._sessions.items()
             if sess.state not in _TERMINAL_STATES and (ts - sess.last_activity) > self._session_timeout_seconds
         ]
 

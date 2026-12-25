@@ -13,15 +13,14 @@ from fastvideo.logger import init_logger
 
 logger = init_logger(__name__)
 
+_IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"})
+
 
 def parse_size(size: str) -> tuple[int, int] | tuple[None, None]:
     """Parse a 'WIDTHxHEIGHT' string into (width, height)"""
     try:
-        parts = size.lower().replace(" ", "").split("x")
-        if len(parts) != 2:
-            raise ValueError
-        w, h = int(parts[0]), int(parts[1])
-        return w, h
+        w, h = size.lower().replace(" ", "").split("x")
+        return int(w), int(h)
     except Exception:
         return None, None
 
@@ -31,47 +30,31 @@ def choose_image_ext(output_format: str | None, background: str | None) -> str:
     fmt = (output_format or "").lower()
     if fmt in {"png", "webp", "jpeg", "jpg"}:
         return "jpg" if fmt == "jpeg" else fmt
-    if (background or "auto").lower() == "transparent":
-        return "png"
-    return "jpg"
+    return "png" if (background or "auto").lower() == "transparent" else "jpg"
 
 
 async def save_image_to_path(image: UploadFile | str, target_path: str) -> str:
     """Save an uploaded file or download from URL to *target_path*"""
-    input_path = await _maybe_url_image(image, target_path)
-    if input_path is None:
-        input_path = await _save_upload_to_path(image, target_path)
-    return input_path
+    if not isinstance(image, str):
+        os.makedirs(os.path.dirname(target_path), exist_ok=True)
+        return await _write_file(target_path, await image.read())
+    if image.lower().startswith(("http://", "https://")):
+        return await _save_url_image_to_path(image, target_path)
+    if image.startswith("data:image"):
+        return await save_base64_image_to_path(image, target_path)
+    raise ValueError("Unsupported image url format")
 
 
-async def _save_upload_to_path(upload: UploadFile, target_path: str) -> str:
-    os.makedirs(os.path.dirname(target_path), exist_ok=True)
-    content = await upload.read()
-    async with aiofiles.open(target_path, "wb") as f:
+async def _write_file(path: str, content: bytes) -> str:
+    async with aiofiles.open(path, "wb") as f:
         await f.write(content)
-    return target_path
-
-
-async def _maybe_url_image(img_url: str, target_path: str) -> str | None:
-    if not isinstance(img_url, str):
-        return None
-    if img_url.lower().startswith(("http://", "https://")):
-        return await _save_url_image_to_path(img_url, target_path)
-    elif img_url.startswith("data:image"):
-        return await save_base64_image_to_path(img_url, target_path)
-    else:
-        raise ValueError("Unsupported image url format")
-
-
-_IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"})
+    return path
 
 
 def image_suffix(image_url: str) -> str:
     """File suffix for a downloaded image; decoding inspects content, so this is only a hint."""
     suffix = os.path.splitext(image_url.split("?")[0])[1].lower()
-    if suffix not in _IMAGE_SUFFIXES:
-        return ".jpg"
-    return ".jpg" if suffix == ".jpeg" else suffix
+    return ".jpg" if suffix not in _IMAGE_SUFFIXES or suffix == ".jpeg" else suffix
 
 
 async def _save_url_image_to_path(image_url: str, target_path: str) -> str:
@@ -89,24 +72,17 @@ async def _save_url_image_to_path(image_url: str, target_path: str) -> str:
 
 
 async def save_base64_image_to_path(base64_data: str, target_path: str) -> str:
-    pattern = r"data:(.*?)(;base64)?,(.*)"
-    match = re.match(pattern, base64_data)
+    match = re.match(r"data:(.*?)(;base64)?,(.*)", base64_data)
     if not match or not match.group(2):
         raise ValueError("Invalid base64 image data URL")
-    media_type = match.group(1)
-    data = match.group(3)
+    media_type, _, data = match.groups()
     if not data:
         raise ValueError("Empty base64 image data")
     ext = media_type.split("/")[-1].lower() if media_type.startswith("image/") else "jpg"
-    if ext == "jpeg":
-        ext = "jpg"
-    target_path = f"{target_path}.{ext}"
+    target_path = f"{target_path}.{'jpg' if ext == 'jpeg' else ext}"
     os.makedirs(os.path.dirname(target_path), exist_ok=True)
     try:
-        image_data = base64.b64decode(data)
-        async with aiofiles.open(target_path, "wb") as f:
-            await f.write(image_data)
-        return target_path
+        return await _write_file(target_path, base64.b64decode(data))
     except Exception as e:
         raise RuntimeError(f"Failed to decode base64 image: {e}") from e
 
@@ -114,10 +90,9 @@ async def save_base64_image_to_path(base64_data: str, target_path: str) -> str:
 def merge_image_input_list(*inputs: list | Any | None) -> list:
     """Merge multiple image input sources into a single flat list"""
     result = []
-    for input_item in inputs:
-        if input_item is not None:
-            if isinstance(input_item, list):
-                result.extend(input_item)
-            else:
-                result.append(input_item)
+    for item in inputs:
+        if isinstance(item, list):
+            result.extend(item)
+        elif item is not None:
+            result.append(item)
     return result

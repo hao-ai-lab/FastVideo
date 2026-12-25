@@ -9,20 +9,15 @@ import itertools
 import math
 from dataclasses import dataclass, replace
 from enum import Enum
+from functools import partial, reduce
 from typing import Any, Callable, Iterator, List, NamedTuple, Tuple
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from einops import rearrange
 
 import fastvideo.envs as envs
 from fastvideo.models.vaes.common import DiagonalGaussianDistribution
-
-
-# =============================================================================
-# Enums
-# =============================================================================
 
 
 class NormLayerType(Enum):
@@ -44,9 +39,15 @@ class PaddingModeType(Enum):
     CIRCULAR = "circular"
 
 
-# =============================================================================
-# Tiling Data Structures
-# =============================================================================
+def _check_tile_size(tile_size: int, overlap: int, minimum: int, multiple: int, unit: str) -> None:
+    if tile_size < minimum:
+        raise ValueError(f"tile_size_in_{unit} must be at least {minimum}, got {tile_size}")
+    if tile_size % multiple != 0:
+        raise ValueError(f"tile_size_in_{unit} must be divisible by {multiple}, got {tile_size}")
+    if overlap % multiple != 0:
+        raise ValueError(f"tile_overlap_in_{unit} must be divisible by {multiple}, got {overlap}")
+    if overlap >= tile_size:
+        raise ValueError(f"Overlap must be less than tile size, got {overlap} and {tile_size}")
 
 
 @dataclass(frozen=True)
@@ -56,16 +57,7 @@ class SpatialTilingConfig:
     tile_overlap_in_pixels: int = 0
 
     def __post_init__(self) -> None:
-        if self.tile_size_in_pixels < 64:
-            raise ValueError(f"tile_size_in_pixels must be at least 64, got {self.tile_size_in_pixels}")
-        if self.tile_size_in_pixels % 32 != 0:
-            raise ValueError(f"tile_size_in_pixels must be divisible by 32, got {self.tile_size_in_pixels}")
-        if self.tile_overlap_in_pixels % 32 != 0:
-            raise ValueError(f"tile_overlap_in_pixels must be divisible by 32, got {self.tile_overlap_in_pixels}")
-        if self.tile_overlap_in_pixels >= self.tile_size_in_pixels:
-            raise ValueError(
-                f"Overlap must be less than tile size, got {self.tile_overlap_in_pixels} and {self.tile_size_in_pixels}"
-            )
+        _check_tile_size(self.tile_size_in_pixels, self.tile_overlap_in_pixels, 64, 32, "pixels")
 
 
 @dataclass(frozen=True)
@@ -75,16 +67,7 @@ class TemporalTilingConfig:
     tile_overlap_in_frames: int = 0
 
     def __post_init__(self) -> None:
-        if self.tile_size_in_frames < 16:
-            raise ValueError(f"tile_size_in_frames must be at least 16, got {self.tile_size_in_frames}")
-        if self.tile_size_in_frames % 8 != 0:
-            raise ValueError(f"tile_size_in_frames must be divisible by 8, got {self.tile_size_in_frames}")
-        if self.tile_overlap_in_frames % 8 != 0:
-            raise ValueError(f"tile_overlap_in_frames must be divisible by 8, got {self.tile_overlap_in_frames}")
-        if self.tile_overlap_in_frames >= self.tile_size_in_frames:
-            raise ValueError(
-                f"Overlap must be less than tile size, got {self.tile_overlap_in_frames} and {self.tile_size_in_frames}"
-            )
+        _check_tile_size(self.tile_size_in_frames, self.tile_overlap_in_frames, 16, 8, "frames")
 
 
 @dataclass(frozen=True)
@@ -126,17 +109,11 @@ class VideoLatentShape(NamedTuple):
     width: int
 
     def to_torch_shape(self) -> torch.Size:
-        return torch.Size([self.batch, self.channels, self.frames, self.height, self.width])
+        return torch.Size(self)
 
     @staticmethod
     def from_torch_shape(shape: torch.Size) -> "VideoLatentShape":
-        return VideoLatentShape(
-            batch=shape[0],
-            channels=shape[1],
-            frames=shape[2],
-            height=shape[3],
-            width=shape[4],
-        )
+        return VideoLatentShape(*(shape[i] for i in range(5)))
 
     def upscale(self, time_scale: int, spatial_scale: int) -> "VideoLatentShape":
         return self._replace(
@@ -163,29 +140,14 @@ class Tile(NamedTuple):
     def blend_mask(self) -> torch.Tensor:
         num_dims = len(self.out_coords)
         per_dimension_masks: List[torch.Tensor] = []
-
         for dim_idx in range(num_dims):
             mask_1d = self.masks_1d[dim_idx]
-            view_shape = [1] * num_dims
             if mask_1d is None:
-                one = torch.ones(1)
-                view_shape[dim_idx] = 1
-                per_dimension_masks.append(one.view(*view_shape))
-                continue
-
+                mask_1d = torch.ones(1)
+            view_shape = [1] * num_dims
             view_shape[dim_idx] = mask_1d.shape[0]
             per_dimension_masks.append(mask_1d.view(*view_shape))
-
-        combined_mask = per_dimension_masks[0]
-        for mask in per_dimension_masks[1:]:
-            combined_mask = combined_mask * mask
-
-        return combined_mask
-
-
-# =============================================================================
-# Tiling Helper Functions
-# =============================================================================
+        return reduce(torch.mul, per_dimension_masks[1:], per_dimension_masks[0])
 
 
 def compute_trapezoidal_mask_1d(
@@ -266,19 +228,14 @@ def split_in_temporal(size: int, overlap: int) -> SplitOperation:
 def map_temporal_slice(begin: int, end: int, left_ramp: int, right_ramp: int, scale: int) -> Tuple[slice, torch.Tensor]:
     start = begin * scale
     stop = 1 + (end - 1) * scale
-    left_ramp_scaled = 1 + (left_ramp - 1) * scale
-    right_ramp_scaled = right_ramp * scale
-
-    return slice(start, stop), compute_trapezoidal_mask_1d(stop - start, left_ramp_scaled, right_ramp_scaled, True)
+    return slice(start, stop), compute_trapezoidal_mask_1d(stop - start, 1 + (left_ramp - 1) * scale,
+                                                           right_ramp * scale, True)
 
 
 def map_spatial_slice(begin: int, end: int, left_ramp: int, right_ramp: int, scale: int) -> Tuple[slice, torch.Tensor]:
     start = begin * scale
     stop = end * scale
-    left_ramp_scaled = left_ramp * scale
-    right_ramp_scaled = right_ramp * scale
-
-    return slice(start, stop), compute_trapezoidal_mask_1d(stop - start, left_ramp_scaled, right_ramp_scaled, False)
+    return slice(start, stop), compute_trapezoidal_mask_1d(stop - start, left_ramp * scale, right_ramp * scale, False)
 
 
 def to_mapping_operation(
@@ -287,18 +244,11 @@ def to_mapping_operation(
 ) -> MappingOperation:
 
     def map_op(intervals: DimensionIntervals) -> Tuple[List[slice], List[torch.Tensor | None]]:
-        output_slices: List[slice] = []
-        masks_1d: List[torch.Tensor | None] = []
-        number_of_slices = len(intervals.starts)
-        for i in range(number_of_slices):
-            start = intervals.starts[i]
-            end = intervals.ends[i]
-            left_ramp = intervals.left_ramps[i]
-            right_ramp = intervals.right_ramps[i]
-            output_slice, mask_1d = map_func(start, end, left_ramp, right_ramp, scale)
-            output_slices.append(output_slice)
-            masks_1d.append(mask_1d)
-        return output_slices, masks_1d
+        mapped = [
+            map_func(intervals.starts[i], intervals.ends[i], intervals.left_ramps[i], intervals.right_ramps[i], scale)
+            for i in range(len(intervals.starts))
+        ]
+        return [output_slice for output_slice, _ in mapped], [mask_1d for _, mask_1d in mapped]
 
     return map_op
 
@@ -312,25 +262,20 @@ def create_tiles_from_intervals_and_mappers(
     full_dim_masks_1d = []
     for axis_index in range(len(intervals.original_shape)):
         dimension_intervals = intervals.dimension_intervals[axis_index]
-        starts = dimension_intervals.starts
-        ends = dimension_intervals.ends
-        input_slices = [slice(s, e) for s, e in zip(starts, ends, strict=True)]
+        full_dim_input_slices.append(
+            [slice(s, e) for s, e in zip(dimension_intervals.starts, dimension_intervals.ends, strict=True)])
         output_slices, masks_1d = mappers[axis_index](dimension_intervals)
-        full_dim_input_slices.append(input_slices)
         full_dim_output_slices.append(output_slices)
         full_dim_masks_1d.append(masks_1d)
 
-    tiles = []
-    tile_in_coords = list(itertools.product(*full_dim_input_slices))
-    tile_out_coords = list(itertools.product(*full_dim_output_slices))
-    tile_mask_1ds = list(itertools.product(*full_dim_masks_1d))
-    for in_coord, out_coord, mask_1d in zip(tile_in_coords, tile_out_coords, tile_mask_1ds, strict=True):
-        tiles.append(Tile(
-            in_coords=in_coord,
-            out_coords=out_coord,
-            masks_1d=mask_1d,
-        ))
-    return tiles
+    return [
+        Tile(in_coords=in_coord, out_coords=out_coord, masks_1d=mask_1d) for in_coord, out_coord, mask_1d in zip(
+            itertools.product(*full_dim_input_slices),
+            itertools.product(*full_dim_output_slices),
+            itertools.product(*full_dim_masks_1d),
+            strict=True,
+        )
+    ]
 
 
 def create_tiles(
@@ -349,69 +294,52 @@ def create_tiles(
     return create_tiles_from_intervals_and_mappers(latent_intervals, mappers)
 
 
-# =============================================================================
-# Utility Functions
-# =============================================================================
-
-
 def patchify(x: torch.Tensor, patch_size_hw: int, patch_size_t: int = 1) -> torch.Tensor:
     """
-    Rearrange spatial dimensions into channels (space-to-depth).
-    
-    Args:
-        x: Input tensor (4D or 5D)
-        patch_size_hw: Spatial patch size for height and width.
-        patch_size_t: Temporal patch size. Default=1 (no temporal patching).
-    
+    Rearrange spatial dimensions into channels (space-to-depth), for a 4D (no temporal patching) or 5D input.
+
     For 5D: (B, C, F, H, W) -> (B, C*patch_size_hw^2*patch_size_t, F/patch_size_t, H/patch_size_hw, W/patch_size_hw)
     """
     if patch_size_hw == 1 and patch_size_t == 1:
         return x
     if x.dim() == 4:
-        x = rearrange(x, "b c (h q) (w r) -> b (c r q) h w", q=patch_size_hw, r=patch_size_hw)
-    elif x.dim() == 5:
-        x = rearrange(
-            x,
-            "b c (f p) (h q) (w r) -> b (c p r q) f h w",
-            p=patch_size_t,
-            q=patch_size_hw,
-            r=patch_size_hw,
-        )
-    else:
-        raise ValueError(f"Invalid input shape: {x.shape}")
-    return x
+        return rearrange(x, "b c (h q) (w r) -> b (c r q) h w", q=patch_size_hw, r=patch_size_hw)
+    if x.dim() == 5:
+        return rearrange(x,
+                         "b c (f p) (h q) (w r) -> b (c p r q) f h w",
+                         p=patch_size_t,
+                         q=patch_size_hw,
+                         r=patch_size_hw)
+    raise ValueError(f"Invalid input shape: {x.shape}")
 
 
 def unpatchify(x: torch.Tensor, patch_size_hw: int, patch_size_t: int = 1) -> torch.Tensor:
     """
-    Rearrange channels back into spatial dimensions (depth-to-space).
-    
-    Args:
-        x: Input tensor (4D or 5D)
-        patch_size_hw: Spatial patch size for height and width.
-        patch_size_t: Temporal patch size. Default=1 (no temporal expansion).
-    
+    Rearrange channels back into spatial dimensions (depth-to-space), the inverse of `patchify`.
+
     For 5D: (B, C*patch_size_hw^2*patch_size_t, F, H, W) -> (B, C, F*patch_size_t, H*patch_size_hw, W*patch_size_hw)
     """
     if patch_size_hw == 1 and patch_size_t == 1:
         return x
-
     if x.dim() == 4:
-        x = rearrange(x, "b (c r q) h w -> b c (h q) (w r)", q=patch_size_hw, r=patch_size_hw)
-    elif x.dim() == 5:
-        x = rearrange(
-            x,
-            "b (c p r q) f h w -> b c (f p) (h q) (w r)",
-            p=patch_size_t,
-            q=patch_size_hw,
-            r=patch_size_hw,
-        )
+        return rearrange(x, "b (c r q) h w -> b c (h q) (w r)", q=patch_size_hw, r=patch_size_hw)
+    if x.dim() == 5:
+        return rearrange(x,
+                         "b (c p r q) f h w -> b c (f p) (h q) (w r)",
+                         p=patch_size_t,
+                         q=patch_size_hw,
+                         r=patch_size_hw)
     return x
 
 
-# =============================================================================
-# Normalization Layers
-# =============================================================================
+def _space_to_depth(x: torch.Tensor, stride: Tuple[int, int, int]) -> torch.Tensor:
+    p1, p2, p3 = stride
+    return rearrange(x, "b c (d p1) (h p2) (w p3) -> b (c p1 p2 p3) d h w", p1=p1, p2=p2, p3=p3)
+
+
+def _depth_to_space(x: torch.Tensor, stride: Tuple[int, int, int]) -> torch.Tensor:
+    p1, p2, p3 = stride
+    return rearrange(x, "b (c p1 p2 p3) d h w -> b c (d p1) (h p2) (w p3)", p1=p1, p2=p2, p3=p3)
 
 
 class PixelNorm(nn.Module):
@@ -430,9 +358,11 @@ class PixelNorm(nn.Module):
         return x / torch.sqrt(mean_sq + self.eps)
 
 
-# =============================================================================
-# Per-Channel Statistics for Latent Normalization
-# =============================================================================
+def _add_norm(module: nn.Module, name: str, norm_layer: NormLayerType, channels: int, groups: int, eps: float) -> None:
+    if norm_layer == NormLayerType.GROUP_NORM:
+        setattr(module, name, nn.GroupNorm(num_groups=groups, num_channels=channels, eps=eps, affine=True))
+    elif norm_layer == NormLayerType.PIXEL_NORM:
+        setattr(module, name, PixelNorm())
 
 
 class PerChannelStatistics(nn.Module):
@@ -449,20 +379,17 @@ class PerChannelStatistics(nn.Module):
         self.register_buffer("mean-of-stds_over_std-of-means", torch.ones(latent_channels))
         self.register_buffer("channel", torch.arange(latent_channels, dtype=torch.float32))
 
+    def _mean_std(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        return (self.get_buffer("mean-of-means").view(1, -1, 1, 1, 1).to(x),
+                self.get_buffer("std-of-means").view(1, -1, 1, 1, 1).to(x))
+
     def un_normalize(self, x: torch.Tensor) -> torch.Tensor:
-        std = self.get_buffer("std-of-means").view(1, -1, 1, 1, 1).to(x)
-        mean = self.get_buffer("mean-of-means").view(1, -1, 1, 1, 1).to(x)
+        mean, std = self._mean_std(x)
         return x * std + mean
 
     def normalize(self, x: torch.Tensor) -> torch.Tensor:
-        std = self.get_buffer("std-of-means").view(1, -1, 1, 1, 1).to(x)
-        mean = self.get_buffer("mean-of-means").view(1, -1, 1, 1, 1).to(x)
+        mean, std = self._mean_std(x)
         return (x - mean) / std
-
-
-# =============================================================================
-# Causal 3D Convolution
-# =============================================================================
 
 
 class CausalConv3d(nn.Module):
@@ -486,37 +413,25 @@ class CausalConv3d(nn.Module):
         self.in_channels = in_channels
         self.out_channels = out_channels
 
-        kernel_size = (kernel_size, kernel_size, kernel_size)
-        self.time_kernel_size = kernel_size[0]
-
-        dilation = (dilation, 1, 1)
-
-        height_pad = kernel_size[1] // 2
-        width_pad = kernel_size[2] // 2
-        padding = (0, height_pad, width_pad)
-
+        self.time_kernel_size = kernel_size
         self.conv = nn.Conv3d(
             in_channels,
             out_channels,
-            kernel_size,
+            (kernel_size, kernel_size, kernel_size),
             stride=stride,
-            dilation=dilation,
-            padding=padding,
+            dilation=(dilation, 1, 1),
+            padding=(0, kernel_size // 2, kernel_size // 2),
             padding_mode=spatial_padding_mode.value,
             groups=groups,
             bias=bias,
         )
 
     def forward(self, x: torch.Tensor, causal: bool = True) -> torch.Tensor:
-        if causal:
-            first_frame_pad = x[:, :, :1, :, :].repeat((1, 1, self.time_kernel_size - 1, 1, 1))
-            x = torch.cat((first_frame_pad, x), dim=2)
-        else:
-            first_frame_pad = x[:, :, :1, :, :].repeat((1, 1, (self.time_kernel_size - 1) // 2, 1, 1))
-            last_frame_pad = x[:, :, -1:, :, :].repeat((1, 1, (self.time_kernel_size - 1) // 2, 1, 1))
-            x = torch.cat((first_frame_pad, x, last_frame_pad), dim=2)
-        x = self.conv(x)
-        return x
+        pad = self.time_kernel_size - 1 if causal else (self.time_kernel_size - 1) // 2
+        padded = [x[:, :, :1, :, :].repeat((1, 1, pad, 1, 1)), x]
+        if not causal:
+            padded.append(x[:, :, -1:, :, :].repeat((1, 1, pad, 1, 1)))
+        return self.conv(torch.cat(padded, dim=2))
 
     @property
     def weight(self) -> torch.Tensor:
@@ -537,43 +452,30 @@ def make_conv_nd(
     spatial_padding_mode: PaddingModeType = PaddingModeType.ZEROS,
 ) -> nn.Module:
     """Create a convolution layer (2D or 3D, causal or not)."""
-    if dims == 2:
-        return nn.Conv2d(
-            in_channels=in_channels,
-            out_channels=out_channels,
-            kernel_size=kernel_size,
-            stride=stride,
-            padding=padding,
-            dilation=dilation,
-            groups=groups,
-            bias=bias,
-            padding_mode=spatial_padding_mode.value,
-        )
-    elif dims == 3:
-        if causal:
-            return CausalConv3d(
-                in_channels=in_channels,
-                out_channels=out_channels,
-                kernel_size=kernel_size,
-                stride=stride,
-                dilation=dilation,
-                groups=groups,
-                bias=bias,
-                spatial_padding_mode=spatial_padding_mode,
-            )
-        return nn.Conv3d(
-            in_channels=in_channels,
-            out_channels=out_channels,
-            kernel_size=kernel_size,
-            stride=stride,
-            padding=padding,
-            dilation=dilation,
-            groups=groups,
-            bias=bias,
-            padding_mode=spatial_padding_mode.value,
-        )
-    else:
+    if dims not in (2, 3):
         raise ValueError(f"unsupported dimensions: {dims}")
+    if dims == 3 and causal:
+        return CausalConv3d(
+            in_channels=in_channels,
+            out_channels=out_channels,
+            kernel_size=kernel_size,
+            stride=stride,
+            dilation=dilation,
+            groups=groups,
+            bias=bias,
+            spatial_padding_mode=spatial_padding_mode,
+        )
+    return (nn.Conv2d if dims == 2 else nn.Conv3d)(
+        in_channels=in_channels,
+        out_channels=out_channels,
+        kernel_size=kernel_size,
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+        groups=groups,
+        bias=bias,
+        padding_mode=spatial_padding_mode.value,
+    )
 
 
 def make_linear_nd(
@@ -583,17 +485,13 @@ def make_linear_nd(
     bias: bool = True,
 ) -> nn.Module:
     """Create a 1x1 convolution (pointwise linear)."""
-    if dims == 2:
-        return nn.Conv2d(in_channels=in_channels, out_channels=out_channels, kernel_size=1, bias=bias)
-    elif dims == 3:
-        return nn.Conv3d(in_channels=in_channels, out_channels=out_channels, kernel_size=1, bias=bias)
-    else:
-        raise ValueError(f"unsupported dimensions: {dims}")
+    return make_conv_nd(dims, in_channels, out_channels, kernel_size=1, bias=bias)
 
 
-# =============================================================================
-# ResNet Blocks
-# =============================================================================
+def _ada_values(table: torch.Tensor, embed: torch.Tensor, x: torch.Tensor) -> Tuple[torch.Tensor, ...]:
+    """Shift/scale tensors for `x`: the rows of the learned `table` plus the matching parts of `embed`."""
+    table = table[None, ..., None, None, None].to(device=x.device, dtype=x.dtype)
+    return (table + embed.reshape(x.shape[0], table.shape[1], -1, *embed.shape[-3:])).unbind(dim=1)
 
 
 class ResnetBlock3D(nn.Module):
@@ -618,56 +516,32 @@ class ResnetBlock3D(nn.Module):
         self.out_channels = out_channels
         self.inject_noise = inject_noise
 
-        if norm_layer == NormLayerType.GROUP_NORM:
-            self.norm1 = nn.GroupNorm(num_groups=groups, num_channels=in_channels, eps=eps, affine=True)
-        elif norm_layer == NormLayerType.PIXEL_NORM:
-            self.norm1 = PixelNorm()
+        make_conv = partial(make_conv_nd,
+                            dims,
+                            kernel_size=3,
+                            stride=1,
+                            padding=1,
+                            causal=True,
+                            spatial_padding_mode=spatial_padding_mode)
 
+        _add_norm(self, "norm1", norm_layer, in_channels, groups, eps)
         self.non_linearity = nn.SiLU()
-
-        self.conv1 = make_conv_nd(
-            dims,
-            in_channels,
-            out_channels,
-            kernel_size=3,
-            stride=1,
-            padding=1,
-            causal=True,
-            spatial_padding_mode=spatial_padding_mode,
-        )
-
+        self.conv1 = make_conv(in_channels=in_channels, out_channels=out_channels)
         if inject_noise:
             self.per_channel_scale1 = nn.Parameter(torch.zeros((in_channels, 1, 1)))
 
-        if norm_layer == NormLayerType.GROUP_NORM:
-            self.norm2 = nn.GroupNorm(num_groups=groups, num_channels=out_channels, eps=eps, affine=True)
-        elif norm_layer == NormLayerType.PIXEL_NORM:
-            self.norm2 = PixelNorm()
-
+        _add_norm(self, "norm2", norm_layer, out_channels, groups, eps)
         self.dropout = nn.Dropout(dropout)
-
-        self.conv2 = make_conv_nd(
-            dims,
-            out_channels,
-            out_channels,
-            kernel_size=3,
-            stride=1,
-            padding=1,
-            causal=True,
-            spatial_padding_mode=spatial_padding_mode,
-        )
-
+        self.conv2 = make_conv(in_channels=out_channels, out_channels=out_channels)
         if inject_noise:
             self.per_channel_scale2 = nn.Parameter(torch.zeros((in_channels, 1, 1)))
 
         self.conv_shortcut = (make_linear_nd(dims=dims, in_channels=in_channels, out_channels=out_channels)
                               if in_channels != out_channels else nn.Identity())
-
         self.norm3 = (nn.GroupNorm(num_groups=1, num_channels=in_channels, eps=eps, affine=True)
                       if in_channels != out_channels else nn.Identity())
 
         self.timestep_conditioning = timestep_conditioning
-
         if timestep_conditioning:
             self.scale_shift_table = nn.Parameter(torch.randn(4, in_channels) / in_channels**0.5)
 
@@ -677,14 +551,12 @@ class ResnetBlock3D(nn.Module):
         per_channel_scale: torch.Tensor,
         generator: torch.Generator | None = None,
     ) -> torch.Tensor:
-        spatial_shape = hidden_states.shape[-2:]
-        device = hidden_states.device
-        dtype = hidden_states.dtype
-
-        spatial_noise = torch.randn(spatial_shape, device=device, dtype=dtype, generator=generator)[None]
-        scaled_noise = (spatial_noise * per_channel_scale)[None, :, None, ...]
-        hidden_states = hidden_states + scaled_noise
-        return hidden_states
+        per_channel_scale = per_channel_scale.to(device=hidden_states.device, dtype=hidden_states.dtype)
+        spatial_noise = torch.randn(hidden_states.shape[-2:],
+                                    device=hidden_states.device,
+                                    dtype=hidden_states.dtype,
+                                    generator=generator)[None]
+        return hidden_states + (spatial_noise * per_channel_scale)[None, :, None, ...]
 
     def forward(
         self,
@@ -693,55 +565,29 @@ class ResnetBlock3D(nn.Module):
         timestep: torch.Tensor | None = None,
         generator: torch.Generator | None = None,
     ) -> torch.Tensor:
-        hidden_states = input_tensor
-        batch_size = hidden_states.shape[0]
-
-        hidden_states = self.norm1(hidden_states)
+        hidden_states = self.norm1(input_tensor)
         if self.timestep_conditioning:
             if timestep is None:
                 raise ValueError("'timestep' must be provided when 'timestep_conditioning' is True")
-            ada_values = self.scale_shift_table[None, ..., None, None, None].to(
-                device=hidden_states.device, dtype=hidden_states.dtype) + timestep.reshape(
-                    batch_size,
-                    4,
-                    -1,
-                    timestep.shape[-3],
-                    timestep.shape[-2],
-                    timestep.shape[-1],
-                )
-            shift1, scale1, shift2, scale2 = ada_values.unbind(dim=1)
+            shift1, scale1, shift2, scale2 = _ada_values(self.scale_shift_table, timestep, hidden_states)
             hidden_states = hidden_states * (1 + scale1) + shift1
 
         hidden_states = self.non_linearity(hidden_states)
         hidden_states = self.conv1(hidden_states, causal=causal)
-
         if self.inject_noise:
-            hidden_states = self._feed_spatial_noise(
-                hidden_states,
-                self.per_channel_scale1.to(device=hidden_states.device, dtype=hidden_states.dtype),
-                generator=generator,
-            )
+            hidden_states = self._feed_spatial_noise(hidden_states, self.per_channel_scale1, generator=generator)
 
         hidden_states = self.norm2(hidden_states)
-
         if self.timestep_conditioning:
             hidden_states = hidden_states * (1 + scale2) + shift2
 
         hidden_states = self.non_linearity(hidden_states)
         hidden_states = self.dropout(hidden_states)
         hidden_states = self.conv2(hidden_states, causal=causal)
-
         if self.inject_noise:
-            hidden_states = self._feed_spatial_noise(
-                hidden_states,
-                self.per_channel_scale2.to(device=hidden_states.device, dtype=hidden_states.dtype),
-                generator=generator,
-            )
+            hidden_states = self._feed_spatial_noise(hidden_states, self.per_channel_scale2, generator=generator)
 
-        input_tensor = self.norm3(input_tensor)
-        input_tensor = self.conv_shortcut(input_tensor)
-        output_tensor = input_tensor + hidden_states
-        return output_tensor
+        return self.conv_shortcut(self.norm3(input_tensor)) + hidden_states
 
 
 class UNetMidBlock3D(nn.Module):
@@ -796,27 +642,12 @@ class UNetMidBlock3D(nn.Module):
         if self.timestep_conditioning:
             if timestep is None:
                 raise ValueError("'timestep' must be provided when 'timestep_conditioning' is True")
-            batch_size = hidden_states.shape[0]
-            timestep_embed = self.time_embedder(
-                timestep=timestep.flatten(),
-                hidden_dtype=hidden_states.dtype,
-            )
-            timestep_embed = timestep_embed.view(batch_size, timestep_embed.shape[-1], 1, 1, 1)
+            timestep_embed = self.time_embedder(timestep=timestep.flatten(), hidden_dtype=hidden_states.dtype)
+            timestep_embed = timestep_embed.view(hidden_states.shape[0], timestep_embed.shape[-1], 1, 1, 1)
 
         for resnet in self.res_blocks:
-            hidden_states = resnet(
-                hidden_states,
-                causal=causal,
-                timestep=timestep_embed,
-                generator=generator,
-            )
-
+            hidden_states = resnet(hidden_states, causal=causal, timestep=timestep_embed, generator=generator)
         return hidden_states
-
-
-# =============================================================================
-# Timestep Embedding (simplified version for decoder conditioning)
-# =============================================================================
 
 
 class PixArtAlphaCombinedTimestepSizeEmbeddings(nn.Module):
@@ -828,9 +659,7 @@ class PixArtAlphaCombinedTimestepSizeEmbeddings(nn.Module):
         self.timestep_embedder = TimestepEmbedding(in_channels=256, time_embed_dim=embedding_dim)
 
     def forward(self, timestep: torch.Tensor, hidden_dtype: torch.dtype) -> torch.Tensor:
-        timesteps_proj = self.time_proj(timestep)
-        timesteps_emb = self.timestep_embedder(timesteps_proj.to(dtype=hidden_dtype))
-        return timesteps_emb
+        return self.timestep_embedder(self.time_proj(timestep).to(dtype=hidden_dtype))
 
 
 class Timesteps(nn.Module):
@@ -846,12 +675,9 @@ class Timesteps(nn.Module):
         half_dim = self.num_channels // 2
         exponent = -math.log(10000) * torch.arange(start=0, end=half_dim, dtype=torch.float32, device=timesteps.device)
         exponent = exponent / (half_dim - self.downscale_freq_shift)
-        emb = torch.exp(exponent)
-        emb = timesteps[:, None].float() * emb[None, :]
-        emb = torch.cat([torch.sin(emb), torch.cos(emb)], dim=-1)
-        if self.flip_sin_to_cos:
-            emb = torch.cat([emb[:, half_dim:], emb[:, :half_dim]], dim=-1)
-        return emb
+        emb = timesteps[:, None].float() * torch.exp(exponent)[None, :]
+        sin, cos = torch.sin(emb), torch.cos(emb)
+        return torch.cat([cos, sin] if self.flip_sin_to_cos else [sin, cos], dim=-1)
 
 
 class TimestepEmbedding(nn.Module):
@@ -864,15 +690,7 @@ class TimestepEmbedding(nn.Module):
         self.linear_2 = nn.Linear(time_embed_dim, time_embed_dim)
 
     def forward(self, sample: torch.Tensor) -> torch.Tensor:
-        sample = self.linear_1(sample)
-        sample = self.act(sample)
-        sample = self.linear_2(sample)
-        return sample
-
-
-# =============================================================================
-# Sampling Blocks (Downsampling / Upsampling)
-# =============================================================================
+        return self.linear_2(self.act(self.linear_1(sample)))
 
 
 class SpaceToDepthDownsample(nn.Module):
@@ -903,27 +721,8 @@ class SpaceToDepthDownsample(nn.Module):
         if self.stride[0] == 2:
             x = torch.cat([x[:, :, :1, :, :], x], dim=2)
 
-        x_in = rearrange(
-            x,
-            "b c (d p1) (h p2) (w p3) -> b (c p1 p2 p3) d h w",
-            p1=self.stride[0],
-            p2=self.stride[1],
-            p3=self.stride[2],
-        )
-        x_in = rearrange(x_in, "b (c g) d h w -> b c g d h w", g=self.group_size)
-        x_in = x_in.mean(dim=2)
-
-        x = self.conv(x, causal=causal)
-        x = rearrange(
-            x,
-            "b c (d p1) (h p2) (w p3) -> b (c p1 p2 p3) d h w",
-            p1=self.stride[0],
-            p2=self.stride[1],
-            p3=self.stride[2],
-        )
-
-        x = x + x_in
-        return x
+        x_in = rearrange(_space_to_depth(x, self.stride), "b (c g) d h w -> b c g d h w", g=self.group_size).mean(dim=2)
+        return _space_to_depth(self.conv(x, causal=causal), self.stride) + x_in
 
 
 class DepthToSpaceUpsample(nn.Module):
@@ -954,37 +753,16 @@ class DepthToSpaceUpsample(nn.Module):
         self.out_channels_reduction_factor = out_channels_reduction_factor
 
     def forward(self, x: torch.Tensor, causal: bool = True) -> torch.Tensor:
+        # Temporal upsampling doubles the first causal frame, so its first copy is dropped.
+        start = 1 if self.stride[0] == 2 else 0
         if self.residual:
-            x_in = rearrange(
-                x,
-                "b (c p1 p2 p3) d h w -> b c (d p1) (h p2) (w p3)",
-                p1=self.stride[0],
-                p2=self.stride[1],
-                p3=self.stride[2],
-            )
             num_repeat = math.prod(self.stride) // self.out_channels_reduction_factor
-            x_in = x_in.repeat(1, num_repeat, 1, 1, 1)
-            if self.stride[0] == 2:
-                x_in = x_in[:, :, 1:, :, :]
-
-        x = self.conv(x, causal=causal)
-        x = rearrange(
-            x,
-            "b (c p1 p2 p3) d h w -> b c (d p1) (h p2) (w p3)",
-            p1=self.stride[0],
-            p2=self.stride[1],
-            p3=self.stride[2],
-        )
-        if self.stride[0] == 2:
-            x = x[:, :, 1:, :, :]
-        if self.residual:
-            x = x + x_in
-        return x
+            x_in = _depth_to_space(x, self.stride).repeat(1, num_repeat, 1, 1, 1)[:, :, start:, :, :]
+        x = _depth_to_space(self.conv(x, causal=causal), self.stride)[:, :, start:, :, :]
+        return x + x_in if self.residual else x
 
 
-# =============================================================================
-# Block Factory Functions
-# =============================================================================
+_BLOCK_STRIDES = {"compress_time": (2, 1, 1), "compress_space": (1, 2, 2), "compress_all": (2, 2, 2)}
 
 
 def _make_encoder_block(
@@ -997,97 +775,31 @@ def _make_encoder_block(
     spatial_padding_mode: PaddingModeType,
 ) -> Tuple[nn.Module, int]:
     """Create an encoder block based on the block name and config."""
+    common = dict(dims=convolution_dimensions, in_channels=in_channels, spatial_padding_mode=spatial_padding_mode)
     out_channels = in_channels
 
     if block_name == "res_x":
-        block = UNetMidBlock3D(
-            dims=convolution_dimensions,
-            in_channels=in_channels,
-            num_layers=block_config["num_layers"],
-            resnet_eps=1e-6,
-            resnet_groups=norm_num_groups,
-            norm_layer=norm_layer,
-            spatial_padding_mode=spatial_padding_mode,
-        )
+        block = UNetMidBlock3D(num_layers=block_config["num_layers"],
+                               resnet_eps=1e-6,
+                               resnet_groups=norm_num_groups,
+                               norm_layer=norm_layer,
+                               **common)
     elif block_name == "res_x_y":
         out_channels = in_channels * block_config.get("multiplier", 2)
-        block = ResnetBlock3D(
-            dims=convolution_dimensions,
-            in_channels=in_channels,
-            out_channels=out_channels,
-            eps=1e-6,
-            groups=norm_num_groups,
-            norm_layer=norm_layer,
-            spatial_padding_mode=spatial_padding_mode,
-        )
-    elif block_name == "compress_time":
-        block = make_conv_nd(
-            dims=convolution_dimensions,
-            in_channels=in_channels,
-            out_channels=out_channels,
-            kernel_size=3,
-            stride=(2, 1, 1),
-            causal=True,
-            spatial_padding_mode=spatial_padding_mode,
-        )
-    elif block_name == "compress_space":
-        block = make_conv_nd(
-            dims=convolution_dimensions,
-            in_channels=in_channels,
-            out_channels=out_channels,
-            kernel_size=3,
-            stride=(1, 2, 2),
-            causal=True,
-            spatial_padding_mode=spatial_padding_mode,
-        )
-    elif block_name == "compress_all":
-        block = make_conv_nd(
-            dims=convolution_dimensions,
-            in_channels=in_channels,
-            out_channels=out_channels,
-            kernel_size=3,
-            stride=(2, 2, 2),
-            causal=True,
-            spatial_padding_mode=spatial_padding_mode,
-        )
-    elif block_name == "compress_all_x_y":
+        block = ResnetBlock3D(out_channels=out_channels,
+                              eps=1e-6,
+                              groups=norm_num_groups,
+                              norm_layer=norm_layer,
+                              **common)
+    elif block_name in _BLOCK_STRIDES or block_name == "compress_all_x_y":
+        if block_name == "compress_all_x_y":
+            out_channels = in_channels * block_config.get("multiplier", 2)
+        stride = _BLOCK_STRIDES[block_name.removesuffix("_x_y")]
+        block = make_conv_nd(out_channels=out_channels, kernel_size=3, stride=stride, causal=True, **common)
+    elif block_name in ("compress_all_res", "compress_space_res", "compress_time_res"):
         out_channels = in_channels * block_config.get("multiplier", 2)
-        block = make_conv_nd(
-            dims=convolution_dimensions,
-            in_channels=in_channels,
-            out_channels=out_channels,
-            kernel_size=3,
-            stride=(2, 2, 2),
-            causal=True,
-            spatial_padding_mode=spatial_padding_mode,
-        )
-    elif block_name == "compress_all_res":
-        out_channels = in_channels * block_config.get("multiplier", 2)
-        block = SpaceToDepthDownsample(
-            dims=convolution_dimensions,
-            in_channels=in_channels,
-            out_channels=out_channels,
-            stride=(2, 2, 2),
-            spatial_padding_mode=spatial_padding_mode,
-        )
-    elif block_name == "compress_space_res":
-        out_channels = in_channels * block_config.get("multiplier", 2)
-        block = SpaceToDepthDownsample(
-            dims=convolution_dimensions,
-            in_channels=in_channels,
-            out_channels=out_channels,
-            stride=(1, 2, 2),
-            spatial_padding_mode=spatial_padding_mode,
-        )
-    elif block_name == "compress_time_res":
-        out_channels = in_channels * block_config.get("multiplier", 2)
-        block = SpaceToDepthDownsample(
-            dims=convolution_dimensions,
-            in_channels=in_channels,
-            out_channels=out_channels,
-            stride=(2, 1, 1),
-            spatial_padding_mode=spatial_padding_mode,
-        )
+        stride = _BLOCK_STRIDES[block_name.removesuffix("_res")]
+        block = SpaceToDepthDownsample(out_channels=out_channels, stride=stride, **common)
     else:
         raise ValueError(f"unknown block: {block_name}")
 
@@ -1105,82 +817,45 @@ def _make_decoder_block(
     spatial_padding_mode: PaddingModeType,
 ) -> Tuple[nn.Module, int]:
     """Create a decoder block based on the block name and config."""
+    common = dict(dims=convolution_dimensions, in_channels=in_channels, spatial_padding_mode=spatial_padding_mode)
     out_channels = in_channels
 
-    if block_name == "res_x":
+    if block_name in ("res_x", "attn_res_x"):
         block = UNetMidBlock3D(
-            dims=convolution_dimensions,
-            in_channels=in_channels,
             num_layers=block_config["num_layers"],
             resnet_eps=1e-6,
             resnet_groups=norm_num_groups,
             norm_layer=norm_layer,
             inject_noise=block_config.get("inject_noise", False),
             timestep_conditioning=timestep_conditioning,
-            spatial_padding_mode=spatial_padding_mode,
-        )
-    elif block_name == "attn_res_x":
-        block = UNetMidBlock3D(
-            dims=convolution_dimensions,
-            in_channels=in_channels,
-            num_layers=block_config["num_layers"],
-            resnet_groups=norm_num_groups,
-            norm_layer=norm_layer,
-            inject_noise=block_config.get("inject_noise", False),
-            timestep_conditioning=timestep_conditioning,
-            attention_head_dim=block_config["attention_head_dim"],
-            spatial_padding_mode=spatial_padding_mode,
+            attention_head_dim=block_config["attention_head_dim"] if block_name == "attn_res_x" else None,
+            **common,
         )
     elif block_name == "res_x_y":
         out_channels = in_channels // block_config.get("multiplier", 2)
         block = ResnetBlock3D(
-            dims=convolution_dimensions,
-            in_channels=in_channels,
             out_channels=out_channels,
             eps=1e-6,
             groups=norm_num_groups,
             norm_layer=norm_layer,
             inject_noise=block_config.get("inject_noise", False),
             timestep_conditioning=False,
-            spatial_padding_mode=spatial_padding_mode,
+            **common,
         )
-    elif block_name == "compress_time":
-        out_channels = in_channels // block_config.get("multiplier", 1)
+    elif block_name in _BLOCK_STRIDES:
+        multiplier = block_config.get("multiplier", 1)
+        out_channels = in_channels // multiplier
         block = DepthToSpaceUpsample(
-            dims=convolution_dimensions,
-            in_channels=in_channels,
-            stride=(2, 1, 1),
-            out_channels_reduction_factor=block_config.get("multiplier", 1),
-            spatial_padding_mode=spatial_padding_mode,
-        )
-    elif block_name == "compress_space":
-        out_channels = in_channels // block_config.get("multiplier", 1)
-        block = DepthToSpaceUpsample(
-            dims=convolution_dimensions,
-            in_channels=in_channels,
-            stride=(1, 2, 2),
-            out_channels_reduction_factor=block_config.get("multiplier", 1),
-            spatial_padding_mode=spatial_padding_mode,
-        )
-    elif block_name == "compress_all":
-        out_channels = in_channels // block_config.get("multiplier", 1)
-        block = DepthToSpaceUpsample(
-            dims=convolution_dimensions,
-            in_channels=in_channels,
-            stride=(2, 2, 2),
-            residual=block_config.get("residual", False),
-            out_channels_reduction_factor=block_config.get("multiplier", 1),
-            spatial_padding_mode=spatial_padding_mode,
+            stride=_BLOCK_STRIDES[block_name],
+            # Only compress_all has a residual path
+            residual=block_name == "compress_all" and block_config.get("residual", False),
+            out_channels_reduction_factor=multiplier,
+            **common,
         )
     else:
         raise ValueError(f"unknown layer: {block_name}")
 
     return block, out_channels
-
-
-# =============================================================================
-# Video Encoder
-# =============================================================================
 
 
 class VideoEncoder(nn.Module):
@@ -1211,42 +886,30 @@ class VideoEncoder(nn.Module):
 
         self.per_channel_statistics = PerChannelStatistics(latent_channels=out_channels)
 
-        in_channels = in_channels * patch_size**2
+        make_conv = partial(make_conv_nd,
+                            convolution_dimensions,
+                            kernel_size=3,
+                            stride=1,
+                            padding=1,
+                            causal=True,
+                            spatial_padding_mode=encoder_spatial_padding_mode)
         feature_channels = out_channels
-
-        self.conv_in = make_conv_nd(
-            dims=convolution_dimensions,
-            in_channels=in_channels,
-            out_channels=feature_channels,
-            kernel_size=3,
-            stride=1,
-            padding=1,
-            causal=True,
-            spatial_padding_mode=encoder_spatial_padding_mode,
-        )
+        self.conv_in = make_conv(in_channels=in_channels * patch_size**2, out_channels=feature_channels)
 
         self.down_blocks = nn.ModuleList([])
-
         for block_name, block_params in encoder_blocks:
-            block_config = {"num_layers": block_params} if isinstance(block_params, int) else block_params
-
             block, feature_channels = _make_encoder_block(
                 block_name=block_name,
-                block_config=block_config,
+                block_config={"num_layers": block_params} if isinstance(block_params, int) else block_params,
                 in_channels=feature_channels,
                 convolution_dimensions=convolution_dimensions,
                 norm_layer=norm_layer,
                 norm_num_groups=self._norm_num_groups,
                 spatial_padding_mode=encoder_spatial_padding_mode,
             )
-
             self.down_blocks.append(block)
 
-        if norm_layer == NormLayerType.GROUP_NORM:
-            self.conv_norm_out = nn.GroupNorm(num_channels=feature_channels, num_groups=self._norm_num_groups, eps=1e-6)
-        elif norm_layer == NormLayerType.PIXEL_NORM:
-            self.conv_norm_out = PixelNorm()
-
+        _add_norm(self, "conv_norm_out", norm_layer, feature_channels, self._norm_num_groups, 1e-6)
         self.conv_act = nn.SiLU()
 
         conv_out_channels = out_channels
@@ -1256,16 +919,7 @@ class VideoEncoder(nn.Module):
             conv_out_channels += 1
         elif latent_log_var != LogVarianceType.NONE:
             raise ValueError(f"Invalid latent_log_var: {latent_log_var}")
-
-        self.conv_out = make_conv_nd(
-            dims=convolution_dimensions,
-            in_channels=feature_channels,
-            out_channels=conv_out_channels,
-            kernel_size=3,
-            padding=1,
-            causal=True,
-            spatial_padding_mode=encoder_spatial_padding_mode,
-        )
+        self.conv_out = make_conv(in_channels=feature_channels, out_channels=conv_out_channels)
 
     def forward(self, sample: torch.Tensor) -> torch.Tensor:
         frames_count = sample.shape[2]
@@ -1273,12 +927,9 @@ class VideoEncoder(nn.Module):
             raise ValueError("Invalid number of frames: Encode input must have 1 + 8 * x frames "
                              "(e.g., 1, 9, 17, ...). Please check your input.")
 
-        sample = patchify(sample, patch_size_hw=self.patch_size, patch_size_t=1)
-        sample = self.conv_in(sample)
-
+        sample = self.conv_in(patchify(sample, patch_size_hw=self.patch_size, patch_size_t=1))
         for down_block in self.down_blocks:
             sample = down_block(sample)
-
         sample = self.conv_norm_out(sample)
         sample = self.conv_act(sample)
         sample = self.conv_out(sample)
@@ -1287,26 +938,15 @@ class VideoEncoder(nn.Module):
             if sample.shape[1] < 2:
                 raise ValueError(f"Invalid channel count for UNIFORM mode: expected at least 2, got {sample.shape[1]}")
             means = sample[:, :-1, ...]
-            logvar = sample[:, -1:, ...]
-            num_channels = means.shape[1]
-            repeat_shape = [1, num_channels] + [1] * (sample.ndim - 2)
-            repeated_logvar = logvar.repeat(*repeat_shape)
-            sample = torch.cat([means, repeated_logvar], dim=1)
+            repeat_shape = [1, means.shape[1]] + [1] * (sample.ndim - 2)
+            sample = torch.cat([means, sample[:, -1:, ...].repeat(*repeat_shape)], dim=1)
         elif self.latent_log_var == LogVarianceType.CONSTANT:
-            sample = sample[:, :-1, ...]
+            means = sample[:, :-1, ...]
             approx_ln_0 = -30
-            sample = torch.cat(
-                [sample, torch.ones_like(sample, device=sample.device) * approx_ln_0],
-                dim=1,
-            )
+            sample = torch.cat([means, torch.full_like(means, approx_ln_0)], dim=1)
 
         means, _ = torch.chunk(sample, 2, dim=1)
         return self.per_channel_statistics.normalize(means)
-
-
-# =============================================================================
-# Video Decoder
-# =============================================================================
 
 
 class VideoDecoder(nn.Module):
@@ -1332,7 +972,6 @@ class VideoDecoder(nn.Module):
         super().__init__()
 
         self.patch_size = patch_size
-        out_channels = out_channels * patch_size**2
         self.causal = causal
         self.timestep_conditioning = timestep_conditioning
         self._norm_num_groups = self._DEFAULT_NORM_NUM_GROUPS
@@ -1342,37 +981,27 @@ class VideoDecoder(nn.Module):
         self.decode_noise_scale = 0.025
         self.decode_timestep = 0.05
 
+        make_conv = partial(make_conv_nd,
+                            convolution_dimensions,
+                            kernel_size=3,
+                            stride=1,
+                            padding=1,
+                            causal=True,
+                            spatial_padding_mode=decoder_spatial_padding_mode)
         feature_channels = base_channels
-        for block_name, block_params in list(reversed(decoder_blocks)):
+        for block_name, block_params in decoder_blocks:
             block_config = block_params if isinstance(block_params, dict) else {}
             if block_name == "res_x_y":
                 feature_channels = feature_channels * block_config.get("multiplier", 2)
-            if block_name == "compress_all":
+            elif block_name in _BLOCK_STRIDES:
                 feature_channels = feature_channels * block_config.get("multiplier", 1)
-            if block_name == "compress_space":
-                feature_channels = feature_channels * block_config.get("multiplier", 1)
-            if block_name == "compress_time":
-                feature_channels = feature_channels * block_config.get("multiplier", 1)
-
-        self.conv_in = make_conv_nd(
-            dims=convolution_dimensions,
-            in_channels=in_channels,
-            out_channels=feature_channels,
-            kernel_size=3,
-            stride=1,
-            padding=1,
-            causal=True,
-            spatial_padding_mode=decoder_spatial_padding_mode,
-        )
+        self.conv_in = make_conv(in_channels=in_channels, out_channels=feature_channels)
 
         self.up_blocks = nn.ModuleList([])
-
-        for block_name, block_params in list(reversed(decoder_blocks)):
-            block_config = {"num_layers": block_params} if isinstance(block_params, int) else block_params
-
+        for block_name, block_params in reversed(decoder_blocks):
             block, feature_channels = _make_decoder_block(
                 block_name=block_name,
-                block_config=block_config,
+                block_config={"num_layers": block_params} if isinstance(block_params, int) else block_params,
                 in_channels=feature_channels,
                 convolution_dimensions=convolution_dimensions,
                 norm_layer=norm_layer,
@@ -1380,24 +1009,11 @@ class VideoDecoder(nn.Module):
                 norm_num_groups=self._norm_num_groups,
                 spatial_padding_mode=decoder_spatial_padding_mode,
             )
-
             self.up_blocks.append(block)
 
-        if norm_layer == NormLayerType.GROUP_NORM:
-            self.conv_norm_out = nn.GroupNorm(num_channels=feature_channels, num_groups=self._norm_num_groups, eps=1e-6)
-        elif norm_layer == NormLayerType.PIXEL_NORM:
-            self.conv_norm_out = PixelNorm()
-
+        _add_norm(self, "conv_norm_out", norm_layer, feature_channels, self._norm_num_groups, 1e-6)
         self.conv_act = nn.SiLU()
-        self.conv_out = make_conv_nd(
-            dims=convolution_dimensions,
-            in_channels=feature_channels,
-            out_channels=out_channels,
-            kernel_size=3,
-            padding=1,
-            causal=True,
-            spatial_padding_mode=decoder_spatial_padding_mode,
-        )
+        self.conv_out = make_conv(in_channels=feature_channels, out_channels=out_channels * patch_size**2)
 
         if timestep_conditioning:
             self.timestep_scale_multiplier = nn.Parameter(torch.tensor(1000.0))
@@ -1414,13 +1030,8 @@ class VideoDecoder(nn.Module):
         batch_size = sample.shape[0]
 
         if self.timestep_conditioning:
-            noise = (torch.randn(
-                sample.size(),
-                generator=generator,
-                dtype=sample.dtype,
-                device=sample.device,
-            ) * self.decode_noise_scale)
-            sample = noise + (1.0 - self.decode_noise_scale) * sample
+            noise = torch.randn(sample.size(), generator=generator, dtype=sample.dtype, device=sample.device)
+            sample = noise * self.decode_noise_scale + (1.0 - self.decode_noise_scale) * sample
 
         sample = self.per_channel_statistics.un_normalize(sample)
 
@@ -1429,20 +1040,12 @@ class VideoDecoder(nn.Module):
 
         sample = self.conv_in(sample, causal=self.causal)
 
-        scaled_timestep = None
-        if self.timestep_conditioning:
-            if timestep is None:
-                raise ValueError("'timestep' must be provided when 'timestep_conditioning' is True")
-            scaled_timestep = timestep * self.timestep_scale_multiplier.to(sample)
+        # After conv_in, whose output has another dtype under autocast
+        scaled_timestep = timestep * self.timestep_scale_multiplier.to(sample) if self.timestep_conditioning else None
 
         for up_block in self.up_blocks:
             if isinstance(up_block, UNetMidBlock3D):
-                block_kwargs = {
-                    "causal": self.causal,
-                    "timestep": scaled_timestep if self.timestep_conditioning else None,
-                    "generator": generator,
-                }
-                sample = up_block(sample, **block_kwargs)
+                sample = up_block(sample, causal=self.causal, timestep=scaled_timestep, generator=generator)
             elif isinstance(up_block, ResnetBlock3D):
                 sample = up_block(sample, causal=self.causal, generator=generator)
             else:
@@ -1451,33 +1054,14 @@ class VideoDecoder(nn.Module):
         sample = self.conv_norm_out(sample)
 
         if self.timestep_conditioning:
-            embedded_timestep = self.last_time_embedder(
-                timestep=scaled_timestep.flatten(),
-                hidden_dtype=sample.dtype,
-            )
-            embedded_timestep = embedded_timestep.view(batch_size, embedded_timestep.shape[-1], 1, 1, 1)
-            ada_values = self.last_scale_shift_table[None, ..., None, None, None].to(
-                device=sample.device, dtype=sample.dtype) + embedded_timestep.reshape(
-                    batch_size,
-                    2,
-                    -1,
-                    embedded_timestep.shape[-3],
-                    embedded_timestep.shape[-2],
-                    embedded_timestep.shape[-1],
-                )
-            shift, scale = ada_values.unbind(dim=1)
+            embed = self.last_time_embedder(timestep=scaled_timestep.flatten(), hidden_dtype=sample.dtype)
+            embed = embed.view(batch_size, embed.shape[-1], 1, 1, 1)
+            shift, scale = _ada_values(self.last_scale_shift_table, embed, sample)
             sample = sample * (1 + scale) + shift
 
         sample = self.conv_act(sample)
         sample = self.conv_out(sample, causal=self.causal)
-        sample = unpatchify(sample, patch_size_hw=self.patch_size, patch_size_t=1)
-
-        return sample
-
-
-# =============================================================================
-# Configurators (for loading from config dict)
-# =============================================================================
+        return unpatchify(sample, patch_size_hw=self.patch_size, patch_size_t=1)
 
 
 class VideoEncoderConfigurator:
@@ -1486,24 +1070,15 @@ class VideoEncoderConfigurator:
     @classmethod
     def from_config(cls, config: dict) -> VideoEncoder:
         config = config.get("vae", config)
-        convolution_dimensions = config.get("dims", 3)
-        in_channels = config.get("in_channels", 3)
-        latent_channels = config.get("latent_channels", 128)
-        encoder_spatial_padding_mode = PaddingModeType(config.get("encoder_spatial_padding_mode", "zeros"))
-        encoder_blocks = config.get("encoder_blocks", [])
-        patch_size = config.get("patch_size", 4)
-        norm_layer_str = config.get("norm_layer", "pixel_norm")
-        latent_log_var_str = config.get("latent_log_var", "uniform")
-
         return VideoEncoder(
-            convolution_dimensions=convolution_dimensions,
-            in_channels=in_channels,
-            out_channels=latent_channels,
-            encoder_blocks=encoder_blocks,
-            patch_size=patch_size,
-            norm_layer=NormLayerType(norm_layer_str),
-            latent_log_var=LogVarianceType(latent_log_var_str),
-            encoder_spatial_padding_mode=encoder_spatial_padding_mode,
+            convolution_dimensions=config.get("dims", 3),
+            in_channels=config.get("in_channels", 3),
+            out_channels=config.get("latent_channels", 128),
+            encoder_spatial_padding_mode=PaddingModeType(config.get("encoder_spatial_padding_mode", "zeros")),
+            encoder_blocks=config.get("encoder_blocks", []),
+            patch_size=config.get("patch_size", 4),
+            norm_layer=NormLayerType(config.get("norm_layer", "pixel_norm")),
+            latent_log_var=LogVarianceType(config.get("latent_log_var", "uniform")),
         )
 
 
@@ -1513,34 +1088,18 @@ class VideoDecoderConfigurator:
     @classmethod
     def from_config(cls, config: dict) -> VideoDecoder:
         config = config.get("vae", config)
-        convolution_dimensions = config.get("dims", 3)
-        latent_channels = config.get("latent_channels", 128)
-        decoder_spatial_padding_mode = PaddingModeType(config.get("decoder_spatial_padding_mode", "reflect"))
-        out_channels = config.get("out_channels", 3)
-        decoder_blocks = config.get("decoder_blocks", [])
-        patch_size = config.get("patch_size", 4)
-        norm_layer_str = config.get("norm_layer", "pixel_norm")
-        causal = config.get("causal_decoder", False)
-        timestep_conditioning = config.get("timestep_conditioning", True)
-        base_channels = config.get("decoder_base_channels", 128)
-
         return VideoDecoder(
-            convolution_dimensions=convolution_dimensions,
-            in_channels=latent_channels,
-            out_channels=out_channels,
-            decoder_blocks=decoder_blocks,
-            patch_size=patch_size,
-            norm_layer=NormLayerType(norm_layer_str),
-            causal=causal,
-            timestep_conditioning=timestep_conditioning,
-            decoder_spatial_padding_mode=decoder_spatial_padding_mode,
-            base_channels=base_channels,
+            convolution_dimensions=config.get("dims", 3),
+            in_channels=config.get("latent_channels", 128),
+            decoder_spatial_padding_mode=PaddingModeType(config.get("decoder_spatial_padding_mode", "reflect")),
+            out_channels=config.get("out_channels", 3),
+            decoder_blocks=config.get("decoder_blocks", []),
+            patch_size=config.get("patch_size", 4),
+            norm_layer=NormLayerType(config.get("norm_layer", "pixel_norm")),
+            causal=config.get("causal_decoder", False),
+            timestep_conditioning=config.get("timestep_conditioning", True),
+            base_channels=config.get("decoder_base_channels", 128),
         )
-
-
-# =============================================================================
-# Public API (Wrapper Classes)
-# =============================================================================
 
 
 class LTX2VideoEncoder(nn.Module):
@@ -1602,23 +1161,22 @@ class LTX2CausalVideoAutoencoder(nn.Module):
             return tensor
         return tensor.contiguous(memory_format=torch.channels_last_3d)
 
+    def _set_memory_format(self, memory_format: torch.memory_format) -> None:
+        self._use_channels_last_3d = memory_format == torch.channels_last_3d
+        self.encoder.to(memory_format=memory_format)
+        self.decoder.to(memory_format=memory_format)
+
     def enable_channels_last_3d(self) -> None:
         """Enable channels-last layout for 3D VAE convolutions."""
-        self._use_channels_last_3d = True
-        self.encoder.to(memory_format=torch.channels_last_3d)
-        self.decoder.to(memory_format=torch.channels_last_3d)
+        self._set_memory_format(torch.channels_last_3d)
 
     def disable_channels_last_3d(self) -> None:
         """Restore contiguous layout for 3D VAE convolutions."""
-        self._use_channels_last_3d = False
-        self.encoder.to(memory_format=torch.contiguous_format)
-        self.decoder.to(memory_format=torch.contiguous_format)
+        self._set_memory_format(torch.contiguous_format)
 
     def encode(self, x: torch.Tensor) -> DiagonalGaussianDistribution:
-        x = self._as_channels_last_3d(x)
-        means = self.encoder(x)
-        zeros = torch.zeros_like(means)
-        return DiagonalGaussianDistribution(torch.cat([means, zeros], dim=1), deterministic=True)
+        means = self.encoder(self._as_channels_last_3d(x))
+        return DiagonalGaussianDistribution(torch.cat([means, torch.zeros_like(means)], dim=1), deterministic=True)
 
     def decode(
         self,
@@ -1629,9 +1187,7 @@ class LTX2CausalVideoAutoencoder(nn.Module):
         """Decode latents to video, using tiling if enabled."""
         z = self._as_channels_last_3d(z)
         if self._use_tiling:
-            # Collect all chunks from tiled decode and concatenate
-            chunks = list(self.tiled_decode(z, TilingConfig.default(), timestep, generator))
-            return torch.cat(chunks, dim=2)  # Concatenate along temporal dimension
+            return torch.cat(list(self.tiled_decode(z, TilingConfig.default(), timestep, generator)), dim=2)
         return self.decoder(z, timestep=timestep, generator=generator)
 
     def enable_tiling(self) -> None:
@@ -1655,10 +1211,8 @@ class LTX2CausalVideoAutoencoder(nn.Module):
             cfg = tiling_config.spatial_config
             tile_size = cfg.tile_size_in_pixels // self.SPATIAL_SCALE
             overlap = cfg.tile_overlap_in_pixels // self.SPATIAL_SCALE
-            splitters[3] = split_in_spatial(tile_size, overlap)
-            splitters[4] = split_in_spatial(tile_size, overlap)
-            mappers[3] = to_mapping_operation(map_spatial_slice, self.SPATIAL_SCALE)
-            mappers[4] = to_mapping_operation(map_spatial_slice, self.SPATIAL_SCALE)
+            splitters[3:] = [split_in_spatial(tile_size, overlap)] * 2
+            mappers[3:] = [to_mapping_operation(map_spatial_slice, self.SPATIAL_SCALE)] * 2
 
         if tiling_config is not None and tiling_config.temporal_config is not None:
             cfg = tiling_config.temporal_config
@@ -1671,26 +1225,7 @@ class LTX2CausalVideoAutoencoder(nn.Module):
 
     def _group_tiles_by_temporal_slice(self, tiles: List[Tile]) -> List[List[Tile]]:
         """Group tiles by their temporal output slice."""
-        if not tiles:
-            return []
-
-        groups = []
-        current_slice = tiles[0].out_coords[2]
-        current_group = []
-
-        for tile in tiles:
-            tile_slice = tile.out_coords[2]
-            if tile_slice == current_slice:
-                current_group.append(tile)
-            else:
-                groups.append(current_group)
-                current_slice = tile_slice
-                current_group = [tile]
-
-        if current_group:
-            groups.append(current_group)
-
-        return groups
+        return [list(group) for _, group in itertools.groupby(tiles, key=lambda tile: tile.out_coords[2])]
 
     def _accumulate_temporal_group_into_buffer(
         self,
@@ -1709,22 +1244,13 @@ class LTX2CausalVideoAutoencoder(nn.Module):
             mask = tile.blend_mask.to(device=buffer.device, dtype=buffer.dtype)
             temporal_offset = tile.out_coords[2].start - temporal_slice.start
             expected_temporal_len = tile.out_coords[2].stop - tile.out_coords[2].start
-            decoded_temporal_len = decoded_tile.shape[2]
+            actual_temporal_len = min(expected_temporal_len, decoded_tile.shape[2], buffer.shape[2] - temporal_offset)
 
-            actual_temporal_len = min(expected_temporal_len, decoded_temporal_len, buffer.shape[2] - temporal_offset)
-
-            chunk_coords = (
-                slice(None),  # batch
-                slice(None),  # channels
-                slice(temporal_offset, temporal_offset + actual_temporal_len),
-                tile.out_coords[3],  # height
-                tile.out_coords[4],  # width
-            )
-
-            decoded_slice = decoded_tile[:, :, :actual_temporal_len, :, :]
+            chunk_coords = (slice(None), slice(None), slice(temporal_offset, temporal_offset + actual_temporal_len),
+                            tile.out_coords[3], tile.out_coords[4])
             mask_slice = mask[:, :, :actual_temporal_len, :, :] if mask.shape[2] > 1 else mask
 
-            buffer[chunk_coords] += decoded_slice * mask_slice
+            buffer[chunk_coords] += decoded_tile[:, :, :actual_temporal_len, :, :] * mask_slice
             weights[chunk_coords] += mask_slice
 
         return weights
@@ -1737,22 +1263,11 @@ class LTX2CausalVideoAutoencoder(nn.Module):
         generator: torch.Generator | None = None,
     ) -> Iterator[torch.Tensor]:
         """
-        Decode a latent tensor into video frames using tiled processing.
-        Splits the latent tensor into tiles, decodes each tile individually,
-        and yields video chunks as they become available.
-        
-        Args:
-            latent: Input latent tensor (B, C, F', H', W').
-            tiling_config: Tiling configuration for the latent tensor.
-            timestep: Optional timestep for decoder conditioning.
-            generator: Optional random generator for deterministic decoding.
-            
-        Yields:
-            Video chunks (B, C, T, H, W) by temporal slices.
+        Decode a latent tensor (B, C, F', H', W') tile by tile, and yield the video as chunks (B, C, T, H, W) of
+        consecutive frames as they become available.
         """
         full_video_shape = VideoLatentShape.from_torch_shape(latent.shape).upscale(self.TIME_SCALE, self.SPATIAL_SCALE)
-        tiles = self._prepare_tiles(latent, tiling_config)
-        temporal_groups = self._group_tiles_by_temporal_slice(tiles)
+        temporal_groups = self._group_tiles_by_temporal_slice(self._prepare_tiles(latent, tiling_config))
 
         previous_chunk = None
         previous_weights = None
@@ -1760,16 +1275,8 @@ class LTX2CausalVideoAutoencoder(nn.Module):
 
         for temporal_group_tiles in temporal_groups:
             curr_temporal_slice = temporal_group_tiles[0].out_coords[2]
-
-            temporal_tile_buffer_shape = full_video_shape._replace(frames=curr_temporal_slice.stop -
-                                                                   curr_temporal_slice.start, )
-
-            buffer = torch.zeros(
-                temporal_tile_buffer_shape.to_torch_shape(),
-                device=latent.device,
-                dtype=latent.dtype,
-            )
-
+            buffer_shape = full_video_shape._replace(frames=curr_temporal_slice.stop - curr_temporal_slice.start)
+            buffer = torch.zeros(buffer_shape.to_torch_shape(), device=latent.device, dtype=latent.dtype)
             curr_weights = self._accumulate_temporal_group_into_buffer(
                 group_tiles=temporal_group_tiles,
                 buffer=buffer,
@@ -1778,34 +1285,24 @@ class LTX2CausalVideoAutoencoder(nn.Module):
                 generator=generator,
             )
 
-            # Blend with previous temporal chunk if it exists
             if previous_chunk is not None:
-                if previous_temporal_slice.stop > curr_temporal_slice.start:
-                    overlap_len = previous_temporal_slice.stop - curr_temporal_slice.start
-                    temporal_overlap_slice = slice(curr_temporal_slice.start - previous_temporal_slice.start, None)
-
-                    previous_chunk[:, :, temporal_overlap_slice, :, :] += buffer[:, :, slice(0, overlap_len), :, :]
-                    previous_weights[:, :, temporal_overlap_slice, :, :] += curr_weights[:, :,
-                                                                                         slice(0, overlap_len), :, :]
-
-                    buffer[:, :, slice(0, overlap_len), :, :] = previous_chunk[:, :, temporal_overlap_slice, :, :]
-                    curr_weights[:, :, slice(0, overlap_len), :, :] = previous_weights[:, :,
-                                                                                       temporal_overlap_slice, :, :]
-
-                # Yield the non-overlapping part of the previous chunk
-                previous_weights = previous_weights.clamp(min=1e-8)
+                # Blend with the previous temporal chunk, then yield the part of it that no later chunk overlaps
                 yield_len = curr_temporal_slice.start - previous_temporal_slice.start
+                overlap_len = previous_temporal_slice.stop - curr_temporal_slice.start
+                if overlap_len > 0:
+                    previous_chunk[:, :, yield_len:, :, :] += buffer[:, :, :overlap_len, :, :]
+                    previous_weights[:, :, yield_len:, :, :] += curr_weights[:, :, :overlap_len, :, :]
+                    buffer[:, :, :overlap_len, :, :] = previous_chunk[:, :, yield_len:, :, :]
+                    curr_weights[:, :, :overlap_len, :, :] = previous_weights[:, :, yield_len:, :, :]
+                previous_weights = previous_weights.clamp(min=1e-8)
                 yield (previous_chunk / previous_weights)[:, :, :yield_len, :, :]
 
-            # Update state for next iteration
             previous_chunk = buffer
             previous_weights = curr_weights
             previous_temporal_slice = curr_temporal_slice
 
-        # Yield any remaining chunk
         if previous_chunk is not None:
-            previous_weights = previous_weights.clamp(min=1e-8)
-            yield previous_chunk / previous_weights
+            yield previous_chunk / previous_weights.clamp(min=1e-8)
 
 
 # Entry point for model registry

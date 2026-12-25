@@ -1,51 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from: https://github.com/vllm-project/vllm/blob/v0.7.3/vllm/model_executor/utils.py
-"""Utils for model executor."""
+import inspect
 from typing import Any
 
 import torch
 
 
-# TODO(PY): move it elsewhere
 def auto_attributes(init_func):
-    """
-    Decorator that automatically adds all initialization arguments as object attributes.
-    
-    Example:
-        @auto_attributes
-        def __init__(self, a=1, b=2):
-            pass
-        
-        # This will automatically set:
-        # - self.a = 1 and self.b = 2
-        # - self.config.a = 1 and self.config.b = 2
-    """
+    """Set every __init__ argument, defaults included, on both `self` and `self.config`."""
 
     def wrapper(self, *args, **kwargs):
-        # Get the function signature
-        import inspect
-        signature = inspect.signature(init_func)
-        parameters = signature.parameters
-
-        # Get parameter names (excluding 'self')
-        param_names = list(parameters.keys())[1:]
-
-        # Bind arguments to parameters
-        bound_args = signature.bind(self, *args, **kwargs)
-        bound_args.apply_defaults()
-
-        # Create config object if it doesn't exist
-        if not hasattr(self, 'config'):
-            self.config = type('Config', (), {})()
-
-        # Set attributes on self and self.config
-        for name in param_names:
-            if name in bound_args.arguments:
-                value = bound_args.arguments[name]
+        sig = inspect.signature(init_func)
+        bound = sig.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        if not hasattr(self, "config"):
+            self.config = type("Config", (), {})()
+        for name in list(sig.parameters)[1:]:
+            if name in bound.arguments:
+                value = bound.arguments[name]
                 setattr(self, name, value)
                 setattr(self.config, name, value)
-
-        # Call the original __init__ function
         return init_func(self, *args, **kwargs)
 
     return wrapper
@@ -55,15 +29,7 @@ def set_weight_attrs(
     weight: torch.Tensor,
     weight_attrs: dict[str, Any] | None,
 ):
-    """Set attributes on a weight tensor.
-
-    This method is used to set attributes on a weight tensor. This method
-    will not overwrite existing attributes.
-
-    Args:
-        weight: The weight tensor.
-        weight_attrs: A dictionary of attributes to set on the weight tensor.
-    """
+    """Set attributes on a weight tensor, refusing to overwrite existing ones."""
     if weight_attrs is None:
         return
     for key, value in weight_attrs.items():
@@ -94,17 +60,9 @@ def _make_synced_weight_loader(original_weight_loader) -> Any:
 
 
 def extract_layer_index(layer_name: str) -> int:
-    """
-    Extract the layer index from the module name.
-    Examples:
-    - "encoder.layers.0" -> 0
-    - "encoder.layers.1.self_attn" -> 1
-    - "2.self_attn" -> 2
-    - "model.encoder.layers.0.sub.1" -> ValueError
-    """
-    subnames = layer_name.split(".")
+    """The one integer in a module name: "encoder.layers.1.self_attn" -> 1. "layers.0.sub.1" is an error."""
     int_vals: list[int] = []
-    for subname in subnames:
+    for subname in layer_name.split("."):
         try:
             int_vals.append(int(subname))
         except ValueError:
@@ -114,25 +72,14 @@ def extract_layer_index(layer_name: str) -> int:
     return int_vals[0]
 
 
-def modulate(x: torch.Tensor, shift: torch.Tensor | None = None, scale: torch.Tensor | None = None) -> torch.Tensor:
-    """modulate by shift and scale
-
-    Args:
-        x (torch.Tensor): input tensor.
-        shift (torch.Tensor, optional): shift tensor. Defaults to None.
-        scale (torch.Tensor, optional): scale tensor. Defaults to None.
-
-    Returns:
-        torch.Tensor: the output tensor after modulate.
-    """
-    if scale is None and shift is None:
-        return x
-    elif shift is None:
-        return x * (1 + scale.unsqueeze(1))  # type: ignore[union-attr]
-    elif scale is None:
-        return x + shift.unsqueeze(1)  # type: ignore[union-attr]
-    else:
-        return x * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)  # type: ignore[union-attr]
+def modulate(
+    x: torch.Tensor,
+    shift: torch.Tensor | None = None,
+    scale: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if scale is not None:
+        x = x * (1 + scale.unsqueeze(1))
+    return x if shift is None else x + shift.unsqueeze(1)
 
 
 _FLOAT64_SCHEDULE_ATTR = "_fastvideo_float64_schedule"
@@ -167,85 +114,42 @@ def get_float64_schedule(scheduler: Any,
     return sigmas_f64, timesteps_f64
 
 
+def _nearest_sigma(sigmas: torch.Tensor, timesteps: torch.Tensor, timestep: torch.Tensor) -> torch.Tensor:
+    timestep_id = torch.argmin((timesteps.unsqueeze(0) - timestep.unsqueeze(1)).abs(), dim=1)
+    return sigmas[timestep_id].reshape(-1, 1, 1, 1)
+
+
+def _expand_timestep(timestep: torch.Tensor, batch_size: int) -> torch.Tensor:
+    """Bring a timestep of shape [1], [bs * num_frames] or [bs, num_frames] to [batch_size]."""
+    if timestep.ndim not in (1, 2):
+        raise ValueError(f"[pred_noise_to_pred_video] Invalid timestep shape: {timestep.shape}")
+    if timestep.ndim == 1 and timestep.shape[0] == 1:
+        return timestep.expand(batch_size)
+    timestep = timestep.flatten()
+    assert timestep.numel() == batch_size
+    return timestep
+
+
 def pred_noise_to_pred_video(pred_noise: torch.Tensor,
                              noise_input_latent: torch.Tensor,
                              timestep: torch.Tensor,
                              scheduler: Any) -> torch.Tensor:
-    """
-    Convert predicted noise to clean latent.
-
-    Args:
-    pred_noise: the predicted noise with shape [B, C, H, W]
-        where B is batch_size or batch_size * num_frames
-    noise_input_latent: the noisy latent with shape [B, C, H, W],
-    timestep: the timestep with shape [1] or [bs * num_frames] or [bs, num_frames]
-    scheduler: the scheduler
-
-    Returns:
-        the predicted video with shape [B, C, H, W]
-    """
-    # If timestep is [bs, num_frames]
-    if timestep.ndim == 2:
-        timestep = timestep.flatten(0, 1)
-        assert timestep.numel() == noise_input_latent.shape[0]
-    elif timestep.ndim == 1:
-        # If timestep is [1]
-        if timestep.shape[0] == 1:
-            timestep = timestep.expand(noise_input_latent.shape[0])
-        else:
-            assert timestep.numel() == noise_input_latent.shape[0]
-    else:
-        raise ValueError(f"[pred_noise_to_pred_video] Invalid timestep shape: {timestep.shape}")
-    # timestep shape should be [B]
-    dtype = pred_noise.dtype
-    device = pred_noise.device
-    pred_noise = pred_noise.double().to(device)
-    noise_input_latent = noise_input_latent.double().to(device)
+    """Convert predicted noise to the clean latent. Both have shape [B, C, H, W], B = batch_size [* num_frames]."""
+    timestep = _expand_timestep(timestep, noise_input_latent.shape[0])
+    dtype, device = pred_noise.dtype, pred_noise.device
+    pred_noise, noise_input_latent = pred_noise.double(), noise_input_latent.double().to(device)
     sigmas, timesteps = get_float64_schedule(scheduler, device)
-    timestep_id = torch.argmin((timesteps.unsqueeze(0) - timestep.unsqueeze(1)).abs(), dim=1)
-    sigma_t = sigmas[timestep_id].reshape(-1, 1, 1, 1)
-    pred_video = noise_input_latent - sigma_t * pred_noise
-    return pred_video.to(dtype)
+    sigma_t = _nearest_sigma(sigmas, timesteps, timestep)
+    return (noise_input_latent - sigma_t * pred_noise).to(dtype)
 
 
 def pred_noise_to_x_bound(pred_noise: torch.Tensor, noise_input_latent: torch.Tensor, timestep: torch.Tensor,
                           boundary_timestep: torch.Tensor, scheduler: Any) -> torch.Tensor:
-    """
-    Convert predicted noise to clean latent.
-
-    Args:
-    pred_noise: the predicted noise with shape [B, C, H, W]
-        where B is batch_size or batch_size * num_frames
-    noise_input_latent: the noisy latent with shape [B, C, H, W],
-    timestep: the timestep with shape [1] or [bs * num_frames] or [bs, num_frames]
-    boundary_timestep: the boundary timestep with shape [1] or [bs * num_frames] or [bs, num_frames]
-    scheduler: the scheduler
-
-    Returns:
-        the predicted video with shape [B, C, H, W]
-    """
-    # If timestep is [bs, num_frames]
-    if timestep.ndim == 2:
-        timestep = timestep.flatten(0, 1)
-        assert timestep.numel() == noise_input_latent.shape[0]
-    elif timestep.ndim == 1:
-        # If timestep is [1]
-        if timestep.shape[0] == 1:
-            timestep = timestep.expand(noise_input_latent.shape[0])
-        else:
-            assert timestep.numel() == noise_input_latent.shape[0]
-    else:
-        raise ValueError(f"[pred_noise_to_pred_video] Invalid timestep shape: {timestep.shape}")
-    # timestep shape should be [B]
-    dtype = pred_noise.dtype
-    device = pred_noise.device
-    pred_noise = pred_noise.double().to(device)
-    noise_input_latent = noise_input_latent.double().to(device)
+    """Like `pred_noise_to_pred_video`, but only denoise down to the sigma of `boundary_timestep`."""
+    timestep = _expand_timestep(timestep, noise_input_latent.shape[0])
+    dtype, device = pred_noise.dtype, pred_noise.device
+    pred_noise, noise_input_latent = pred_noise.double(), noise_input_latent.double().to(device)
     sigmas, timesteps = get_float64_schedule(scheduler, device)
-    timestep_id = torch.argmin((timesteps.unsqueeze(0) - timestep.unsqueeze(1)).abs(), dim=1)
-    sigma_t = sigmas[timestep_id].reshape(-1, 1, 1, 1)
-
-    boundary_timestep_id = torch.argmin((timesteps.unsqueeze(0) - boundary_timestep.unsqueeze(1)).abs(), dim=1)
-    sigma_t_boundary = sigmas[boundary_timestep_id].reshape(-1, 1, 1, 1)
-    pred_video = noise_input_latent - (sigma_t - sigma_t_boundary) * pred_noise
-    return pred_video.to(dtype)
+    sigma_t = _nearest_sigma(sigmas, timesteps, timestep)
+    sigma_t_boundary = _nearest_sigma(sigmas, timesteps, boundary_timestep)
+    return (noise_input_latent - (sigma_t - sigma_t_boundary) * pred_noise).to(dtype)

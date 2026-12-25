@@ -1,11 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Replica registry + health-check loop.
 
-The registry tracks the set of known backend replicas and their live
-health. The router consults it for "pick a backend for this session"
-decisions and a background task updates it from periodic HTTP probes.
-
-State machine per replica::
+The router asks the registry for a backend per session; a background task
+updates it from periodic HTTP probes. State machine per replica::
 
     HEALTHY ──(N consecutive failures)──▶ UNHEALTHY
        ▲                                     │
@@ -24,10 +21,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from fastvideo.entrypoints.streaming.router.config import (
-    ReplicaEndpoint,
-    RouterConfig,
-)
+from fastvideo.entrypoints.streaming.router.config import ReplicaEndpoint, RouterConfig
 from fastvideo.logger import init_logger
 
 HttpProbe = Any
@@ -74,13 +68,7 @@ class Replica:
 
 
 class ReplicaRegistry:
-    """Stateful map of replica URL → :class:`Replica`.
-
-    Selection favors primary replicas when healthy; otherwise the first
-    healthy non-primary is returned. When none are healthy, the
-    registry returns ``None`` so the router can reject incoming
-    sessions with ``gpu_unavailable``.
-    """
+    """Stateful map of replica URL → :class:`Replica`."""
 
     def __init__(self, replicas: list[ReplicaEndpoint]) -> None:
         if not replicas:
@@ -98,34 +86,14 @@ class ReplicaRegistry:
         return [r for r in self._replicas.values() if r.primary]
 
     def select(self) -> Replica | None:
-        """Pick the best healthy replica.
+        """The first healthy primary, else the first healthy replica, else ``None``.
 
-        Priority order:
-
-        1. The first healthy primary (insertion order).
-        2. The first healthy non-primary (insertion order).
-        3. ``None`` when nothing is healthy.
-
-        This MVP picks the first match within each tier; it does NOT
-        load-balance across multiple healthy replicas of the same tier.
-        Round-robin and weighted distribution are deferred until a real
-        N-way active deployment exists.
+        This does NOT load-balance across healthy replicas of the same tier.
         """
-        healthy_primaries = [r for r in self._replicas.values() if r.primary and r.is_healthy]
-        if healthy_primaries:
-            return healthy_primaries[0]
         healthy = [r for r in self._replicas.values() if r.is_healthy]
-        if healthy:
-            return healthy[0]
-        return None
+        return next((r for r in healthy if r.primary), healthy[0] if healthy else None)
 
-    async def record_success(
-        self,
-        replica: Replica,
-        *,
-        recovery_threshold: int,
-        latency_ms: float,
-    ) -> None:
+    async def record_success(self, replica: Replica, *, recovery_threshold: int, latency_ms: float) -> None:
         async with self._lock:
             h = replica.health
             h.last_ok_at = time.time()
@@ -138,25 +106,19 @@ class ReplicaRegistry:
                 logger.info("router: replica %s initial probe ok, marking HEALTHY", replica.url)
                 h.status = ReplicaStatus.HEALTHY
                 h.consecutive_successes = 0
-            elif (h.status is ReplicaStatus.UNHEALTHY and h.consecutive_successes >= recovery_threshold):
+            elif h.status is ReplicaStatus.UNHEALTHY and h.consecutive_successes >= recovery_threshold:
                 logger.info("router: replica %s recovered to HEALTHY after %d successes", replica.url,
                             h.consecutive_successes)
                 h.status = ReplicaStatus.HEALTHY
                 h.consecutive_successes = 0
 
-    async def record_failure(
-        self,
-        replica: Replica,
-        *,
-        failure_threshold: int,
-        reason: str,
-    ) -> None:
+    async def record_failure(self, replica: Replica, *, failure_threshold: int, reason: str) -> None:
         async with self._lock:
             h = replica.health
             h.last_failure_at = time.time()
             h.consecutive_successes = 0
             h.consecutive_failures += 1
-            if (h.status is not ReplicaStatus.UNHEALTHY and h.consecutive_failures >= failure_threshold):
+            if h.status is not ReplicaStatus.UNHEALTHY and h.consecutive_failures >= failure_threshold:
                 logger.warning("router: replica %s marked UNHEALTHY after %d failures: %s", replica.url,
                                h.consecutive_failures, reason)
                 h.status = ReplicaStatus.UNHEALTHY
@@ -171,15 +133,8 @@ async def run_health_check_loop(
 ) -> None:
     """Poll all replicas' health endpoints in parallel on a fixed interval.
 
-    ``http_get`` is pluggable so unit tests can inject a deterministic
-    probe without hitting the network. The default builds a single
-    ``httpx.AsyncClient`` shared across the loop's lifetime so the
-    common case (steady polling against a stable replica set) reuses
-    TCP/TLS connections instead of paying handshake cost per probe.
-
-    Probes within one polling cycle run concurrently via ``asyncio.gather``
-    so a slow replica doesn't push the cycle past
-    ``health_check_interval_seconds``.
+    ``http_get`` replaces the default probe, which shares one
+    ``httpx.AsyncClient`` so steady polling reuses TCP/TLS connections.
     """
     if http_get is not None:
         await _run_loop(registry, config, stop_event, http_get)
@@ -205,32 +160,16 @@ async def _run_loop(
         )
         for replica, result in zip(replicas, results, strict=True):
             if isinstance(result, BaseException):
-                await registry.record_failure(
-                    replica,
-                    failure_threshold=config.failure_threshold,
-                    reason=f"{type(result).__name__}: {result}",
-                )
-                continue
-            status_ms, error = result
+                result = 0.0, f"{type(result).__name__}: {result}"
+            latency_ms, error = result
             if error is None:
-                await registry.record_success(
-                    replica,
-                    recovery_threshold=config.recovery_threshold,
-                    latency_ms=status_ms,
-                )
+                await registry.record_success(replica,
+                                              recovery_threshold=config.recovery_threshold,
+                                              latency_ms=latency_ms)
             else:
-                await registry.record_failure(
-                    replica,
-                    failure_threshold=config.failure_threshold,
-                    reason=error,
-                )
-        try:
-            await asyncio.wait_for(
-                stop_event.wait(),
-                timeout=config.health_check_interval_seconds,
-            )
-        except asyncio.TimeoutError:
-            continue
+                await registry.record_failure(replica, failure_threshold=config.failure_threshold, reason=error)
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(stop_event.wait(), timeout=config.health_check_interval_seconds)
 
 
 @contextlib.asynccontextmanager
@@ -251,9 +190,7 @@ async def _build_default_probe(
             except Exception as exc:
                 return 0.0, f"{type(exc).__name__}: {exc}"
             latency_ms = (time.perf_counter() - start) * 1000.0
-            if response.status_code >= 400:
-                return latency_ms, f"HTTP {response.status_code}"
-            return latency_ms, None
+            return latency_ms, f"HTTP {response.status_code}" if response.status_code >= 400 else None
 
         yield probe
 

@@ -30,15 +30,9 @@ LTX-2.5 uses separate official component files. Convert that layout with:
 
 from __future__ import annotations
 
-import argparse
-import glob
-import json
-import os
-import re
-import shutil
+import argparse, glob, json, os, shutil
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any
 
 import torch
 from safetensors import safe_open
@@ -48,10 +42,6 @@ try:
     from huggingface_hub import snapshot_download
 except ImportError:  # pragma: no cover - optional dependency
     snapshot_download = None
-
-PARAM_NAME_MAP: dict[str, str] = {
-    r"^model\.diffusion_model\.(.*)$": r"\1",
-}
 
 COMPONENT_PREFIXES: dict[str, tuple[str, ...]] = {
     "transformer": ("model.diffusion_model.", ),
@@ -66,21 +56,15 @@ PACKED_GEMMA_TOKENIZER_KEY = "tokenizer_json"
 PACKED_GEMMA_ASSET_PREFIX = "hf_asset__"
 
 SPLIT_SOURCE_ARGUMENTS = (
-    "transformer_source",
-    "text_encoder_source",
-    "vae_source",
-    "audio_vae_source",
-    "spatial_upscaler_source",
+    "transformer_source", "text_encoder_source", "vae_source", "audio_vae_source", "spatial_upscaler_source",
 )
 
 TEXT_PROJECTION_PREFIXES: dict[str, str] = {
     "text_embedding_projection.aggregate_embed.": "feature_extractor_linear.aggregate_embed.",
     "text_embedding_projection.video_aggregate_embed.": "video_feature_extractor_linear.",
     "text_embedding_projection.audio_aggregate_embed.": "audio_feature_extractor_linear.",
-    "model.text_embedding_projection.aggregate_embed.": "feature_extractor_linear.aggregate_embed.",
-    "model.text_embedding_projection.video_aggregate_embed.": "video_feature_extractor_linear.",
-    "model.text_embedding_projection.audio_aggregate_embed.": "audio_feature_extractor_linear.",
 }
+TEXT_PROJECTION_PREFIXES.update({f"model.{old}": new for old, new in TEXT_PROJECTION_PREFIXES.items()})
 
 TEXT_CONNECTOR_PREFIXES: dict[str, str] = {
     "model.diffusion_model.video_embeddings_connector.": "embeddings_connector.",
@@ -90,24 +74,44 @@ TEXT_CONNECTOR_PREFIXES: dict[str, str] = {
     "audio_embeddings_connector.": "audio_embeddings_connector.",
 }
 
+TRANSFORMER_CONFIG_KEYS = frozenset((
+    "num_attention_heads", "attention_head_dim", "num_layers", "cross_attention_dim", "caption_channels", "norm_eps",
+    "attention_type", "positional_embedding_theta", "positional_embedding_max_pos", "timestep_scale_multiplier",
+    "use_middle_indices_grid", "rope_type", "frequencies_precision", "in_channels", "out_channels",
+    "audio_num_attention_heads", "audio_attention_head_dim", "audio_in_channels", "audio_out_channels",
+    "audio_cross_attention_dim", "audio_positional_embedding_max_pos", "av_ca_timestep_scale_multiplier",
+    # LTX-2.3 architecture extensions.
+    "cross_attention_adaln", "caption_proj_before_connector", "apply_gated_attention",
+    "caption_projection_first_linear", "caption_proj_input_norm", "caption_projection_second_linear",
+    "connector_num_attention_heads", "connector_attention_head_dim", "connector_num_layers",
+    "audio_connector_num_attention_heads", "audio_connector_attention_head_dim", "audio_connector_num_layers",
+    "connector_positional_embedding_max_pos", "connector_apply_gated_attention", "connector_ff_bias",
+    # LTX-2.5 architecture extensions. Defaults live in the native model
+    # config, so preserving an explicit False is important.
+    "use_prompt_adaln_single", "ff_bias", "audio_ff_bias", "use_keyframes_abs_pos_embedding",
+))
+
+TOKENIZER_FILE_NAMES = (
+    "tokenizer.json", "tokenizer.model", "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json",
+    "chat_template.json", "chat_template.jinja", "preprocessor_config.json", "processor_config.json",
+)
+
 
 def _find_shards(model_path: Path) -> list[Path]:
     if model_path.is_file():
         return [model_path]
-
     index_files = list(model_path.glob("*.safetensors.index.json"))
     if index_files:
-        with index_files[0].open("r", encoding="utf-8") as f:
-            index = json.load(f)
+        index = json.loads(index_files[0].read_text(encoding="utf-8"))
         return sorted({model_path / shard for shard in index["weight_map"].values()})
     return sorted(Path(p) for p in glob.glob(str(model_path / "*.safetensors")))
 
 
-def _apply_mapping(key: str) -> str:
-    for pattern, replacement in PARAM_NAME_MAP.items():
-        if re.match(pattern, key):
-            return re.sub(pattern, replacement, key)
-    return key
+def _require_shards(source_path: Path) -> list[Path]:
+    shards = _find_shards(source_path)
+    if not shards:
+        raise FileNotFoundError(f"No safetensors found in {source_path}")
+    return shards
 
 
 def _load_weights(shards: list[Path]) -> dict[str, torch.Tensor]:
@@ -117,82 +121,28 @@ def _load_weights(shards: list[Path]) -> dict[str, torch.Tensor]:
     return weights
 
 
-def _read_metadata_config(path: Path) -> dict:
-    with safe_open(str(path), framework="pt") as f:
-        metadata = f.metadata()
-    if not metadata or "config" not in metadata:
-        return {}
-    return json.loads(metadata["config"])
-
-
 def _read_safetensors_metadata(path: Path) -> dict[str, str]:
     with safe_open(str(path), framework="pt") as f:
         return dict(f.metadata() or {})
 
 
+def _source_metadata_config(source_path: Path) -> dict:
+    return json.loads(_read_safetensors_metadata(_require_shards(source_path)[0]).get("config", "{}"))
+
+
 def _metadata_config_for_component(metadata_config: dict, component_name: str) -> dict:
     component_config = metadata_config.get(component_name)
-    if isinstance(component_config, dict):
-        return component_config
-    return metadata_config
+    return component_config if isinstance(component_config, dict) else metadata_config
 
 
 def _filter_transformer_config(config: dict) -> dict:
-    transformer = config.get("transformer", {})
-    allowed = {
-        "num_attention_heads",
-        "attention_head_dim",
-        "num_layers",
-        "cross_attention_dim",
-        "caption_channels",
-        "norm_eps",
-        "attention_type",
-        "positional_embedding_theta",
-        "positional_embedding_max_pos",
-        "timestep_scale_multiplier",
-        "use_middle_indices_grid",
-        "rope_type",
-        "frequencies_precision",
-        "in_channels",
-        "out_channels",
-        "audio_num_attention_heads",
-        "audio_attention_head_dim",
-        "audio_in_channels",
-        "audio_out_channels",
-        "audio_cross_attention_dim",
-        "audio_positional_embedding_max_pos",
-        "av_ca_timestep_scale_multiplier",
-        # LTX-2.3 architecture extensions.
-        "cross_attention_adaln",
-        "caption_proj_before_connector",
-        "apply_gated_attention",
-        "caption_projection_first_linear",
-        "caption_proj_input_norm",
-        "caption_projection_second_linear",
-        "connector_num_attention_heads",
-        "connector_attention_head_dim",
-        "connector_num_layers",
-        "audio_connector_num_attention_heads",
-        "audio_connector_attention_head_dim",
-        "audio_connector_num_layers",
-        "connector_positional_embedding_max_pos",
-        "connector_apply_gated_attention",
-        "connector_ff_bias",
-        # LTX-2.5 architecture extensions. Defaults live in the native model
-        # config, so preserving an explicit False is important.
-        "use_prompt_adaln_single",
-        "ff_bias",
-        "audio_ff_bias",
-        "use_keyframes_abs_pos_embedding",
-    }
-    filtered = {k: v for k, v in transformer.items() if k in allowed}
+    filtered = {k: v for k, v in config.get("transformer", {}).items() if k in TRANSFORMER_CONFIG_KEYS}
     if "frequencies_precision" in filtered:
-        filtered["double_precision_rope"] = filtered["frequencies_precision"] == "float64"
-        del filtered["frequencies_precision"]
+        filtered["double_precision_rope"] = filtered.pop("frequencies_precision") == "float64"
     return filtered
 
 
-def _build_text_embedding_projection_config(gemma_model_path: str = "", ) -> dict:
+def _build_text_embedding_projection_config(gemma_model_path: str = "") -> dict:
     return {
         "architectures": ["LTX2GemmaTextEncoderModel"],
         "hidden_size": 3840,
@@ -217,30 +167,33 @@ def _build_text_embedding_projection_config(gemma_model_path: str = "", ) -> dic
     }
 
 
-def _gemma_text_config(gemma_config: dict) -> dict:
-    text_config = gemma_config.get("text_config")
-    if isinstance(text_config, dict):
-        return text_config
-    return gemma_config
-
-
 def _build_split_text_encoder_config(transformer_config: dict, gemma_config: dict) -> dict:
-    text_config = _gemma_text_config(gemma_config)
-    hidden_size = int(text_config.get("hidden_size", 3840))
-    num_hidden_layers = int(text_config.get("num_hidden_layers", 48))
-    video_inner_dim = int(transformer_config.get("num_attention_heads", 30)) * int(
-        transformer_config.get("attention_head_dim", 128))
-    audio_inner_dim = int(transformer_config.get("audio_num_attention_heads", 30)) * int(
-        transformer_config.get("audio_attention_head_dim", 128))
+    text_config = _metadata_config_for_component(gemma_config, "text_config")
+
+    def text_int(key: str, default: int) -> int:
+        return int(text_config.get(key, default))
+
+    def dit_int(key: str, default: int) -> int:
+        return int(transformer_config.get(key, default))
+
+    def dit_bool(key: str, default: bool) -> bool:
+        return bool(transformer_config.get(key, default))
+
+    hidden_size, num_hidden_layers = text_int("hidden_size", 3840), text_int("num_hidden_layers", 48)
+    video_inner_dim = dit_int("num_attention_heads", 30) * dit_int("attention_head_dim", 128)
+    audio_inner_dim = dit_int("audio_num_attention_heads", 30) * dit_int("audio_attention_head_dim", 128)
+    connector_heads = dit_int("connector_num_attention_heads", 30)
+    connector_head_dim = dit_int("connector_attention_head_dim", 128)
+    connector_layers = dit_int("connector_num_layers", 2)
 
     eos_token_id = gemma_config.get("eos_token_id", text_config.get("eos_token_id", 2))
     if isinstance(eos_token_id, list):
         eos_token_id = eos_token_id[0] if eos_token_id else 2
-    config = _build_text_embedding_projection_config(gemma_model_path="gemma")
-    config.update({
+    return {
+        **_build_text_embedding_projection_config(gemma_model_path="gemma"),
         "hidden_size": hidden_size,
         "num_hidden_layers": num_hidden_layers,
-        "num_attention_heads": int(text_config.get("num_attention_heads", 30)),
+        "num_attention_heads": text_int("num_attention_heads", 30),
         # The packed LTX tokenizer always pads/truncates to 1024 regardless of
         # the Gemma backbone's much larger context window.
         "text_len": 1024,
@@ -251,42 +204,41 @@ def _build_split_text_encoder_config(transformer_config: dict, gemma_config: dic
         "feature_extractor_out_features": video_inner_dim,
         "video_feature_extractor_out_features": video_inner_dim,
         "audio_feature_extractor_out_features": audio_inner_dim,
-        "caption_proj_before_connector": bool(transformer_config.get("caption_proj_before_connector", False)),
-        "caption_projection_first_linear": bool(transformer_config.get("caption_projection_first_linear", True)),
-        "caption_proj_input_norm": bool(transformer_config.get("caption_proj_input_norm", True)),
-        "caption_projection_second_linear": bool(transformer_config.get("caption_projection_second_linear", True)),
-        "connector_num_attention_heads": int(transformer_config.get("connector_num_attention_heads", 30)),
-        "connector_attention_head_dim": int(transformer_config.get("connector_attention_head_dim", 128)),
-        "connector_num_layers": int(transformer_config.get("connector_num_layers", 2)),
-        "audio_connector_num_attention_heads": int(
-            transformer_config.get(
-                "audio_connector_num_attention_heads",
-                transformer_config.get("connector_num_attention_heads", 30),
-            )),
-        "audio_connector_attention_head_dim": int(
-            transformer_config.get(
-                "audio_connector_attention_head_dim",
-                transformer_config.get("connector_attention_head_dim", 128),
-            )),
-        "audio_connector_num_layers": int(
-            transformer_config.get(
-                "audio_connector_num_layers",
-                transformer_config.get("connector_num_layers", 2),
-            )),
+        "caption_proj_before_connector": dit_bool("caption_proj_before_connector", False),
+        "caption_projection_first_linear": dit_bool("caption_projection_first_linear", True),
+        "caption_proj_input_norm": dit_bool("caption_proj_input_norm", True),
+        "caption_projection_second_linear": dit_bool("caption_projection_second_linear", True),
+        "connector_num_attention_heads": connector_heads,
+        "connector_attention_head_dim": connector_head_dim,
+        "connector_num_layers": connector_layers,
+        "audio_connector_num_attention_heads": dit_int("audio_connector_num_attention_heads", connector_heads),
+        "audio_connector_attention_head_dim": dit_int("audio_connector_attention_head_dim", connector_head_dim),
+        "audio_connector_num_layers": dit_int("audio_connector_num_layers", connector_layers),
         "connector_positional_embedding_max_pos": transformer_config.get(
             "connector_positional_embedding_max_pos", [4096]),
         "connector_rope_type": transformer_config.get("rope_type", "split"),
-        "connector_apply_gated_attention": bool(transformer_config.get("connector_apply_gated_attention", False)),
-        "connector_ff_bias": bool(transformer_config.get("connector_ff_bias", True)),
+        "connector_apply_gated_attention": dit_bool("connector_apply_gated_attention", False),
+        "connector_ff_bias": dit_bool("connector_ff_bias", True),
         "connector_double_precision_rope": transformer_config.get("frequencies_precision") == "float64",
-    })
-    return config
+    }
 
 
 def _tensor_to_bytes(tensor: torch.Tensor, key: str) -> bytes:
     if tensor.dtype != torch.uint8 or tensor.ndim != 1:
         raise ValueError(f"Packed Gemma asset {key!r} must be a 1-D uint8 tensor, got {tensor.dtype} {tensor.shape}.")
     return bytes(tensor.cpu().tolist())
+
+
+def _replace_prefix(key: str, prefixes: dict[str, str]) -> str | None:
+    for prefix, replacement in prefixes.items():
+        if key.startswith(prefix):
+            return replacement + key[len(prefix):]
+    return None
+
+
+def _strip_first_matching_prefix(key: str, prefixes: tuple[str, ...]) -> str:
+    stripped = _replace_prefix(key, dict.fromkeys(prefixes, ""))
+    return key if stripped is None else stripped
 
 
 def _map_packed_gemma_weight_key(key: str) -> str:
@@ -296,58 +248,36 @@ def _map_packed_gemma_weight_key(key: str) -> str:
     components. Already-HF keys pass through unchanged so repacked checkpoints
     are also accepted.
     """
-    if key.startswith("model.language_model.") or key.startswith("model.vision_embedder."):
+    if key.startswith(("model.language_model.", "model.vision_embedder.")):
         return key
     if key.startswith(("model.layers.", "model.embed_tokens.", "model.norm.")):
         return "model.language_model." + key.removeprefix("model.")
-    if key.startswith("vision_model."):
-        return "model.vision_embedder." + key.removeprefix("vision_model.")
-    if key.startswith("multi_modal_projector."):
-        return "model.embed_vision." + key.removeprefix("multi_modal_projector.")
-    if key.startswith("audio_projector."):
-        return "model.embed_audio." + key.removeprefix("audio_projector.")
-    return key
+    return _replace_prefix(key, {"vision_model.": "model.vision_embedder.",
+                                 "multi_modal_projector.": "model.embed_vision.",
+                                 "audio_projector.": "model.embed_audio."}) or key
 
 
 def _route_text_projection_key(key: str) -> str | None:
-    for prefix, replacement in TEXT_PROJECTION_PREFIXES.items():
-        if key.startswith(prefix):
-            return replacement + key[len(prefix):]
-    for prefix, replacement in TEXT_CONNECTOR_PREFIXES.items():
-        if key.startswith(prefix):
-            return replacement + key[len(prefix):]
-    return None
+    return _replace_prefix(key, {**TEXT_PROJECTION_PREFIXES, **TEXT_CONNECTOR_PREFIXES})
 
 
-def _write_json(path: Path, value: Any) -> None:
+def _write_json(path: Path, value: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
-        json.dump(value, f, indent=2)
-        f.write("\n")
+    path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
 
 
-def _write_bytes(path: Path, value: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(value)
-
-
-def _unpack_packed_gemma(
-    source_path: Path,
-    output_dir: Path,
-) -> tuple[OrderedDict, dict]:
+def _unpack_packed_gemma(source_path: Path, output_dir: Path) -> tuple[OrderedDict, dict]:
     shards = _find_shards(source_path)
     if len(shards) != 1:
         raise ValueError("Packed LTX-2.5 text encoder must resolve to exactly one safetensors file.")
     source_file = shards[0]
-    metadata = _read_safetensors_metadata(source_file)
-    raw_gemma_config = metadata.get(PACKED_GEMMA_CONFIG_METADATA_KEY)
+    raw_gemma_config = _read_safetensors_metadata(source_file).get(PACKED_GEMMA_CONFIG_METADATA_KEY)
     if raw_gemma_config is None:
         raise ValueError(
             f"Packed text encoder {source_file} is missing {PACKED_GEMMA_CONFIG_METADATA_KEY!r} metadata.")
     gemma_config = json.loads(raw_gemma_config)
 
-    gemma_weights: OrderedDict[str, torch.Tensor] = OrderedDict()
-    projection_weights: OrderedDict[str, torch.Tensor] = OrderedDict()
+    gemma_weights, projection_weights = OrderedDict(), OrderedDict()
     tokenizer_assets: dict[str, bytes] = {}
     for key, tensor in _load_weights(shards).items():
         projection_key = _route_text_projection_key(key)
@@ -371,134 +301,85 @@ def _unpack_packed_gemma(
     if "tokenizer.json" not in tokenizer_assets:
         raise ValueError(f"Packed text encoder {source_file} did not contain tokenizer_json.")
 
-    gemma_dir = output_dir / "text_encoder" / "gemma"
+    gemma_dir, tokenizer_dir = output_dir / "text_encoder" / "gemma", output_dir / "tokenizer"
     gemma_dir.mkdir(parents=True, exist_ok=True)
     save_file(gemma_weights, str(gemma_dir / "model.safetensors"))
     _write_json(gemma_dir / "config.json", gemma_config)
+    tokenizer_dir.mkdir(parents=True, exist_ok=True)
     for asset_name, asset_bytes in tokenizer_assets.items():
-        _write_bytes(gemma_dir / asset_name, asset_bytes)
-        _write_bytes(output_dir / "tokenizer" / asset_name, asset_bytes)
+        (gemma_dir / asset_name).write_bytes(asset_bytes)
+        (tokenizer_dir / asset_name).write_bytes(asset_bytes)
     return projection_weights, gemma_config
 
 
-def _wrap_component_config(
-    component_name: str,
-    component_config: dict | None,
-    class_name: str | None = None,
-) -> dict | None:
+def _wrap_component_config(component_name: str, component_config: dict | None, class_name: str) -> dict | None:
     if component_config is None:
         return None
-    wrapped = {component_name: component_config}
-    if class_name is not None:
-        wrapped["_class_name"] = class_name
-    return wrapped
+    return {component_name: component_config, "_class_name": class_name}
 
 
 def _split_component_weights(weights: dict[str, torch.Tensor]) -> dict[str, OrderedDict]:
-    components: dict[str, OrderedDict] = {name: OrderedDict() for name in COMPONENT_PREFIXES}
+    # The video/audio connectors live under the diffusion model but belong to the text encoder.
+    connectors = {
+        "model.diffusion_model.audio_embeddings_connector.": "audio_embeddings_connector.",
+        "model.diffusion_model.video_embeddings_connector.": "embeddings_connector.",
+    }
+    components = {name: OrderedDict() for name in COMPONENT_PREFIXES}
     for key, value in weights.items():
-        if key.startswith("model.diffusion_model.audio_embeddings_connector."):
-            new_key = key.replace("model.diffusion_model.audio_embeddings_connector.", "audio_embeddings_connector.")
-            components["text_embedding_projection"][new_key] = value
+        connector_key = _replace_prefix(key, connectors)
+        if connector_key is not None:
+            components["text_embedding_projection"][connector_key] = value
             continue
-        if key.startswith("model.diffusion_model.video_embeddings_connector."):
-            new_key = key.replace("model.diffusion_model.video_embeddings_connector.", "embeddings_connector.")
-            components["text_embedding_projection"][new_key] = value
-            continue
-
-        matched = False
         for component, prefixes in COMPONENT_PREFIXES.items():
-            for prefix in prefixes:
-                if key.startswith(prefix):
-                    new_key = key[len(prefix):]
-                    components[component][new_key] = value
-                    matched = True
-                    break
-            if matched:
+            if key.startswith(prefixes):
+                components[component][_strip_first_matching_prefix(key, prefixes)] = value
                 break
     return {name: weights for name, weights in components.items() if weights}
 
 
-def _strip_first_matching_prefix(key: str, prefixes: tuple[str, ...]) -> str:
-    for prefix in prefixes:
-        if key.startswith(prefix):
-            return key[len(prefix):]
-    return key
-
-
-def _split_transformer_and_connectors(
-    weights: dict[str, torch.Tensor],
-) -> tuple[OrderedDict, OrderedDict]:
-    transformer: OrderedDict[str, torch.Tensor] = OrderedDict()
-    text_encoder: OrderedDict[str, torch.Tensor] = OrderedDict()
+def _split_transformer_and_connectors(weights: dict[str, torch.Tensor]) -> tuple[OrderedDict, OrderedDict]:
+    transformer, text_encoder = OrderedDict(), OrderedDict()
     for key, tensor in weights.items():
         text_key = _route_text_projection_key(key)
         if text_key is not None:
             text_encoder[text_key] = tensor
-            continue
-        transformer_key = _strip_first_matching_prefix(
-            key,
-            ("model.diffusion_model.", "diffusion_model."),
-        )
-        transformer[transformer_key] = tensor
+        else:
+            transformer[_strip_first_matching_prefix(key, ("model.diffusion_model.", "diffusion_model."))] = tensor
     return transformer, text_encoder
 
 
-def _split_audio_vae_source(weights: dict[str, torch.Tensor]) -> tuple[OrderedDict, OrderedDict]:
-    audio_vae: OrderedDict[str, torch.Tensor] = OrderedDict()
-    vocoder: OrderedDict[str, torch.Tensor] = OrderedDict()
-    for key, tensor in weights.items():
-        if key.startswith("audio_vae."):
-            audio_vae[key.removeprefix("audio_vae.")] = tensor
-        elif key.startswith("vocoder."):
-            # Strip exactly one prefix. LTX-2.3+ BWE keys intentionally keep
-            # the second "vocoder." segment.
-            vocoder[key.removeprefix("vocoder.")] = tensor
-    if not audio_vae:
-        raise ValueError("Audio VAE source contains no keys with the 'audio_vae.' prefix.")
-    if not vocoder:
-        raise ValueError("Audio VAE source contains no keys with the 'vocoder.' prefix.")
-    return audio_vae, vocoder
+def _split_audio_vae_source(weights: dict[str, torch.Tensor]) -> list[OrderedDict]:
+    components = []
+    for prefix in ("audio_vae.", "vocoder."):
+        # Strip exactly one prefix. LTX-2.3+ BWE keys intentionally keep
+        # the second "vocoder." segment.
+        component = OrderedDict((k.removeprefix(prefix), v) for k, v in weights.items() if k.startswith(prefix))
+        if not component:
+            raise ValueError(f"Audio VAE source contains no keys with the {prefix!r} prefix.")
+        components.append(component)
+    return components
 
 
-def _component_weights(
-    source_path: Path,
-    prefixes: tuple[str, ...],
-) -> OrderedDict:
-    shards = _find_shards(source_path)
-    if not shards:
-        raise FileNotFoundError(f"No safetensors found in {source_path}")
-    return OrderedDict(
-        (_strip_first_matching_prefix(key, prefixes), tensor) for key, tensor in _load_weights(shards).items())
+def _component_weights(source_path: Path, prefixes: tuple[str, ...]) -> OrderedDict:
+    weights = _load_weights(_require_shards(source_path))
+    return OrderedDict((_strip_first_matching_prefix(key, prefixes), tensor) for key, tensor in weights.items())
 
 
-def _write_component(
-    output_dir: Path,
-    name: str,
-    weights: OrderedDict,
-    config: dict | None,
-    dir_name: str | None = None,
-) -> None:
+def _write_component(output_dir: Path, name: str, weights: OrderedDict, config: dict | None,
+                     dir_name: str | None = None) -> None:
     component_dir = output_dir / (dir_name or name)
     component_dir.mkdir(parents=True, exist_ok=True)
     output_file = component_dir / "model.safetensors"
     save_file(weights, str(output_file))
     print(f"Saved {name} weights to {output_file}")
-
     if config is not None:
         config_path = component_dir / "config.json"
-        with config_path.open("w", encoding="utf-8") as f:
-            json.dump(config, f, indent=2)
-            f.write("\n")
+        _write_json(config_path, config)
         print(f"Saved {name} config to {config_path}")
 
 
-def _build_model_index(
-    transformer_class_name: str,
-    vae_class_name: str,
-    pipeline_class_name: str,
-    diffusers_version: str,
-) -> dict:
+def _build_model_index(transformer_class_name: str, vae_class_name: str, pipeline_class_name: str,
+                       diffusers_version: str) -> dict:
     return {
         "_class_name": pipeline_class_name,
         "_diffusers_version": diffusers_version,
@@ -539,11 +420,8 @@ def _build_split_model_index(
 
 
 def _write_model_index(output_dir: Path, model_index: dict) -> None:
-    output_dir.mkdir(parents=True, exist_ok=True)
     model_index_path = output_dir / "model_index.json"
-    with model_index_path.open("w", encoding="utf-8") as f:
-        json.dump(model_index, f, indent=2)
-        f.write("\n")
+    _write_json(model_index_path, model_index)
     print(f"Saved model_index.json to {model_index_path}")
 
 
@@ -558,86 +436,37 @@ def convert_components(
     diffusers_version: str = "0.33.0.dev0",
     gemma_model_path: str = "",
 ) -> None:
-    shards = _find_shards(source_path)
-    if not shards:
-        raise FileNotFoundError(f"No safetensors found in {source_path}")
-
-    weights = _load_weights(shards)
-    split_weights = _split_component_weights(weights)
+    split_weights = _split_component_weights(_load_weights(_require_shards(source_path)))
     if components_to_write is not None:
         split_weights = {name: weights for name, weights in split_weights.items() if name in components_to_write}
-
-    transformer_weights = split_weights.get("transformer", OrderedDict())
-    converted_transformer = OrderedDict()
-    for key, value in transformer_weights.items():
-        new_key = _apply_mapping(f"model.diffusion_model.{key}")
-        converted_transformer[new_key] = value
-    split_weights["transformer"] = converted_transformer
+    split_weights.setdefault("transformer", OrderedDict())
 
     transformer_config = _filter_transformer_config(metadata_config)
     if transformer_config:
         transformer_config["_class_name"] = transformer_class_name
-
-    component_configs: dict[str, dict | None] = {
-        "transformer": transformer_config or None,
-        "vae": _wrap_component_config(
-            "vae",
-            metadata_config.get("vae"),
-            class_name="CausalVideoAutoencoder",
-        ),
-        "audio_vae": _wrap_component_config(
-            "audio_vae",
-            metadata_config.get("audio_vae"),
-            class_name="LTX2AudioDecoder",
-        ),
-        "vocoder": _wrap_component_config(
-            "vocoder",
-            metadata_config.get("vocoder"),
-            class_name="LTX2Vocoder",
-        ),
-        "text_embedding_projection": _build_text_embedding_projection_config(gemma_model_path=gemma_model_path),
+    component_configs = {
+        name: _wrap_component_config(name, metadata_config.get(name), class_name)
+        for name, class_name in (("vae", "CausalVideoAutoencoder"), ("audio_vae", "LTX2AudioDecoder"),
+                                 ("vocoder", "LTX2Vocoder"))
     }
+    component_configs["transformer"] = transformer_config or None
+    component_configs["text_embedding_projection"] = _build_text_embedding_projection_config(gemma_model_path)
 
     output_dir.mkdir(parents=True, exist_ok=True)
     for name, component_weights in split_weights.items():
-        _write_component(output_dir, name, component_weights, component_configs.get(name))
+        _write_component(output_dir, name, component_weights, component_configs[name])
         if emit_diffusers_repo and name == "text_embedding_projection":
-            _write_component(
-                output_dir,
-                name,
-                component_weights,
-                component_configs.get(name),
-                dir_name="text_encoder",
-            )
+            _write_component(output_dir, name, component_weights, component_configs[name], dir_name="text_encoder")
     if emit_diffusers_repo:
-        required_for_index = {
-            "transformer",
-            "vae",
-            "audio_vae",
-            "vocoder",
-            "text_embedding_projection",
-        }
+        required_for_index = set(COMPONENT_PREFIXES)
         if components_to_write is not None and not required_for_index.issubset(components_to_write):
             print("Skipping model_index.json; not all diffusers components were written.")
             return
-        if not required_for_index.issubset(split_weights.keys()):
+        if not required_for_index.issubset(split_weights):
             print("Skipping model_index.json; missing diffusers components in weights.")
             return
-        vae_class_name = (component_configs.get("vae") or {}).get("_class_name", "CausalVideoAutoencoder")
-        model_index = _build_model_index(
-            transformer_class_name=transformer_class_name,
-            vae_class_name=vae_class_name,
-            pipeline_class_name=pipeline_class_name,
-            diffusers_version=diffusers_version,
-        )
-        _write_model_index(output_dir, model_index)
-
-
-def _source_metadata_config(source_path: Path) -> dict:
-    shards = _find_shards(source_path)
-    if not shards:
-        raise FileNotFoundError(f"No safetensors found in {source_path}")
-    return _read_metadata_config(shards[0])
+        _write_model_index(output_dir, _build_model_index(transformer_class_name, "CausalVideoAutoencoder",
+                                                          pipeline_class_name, diffusers_version))
 
 
 def convert_split_components(
@@ -669,8 +498,8 @@ def convert_split_components(
         raise ValueError("Transformer source is missing config.transformer metadata.")
     transformer_config["_class_name"] = transformer_class_name
 
-    transformer_shards = _find_shards(transformer_source)
-    transformer_weights, connector_weights = _split_transformer_and_connectors(_load_weights(transformer_shards))
+    transformer_weights, connector_weights = _split_transformer_and_connectors(
+        _load_weights(_find_shards(transformer_source)))
     if not transformer_weights:
         raise ValueError("Transformer source did not contain transformer weights.")
 
@@ -681,59 +510,38 @@ def convert_split_components(
         raise ValueError("Split sources did not contain LTX text projections or connectors.")
     text_encoder_config = _build_split_text_encoder_config(full_transformer_config, gemma_config)
 
-    vae_metadata = _source_metadata_config(vae_source)
-    vae_config = _metadata_config_for_component(vae_metadata, "vae")
+    vae_config = _metadata_config_for_component(_source_metadata_config(vae_source), "vae")
     vae_class_name = vae_config.get("_class_name", "CausalVideoAutoencoder")
     if vae_class_name != "CausalVideoAutoencoder":
-        raise ValueError(
-            "--vae-source must be the LTX-2.5 convolutional VAE; "
-            f"metadata declares {vae_class_name!r}.")
+        raise ValueError(f"--vae-source must be the LTX-2.5 convolutional VAE; metadata declares {vae_class_name!r}.")
     vae_weights = _component_weights(vae_source, ("vae.", "model.vae."))
 
     audio_metadata = _source_metadata_config(audio_vae_source)
-    audio_weights, vocoder_weights = _split_audio_vae_source(
-        _load_weights(_find_shards(audio_vae_source)))
+    audio_weights, vocoder_weights = _split_audio_vae_source(_load_weights(_find_shards(audio_vae_source)))
     audio_vae_config = _metadata_config_for_component(audio_metadata, "audio_vae")
     vocoder_config = _metadata_config_for_component(audio_metadata, "vocoder")
     if audio_vae_config is audio_metadata or vocoder_config is audio_metadata:
         raise ValueError("Audio VAE source metadata must contain both config.audio_vae and config.vocoder.")
 
-    upscaler_metadata = _source_metadata_config(spatial_upscaler_source)
-    upscaler_config = dict(upscaler_metadata)
-    upscaler_config["_class_name"] = "LTX2LatentUpsampler"
-    upscaler_weights = _component_weights(
-        spatial_upscaler_source,
-        ("spatial_upscaler.", "spatial_upsampler.", "upsampler.", "model."),
-    )
+    upscaler_config = {**_source_metadata_config(spatial_upscaler_source), "_class_name": "LTX2LatentUpsampler"}
+    upscaler_weights = _component_weights(spatial_upscaler_source,
+                                          ("spatial_upscaler.", "spatial_upsampler.", "upsampler.", "model."))
     upscaler_weights = OrderedDict((f"upsampler.{key}" if key.split(".", 1)[0].isdigit() else key, value)
                                     for key, value in upscaler_weights.items())
 
     _write_component(output_dir, "transformer", transformer_weights, transformer_config)
     _write_component(output_dir, "text_encoder", projection_weights, text_encoder_config)
-    _write_component(
-        output_dir,
-        "vae",
-        vae_weights,
-        _wrap_component_config("vae", vae_config, class_name="CausalVideoAutoencoder"),
-    )
-    _write_component(
-        output_dir,
-        "audio_vae",
-        audio_weights,
-        _wrap_component_config("audio_vae", audio_vae_config, class_name="LTX2AudioDecoder"),
-    )
-    _write_component(
-        output_dir,
-        "vocoder",
-        vocoder_weights,
-        _wrap_component_config("vocoder", vocoder_config, class_name="LTX2Vocoder"),
-    )
+    for name, weights, config, class_name in (
+        ("vae", vae_weights, vae_config, "CausalVideoAutoencoder"),
+        ("audio_vae", audio_weights, audio_vae_config, "LTX2AudioDecoder"),
+        ("vocoder", vocoder_weights, vocoder_config, "LTX2Vocoder"),
+    ):
+        _write_component(output_dir, name, weights, _wrap_component_config(name, config, class_name))
     _write_component(output_dir, "spatial_upsampler", upscaler_weights, upscaler_config)
 
     has_distilled_lora = distilled_lora_source is not None
-    if distilled_lora_source is not None:
-        lora_weights = _component_weights(distilled_lora_source, ())
-        _write_component(output_dir, "distilled_lora", lora_weights, config=None)
+    if has_distilled_lora:
+        _write_component(output_dir, "distilled_lora", _component_weights(distilled_lora_source, ()), config=None)
 
     if emit_diffusers_repo:
         model_index = _build_split_model_index(
@@ -750,14 +558,9 @@ def update_transformer_config(config_path: Path, class_name: str) -> None:
     if not config_path.exists():
         print(f"Config file not found: {config_path}")
         return
-
-    with config_path.open("r", encoding="utf-8") as f:
-        config = json.load(f)
-
+    config = json.loads(config_path.read_text(encoding="utf-8"))
     config["_class_name"] = class_name
-    with config_path.open("w", encoding="utf-8") as f:
-        json.dump(config, f, indent=2)
-        f.write("\n")
+    _write_json(config_path, config)
     print(f"Updated _class_name in {config_path} -> {class_name}")
 
 
@@ -765,178 +568,88 @@ def maybe_download(repo_id: str, target_dir: Path, token: str | None, allow_patt
     if snapshot_download is None:
         raise RuntimeError("huggingface_hub is required for --download")
     target_dir.mkdir(parents=True, exist_ok=True)
-    snapshot_download(
-        repo_id=repo_id,
-        local_dir=str(target_dir),
-        local_dir_use_symlinks=False,
-        token=token,
-        allow_patterns=allow_patterns,
-    )
+    snapshot_download(repo_id=repo_id, local_dir=str(target_dir), local_dir_use_symlinks=False, token=token,
+                      allow_patterns=allow_patterns)
     return target_dir
 
 
 def copy_gemma_tokenizer(gemma_src: Path, tokenizer_dest: Path) -> None:
     tokenizer_dest.mkdir(parents=True, exist_ok=True)
-    tokenizer_file_names = [
-        "tokenizer.json",
-        "tokenizer.model",
-        "tokenizer_config.json",
-        "special_tokens_map.json",
-        "added_tokens.json",
-        "chat_template.json",
-        "chat_template.jinja",
-        "preprocessor_config.json",
-        "processor_config.json",
-    ]
-    copied = 0
-    for file_name in tokenizer_file_names:
-        src_path = gemma_src / file_name
-        if src_path.is_file():
-            shutil.copy2(src_path, tokenizer_dest / file_name)
-            copied += 1
-    if copied == 0:
+    present = [name for name in TOKENIZER_FILE_NAMES if (gemma_src / name).is_file()]
+    for name in present:
+        shutil.copy2(gemma_src / name, tokenizer_dest / name)
+    if not present:
         raise FileNotFoundError(f"No tokenizer files found in {gemma_src}. Expected at least one tokenizer file.")
-    print(f"Copied {copied} tokenizer files to {tokenizer_dest}")
+    print(f"Copied {len(present)} tokenizer files to {tokenizer_dest}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Convert LTX-2 weights to FastVideo format")
-    parser.add_argument("--source", type=str, help="Path to transformer weights directory")
-    parser.add_argument("--output", type=str, required=True, help="Output directory for converted weights")
-    parser.add_argument("--download", type=str, help="HF repo id to download before conversion")
-    parser.add_argument("--allow-patterns", type=str, help="Limit HF download to matching files")
-    parser.add_argument("--token", type=str, default=os.getenv("HF_TOKEN"), help="HF token (or set HF_TOKEN)")
-    parser.add_argument("--update-config", action="store_true", help="Update source config.json _class_name")
-    parser.add_argument("--class-name", type=str, default="LTX2Transformer3DModel")
-    parser.add_argument(
-        "--diffusers-repo",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Emit a diffusers-style repo layout with model_index.json.",
-    )
-    parser.add_argument(
-        "--pipeline-class-name",
-        type=str,
-        default="LTX2Pipeline",
-        help="Pipeline class name for model_index.json.",
-    )
-    parser.add_argument(
-        "--diffusers-version",
-        type=str,
-        default="0.33.0.dev0",
-        help="Diffusers version for model_index.json.",
-    )
-    parser.add_argument(
-        "--transformer-only",
-        action="store_true",
-        help="Only convert transformer weights (no component split).",
-    )
-    parser.add_argument(
-        "--components",
-        type=str,
-        default="",
-        help=("Comma-separated component list to write "
-              "(transformer,vae,audio_vae,vocoder,text_embedding_projection)."),
-    )
-    parser.add_argument(
-        "--gemma-path",
-        type=str,
-        default="",
-        help="Optional local Gemma model path to copy into the output repo.",
-    )
-    parser.add_argument(
-        "--transformer-source",
-        type=str,
-        help="LTX-2.5 split transformer safetensors file or sharded directory.",
-    )
-    parser.add_argument(
-        "--text-encoder-source",
-        type=str,
-        help="LTX-2.5 packed Gemma 4 text-encoder safetensors file.",
-    )
-    parser.add_argument(
-        "--vae-source",
-        type=str,
-        help="LTX-2.5 convolutional video VAE safetensors file or sharded directory.",
-    )
-    parser.add_argument(
-        "--audio-vae-source",
-        type=str,
-        help="LTX-2.5 audio VAE safetensors containing audio_vae.* and vocoder.* keys.",
-    )
-    parser.add_argument(
-        "--spatial-upscaler-source",
-        type=str,
-        help="LTX-2.5 spatial latent upscaler safetensors file or sharded directory.",
-    )
-    parser.add_argument(
-        "--distilled-lora-source",
-        type=str,
-        help="Optional LTX-2.5 distilled LoRA safetensors used for dev stage-2 refinement.",
-    )
-    parser.add_argument(
-        "--variant",
-        choices=("dev", "distilled"),
-        default="dev",
-        help="LTX-2.5 split transformer variant; controls bundled refine defaults.",
-    )
-
+    add = parser.add_argument
+    add("--source", help="Path to transformer weights directory")
+    add("--output", required=True, help="Output directory for converted weights")
+    add("--download", help="HF repo id to download before conversion")
+    add("--allow-patterns", help="Limit HF download to matching files")
+    add("--token", default=os.getenv("HF_TOKEN"), help="HF token (or set HF_TOKEN)")
+    add("--update-config", action="store_true", help="Update source config.json _class_name")
+    add("--class-name", default="LTX2Transformer3DModel")
+    add("--diffusers-repo", action=argparse.BooleanOptionalAction, default=True,
+        help="Emit a diffusers-style repo layout with model_index.json.")
+    add("--pipeline-class-name", default="LTX2Pipeline", help="Pipeline class name for model_index.json.")
+    add("--diffusers-version", default="0.33.0.dev0", help="Diffusers version for model_index.json.")
+    add("--transformer-only", action="store_true", help="Only convert transformer weights (no component split).")
+    add("--components", default="", help="Comma-separated component list to write "
+        "(transformer,vae,audio_vae,vocoder,text_embedding_projection).")
+    add("--gemma-path", default="", help="Optional local Gemma model path to copy into the output repo.")
+    add("--transformer-source", help="LTX-2.5 split transformer safetensors file or sharded directory.")
+    add("--text-encoder-source", help="LTX-2.5 packed Gemma 4 text-encoder safetensors file.")
+    add("--vae-source", help="LTX-2.5 convolutional video VAE safetensors file or sharded directory.")
+    add("--audio-vae-source", help="LTX-2.5 audio VAE safetensors containing audio_vae.* and vocoder.* keys.")
+    add("--spatial-upscaler-source", help="LTX-2.5 spatial latent upscaler safetensors file or sharded directory.")
+    add("--distilled-lora-source",
+        help="Optional LTX-2.5 distilled LoRA safetensors used for dev stage-2 refinement.")
+    add("--variant", choices=("dev", "distilled"), default="dev",
+        help="LTX-2.5 split transformer variant; controls bundled refine defaults.")
     args = parser.parse_args()
+    output_dir = Path(args.output)
+    repo_kwargs = {"emit_diffusers_repo": args.diffusers_repo, "pipeline_class_name": args.pipeline_class_name,
+                   "diffusers_version": args.diffusers_version}
+
+    def to_flag(name: str) -> str:
+        return "--" + name.replace("_", "-")
 
     split_values = {name: getattr(args, name) for name in SPLIT_SOURCE_ARGUMENTS}
     split_mode = any(value is not None for value in split_values.values())
     if args.distilled_lora_source is not None and not split_mode:
         raise ValueError("--distilled-lora-source is only valid with the LTX-2.5 split source arguments.")
     if split_mode:
-        missing = [f"--{name.replace('_', '-')}" for name, value in split_values.items() if value is None]
+        missing = [to_flag(name) for name, value in split_values.items() if value is None]
         if missing:
             raise ValueError("LTX-2.5 split conversion requires: " + ", ".join(missing))
-        incompatible = []
-        if args.source:
-            incompatible.append("--source")
-        if args.download:
-            incompatible.append("--download")
-        if args.gemma_path:
-            incompatible.append("--gemma-path")
-        if args.transformer_only:
-            incompatible.append("--transformer-only")
-        if args.components:
-            incompatible.append("--components")
-        if args.update_config:
-            incompatible.append("--update-config")
+        incompatible = [to_flag(name) for name in ("source", "download", "gemma_path", "transformer_only", "components",
+                                                   "update_config") if getattr(args, name)]
         if incompatible:
             raise ValueError("LTX-2.5 split source arguments cannot be combined with " + ", ".join(incompatible))
         convert_split_components(
-            transformer_source=Path(args.transformer_source),
-            text_encoder_source=Path(args.text_encoder_source),
-            vae_source=Path(args.vae_source),
-            audio_vae_source=Path(args.audio_vae_source),
-            spatial_upscaler_source=Path(args.spatial_upscaler_source),
+            **{name: Path(value) for name, value in split_values.items()},
             distilled_lora_source=(Path(args.distilled_lora_source) if args.distilled_lora_source else None),
-            output_dir=Path(args.output),
+            output_dir=output_dir,
             transformer_class_name=args.class_name,
             variant=args.variant,
-            emit_diffusers_repo=args.diffusers_repo,
-            pipeline_class_name=args.pipeline_class_name,
-            diffusers_version=args.diffusers_version,
+            **repo_kwargs,
         )
         return
 
     if args.download:
         if args.source:
             raise ValueError("Use either --download or --source, not both.")
-        source_dir = maybe_download(args.download, Path(args.output) / "download", args.token, args.allow_patterns)
+        source_dir = maybe_download(args.download, output_dir / "download", args.token, args.allow_patterns)
     else:
         if not args.source:
             raise ValueError("--source is required when not using --download")
         source_dir = Path(args.source)
 
-    output_dir = Path(args.output)
-    shards = _find_shards(source_dir)
-    if not shards:
-        raise FileNotFoundError(f"No safetensors found in {source_dir}")
-    metadata_path = shards[0]
-    metadata_config = _read_metadata_config(metadata_path)
+    metadata_config = _source_metadata_config(source_dir)
     components_to_write: set[str] | None = None
     if args.transformer_only:
         components_to_write = {"transformer"}
@@ -951,26 +664,14 @@ def main() -> None:
         gemma_dest = output_dir / "text_encoder" / "gemma"
         if gemma_dest.exists():
             shutil.rmtree(gemma_dest)
-        gemma_dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(gemma_src, gemma_dest)
         copy_gemma_tokenizer(gemma_src, output_dir / "tokenizer")
         gemma_model_path = "gemma"
 
-    convert_components(
-        source_dir,
-        output_dir,
-        metadata_config,
-        args.class_name,
-        components_to_write=components_to_write,
-        emit_diffusers_repo=args.diffusers_repo,
-        pipeline_class_name=args.pipeline_class_name,
-        diffusers_version=args.diffusers_version,
-        gemma_model_path=gemma_model_path,
-    )
-
-    if args.update_config:
-        if source_dir.is_dir():
-            update_transformer_config(source_dir / "config.json", args.class_name)
+    convert_components(source_dir, output_dir, metadata_config, args.class_name, components_to_write=components_to_write,
+                       gemma_model_path=gemma_model_path, **repo_kwargs)
+    if args.update_config and source_dir.is_dir():
+        update_transformer_config(source_dir / "config.json", args.class_name)
 
 
 if __name__ == "__main__":

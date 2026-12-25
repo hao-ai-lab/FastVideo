@@ -14,8 +14,7 @@ logger = init_logger(__name__)
 
 def _tensor_placeholder(tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
     """Create a rank-preserving empty placeholder on the specified device."""
-    shape = (0, ) if tensor.ndim <= 0 else (0, ) * tensor.ndim
-    return torch.empty(shape, device=device, dtype=tensor.dtype)
+    return torch.empty((0, ) * max(1, tensor.ndim), device=device, dtype=tensor.dtype)
 
 
 # Buffers at least this large also stream (e.g. packed NVFP4 weights registered as buffers);
@@ -88,6 +87,11 @@ class LayerwiseOffloadState:
     def _will_offload(self, name: str) -> bool:
         return True
 
+    def _managed_tensors(self) -> Iterator[tuple[str, torch.Tensor]]:
+        for name, param in _offload_tensors(self.module_ref, self.cpu_named_parameters):
+            if self._will_offload(name):
+                yield name, param
+
     @torch.compiler.disable
     def on_init(self, module: nn.Module):
         self.module_ref = module
@@ -111,9 +115,7 @@ class LayerwiseOffloadState:
     def wait_and_replace_params(self):
         torch.cuda.current_stream().wait_stream(self.async_copy_stream)
         # now gpu_named_parameters are ready
-        for name, param in _offload_tensors(self.module_ref, self.cpu_named_parameters):
-            if not self._will_offload(name):
-                continue
+        for name, param in self._managed_tensors():
             if name not in self.gpu_named_parameters:
                 # first load with blocking load
                 self.gpu_named_parameters[name] = self.cpu_named_parameters[name].to(self.device)
@@ -123,9 +125,7 @@ class LayerwiseOffloadState:
     def prefetch_params(self):
         compute_stream = torch.cuda.current_stream()
         with torch.cuda.stream(self.async_copy_stream):
-            for name, param in _offload_tensors(self.module_ref, self.cpu_named_parameters):
-                if not self._will_offload(name):
-                    continue
+            for name, _ in self._managed_tensors():
                 assert name not in self.gpu_named_parameters
                 gpu_param = self.cpu_named_parameters[name].to(self.device, non_blocking=True)
                 gpu_param.record_stream(compute_stream)  # ensure tensor will not be freed until forward is completed
@@ -133,11 +133,10 @@ class LayerwiseOffloadState:
 
     @torch.compiler.disable
     def release_gpu_params(self):
-        for name, param in _offload_tensors(self.module_ref, self.cpu_named_parameters):
-            if self._will_offload(name):
-                param.data = _tensor_placeholder(param.data, self.device)
-                del self.gpu_named_parameters[name]
-        assert len(self.gpu_named_parameters) == 0
+        for name, param in self._managed_tensors():
+            param.data = _tensor_placeholder(param.data, self.device)
+            del self.gpu_named_parameters[name]
+        assert not self.gpu_named_parameters
 
 
 class LayerwiseOffloadHook(ForwardHook):
@@ -147,7 +146,7 @@ class LayerwiseOffloadHook(ForwardHook):
         self.state = state
 
     def on_attach(self, module: nn.Module):
-        self.state.on_init(module)  # pyright: ignore
+        self.state.on_init(module)
 
     def on_detach(self, module: nn.Module):
         self.state.async_copy_stream.synchronize()
@@ -166,39 +165,31 @@ class LayerwiseOffloadHook(ForwardHook):
     def name(cls) -> str:
         return "LayerwiseOffloadHook"
 
-    # These hook entry points only orchestrate host-side parameter
-    # movement (stream waits, pinned H2D/D2H, param swapping) and must
-    # always run eager. Without an explicit boundary, torch.compile
-    # traces *into* the hook, hits the `@torch.compiler.disable`
-    # `LayerwiseOffloadState` methods, and is forced to bail mid-trace
-    # — an implicit graph break at the call site, once per layer every
-    # step, which fragments the per-layer compiled region (and blocks
-    # CUDA-graph capture, which cannot span a break). Marking the entry
-    # points disabled makes the hook a clean opaque eager boundary so
-    # torch.compile keeps one contiguous region around it. Completes
-    # the pattern already applied to the State methods.
+    # These entry points only move parameters on the host side and must run eager. Without an explicit boundary,
+    # torch.compile traces into the hook and bails at the disabled LayerwiseOffloadState methods: a graph break per
+    # layer every step, which fragments the per-layer compiled region and blocks CUDA-graph capture.
     @torch.compiler.disable
     def pre_forward(self, module: nn.Module, *args, **kwargs):
-        self.state.wait_and_replace_params()  # pyright: ignore
+        self.state.wait_and_replace_params()
         if self.state.next_state is not None:
-            self.state.next_state.prefetch_params()  # pyright: ignore
+            self.state.next_state.prefetch_params()
         return args, kwargs
 
     @torch.compiler.disable
     def post_forward(self, module: torch.nn.Module, output: Any):
-        self.state.release_gpu_params()  # pyright: ignore
+        self.state.release_gpu_params()
         return output
 
     @contextmanager
     def mutate_params_scope(self):
         try:
             # load params to GPU and keep them there
-            self.state.wait_and_replace_params()  # pyright: ignore
+            self.state.wait_and_replace_params()
             yield
         finally:
             # instead of releasing, we should overwrite the original params since they have been modified
             self.state.gpu_named_parameters.clear()
-            self.state.on_init(self.state.module_ref)  # pyright: ignore
+            self.state.on_init(self.state.module_ref)
 
 
 def enable_layerwise_offload(model: nn.Module,
@@ -206,42 +197,39 @@ def enable_layerwise_offload(model: nn.Module,
                              *,
                              resident_blocks: int | None = None,
                              cyclic: bool = True):
-    if torch.cuda.is_available():
-        device = torch.device("cuda", torch.cuda.current_device())
-    else:
+    if not torch.cuda.is_available():
         logger.warning("CUDA is not available. Layerwise offloading is disabled.")
         return
-    state_list = []
+    device = torch.device("cuda", torch.cuda.current_device())
+    state_list: list[LayerwiseOffloadState] = []
     async_stream = torch.cuda.Stream()
     # The first N entries skip offloading and stay wherever the model is placed (normally the
     # GPU), so a GPU with spare memory streams only the remainder over PCIe.
-    if resident_blocks is not None:
-        resident = max(0, resident_blocks)
-    else:
+    if resident_blocks is None:
         try:
-            resident = max(0, envs.FASTVIDEO_LAYERWISE_RESIDENT_BLOCKS.get())
+            resident_blocks = envs.FASTVIDEO_LAYERWISE_RESIDENT_BLOCKS.get()
         except ValueError as error:
             logger.warning("Ignoring malformed FASTVIDEO_LAYERWISE_RESIDENT_BLOCKS: %s", error)
-            resident = 0
+            resident_blocks = 0
+    resident = max(0, resident_blocks)
     for name, submodule in model.named_children():
-        if isinstance(submodule, nn.ModuleList):
-            for idx, module_entry in enumerate(submodule):
-                if idx < resident:
-                    continue
-                state = LayerwiseOffloadState(async_copy_stream=async_stream, device=device)
-                state_list.append(state)
-                hook_mgr = ModuleHookManager.get_from_or_default(module_entry)
-                hook = LayerwiseOffloadHook(state)
-                if is_replace:
-                    existing_hook = hook_mgr.forward_hooks.get(hook.name())
-                    if existing_hook is not None:
-                        hook_mgr.replace_forward_hook(hook.name(), hook)
-                    else:
-                        raise AssertionError(f"Expect hook exists in {name} for replacement.")
-                else:
-                    hook_mgr.append_forward_hook(hook)
-            break
-    if len(state_list) == 0:
+        if not isinstance(submodule, nn.ModuleList):
+            continue
+        for idx, module_entry in enumerate(submodule):
+            if idx < resident:
+                continue
+            state = LayerwiseOffloadState(async_copy_stream=async_stream, device=device)
+            state_list.append(state)
+            hook_mgr = ModuleHookManager.get_from_or_default(module_entry)
+            hook = LayerwiseOffloadHook(state)
+            if not is_replace:
+                hook_mgr.append_forward_hook(hook)
+            elif hook_mgr.get_forward_hook(hook.name()) is None:
+                raise AssertionError(f"Expect hook exists in {name} for replacement.")
+            else:
+                hook_mgr.replace_forward_hook(hook.name(), hook)
+        break
+    if not state_list:
         if resident > 0:
             logger.info("FASTVIDEO_LAYERWISE_RESIDENT_BLOCKS=%d keeps every block resident; nothing to offload",
                         resident)
@@ -250,5 +238,5 @@ def enable_layerwise_offload(model: nn.Module,
 
     # Repeated DiT steps prefetch the first block after the last. A once-per-request
     # encoder can skip that unused copy and release every layer after its forward.
-    for i in range(len(state_list)):
-        state_list[i].next_state = state_list[(i + 1) % len(state_list)] if cyclic or i + 1 < len(state_list) else None
+    for state, next_state in zip(state_list, [*state_list[1:], state_list[0] if cyclic else None], strict=True):
+        state.next_state = next_state

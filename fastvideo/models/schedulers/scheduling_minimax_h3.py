@@ -14,6 +14,12 @@ class MiniMaxH3SchedulerOutput(BaseOutput):
     prev_sample: torch.FloatTensor
 
 
+def _timestep_like(timestep: float | torch.Tensor, sample: torch.Tensor) -> torch.Tensor:
+    """``timestep`` on the sample's device and dtype, with trailing axes added to broadcast over it."""
+    timestep = torch.as_tensor(timestep, dtype=sample.dtype, device=sample.device)
+    return timestep.reshape(timestep.shape + (1, ) * (sample.ndim - timestep.ndim))
+
+
 class MiniMaxH3Scheduler(SchedulerMixin, ConfigMixin):
     """Rectified-flow scheduler using MiniMax-H3's clean-time convention."""
 
@@ -27,22 +33,16 @@ class MiniMaxH3Scheduler(SchedulerMixin, ConfigMixin):
         stochastic_sampling: bool = False,
         shift_provided_sigmas: bool = False,
     ) -> None:
-        """H3's rectified-flow scheduler, with Pika's re-noise step as an option.
+        """``stochastic_sampling`` switches the Euler update to Pika's re-noise step.
 
-        ``stochastic_sampling`` switches the Euler update to the re-noise
-        contract: draw fresh Gaussian noise at the next sigma and form
-        ``(1 - sigma_next) * x0 + sigma_next * noise``.  The terminal sigma
-        always returns ``x0`` without drawing noise.  ``shift_provided_sigmas``
-        records that explicit sigmas are already shifted (Pika's release uses
-        it); FastVideo always treats explicit ``set_timesteps(sigmas=...)``
-        values that way, so it is informational.
+        It forms ``(1 - sigma_next) * x0 + sigma_next * noise`` with fresh Gaussian noise; the terminal sigma always
+        returns ``x0`` without drawing noise. ``shift_provided_sigmas`` is informational: FastVideo always treats
+        explicit ``set_timesteps(sigmas=...)`` values as already shifted.
         """
-        if shift <= 0:
-            raise ValueError(f"`shift` must be positive, got {shift}.")
+        self.set_shift(shift)
         self.num_inference_steps: int | None = None
         self.sigmas: torch.Tensor | None = None
         self.timesteps: torch.Tensor | None = None
-        self._shift = float(shift)
         self._stochastic_sampling = bool(stochastic_sampling)
         self._shift_provided_sigmas = bool(shift_provided_sigmas)
         self._noise_generator: torch.Generator | None = None
@@ -92,13 +92,11 @@ class MiniMaxH3Scheduler(SchedulerMixin, ConfigMixin):
                 raise ValueError("`set_timesteps` requires explicit `sigmas` or "
                                  f"`num_inference_steps` >= 2, got {num_inference_steps}.")
             base = torch.linspace(1.0, 0.0, int(num_inference_steps), dtype=torch.float32)
-            sigma_tensor = self._shift * base / (1 + (self._shift - 1) * base)
-            sigma_tensor = torch.unique_consecutive(sigma_tensor)
+            sigma_tensor = torch.unique_consecutive(self._shift * base / (1 + (self._shift - 1) * base))
         else:
             sigma_tensor = torch.as_tensor(sigmas, dtype=torch.float32).flatten().cpu()
-            is_valid = (sigma_tensor.numel() >= 2 and bool((sigma_tensor[1:] < sigma_tensor[:-1]).all())
-                        and sigma_tensor[-1].item() == 0.0)
-            if not is_valid:
+            if not (sigma_tensor.numel() >= 2 and bool((sigma_tensor[1:] < sigma_tensor[:-1]).all())
+                    and sigma_tensor[-1].item() == 0.0):
                 raise ValueError("`sigmas` must hold at least two strictly decreasing values ending at 0.0.")
 
         self.sigmas = sigma_tensor.to(device=device)
@@ -126,11 +124,7 @@ class MiniMaxH3Scheduler(SchedulerMixin, ConfigMixin):
         timestep: float | torch.FloatTensor,
         noise: torch.FloatTensor,
     ) -> torch.FloatTensor:
-        if not isinstance(timestep, torch.Tensor):
-            timestep = torch.tensor(timestep, dtype=sample.dtype, device=sample.device)
-        timestep = timestep.to(device=sample.device, dtype=sample.dtype)
-        while timestep.ndim < sample.ndim:
-            timestep = timestep.unsqueeze(-1)
+        timestep = _timestep_like(timestep, sample)
         return timestep * sample + (1.0 - timestep) * noise
 
     def step(
@@ -147,14 +141,9 @@ class MiniMaxH3Scheduler(SchedulerMixin, ConfigMixin):
         if self._step_index is None:
             self._step_index = self.index_for_timestep(timestep) if self._begin_index is None else self._begin_index
 
-        if not isinstance(timestep, torch.Tensor):
-            timestep = torch.tensor(timestep, dtype=sample.dtype)
         # H3 deliberately derives x0's sigma from the transformer timestep, while
         # the Euler ratio below uses the stored grid. Keep the two float32 paths separate.
-        sigma_from_timestep = 1 - timestep.to(device=sample.device, dtype=sample.dtype)
-        while sigma_from_timestep.ndim < sample.ndim:
-            sigma_from_timestep = sigma_from_timestep.unsqueeze(-1)
-        denoised = sample + sigma_from_timestep * model_output
+        denoised = sample + (1 - _timestep_like(timestep, sample)) * model_output
 
         compute_dtype = torch.float32 if sample.dtype in (torch.float16, torch.bfloat16) else sample.dtype
         sigma_next = self.sigmas[self._step_index + 1].to(device=sample.device, dtype=compute_dtype)
@@ -163,28 +152,19 @@ class MiniMaxH3Scheduler(SchedulerMixin, ConfigMixin):
                 raise ValueError("Stochastic MiniMax-H3 sampling needs a noise generator; call "
                                  "`set_noise_generator` before `step`.")
             if float(sigma_next) == 0.0:
-                # The terminal ladder point is the generated sample. Pika's
-                # sampler returns x0 here instead of drawing a final noise.
-                prev_sample = denoised.to(sample.dtype)
+                prev_sample = denoised
             else:
-                noise = torch.randn(
-                    sample.shape,
-                    generator=self._noise_generator,
-                    device=sample.device,
-                    dtype=torch.float32,
-                )
-                prev_sample = ((1.0 - sigma_next) * denoised.to(compute_dtype) +
-                               sigma_next * noise).to(sample.dtype)
+                noise = torch.randn(sample.shape,
+                                    generator=self._noise_generator,
+                                    device=sample.device,
+                                    dtype=torch.float32)
+                prev_sample = (1.0 - sigma_next) * denoised.to(compute_dtype) + sigma_next * noise
         else:
-            sigma = self.sigmas[self._step_index].to(device=sample.device, dtype=compute_dtype)
-            ratio = sigma_next / sigma
+            ratio = sigma_next / self.sigmas[self._step_index].to(device=sample.device, dtype=compute_dtype)
             prev_sample = ratio * sample.to(compute_dtype) + (1.0 - ratio) * denoised.to(compute_dtype)
-            prev_sample = prev_sample.to(sample.dtype)
+        prev_sample = prev_sample.to(sample.dtype)
         self._step_index += 1
-
-        if not return_dict:
-            return (prev_sample, )
-        return MiniMaxH3SchedulerOutput(prev_sample=prev_sample)
+        return MiniMaxH3SchedulerOutput(prev_sample=prev_sample) if return_dict else (prev_sample, )
 
 
 EntryClass = MiniMaxH3Scheduler

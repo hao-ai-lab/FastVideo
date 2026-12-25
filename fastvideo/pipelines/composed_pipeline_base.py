@@ -1,10 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""
-Base class for composed pipelines.
-
-This module defines the base class for pipelines that are composed of multiple stages.
-"""
-
+# Set once the deferred-release schedule has been derived from the stage
 import argparse
 import os
 from abc import ABC, abstractmethod
@@ -20,7 +15,7 @@ from fastvideo.distributed import (
     get_world_group,
     maybe_init_distributed_environment_and_model_parallel,
 )
-from fastvideo.distributed.communication_op import (warmup_sequence_parallel_communication)
+from fastvideo.distributed.communication_op import warmup_sequence_parallel_communication
 from fastvideo.fastvideo_args import (DIT_COMPILE_CUDAGRAPHS_ATTR, FastVideoArgs, TrainingArgs,
                                       compile_kwargs_record_cudagraphs)
 from fastvideo.hooks.activation_trace import attach_activation_trace, detach_activation_trace
@@ -31,7 +26,7 @@ from fastvideo.pipelines.lazy_module import LazyModule, is_lazy_module
 from fastvideo.pipelines.pipeline_batch_info import ForwardBatch
 from fastvideo.pipelines.stages import PipelineStage
 import fastvideo.envs as envs
-from fastvideo.utils import (maybe_download_model, verify_model_config_and_directory)
+from fastvideo.utils import maybe_download_model, verify_model_config_and_directory
 
 logger = init_logger(__name__)
 
@@ -39,11 +34,8 @@ logger = init_logger(__name__)
 def _iter_held_objects(stage: PipelineStage) -> Iterator[Any]:
     """Yield everything a stage holds, walking into nested stages.
 
-    A stage can compose others rather than hold a component directly:
-    ``Cosmos25AutoDenoisingStage`` keeps the transformer inside its ``_t2w``
-    and ``_v2w`` children. A scan that stopped at the outer stage would call
-    that transformer unreferenced and never free it, so the flag would quietly
-    deliver less than it promises on those pipelines.
+    ``Cosmos25AutoDenoisingStage`` keeps the transformer inside its ``_t2w`` and ``_v2w`` children; a scan that
+    stopped at the outer stage would call that transformer unreferenced and never free it.
     """
     stack: list[Any] = [stage]
     visited: set[int] = set()
@@ -59,11 +51,8 @@ def _iter_held_objects(stage: PipelineStage) -> Iterator[Any]:
                 continue
             visited.add(id(obj))
         if isinstance(obj, PipelineStage):
-            for key, value in vars(obj).items():
-                if key == "_lazy_modules_to_release":
-                    # Installed by this schedule, not a real use.
-                    continue
-                stack.append(value)
+            # _lazy_modules_to_release is installed by this schedule, not a real use.
+            stack.extend(value for key, value in vars(obj).items() if key != "_lazy_modules_to_release")
         elif isinstance(obj, list | tuple):
             stack.extend(obj)
         elif isinstance(obj, dict):
@@ -71,13 +60,7 @@ def _iter_held_objects(stage: PipelineStage) -> Iterator[Any]:
 
 
 class ComposedPipelineBase(ABC):
-    """
-    Base class for pipelines composed of multiple stages.
-    
-    This class provides the framework for creating pipelines by composing multiple
-    stages together. Each stage is responsible for a specific part of the diffusion
-    process, and the pipeline orchestrates the execution of these stages.
-    """
+    """Base class for pipelines composed of multiple stages."""
 
     is_video_pipeline: bool = False  # To be overridden by video pipelines
     _required_config_modules: list[str] = []
@@ -89,9 +72,7 @@ class ComposedPipelineBase(ABC):
     trainable_transformer_names: list[str] = ["transformer"]
     trainable_transformer_modules: dict[str, torch.nn.Module] = {}
     post_init_called: bool = False
-    # Set once the deferred-release schedule has been derived from the stage
-    # list, so a stage added afterwards can rebuild it instead of running
-    # against a plan that predates it.
+    # Set once the deferred-release schedule exists, so a stage added afterwards rebuilds it.
     _lazy_release_hooks_installed: bool = False
     # Components this pipeline allows ``lazy_module_load`` to defer and free.
     # Empty by default: deferral is opt-in per pipeline, because releasing a
@@ -119,14 +100,10 @@ class ComposedPipelineBase(ABC):
     @classmethod
     def get_hf_download_allow_patterns(cls) -> list[str] | None:
         """Return Hub patterns for the manifest and selected components."""
-        component_dirs = cls.get_hf_download_component_dirs()
-        if component_dirs is None:
+        dirs = cls.get_hf_download_component_dirs()
+        if dirs is None:
             return None
-        return [
-            "model_index.json",
-            "modular_model_index.json",
-            *(f"{component_dir}/**" for component_dir in component_dirs),
-        ]
+        return ["model_index.json", "modular_model_index.json", *(f"{name}/**" for name in dirs)]
 
     # TODO(will): args should support both inference args and training args
     def __init__(self,
@@ -134,12 +111,8 @@ class ComposedPipelineBase(ABC):
                  fastvideo_args: FastVideoArgs | TrainingArgs,
                  required_config_modules: list[str] | None = None,
                  loaded_modules: dict[str, torch.nn.Module] | None = None):
-        """
-        Initialize the pipeline. After __init__, the pipeline should be ready to
-        use. The pipeline should be stateless and not hold any batch state.
-        """
+        """The pipeline must be stateless and not hold any batch state."""
         self.fastvideo_args = fastvideo_args
-
         self.model_path: str = model_path
         self._stages: list[PipelineStage] = []
         self._stage_name_mapping: dict[str, PipelineStage] = {}
@@ -147,7 +120,6 @@ class ComposedPipelineBase(ABC):
 
         if required_config_modules is not None:
             self._required_config_modules = required_config_modules
-
         if self._required_config_modules is None:
             raise NotImplementedError("Subclass must set _required_config_modules")
 
@@ -157,38 +129,29 @@ class ComposedPipelineBase(ABC):
         # pipeline. Keep direct from_pretrained/build_pipeline callers aligned,
         # but only after distributed setup has selected this process's device.
         if fastvideo_args.inference_mode:
-            local_device = get_local_torch_device()
-            device_id = local_device.index if local_device.index is not None else 0
-            fastvideo_args.finalize_device_offload_policy(device_id)
+            device_id = get_local_torch_device().index
+            fastvideo_args.finalize_device_offload_policy(device_id if device_id is not None else 0)
 
-        # Torch profiler. Enabled and configured through env vars:
-        # FASTVIDEO_TORCH_PROFILER_DIR=/path/to/save/trace
-        trace_dir = envs.FASTVIDEO_TORCH_PROFILER_DIR.get()
-        self.profiler_controller = get_or_create_profiler(trace_dir)
-
+        self.profiler_controller = get_or_create_profiler(envs.FASTVIDEO_TORCH_PROFILER_DIR.get())
         self.local_rank = get_world_group().local_rank
 
-        # Load modules directly in initialization
         logger.info("Loading pipeline modules...")
         with self.profiler_controller.region("profiler_region_model_loading"):
             self.modules = self.load_modules(fastvideo_args, loaded_modules)
 
     def set_trainable(self) -> None:
-        # Only train DiT
-        if getattr(self.fastvideo_args, "training_mode", False):
-            for name, module in self.trainable_transformer_modules.items():
-                logger.info("Setting %s to requires_grad=True", name)
-                if not isinstance(module, torch.nn.Module):
-                    logger.info("Skipping %s because it is not a torch.nn.Module", name)
-                    continue
-                module.requires_grad_(True)
-                module.train()
+        if not getattr(self.fastvideo_args, "training_mode", False):
+            return
+        for name, module in self.trainable_transformer_modules.items():
+            logger.info("Setting %s to requires_grad=True", name)
+            if not isinstance(module, torch.nn.Module):
+                logger.info("Skipping %s because it is not a torch.nn.Module", name)
+                continue
+            module.requires_grad_(True)
+            module.train()
 
     @staticmethod
-    def _compile_with_conditions(
-        module: torch.nn.Module,
-        compile_kwargs: dict[str, Any],
-    ) -> int:
+    def _compile_with_conditions(module: torch.nn.Module, compile_kwargs: dict[str, Any]) -> int:
         """Compile submodules that match module._compile_conditions."""
         compile_conditions = getattr(module, "_compile_conditions", None)
         if not compile_conditions:
@@ -196,9 +159,7 @@ class ComposedPipelineBase(ABC):
 
         compiled_count = 0
         for name, submodule in module.named_modules():
-            if not name:
-                continue
-            if any(cond(name, submodule) for cond in compile_conditions):
+            if name and any(cond(name, submodule) for cond in compile_conditions):
                 submodule.forward = torch.compile(submodule.forward, **compile_kwargs)
                 compiled_count += 1
         return compiled_count
@@ -212,10 +173,7 @@ class ComposedPipelineBase(ABC):
     ) -> Any:
         """Apply pipeline-level compile setup to one loaded component."""
         if fsdp_module_cls is not None and isinstance(module, fsdp_module_cls):
-            logger.info(
-                "%s is already FSDP-wrapped; skipping torch.compile in pipeline",
-                module_name.capitalize(),
-            )
+            logger.info("%s is already FSDP-wrapped; skipping torch.compile in pipeline", module_name.capitalize())
             return module
 
         prepare_for_compile = getattr(module, "prepare_for_compile", None)
@@ -230,12 +188,8 @@ class ComposedPipelineBase(ABC):
 
         compiled_count = ComposedPipelineBase._compile_with_conditions(module, compile_kwargs)
         if compiled_count > 0:
-            logger.info(
-                "Enabled torch.compile for %d submodules in %s via _compile_conditions with kwargs=%s",
-                compiled_count,
-                module_name,
-                compile_kwargs,
-            )
+            logger.info("Enabled torch.compile for %d submodules in %s via _compile_conditions with kwargs=%s",
+                        compiled_count, module_name, compile_kwargs)
             return module
 
         # Backward-compatible fallback: compile full module if no condition matched.
@@ -253,10 +207,7 @@ class ComposedPipelineBase(ABC):
 
         entry = self.modules[module_name]
         if is_lazy_module(entry):
-            # Compilation is part of materialization, not a one-time mutation
-            # of the first loaded instance. The proxy remains in the module
-            # map, so whole-module and conditional compile both survive every
-            # release/reload cycle without making initialization eager.
+            # Compile on every materialization, so it survives release/reload without making initialization eager.
             entry.set_materialize_transform(
                 partial(
                     ComposedPipelineBase._compile_pipeline_module_instance,
@@ -267,12 +218,8 @@ class ComposedPipelineBase(ABC):
             logger.info("Configured torch.compile for every materialization of deferred %s", module_name)
             return
 
-        self.modules[module_name] = self._compile_pipeline_module_instance(
-            module_name,
-            entry,
-            fsdp_module_cls,
-            compile_kwargs,
-        )
+        self.modules[module_name] = self._compile_pipeline_module_instance(module_name, entry, fsdp_module_cls,
+                                                                           compile_kwargs)
 
     def _apply_inference_compile(self, module_names: tuple[str, ...] | None = None) -> None:
         """Attach pipeline-level compile to modules that are present now.
@@ -281,30 +228,20 @@ class ComposedPipelineBase(ABC):
         also called once those modules appear. Lazy proxies register a
         materialize transform and can be configured at ``post_init``.
         """
-        if self.fastvideo_args is None:
+        args = self.fastvideo_args
+        if args is None:
             return
-        compile_requested = any((
-            self.fastvideo_args.enable_torch_compile,
-            self.fastvideo_args.enable_torch_compile_text_encoder,
-            self.fastvideo_args.enable_torch_compile_vae,
-            self.fastvideo_args.enable_torch_compile_audio_vae,
-        ))
-        if self.fastvideo_args.training_mode and compile_requested:
-            logger.info("Torch Compile enabled via FSDP loader for training; skipping additional pipeline compile")
-        if self.fastvideo_args.training_mode:
+        compile_dit = args.enable_torch_compile
+        compile_text_encoder = args.enable_torch_compile_text_encoder
+        compile_vae = args.enable_torch_compile_vae
+        compile_audio_vae = args.enable_torch_compile_audio_vae
+        compile_requested = compile_dit or compile_text_encoder or compile_vae or compile_audio_vae
+        if args.training_mode:
+            if compile_requested:
+                logger.info("Torch Compile enabled via FSDP loader for training; skipping additional pipeline compile")
             return
-
-        compile_transformer = self.fastvideo_args.enable_torch_compile
-        compile_text_encoder = self.fastvideo_args.enable_torch_compile_text_encoder
-        compile_vae = self.fastvideo_args.enable_torch_compile_vae
-        compile_audio_vae = self.fastvideo_args.enable_torch_compile_audio_vae
-        if not (compile_transformer or compile_text_encoder or compile_vae or compile_audio_vae):
+        if not compile_requested:
             return
-
-        wanted = None if module_names is None else set(module_names)
-
-        def _want(name: str) -> bool:
-            return wanted is None or name in wanted
 
         fsdp_module_cls = None
         try:
@@ -313,63 +250,37 @@ class ComposedPipelineBase(ABC):
         except Exception:  # pragma: no cover - FSDP not always available
             fsdp_module_cls = None
 
-        global_compile_kwargs = (self.fastvideo_args.torch_compile_kwargs or {})
-        dit_compile_kwargs = (self.fastvideo_args.torch_compile_kwargs_dit or global_compile_kwargs)
-        text_compile_kwargs = (self.fastvideo_args.torch_compile_kwargs_text_encoder or global_compile_kwargs)
-        vae_compile_kwargs = (self.fastvideo_args.torch_compile_kwargs_vae or global_compile_kwargs)
-        audio_vae_compile_kwargs = (self.fastvideo_args.torch_compile_kwargs_audio_vae or global_compile_kwargs)
-
-        if compile_transformer and self.fastvideo_args.inference_torch_compile:
+        if compile_dit and args.inference_torch_compile:
             logger.info("inference_torch_compile already compiled the DiT regions in the "
                         "loader; skipping the pipeline-level DiT compile")
-            compile_transformer = False
-        if compile_transformer and any(_want(name) for name in ("transformer", "transformer_refine", "transformer_2")):
-            for name in ("transformer", "transformer_refine", "transformer_2"):
-                if _want(name):
-                    self._maybe_compile_pipeline_module(
-                        module_name=name,
-                        fsdp_module_cls=fsdp_module_cls,
-                        compile_kwargs=dit_compile_kwargs,
-                    )
-            if any(name in self.modules for name in ("transformer", "transformer_refine", "transformer_2")):
-                logger.info("Torch Compile enabled for DiT")
-                if (self.fastvideo_args.dit_layerwise_offload and compile_kwargs_record_cudagraphs(dit_compile_kwargs)
-                        and not getattr(self, "_warned_cudagraph_offload", False)):
-                    self._warned_cudagraph_offload = True
-                    logger.warning(
-                        "The DiT torch.compile records CUDA graphs (%s), but dit_layerwise_offload copies the DiT "
-                        "weights to new GPU memory on every forward, so the graphs are recorded again each step "
-                        "instead of replayed (slower than the default mode). Set dit_layerwise_offload=False.",
-                        dit_compile_kwargs)
-
-        if compile_text_encoder and any(_want(name) for name in ("text_encoder", "text_encoder_2")):
-            for name in ("text_encoder", "text_encoder_2"):
-                if _want(name):
-                    self._maybe_compile_pipeline_module(
-                        module_name=name,
-                        fsdp_module_cls=fsdp_module_cls,
-                        compile_kwargs=text_compile_kwargs,
-                    )
-            if any(name in self.modules for name in ("text_encoder", "text_encoder_2")):
-                logger.info("Torch Compile enabled for text encoder")
-
-        if compile_vae and _want("vae"):
-            self._maybe_compile_pipeline_module(
-                module_name="vae",
-                fsdp_module_cls=fsdp_module_cls,
-                compile_kwargs=vae_compile_kwargs,
-            )
-            if "vae" in self.modules:
-                logger.info("Torch Compile enabled for VAE")
-
-        if compile_audio_vae and _want("audio_vae"):
-            self._maybe_compile_pipeline_module(
-                module_name="audio_vae",
-                fsdp_module_cls=fsdp_module_cls,
-                compile_kwargs=audio_vae_compile_kwargs,
-            )
-            if "audio_vae" in self.modules:
-                logger.info("Torch Compile enabled for audio VAE")
+            compile_dit = False
+        default_kwargs = args.torch_compile_kwargs or {}
+        for enabled, label, names, kwargs in (
+            (compile_dit, "DiT", ("transformer", "transformer_refine", "transformer_2"), args.torch_compile_kwargs_dit),
+            (compile_text_encoder, "text encoder", ("text_encoder", "text_encoder_2"),
+             args.torch_compile_kwargs_text_encoder),
+            (compile_vae, "VAE", ("vae", ), args.torch_compile_kwargs_vae),
+            (compile_audio_vae, "audio VAE", ("audio_vae", ), args.torch_compile_kwargs_audio_vae),
+        ):
+            wanted = [name for name in names if module_names is None or name in module_names]
+            if not enabled or not wanted:
+                continue
+            compile_kwargs = kwargs or default_kwargs
+            for name in wanted:
+                self._maybe_compile_pipeline_module(module_name=name,
+                                                    fsdp_module_cls=fsdp_module_cls,
+                                                    compile_kwargs=compile_kwargs)
+            if not any(name in self.modules for name in names):
+                continue
+            logger.info("Torch Compile enabled for %s", label)
+            if (label == "DiT" and args.dit_layerwise_offload and compile_kwargs_record_cudagraphs(compile_kwargs)
+                    and not getattr(self, "_warned_cudagraph_offload", False)):
+                self._warned_cudagraph_offload = True
+                logger.warning(
+                    "The DiT torch.compile records CUDA graphs (%s), but dit_layerwise_offload copies the DiT "
+                    "weights to new GPU memory on every forward, so the graphs are recorded again each step "
+                    "instead of replayed (slower than the default mode). Set dit_layerwise_offload=False.",
+                    compile_kwargs)
 
     def post_init(self) -> None:
         assert self.fastvideo_args is not None, "fastvideo_args must be set"
@@ -379,7 +290,6 @@ class ComposedPipelineBase(ABC):
         if self.fastvideo_args.training_mode:
             assert isinstance(self.fastvideo_args, TrainingArgs)
             self.training_args = self.fastvideo_args
-            assert self.training_args is not None
             self.initialize_training_pipeline(self.training_args)
             if self.training_args.log_validation:
                 self.initialize_validation_pipeline(self.training_args)
@@ -389,9 +299,8 @@ class ComposedPipelineBase(ABC):
 
         trace_target = self.modules.get("transformer")
         if is_lazy_module(trace_target):
-            # The hook manager keeps a strong reference to every module it
-            # wraps, so attaching here would materialize the DiT before the
-            # first request and pin that instance past any release.
+            # The hook manager holds a strong reference to every module it wraps, so attaching here would
+            # materialize the DiT before the first request and pin that instance past any release.
             if envs.FASTVIDEO_TRACE_ACTIVATIONS.get():
                 logger.warning("Activation trace is not attached to a deferred transformer; "
                                "turn off lazy_module_load to trace it")
@@ -404,9 +313,7 @@ class ComposedPipelineBase(ABC):
 
             if self._lazy_module_load_enabled(self.fastvideo_args) and self._lazy_module_names:
                 self._install_lazy_release_hooks()
-
-            # Warmup NCCL communicators for sequence parallelism to avoid
-            # slow first forward pass due to lazy initialization
+            # Warm up NCCL communicators so lazy initialization does not slow the first forward pass.
             warmup_sequence_parallel_communication()
 
     def initialize_training_pipeline(self, training_args: TrainingArgs):
@@ -426,17 +333,11 @@ class ComposedPipelineBase(ABC):
                         loaded_modules: dict[str, torch.nn.Module]
                         | None = None,
                         **kwargs) -> "ComposedPipelineBase":
-        """
-        Load a pipeline from a pretrained model.
-        loaded_modules: Optional[Dict[str, torch.nn.Module]] = None,
-        If provided, loaded_modules will be used instead of loading from config/pretrained weights.
-        """
+        """Load a pipeline; ``loaded_modules`` are used instead of loading those modules from pretrained weights."""
         if args is None or args.inference_mode:
-
             kwargs['model_path'] = model_path
             fastvideo_args = FastVideoArgs.from_kwargs(**kwargs)
         else:
-            assert args is not None, "args must be provided for training mode"
             fastvideo_args = TrainingArgs.from_cli_args(args)
             # TODO(will): fix this so that its not so ugly
             fastvideo_args.model_path = model_path
@@ -444,14 +345,11 @@ class ComposedPipelineBase(ABC):
                 setattr(fastvideo_args, key, value)
 
             fastvideo_args.dit_cpu_offload = False
-            # we hijack the precision to be the master weight type so that the
-            # model is loaded with the correct precision. Subsequently we will
-            # use FSDP2's MixedPrecisionPolicy to set the precision for the
-            # fwd, bwd, and other operations' precision.
+            # dit_precision doubles as the master weight type the model is loaded with; FSDP2's
+            # MixedPrecisionPolicy then sets the precision of the fwd, bwd, and other operations.
             assert fastvideo_args.pipeline_config.dit_precision == 'fp32', 'only fp32 is supported for training'
 
         logger.info("fastvideo_args in from_pretrained: %s", fastvideo_args)
-
         pipe = cls(model_path,
                    fastvideo_args,
                    required_config_modules=required_config_modules,
@@ -460,9 +358,7 @@ class ComposedPipelineBase(ABC):
         return pipe
 
     def get_module(self, module_name: str, default_value: Any = None) -> Any:
-        if module_name not in self.modules:
-            return default_value
-        return self.modules[module_name]
+        return self.modules.get(module_name, default_value)
 
     def add_module(self, module_name: str, module: Any):
         previous = self.modules.get(module_name)
@@ -474,63 +370,32 @@ class ComposedPipelineBase(ABC):
             self._install_lazy_release_hooks()
 
     def _load_config(self, model_path: str) -> dict[str, Any]:
-        revision = getattr(self.fastvideo_args, "revision", None)
-        model_path = maybe_download_model(
-            self.model_path,
-            revision=revision,
-            allow_patterns=self.get_hf_download_allow_patterns(),
-        )
+        model_path = maybe_download_model(self.model_path,
+                                          revision=getattr(self.fastvideo_args, "revision", None),
+                                          allow_patterns=self.get_hf_download_allow_patterns())
         self.model_path = model_path
-        # fastvideo_args.downloaded_model_path = model_path
         logger.info("Model path: %s", model_path)
-        config = verify_model_config_and_directory(
-            model_path,
-            required_component_dirs=self.get_hf_download_component_dirs(),
-        )
+        config = verify_model_config_and_directory(model_path,
+                                                   required_component_dirs=self.get_hf_download_component_dirs())
         return cast(dict[str, Any], config)
 
     @property
     def required_config_modules(self) -> list[str]:
-        """
-        List of modules that are required by the pipeline. The names should match
-        the diffusers directory and model_index.json file. These modules will be
-        loaded using the PipelineComponentLoader and made available in the
-        modules dictionary. Access these modules using the get_module method.
-
-        class ConcretePipeline(ComposedPipelineBase):
-            _required_config_modules = ["vae", "text_encoder", "transformer", "scheduler", "tokenizer"]
-            
-
-            @property
-            def required_config_modules(self):
-                return self._required_config_modules
-        """
+        """Modules to load; the names match the diffusers directory and model_index.json. Read them with get_module."""
         return self._required_config_modules
 
     @property
     def stages(self) -> list[PipelineStage]:
-        """
-        List of stages in the pipeline.
-        """
         return self._stages
 
     @abstractmethod
     def create_pipeline_stages(self, fastvideo_args: FastVideoArgs):
-        """
-        Create the inference pipeline stages.
-        """
         raise NotImplementedError
 
     def create_training_stages(self, training_args: TrainingArgs):
-        """
-        Create the training pipeline stages.
-        """
         raise NotImplementedError
 
     def initialize_pipeline(self, fastvideo_args: FastVideoArgs):
-        """
-        Initialize the pipeline.
-        """
         return
 
     def _component_load_target(self, module_name: str) -> tuple[str, str]:
@@ -546,33 +411,23 @@ class ComposedPipelineBase(ABC):
     def load_modules(self,
                      fastvideo_args: FastVideoArgs,
                      loaded_modules: dict[str, torch.nn.Module] | None = None) -> dict[str, Any]:
-        """
-        Load the modules from the config.
-        loaded_modules: Optional[Dict[str, torch.nn.Module]] = None, 
-        If provided, loaded_modules will be used instead of loading from config/pretrained weights.
-        """
-
+        """Load the modules in model_index.json, using ``loaded_modules`` for any that are given."""
         model_index = self._load_config(self.model_path)
         logger.info("Loading pipeline modules from config: %s", model_index)
 
         # remove keys that are not pipeline modules
         model_index.pop("_class_name")
         model_index.pop("_diffusers_version")
-        model_index.pop("_name_or_path", None)
-        model_index.pop("workload_type", None)
-        if "boundary_ratio" in model_index and model_index["boundary_ratio"] is not None:
+        boundary_ratio = model_index.get("boundary_ratio")
+        if boundary_ratio is not None:
             logger.info("MoE pipeline detected. Adding transformer_2 to self.required_config_modules...")
             self.required_config_modules.append("transformer_2")
-            logger.info("MoE pipeline detected. Setting boundary ratio to %s", model_index["boundary_ratio"])
-            fastvideo_args.pipeline_config.dit_config.boundary_ratio = model_index["boundary_ratio"]
+            logger.info("MoE pipeline detected. Setting boundary ratio to %s", boundary_ratio)
+            fastvideo_args.pipeline_config.dit_config.boundary_ratio = boundary_ratio
+        # expand_timesteps is used by Wan2.2 ti2v; is_distilled is HF metadata (e.g. Flux2 Klein)
+        for key in ("_name_or_path", "workload_type", "boundary_ratio", "expand_timesteps", "is_distilled"):
+            model_index.pop(key, None)
 
-        model_index.pop("boundary_ratio", None)
-        # used by Wan2.2 ti2v
-        model_index.pop("expand_timesteps", None)
-        # HF metadata (e.g. Flux2 Klein is_distilled); not a loadable module
-        model_index.pop("is_distilled", None)
-
-        # some sanity checks
         assert len(model_index) > 1, "model_index.json must contain at least one pipeline module"
 
         for module_name in self.required_config_modules:
@@ -581,40 +436,27 @@ class ComposedPipelineBase(ABC):
                 logger.warning(
                     "model_index.json does not contain a %s module, but found {%s: %s} in _extra_config_module_map, adding to model_index.",
                     module_name, module_name, extra_module_value)
-                if extra_module_value in model_index:
-                    logger.info("Using module %s for %s", extra_module_value, module_name)
-                    model_index[module_name] = model_index[extra_module_value]
-                    continue
-                else:
+                if extra_module_value not in model_index:
                     raise ValueError(
                         f"Required module key: {module_name} value: {model_index.get(module_name)} was not found in loaded modules {model_index.keys()}"
                     )
+                logger.info("Using module %s for %s", extra_module_value, module_name)
+                model_index[module_name] = model_index[extra_module_value]
 
-        # all the component models used by the pipeline
         required_modules = self.required_config_modules
         logger.info("Loading required modules: %s", required_modules)
 
         modules = {}
         for module_name, module_spec in model_index.items():
             if not isinstance(module_spec, list | tuple):
-                logger.info(
-                    "Skipping non-module config entry %s=%s",
-                    module_name,
-                    module_spec,
-                )
+                logger.info("Skipping non-module config entry %s=%s", module_name, module_spec)
                 continue
             if len(module_spec) < 1:
-                logger.warning(
-                    "Skipping module %s due to invalid empty spec in model_index.json",
-                    module_name,
-                )
+                logger.warning("Skipping module %s due to invalid empty spec in model_index.json", module_name)
                 continue
             transformers_or_diffusers = module_spec[0]
-            # model_index.json's [library, class] spec is the only place some
-            # checkpoints declare a component's class name at all, when the
-            # component's config.json omits `_class_name`. Stash it so component loaders (which
-            # only see component_model_path, not this spec) can fall back to
-            # it instead of crashing on a KeyError.
+            # Some checkpoints declare a component's class name only in this [library, class] spec, not in the
+            # component's config.json. Stash it: component loaders see only component_model_path.
             if len(module_spec) > 1 and module_spec[1] is not None:
                 hints = getattr(fastvideo_args, "_model_index_class_names", None)
                 if hints is None:
@@ -658,7 +500,6 @@ class ComposedPipelineBase(ABC):
                 logger.warning("Overwriting module %s", module_name)
             modules[module_name] = module
 
-        # Check if all required modules were loaded
         for module_name in required_modules:
             if module_name not in modules or modules[module_name] is None:
                 raise ValueError(
@@ -677,12 +518,11 @@ class ComposedPipelineBase(ABC):
             return False
         return True
 
+    # Derived from what the stages actually hold rather than declared per
     def _build_lazy_release_schedule(self) -> dict[int, list[str]]:
         """Map each stage index to the deferred modules it is the last user of.
 
-        Derived from what the stages actually hold rather than declared per
-        pipeline, so a stage added later cannot have its module freed out from
-        under it. A module no stage references is never released, which is the
+        Derived from what the stages actually hold. A module no stage references is never released, which is the
         safe direction: it stays loaded rather than disappearing mid-run.
         """
         lazy_names_by_id = {id(module): name for name, module in self.modules.items() if is_lazy_module(module)}
@@ -722,31 +562,28 @@ class ComposedPipelineBase(ABC):
             held = sorted({name for names in schedule.values() for name in names if name in keep_resident})
             if held:
                 schedule = {
-                    index: [name for name in names if name not in keep_resident]
+                    index: kept
                     for index, names in schedule.items()
+                    if (kept := [name for name in names if name not in keep_resident])
                 }
-                schedule = {index: names for index, names in schedule.items() if names}
                 logger.info(
                     "FASTVIDEO_H3_KEEP_RESIDENT: %s stay materialized across requests instead of "
                     "being released after their last stage", held)
         for index, stage in enumerate(self._stages):
             stage._lazy_modules_to_release = tuple(self.modules[name] for name in schedule.get(index, ()))
+        self._lazy_release_hooks_installed = True
 
         if not schedule:
-            # Deferring without releasing still lowers the load-time peak, but
-            # it is not what the flag promises, so say so rather than let a
-            # no-op look like a win.
+            # Deferring without releasing still lowers the load-time peak, but it is not what the flag promises.
             logger.warning(
                 "lazy_module_load is on but no deferred module is held by a stage, so nothing will be "
                 "freed mid-run. Pipeline %s may load its modules eagerly or hold them outside its stages.",
                 type(self).__name__)
-            self._lazy_release_hooks_installed = True
             return
 
         for index, names in sorted(schedule.items()):
             logger.info("Deferred modules to free after stage %d (%s): %s", index,
                         getattr(self._stages[index], "_pipeline_stage_name", "?"), names)
-        self._lazy_release_hooks_installed = True
 
     def _release_all_lazy_modules(self) -> None:
         """Free every deferred component that is currently materialized."""
@@ -761,60 +598,34 @@ class ComposedPipelineBase(ABC):
 
     def add_stage(self, stage_name: str, stage: PipelineStage):
         assert self.modules is not None, "No modules are registered"
-        # Preserve the pipeline-unique stage key for structured metrics.
-        # Multiple stages can share the same class (for example LTX2 main
-        # denoise and refine denoise), so class-name keys would collide.
+        # Pipeline-unique key for structured metrics: several stages can share one class (LTX2 main and refine denoise).
         stage._pipeline_stage_name = stage_name
         self._stages.append(stage)
         self._stage_name_mapping[stage_name] = stage
         setattr(self, stage_name, stage)
 
         if self._lazy_release_hooks_installed:
-            # The schedule maps each deferred module to its last holder. A
-            # stage appended afterwards may hold a module an earlier stage has
-            # already been told to free, which would hand it a released
-            # component mid-run. Rebuild rather than trust the stale plan.
-            # H3 sequential load adds denoise stages on the first request; that
-            # is the designed path, so do not log it as a warning.
+            # The new stage may hold a module an earlier stage was told to free, so rebuild the stale plan.
+            # H3 sequential load adds denoise stages on the first request by design, so this is not a warning.
             logger.debug("Stage %s was added after the deferred-release schedule was built; rebuilding the schedule",
                          stage_name)
             self._install_lazy_release_hooks()
 
     # TODO(will): don't hardcode no_grad
     @torch.no_grad()
-    def forward(
-        self,
-        batch: ForwardBatch,
-        fastvideo_args: FastVideoArgs,
-    ) -> ForwardBatch:
-        """
-        Generate a video or image using the pipeline.
-        
-        Args:
-            batch: The batch to generate from.
-            fastvideo_args: The inference arguments.
-        Returns:
-            ForwardBatch: The batch with the generated video or image.
-        """
+    def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
         if not self.post_init_called:
             self.post_init()
 
-        # Execute each stage
         logger.info("Running pipeline stages: %s", self._stage_name_mapping.keys())
-        # logger.info("Batch: %s", batch)
         try:
             for stage in self.stages:
                 batch = stage(batch, fastvideo_args)
         except BaseException:
-            # A stage's own hook frees only what that stage was the last user
-            # of. When the run aborts earlier, everything already materialized
-            # stays for the life of the generator, and the retry a
-            # memory-constrained caller is most likely to attempt starts from a
-            # worse position than the request that just failed.
+            # A stage's own hook frees only what that stage was the last user of, so an aborted run would keep
+            # everything already materialized and a retry would start with less free memory.
             self._release_all_lazy_modules()
             raise
-
-        # Return the output
         return batch
 
     def train(self) -> None:

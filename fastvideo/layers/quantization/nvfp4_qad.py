@@ -22,7 +22,8 @@ def weight_global_sf(weight: torch.Tensor) -> torch.Tensor:
     return FP4_RANGE / torch.nan_to_num(weight.abs().amax().float()).clamp(min=1e-12)
 
 
-def nvfp4_gemm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None, input_global_sf: torch.Tensor) -> torch.Tensor:
+def nvfp4_gemm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None,
+               input_global_sf: torch.Tensor) -> torch.Tensor:
     from fastvideo.layers.quantization.nvfp4_config import _mm_fp4, _mm_fp4_backend, _nvfp4_quantize, _require_flashinfer
 
     sf_layout, _, _ = _require_flashinfer()
@@ -35,7 +36,13 @@ def nvfp4_gemm(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None,
     x_bf16 = x.to(torch.bfloat16).reshape(-1, orig_shape[-1]).contiguous()
     x_q, x_scale = _nvfp4_quantize(x_bf16, input_global_sf, sfLayout=layout, do_shuffle=False)
 
-    y = _mm_fp4(x_q, w_q.T, x_scale, w_scale.T, (1.0 / w_sf) / input_global_sf, torch.bfloat16, None, backend=_mm_fp4_backend())
+    y = _mm_fp4(x_q,
+                w_q.T,
+                x_scale,
+                w_scale.T, (1.0 / w_sf) / input_global_sf,
+                torch.bfloat16,
+                None,
+                backend=_mm_fp4_backend())
     if bias is not None:
         y = y + bias.to(y.dtype)
     return y.view(*orig_shape[:-1], w_bf16.shape[0])
@@ -60,7 +67,12 @@ class _NVFP4STE(torch.autograd.Function):
 
 class NVFP4QADLinearMethod:
 
-    def __init__(self, original: Any, prefix: str, act_scale: str, input_amax: float | None = None, allow_uncalibrated: bool = False) -> None:
+    def __init__(self,
+                 original: Any,
+                 prefix: str,
+                 act_scale: str,
+                 input_amax: float | None = None,
+                 allow_uncalibrated: bool = False) -> None:
         if act_scale not in ("static", "unit"):
             raise ValueError(f"act_scale must be 'static' or 'unit', got {act_scale!r}")
         if act_scale == "static" and not allow_uncalibrated and (input_amax is None or not input_amax > 0):
@@ -135,7 +147,10 @@ def _plan_includes(plan: NVFP4QADPlan, sub: str) -> bool:
     return plan.quantize_attention if sub.startswith("attn.to_") else True
 
 
-def install_nvfp4_qad(transformer: torch.nn.Module, amax_table: dict[str, float] | None, plan: NVFP4QADPlan, allow_uncalibrated: bool = False) -> dict[str, NVFP4QADLinearMethod]:
+def install_nvfp4_qad(transformer: torch.nn.Module,
+                      amax_table: dict[str, float] | None,
+                      plan: NVFP4QADPlan,
+                      allow_uncalibrated: bool = False) -> dict[str, NVFP4QADLinearMethod]:
     lookup = amax_table or {}
     installed: dict[str, NVFP4QADLinearMethod] = {}
     for raw_name, mod in transformer.named_modules():
@@ -176,7 +191,8 @@ def calibrating(methods: dict[str, NVFP4QADLinearMethod]) -> Iterator[None]:
     ordered = sorted(targets)
     fallback_dev = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else None
     dev = next((m.observed_amax.device for m in targets.values() if m.observed_amax is not None), fallback_dev)
-    buf = torch.stack([(targets[k].observed_amax if targets[k].observed_amax is not None else torch.zeros((), device=dev)).float() for k in ordered])
+    buf = torch.stack([(targets[k].observed_amax if targets[k].observed_amax is not None else torch.zeros(
+        (), device=dev)).float() for k in ordered])
     if torch.distributed.is_available() and torch.distributed.is_initialized():
         torch.distributed.all_reduce(buf, op=torch.distributed.ReduceOp.MAX)
     for k, val in zip(ordered, buf.tolist(), strict=True):
@@ -200,6 +216,13 @@ def nvfp4_qad_export_scales(methods: dict[str, NVFP4QADLinearMethod]) -> dict[st
 
 
 __all__ = [
-    "NVFP4QADLinearMethod", "NVFP4QADPlan", "calibrating", "install_nvfp4_qad", "load_amax_table",
-    "nvfp4_gemm", "nvfp4_qad_export_scales", "set_nvfp4_qad_enabled", "weight_global_sf",
+    "NVFP4QADLinearMethod",
+    "NVFP4QADPlan",
+    "calibrating",
+    "install_nvfp4_qad",
+    "load_amax_table",
+    "nvfp4_gemm",
+    "nvfp4_qad_export_scales",
+    "set_nvfp4_qad_enabled",
+    "weight_global_sf",
 ]

@@ -55,10 +55,9 @@ def _add_low_rank_inplace_fake(out: torch.Tensor, x: torch.Tensor, lora_a: torch
 def _unified_memory_weight(weight: torch.Tensor) -> bool:
     """Whether ``weight`` lives in a unified CPU/GPU pool (DGX Spark, GB10).
 
-    On those parts a host copy is a second allocation from the *same* physical memory as the device
-    weights, so the per-layer unmerge snapshot is not the cheap insurance it is on a discrete GPU: the
-    six H3 projections per block total about 38 GiB at 2K and are what push the dense refine over the
-    112 GiB cgroup cap. Inference there applies one constructor-time adapter and never unmerges it.
+    There a host copy is a second allocation from the *same* physical memory as the device weights: unmerge
+    snapshots of the six H3 projections per block total about 38 GiB at 2K and push the dense refine over the
+    112 GiB cgroup cap.
     """
     if weight.device.type != "cuda":
         return False
@@ -122,11 +121,9 @@ class BaseLayerWithLoRA(nn.Module):
 
         self.merged: bool = False
         self.side_branch: bool = (self.supports_side_branch and not training_mode and requires_side_branch(base_layer))
-        # A frozen CPU snapshot is needed only to undo inference-time merging.
-        # Training never merges adapters; retaining every H3 projection here
-        # otherwise adds several GiB of host memory per HSDP rank. On unified
-        # memory that host copy is a second allocation in the same physical
-        # pool, so reverse the saved adapter contributions instead of retaining it.
+        # A frozen CPU snapshot is needed only to undo inference-time merging. Training never merges adapters, and
+        # retaining every H3 projection would add several GiB of host memory per HSDP rank. Unified-memory layers
+        # reverse the saved adapter contributions instead (see _unified_memory_weight).
         keep_snapshot = not training_mode and not self.side_branch and not _skips_unmerge_snapshot(base_layer)
         self.cpu_weight = base_layer.weight.detach().to("cpu", copy=True) if keep_snapshot else None
         # Immutable CPU replay history must not retain GPU storage in merged mode.
@@ -136,8 +133,7 @@ class BaseLayerWithLoRA(nn.Module):
         # NVFP4 replay aliases the active stack rather than keeping its own history.
         self._merged_loras: list[LoRAContribution] | None = (self._active_loras
                                                              if self._should_save_merged_loras() else None)
-        self._unmerged_lora_A = OffloadableBufferList()
-        self._unmerged_lora_B = OffloadableBufferList()
+        self._stage_unmerged_loras([])
         # indicates adapter weights don't contain this layer
         # (which shouldn't normally happen, but we want to separate it from the case of erroneous merging)
         self.disable_lora: bool = False
@@ -154,21 +150,13 @@ class BaseLayerWithLoRA(nn.Module):
 
         if training_mode:
             assert self.lora_rank is not None, "LoRA rank  must be set for training mode"
-            if self.lora_rank is None or self.lora_alpha is None:
+            if self.lora_alpha is None:
                 self.lora_alpha = lora_rank
             self.base_layer.requires_grad_(False)
-            in_dim = self.base_layer.weight.shape[1]
-            out_dim = self.base_layer.weight.shape[0]
-            self.lora_A = nn.Parameter(
-                torch.zeros(self.lora_rank,
-                            in_dim,
-                            device=self.base_layer.weight.device,
-                            dtype=self.base_layer.weight.dtype))
-            self.lora_B = nn.Parameter(
-                torch.zeros(out_dim,
-                            self.lora_rank,
-                            device=self.base_layer.weight.device,
-                            dtype=self.base_layer.weight.dtype))
+            weight = self.base_layer.weight
+            out_dim, in_dim = weight.shape[:2]
+            self.lora_A = nn.Parameter(torch.zeros(self.lora_rank, in_dim, device=weight.device, dtype=weight.dtype))
+            self.lora_B = nn.Parameter(torch.zeros(out_dim, self.lora_rank, device=weight.device, dtype=weight.dtype))
             torch.nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
             torch.nn.init.zeros_(self.lora_B)
         else:
@@ -197,19 +185,10 @@ class BaseLayerWithLoRA(nn.Module):
 
     @property
     def weight(self) -> torch.Tensor:
-        """The wrapped layer's weight.
+        """The wrapped layer's weight, which model code reads directly (e.g. MiniMax H3's AdaLN modulation casts
+        its input with ``self.linear.weight.dtype``).
 
-        Model code reads ``layer.weight`` for perfectly ordinary reasons -- MiniMax H3's
-        AdaLN modulation casts its input with ``self.linear.weight.dtype``, and its
-        ``proj_in`` reads the tensor itself. Wrapping a layer should not change what
-        reading it looks like from outside, and without this the wrap turns those into
-        ``AttributeError`` at the first forward. Forcing every model to be listed in
-        ``lora_target_modules`` around its own attribute access is the wrong fix: the
-        list would have to be maintained against code it does not own, and getting it
-        wrong fails at generation time rather than at load.
-
-        Resolved through ``base_layer`` on each access rather than cached, because
-        merging replaces that module outright.
+        Resolved through ``base_layer`` on each access, because merging replaces that module outright.
         """
         return self.base_layer.weight
 
@@ -219,14 +198,10 @@ class BaseLayerWithLoRA(nn.Module):
         return getattr(self.base_layer, "bias", None)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # The wrapper adds no compiled region around the base layer, so it runs exactly as it would unwrapped: eagerly,
-        # or inside a caller's compiled block. Compiling a packed NVFP4/FP8 linear on its own changes its numerics, and
-        # a wrapped layer with no adapter or strength 0 must equal the unwrapped layer exactly.
+        # Do not compile the base layer on its own: that changes the numerics of a packed NVFP4/FP8 linear, and a
+        # wrapped layer with no adapter or strength 0 must equal the unwrapped layer exactly, down to the output dtype.
         if self.lora_A is None or (self.side_branch and self._strength_is_zero):
-            # No adapter, or strength 0 on a side branch, is exactly the unadapted layer, down to the output dtype.
-            # A merge-mode wrapper reaches this branch while its first adapter is still loading or after a load
-            # failed: the pipeline wraps every linear before it reads the weights, so an unadapted request must
-            # not depend on an adapter that is not there.
+            # A merge-mode wrapper has no adapter while its first one is still loading or after a load failed.
             return self.base_layer(x)
 
         out, output_bias = self.base_layer(x)
@@ -241,13 +216,11 @@ class BaseLayerWithLoRA(nn.Module):
             alpha_over_rank = float(self.lora_alpha) / float(self.lora_rank)  # type: ignore[arg-type]
         # Use live parameters for the current adapter so training retains gradients.
         scale = alpha_over_rank if self.side_branch else float(self.lora_strength) * alpha_over_rank
-        current = LoRAContribution(lora_A=self.lora_A, lora_B=self.lora_B, scale=scale)
         previous = [
             LoRAContribution(lora_A=adapter_a, lora_B=adapter_b, scale=saved.scale) for adapter_a, adapter_b, saved in
             zip(self._unmerged_lora_A, self._unmerged_lora_B, self._active_loras[:-1], strict=True)
         ]
-        contributions = [*previous, current]
-        for contribution in contributions:
+        for contribution in [*previous, LoRAContribution(lora_A=self.lora_A, lora_B=self.lora_B, scale=scale)]:
             adapter_a, adapter_b = contribution.lora_A, contribution.lora_B
             if isinstance(adapter_b, DTensor):
                 adapter_a, adapter_b = adapter_a.to_local(), adapter_b.to_local()
@@ -307,32 +280,39 @@ class BaseLayerWithLoRA(nn.Module):
         self.lora_B = torch.nn.Parameter(B)
         self.disable_lora = False
 
-        # Store rank and alpha directly
-        rank = A.shape[0]  # rank is the first dimension of A
-        self.lora_rank = rank
-        self.lora_alpha = lora_alpha if lora_alpha is not None else rank
+        self.lora_rank = A.shape[0]
+        self.lora_alpha = lora_alpha if lora_alpha is not None else self.lora_rank
         self.lora_strength = float(strength)
 
         if self.side_branch:
             self.merged = False
-            self.lora_path = lora_path
-            return
-        if not training_mode:
+        elif not training_mode:
             contribution = self._current_lora_contribution()
             self._merge_lora_contribution(contribution)
             self._active_loras.append(contribution)
-            if self._merged_loras is not None:
-                self._merged_loras = self._active_loras
+            self._set_active_loras(self._active_loras)
         self.lora_path = lora_path
+
+    def _set_active_loras(self, contributions: list[LoRAContribution]) -> None:
+        self._active_loras = contributions
+        if self._merged_loras is not None:
+            self._merged_loras = contributions
+
+    def _stage_unmerged_loras(self, contributions: list[LoRAContribution], device: torch.device | None = None) -> None:
+        self._unmerged_lora_A = OffloadableBufferList([c.lora_A.to(device=device, copy=True) for c in contributions])
+        self._unmerged_lora_B = OffloadableBufferList([c.lora_B.to(device=device, copy=True) for c in contributions])
+
+    def _merge_scale(self) -> float:
+        scale = ((self.lora_alpha / self.lora_rank) if (self.lora_alpha and self.lora_rank) else 1.0)
+        return scale * self.lora_strength
 
     def _current_lora_contribution(self) -> LoRAContribution:
         assert self.lora_A is not None and self.lora_B is not None, "LoRA weights not set. Please set them first."
-        scale = ((self.lora_alpha / self.lora_rank) if (self.lora_alpha and self.lora_rank) else 1.0)
         lora_A, lora_B = self.lora_A.detach(), self.lora_B.detach()
         # On unified memory a CPU copy is a second allocation from the same pool as the device factors.
         if not _unified_memory_weight(self.lora_A):
             lora_A, lora_B = lora_A.to("cpu", copy=True), lora_B.to("cpu", copy=True)
-        return LoRAContribution(lora_A=lora_A, lora_B=lora_B, scale=scale * self.lora_strength)
+        return LoRAContribution(lora_A=lora_A, lora_B=lora_B, scale=self._merge_scale())
 
     @torch.no_grad()
     def merge_lora_weights(self, accumulate: bool = False) -> None:
@@ -366,45 +346,40 @@ class BaseLayerWithLoRA(nn.Module):
                 weight.data = data
             (self.merged, self._active_loras, self._merged_loras, self._unmerged_lora_A, self._unmerged_lora_B) = state
             raise
-        self._active_loras = contributions
-        if self._merged_loras is not None:
-            self._merged_loras = self._active_loras
+        self._set_active_loras(contributions)
 
     @torch.no_grad()
     def _merge_lora_contribution(self, contribution: LoRAContribution) -> None:
-        if isinstance(self.base_layer.weight, DTensor):
-            mesh = self.base_layer.weight.data.device_mesh
+        base_layer = self.base_layer
+        weight = base_layer.weight
+        # Using offload param is on CPU, so current_device is for "CPU -> GPU -> merge -> CPU"
+        current_device = weight.data.device
+        if isinstance(weight, DTensor):
+            mesh = weight.data.device_mesh
+            bias = getattr(base_layer, "bias", None)
             unsharded_base_layer = ReplicatedLinear(
-                input_size=self.base_layer.input_size,
-                output_size=self.base_layer.output_size,
-                bias=getattr(self.base_layer, "bias", None) is not None,
-                skip_bias_add=self.base_layer.skip_bias_add,
-                params_dtype=self.base_layer.params_dtype,
-                quant_config=self.base_layer.quant_config,
-                prefix=self.base_layer.prefix,
+                input_size=base_layer.input_size,
+                output_size=base_layer.output_size,
+                bias=bias is not None,
+                skip_bias_add=base_layer.skip_bias_add,
+                params_dtype=base_layer.params_dtype,
+                quant_config=base_layer.quant_config,
+                prefix=base_layer.prefix,
             )
-            # Using offload param is on CPU, so current_device is for "CPU -> GPU -> merge -> CPU"
-            current_device = self.base_layer.weight.data.device
-            data = self.base_layer.weight.data.to(get_local_torch_device()).full_tensor()
-
+            data = weight.data.to(get_local_torch_device()).full_tensor()
             unsharded_base_layer.weight = nn.Parameter(self._merged_weight(data, contribution).to(current_device))
-            if isinstance(getattr(self.base_layer, "bias", None), DTensor):
+            if isinstance(bias, DTensor):
                 unsharded_base_layer.bias = nn.Parameter(
-                    self.base_layer.bias.to(get_local_torch_device(),
-                                            non_blocking=True).full_tensor().to(current_device))
+                    bias.to(get_local_torch_device(), non_blocking=True).full_tensor().to(current_device))
 
-            offload_policy = CPUOffloadPolicy() if "cpu" in str(current_device) else OffloadPolicy()
-            mp_policy = get_mixed_precision_state().mp_policy
-
-            self.base_layer = fully_shard(unsharded_base_layer,
-                                          mesh=mesh,
-                                          mp_policy=mp_policy,
-                                          offload_policy=offload_policy)
+            self.base_layer = fully_shard(
+                unsharded_base_layer,
+                mesh=mesh,
+                mp_policy=get_mixed_precision_state().mp_policy,
+                offload_policy=CPUOffloadPolicy() if "cpu" in str(current_device) else OffloadPolicy())
         else:
-            current_device = self.base_layer.weight.data.device
-            data = self.base_layer.weight.data.to(get_local_torch_device())
-
-            self.base_layer.weight.data = self._merged_weight(data, contribution).to(current_device, non_blocking=True)
+            data = weight.data.to(get_local_torch_device())
+            weight.data = self._merged_weight(data, contribution).to(current_device, non_blocking=True)
 
         self.merged = True
 
@@ -415,8 +390,7 @@ class BaseLayerWithLoRA(nn.Module):
         precision and rounded once, as a merge-then-cast reference does; with FSDP or without.
         """
         if contribution is None:
-            scale = ((self.lora_alpha / self.lora_rank) if (self.lora_alpha and self.lora_rank) else 1.0)
-            adapter_a, adapter_b, scale = self.lora_A, self.lora_B, scale * self.lora_strength
+            adapter_a, adapter_b, scale = self.lora_A, self.lora_B, self._merge_scale()
         else:
             adapter_a, adapter_b, scale = contribution.lora_A, contribution.lora_B, contribution.scale
         accumulate_dtype = torch.promote_types(weight.dtype, adapter_a.dtype)
@@ -458,7 +432,6 @@ class BaseLayerWithLoRA(nn.Module):
         return weight
 
     @torch.no_grad()
-    # @torch.compile(dynamic=True)
     def unmerge_lora_weights(self, *, if_merged_only: bool = True) -> None:
         if self.disable_lora or self.side_branch:
             return
@@ -469,18 +442,11 @@ class BaseLayerWithLoRA(nn.Module):
             raise ValueError("unmerge_lora_weights called but no LoRA is currently merged")
 
         self._reset_to_base_weight(preserve_adapters=True)
-        device = self.base_layer.weight.device
-        self._unmerged_lora_A = OffloadableBufferList(
-            [contribution.lora_A.to(device=device, copy=True) for contribution in self._active_loras[:-1]])
-        self._unmerged_lora_B = OffloadableBufferList(
-            [contribution.lora_B.to(device=device, copy=True) for contribution in self._active_loras[:-1]])
+        self._stage_unmerged_loras(self._active_loras[:-1], self.base_layer.weight.device)
 
     def _clear_lora_history(self) -> None:
-        self._active_loras = []
-        if self._merged_loras is not None:
-            self._merged_loras = self._active_loras
-        self._unmerged_lora_A = OffloadableBufferList()
-        self._unmerged_lora_B = OffloadableBufferList()
+        self._set_active_loras([])
+        self._stage_unmerged_loras([])
 
     @torch.no_grad()
     def _reset_to_base_weight(self, *, preserve_adapters: bool = False) -> None:
@@ -488,8 +454,7 @@ class BaseLayerWithLoRA(nn.Module):
         self.merged = False
         if self._merged_loras is not None:
             self._merged_loras = []
-        self._unmerged_lora_A = OffloadableBufferList()
-        self._unmerged_lora_B = OffloadableBufferList()
+        self._stage_unmerged_loras([])
         if not preserve_adapters:
             self._active_loras = []
 
@@ -529,19 +494,10 @@ class BaseLayerWithLoRA(nn.Module):
 
 
 class VocabParallelEmbeddingWithLoRA(BaseLayerWithLoRA):
-    """
-    Vocab parallel embedding layer with support for LoRA (Low-Rank Adaptation).
-
-    Note: The current version does not yet implement the LoRA functionality.
-    This class behaves exactly the same as the base VocabParallelEmbedding.
-    Future versions will integrate LoRA functionality to support efficient parameter fine-tuning.
-    """
+    """Placeholder: LoRA is not implemented for VocabParallelEmbedding yet, and ``forward`` raises."""
     supports_side_branch = False
 
-    def __init__(
-        self,
-        base_layer: VocabParallelEmbedding,
-    ) -> None:
+    def __init__(self, base_layer: VocabParallelEmbedding) -> None:
         super().__init__(base_layer)
 
     def forward(self, input_: torch.Tensor) -> torch.Tensor:
@@ -551,138 +507,69 @@ class VocabParallelEmbeddingWithLoRA(BaseLayerWithLoRA):
 class ColumnParallelLinearWithLoRA(BaseLayerWithLoRA):
     supports_side_branch = False
 
-    def __init__(
-        self,
-        base_layer: ColumnParallelLinear,
-        lora_rank: int | None = None,
-        lora_alpha: int | None = None,
-        training_mode: bool = False,
-    ) -> None:
-        super().__init__(base_layer, lora_rank, lora_alpha, training_mode)
-
     def forward(self, input_: torch.Tensor) -> torch.Tensor:
         # duplicate the logic in ColumnParallelLinear
-        bias = self.base_layer.bias if not self.base_layer.skip_bias_add else None
-        output_parallel = self.base_layer.quant_method.apply(self.base_layer, input_, bias)
-        output = tensor_model_parallel_all_gather(output_parallel) if self.base_layer.gather_output else output_parallel
-        output_bias = self.base_layer.bias if self.base_layer.skip_bias_add else None
-        return output, output_bias
-
-    def slice_lora_a_weights(self, A: torch.Tensor) -> torch.Tensor:
-        return A
+        base = self.base_layer
+        output = base.quant_method.apply(base, input_, None if base.skip_bias_add else base.bias)
+        if base.gather_output:
+            output = tensor_model_parallel_all_gather(output)
+        return output, (base.bias if base.skip_bias_add else None)
 
     def slice_lora_b_weights(self, B: torch.Tensor) -> torch.Tensor:
-        tp_rank = get_tp_rank()
         shard_size = self.base_layer.output_partition_sizes[0]
-        start_idx = tp_rank * shard_size
-        end_idx = (tp_rank + 1) * shard_size
-        B = B[start_idx:end_idx, :]
-        return B
+        start_idx = get_tp_rank() * shard_size
+        return B[start_idx:start_idx + shard_size, :]
 
 
 class MergedColumnParallelLinearWithLoRA(ColumnParallelLinearWithLoRA):
-
-    def __init__(
-        self,
-        base_layer: MergedColumnParallelLinear,
-        lora_rank: int | None = None,
-        lora_alpha: int | None = None,
-        training_mode: bool = False,
-    ) -> None:
-        super().__init__(base_layer, lora_rank, lora_alpha, training_mode)
 
     def slice_lora_a_weights(self, A: torch.Tensor) -> torch.Tensor:
         return A.to(self.base_layer.weight)
 
     def slice_lora_b_weights(self, B: torch.Tensor) -> torch.Tensor:
-        tp_rank = get_tp_rank()
         # Since the outputs for both gate and up are identical, we use a random one.
         shard_size = self.base_layer.output_partition_sizes[0]
-        start_idx = tp_rank * shard_size
-        end_idx = (tp_rank + 1) * shard_size
-        return B[:, start_idx:end_idx, :]
+        start_idx = get_tp_rank() * shard_size
+        return B[:, start_idx:start_idx + shard_size, :]
 
 
 class QKVParallelLinearWithLoRA(ColumnParallelLinearWithLoRA):
 
-    def __init__(
-        self,
-        base_layer: QKVParallelLinear,
-        lora_rank: int | None = None,
-        lora_alpha: int | None = None,
-        training_mode: bool = False,
-    ) -> None:
-        super().__init__(base_layer, lora_rank, lora_alpha, training_mode)
-
-    def slice_lora_a_weights(self, A: torch.Tensor) -> torch.Tensor:
-        return A
-
     def slice_lora_b_weights(self, B: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
-        tp_rank = get_tp_rank()
+        tp_rank, base = get_tp_rank(), self.base_layer
         B_q, B_kv = B
-        base_layer = self.base_layer
-        q_proj_shard_size = base_layer.q_proj_shard_size
-        kv_proj_shard_size = base_layer.kv_proj_shard_size
-        num_kv_head_replicas = base_layer.num_kv_head_replicas
-
-        q_start_idx = q_proj_shard_size * tp_rank
-        q_end_idx = q_start_idx + q_proj_shard_size
-
-        kv_shard_id = tp_rank // num_kv_head_replicas
-        kv_start_idx = kv_proj_shard_size * kv_shard_id
-        kv_end_idx = kv_start_idx + kv_proj_shard_size
-
-        return B_q[q_start_idx:q_end_idx, :], B_kv[:, kv_start_idx:kv_end_idx, :]
+        q_start_idx = base.q_proj_shard_size * tp_rank
+        kv_start_idx = base.kv_proj_shard_size * (tp_rank // base.num_kv_head_replicas)
+        return (B_q[q_start_idx:q_start_idx + base.q_proj_shard_size, :],
+                B_kv[:, kv_start_idx:kv_start_idx + base.kv_proj_shard_size, :])
 
 
 class RowParallelLinearWithLoRA(BaseLayerWithLoRA):
     supports_side_branch = False
 
-    def __init__(
-        self,
-        base_layer: RowParallelLinear,
-        lora_rank: int | None = None,
-        lora_alpha: int | None = None,
-        training_mode: bool = False,
-    ) -> None:
-        super().__init__(base_layer, lora_rank, lora_alpha, training_mode)
-
     def forward(self, input_: torch.Tensor):
         # duplicate the logic in RowParallelLinear
-        if self.base_layer.input_is_parallel:
+        base = self.base_layer
+        if base.input_is_parallel:
             input_parallel = input_
         else:
-            tp_rank = get_tp_rank()
-            splitted_input = split_tensor_along_last_dim(input_, num_partitions=self.base_layer.tp_size)
-            input_parallel = splitted_input[tp_rank].contiguous()
-        output_parallel = self.base_layer.quant_method.apply(self.base_layer, input_parallel)
+            splitted_input = split_tensor_along_last_dim(input_, num_partitions=base.tp_size)
+            input_parallel = splitted_input[get_tp_rank()].contiguous()
+        output = base.quant_method.apply(base, input_parallel)
 
         if self.set_lora:
-            output_parallel = self.apply_lora(output_parallel, input_parallel)
+            output = self.apply_lora(output, input_parallel)
 
-        if self.base_layer.reduce_results and self.base_layer.tp_size > 1:
-            output_ = tensor_model_parallel_all_reduce(output_parallel)
-        else:
-            output_ = output_parallel
-
-        if not self.base_layer.skip_bias_add:
-            output = (output_ + self.base_layer.bias if self.base_layer.bias is not None else output_)
-            output_bias = None
-        else:
-            output = output_
-            output_bias = self.base_layer.bias
-        return output, output_bias
+        if base.reduce_results and base.tp_size > 1:
+            output = tensor_model_parallel_all_reduce(output)
+        if base.skip_bias_add:
+            return output, base.bias
+        return (output if base.bias is None else output + base.bias), None
 
     def slice_lora_a_weights(self, A: torch.Tensor) -> torch.Tensor:
-        tp_rank = get_tp_rank()
         shard_size = self.base_layer.input_size_per_partition
-        start_idx = tp_rank * shard_size
-        end_idx = (tp_rank + 1) * shard_size
-        A = A[:, start_idx:end_idx].contiguous()
-        return A
-
-    def slice_lora_b_weights(self, B: torch.Tensor) -> torch.Tensor:
-        return B
+        start_idx = get_tp_rank() * shard_size
+        return A[:, start_idx:start_idx + shard_size].contiguous()
 
 
 def get_lora_layer(layer: nn.Module,
@@ -699,16 +586,14 @@ def get_lora_layer(layer: nn.Module,
         ReplicatedLinear: BaseLayerWithLoRA,
     }
     for src_layer_type, lora_layer_type in supported_layer_types.items():
-        if isinstance(layer, src_layer_type):  # pylint: disable=unidiomatic-typecheck
-            ret = lora_layer_type(layer, lora_rank=lora_rank, lora_alpha=lora_alpha, training_mode=training_mode)
-            return ret
+        if isinstance(layer, src_layer_type):
+            return lora_layer_type(layer, lora_rank=lora_rank, lora_alpha=lora_alpha, training_mode=training_mode)
     return None
 
 
 # source: https://github.com/vllm-project/vllm/blob/93b38bea5dd03e1b140ca997dfaadef86f8f1855/vllm/lora/utils.py#L9
 def replace_submodule(model: nn.Module, module_name: str, new_module: nn.Module) -> nn.Module:
     """Replace a submodule in a model with a new module."""
-    parent = model.get_submodule(".".join(module_name.split(".")[:-1]))
-    target_name = module_name.split(".")[-1]
-    setattr(parent, target_name, new_module)
+    parent_name, _, target_name = module_name.rpartition(".")
+    setattr(model.get_submodule(parent_name), target_name, new_module)
     return new_module

@@ -19,6 +19,12 @@ logger = init_logger(__name__)
 
 
 class GradNormClipCallback(Callback):
+    """Sanitize gradients and clip their norms before the optimizer step.
+
+    ``max_grad_norm`` must be set explicitly in the callback
+    config (``callbacks.grad_clip.max_grad_norm``).
+    """
+
     def __init__(
         self,
         *,
@@ -35,6 +41,7 @@ class GradNormClipCallback(Callback):
         self.last_non_finite_grad_counts: dict[str, int] = {}
 
     def on_before_optimizer_step(self, method: TrainingMethod, iteration: int = 0) -> None:
+        max_norm = self._max_grad_norm
         tracker = getattr(method, "tracker", None)
         self.last_grad_norms = {}
         self.last_non_finite_grad_counts = {}
@@ -50,7 +57,6 @@ class GradNormClipCallback(Callback):
                 if tracker is not None:
                     tracker.log({f"non_finite_gradients/{role}": bad}, iteration)
 
-        max_norm = self._max_grad_norm
         clip_targets = method.get_grad_clip_targets(iteration) if max_norm > 0.0 else {}
         eval_targets = dict(clip_targets)
         if self._measure_unclipped_grad_norms:

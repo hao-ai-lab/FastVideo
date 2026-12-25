@@ -28,14 +28,14 @@ try:
     from fastvideo.utils import is_vmoba_available
 
     vmoba_attn_available = is_vmoba_available()
-except (ImportError, RuntimeError):
+except ImportError:
     vmoba_attn_available = False
 
 try:
     from fastvideo.attention.backends.video_sparse_attn import VideoSparseAttentionBackend
 
     vsa_available = True
-except (ImportError, RuntimeError):
+except ImportError:
     vsa_available = False
 
 logger = init_logger(__name__)
@@ -50,6 +50,8 @@ _SR_SUPPORTED_BACKENDS = (
 
 
 class SRDenoisingStage(PipelineStage):
+    """Denoising loop of the SR diffusion pipelines. Used by the Hunyuan15 SR pipeline."""
+
     def __init__(self, transformer, scheduler, upsampler, pipeline=None, vae=None) -> None:
         super().__init__()
         self.transformer = transformer
@@ -60,16 +62,16 @@ class SRDenoisingStage(PipelineStage):
         head_size = self.transformer.hidden_size // self.transformer.num_attention_heads
         self.attn_backend = get_attn_backend(
             head_size=head_size,
-            dtype=torch.float16,
-            supported_attention_backends=_SR_SUPPORTED_BACKENDS,
+            dtype=torch.float16,  # TODO(will): hack
+            supported_attention_backends=_SR_SUPPORTED_BACKENDS,  # hack
+            # See DenoisingStage: use this transformer's recorded decision
+            # rather than the environment.
             requested=component_attention_backend(self.transformer),
         )
 
     def add_noise_to_lq(self, lq_latents: torch.Tensor, strength: float = 0.7) -> torch.Tensor:
         noise = torch.randn_like(lq_latents)
-        t = (torch.tensor([1000.0], device=get_local_torch_device()) * strength).reshape(
-            (1,) * lq_latents.ndim
-        )
+        t = (torch.tensor([1000.0], device=get_local_torch_device()) * strength).reshape((1, ) * lq_latents.ndim)
         frac = t / 1000.0
         return (1 - frac) * lq_latents + frac * noise
 
@@ -146,7 +148,7 @@ class SRDenoisingStage(PipelineStage):
             },
         )
         image_embeds = batch.image_embeds
-        if image_embeds:
+        if len(image_embeds) > 0:
             assert not torch.isnan(image_embeds[0]).any(), "image_embeds contains nan"
             image_embeds = [emb.to(target_dtype) for emb in image_embeds]
         image_kwargs = self.prepare_extra_func_kwargs(
@@ -176,7 +178,7 @@ class SRDenoisingStage(PipelineStage):
         condition = torch.concat([base_cond, lq_cond], dim=1)
 
         zero_lq_condition = condition.clone()
-        zero_lq_condition[:, c + 1 : 2 * c + 1] = 0
+        zero_lq_condition[:, c + 1:2 * c + 1] = 0
         zero_lq_condition[:, 2 * c + 1] = 0
 
         assert latents.shape[0] == 1, "only support batch size 1"
@@ -199,10 +201,8 @@ class SRDenoisingStage(PipelineStage):
                 model_input = self.scheduler.scale_model_input(model_input, t)
 
                 guidance_expand = (
-                    torch.tensor([cfg_scale] * bsz_in, dtype=torch.float32, device=device).to(target_dtype) * 1000.0
-                    if cfg_scale is not None
-                    else None
-                )
+                    torch.tensor([cfg_scale] * bsz_in, dtype=torch.float32, device=device).to(target_dtype) *
+                    1000.0 if cfg_scale is not None else None)
 
                 with torch.autocast(device_type="cuda", dtype=target_dtype, enabled=autocast_enabled):
                     attn_metadata = self._build_attn_metadata(idx, batch, fastvideo_args)
@@ -219,9 +219,8 @@ class SRDenoisingStage(PipelineStage):
                         )
                     latents = self.scheduler.step(noise_pred, t, latents, return_dict=False)[0]
 
-                if idx == num_steps - 1 or (
-                    (idx + 1) > num_warmup and (idx + 1) % self.scheduler.order == 0 and progress_bar is not None
-                ):
+                if idx == num_steps - 1 or ((idx + 1) > num_warmup and
+                                            (idx + 1) % self.scheduler.order == 0 and progress_bar is not None):
                     progress_bar.update()
 
         batch.latents = latents
@@ -241,7 +240,10 @@ class SRDenoisingStage(PipelineStage):
         return {k: v for k, v in kwargs.items() if k in params}
 
     def progress_bar(self, iterable: Iterable | None = None, total: int | None = None) -> tqdm:
-        return tqdm(iterable=iterable, total=total, disable=get_world_group().local_rank != 0)
+        # Rank 0 leaves `disable` unset so that tqdm still honours TQDM_DISABLE there.
+        if get_world_group().local_rank == 0:
+            return tqdm(iterable=iterable, total=total)
+        return tqdm(iterable=iterable, total=total, disable=True)
 
     def verify_input(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> VerificationResult:
         result = VerificationResult()

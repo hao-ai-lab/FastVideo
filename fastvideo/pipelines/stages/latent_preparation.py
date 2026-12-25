@@ -64,28 +64,26 @@ def _encode_cosmos_condition_video(
     generator: Any,
     device: torch.device,
     out_dtype: torch.dtype,
-    sigma_data: float,
+    scheduler: Any,
     *,
     respect_handles_norm: bool,
-) -> tuple[torch.Tensor, Any]:
-    vae = vae.to(device)
-    vae = vae.to(dtype=video.dtype)
-    clips = [video[i].unsqueeze(0) for i in range(batch_size)] if isinstance(generator, list) else [v.unsqueeze(0) for v in video]
+) -> torch.Tensor:
+    clips = (video[i] for i in range(batch_size)) if isinstance(generator, list) else video
     encoded = [
-        _extract_vae_latents(vae.encode(clip), generator=torch.Generator(device="cpu").manual_seed(100))
-        for clip in clips
+        _extract_vae_latents(vae.encode(clip.unsqueeze(0)),
+                             torch.Generator(device="cpu").manual_seed(100)) for clip in clips
     ]
     init_latents = torch.cat(encoded, dim=0).to(out_dtype)
 
-    cfg = getattr(vae, "config", None)
+    # Only Cosmos 2.5 VAEs may normalize internally or come without a config.
+    cfg = getattr(vae, "config", None) if respect_handles_norm else vae.config
     skip_norm = respect_handles_norm and bool(getattr(vae, "handles_latent_norm", False))
     if not skip_norm and cfg is not None and hasattr(cfg, "latents_mean") and hasattr(cfg, "latents_std"):
         mean = torch.tensor(cfg.latents_mean).view(1, cfg.z_dim, 1, 1, 1).to(device, out_dtype)
         std = torch.tensor(cfg.latents_std).view(1, cfg.z_dim, 1, 1, 1).to(device, out_dtype)
-        init_latents = (init_latents - mean) / std * sigma_data
-
-    vae.to("cpu")
-    return init_latents, vae
+        # Read only here: schedulers used with self-normalizing VAEs may have no sigma_data.
+        init_latents = (init_latents - mean) / std * scheduler.sigma_data
+    return init_latents
 
 
 def _clear_cosmos_cond(batch: ForwardBatch, *, always_clear_padding: bool = False) -> None:
@@ -125,6 +123,7 @@ def _build_cosmos_masks(
 
 
 class LatentPreparationStage(PipelineStage):
+
     def __init__(
         self,
         scheduler,
@@ -157,7 +156,8 @@ class LatentPreparationStage(PipelineStage):
 
         device = get_local_torch_device()
         if not batch.prompt_embeds:
-            # Matrix-Game style action-conditioned models have no text embeddings; emit zero-length stub.
+            # Create a dummy zero-length text embedding to satisfy downstream checks.
+            # Matrix-Game models have text_dim=0 and ignore encoder_hidden_states.
             t_dtype = next(self.transformer.parameters()).dtype
             batch.prompt_embeds = [
                 torch.zeros(batch_size, 0, self.transformer.hidden_size, device=device, dtype=t_dtype)
@@ -183,8 +183,7 @@ class LatentPreparationStage(PipelineStage):
         if isinstance(generator, list) and len(generator) != batch_size:
             raise ValueError(
                 f"You have passed a list of generators of length {len(generator)}, but requested an effective batch"
-                f" size of {batch_size}. Make sure the batch size matches the length of the generators."
-            )
+                f" size of {batch_size}. Make sure the batch size matches the length of the generators.")
 
         latents = batch.latents
         if latents is None:
@@ -204,9 +203,8 @@ class LatentPreparationStage(PipelineStage):
         result.add_check(
             "prompt_or_embeds",
             None,
-            lambda _: V.string_or_list_strings(batch.prompt)
-            or not batch.prompt_embeds
-            or V.list_not_empty(batch.prompt_embeds),
+            lambda _: V.string_or_list_strings(batch.prompt) or not batch.prompt_embeds or V.list_not_empty(
+                batch.prompt_embeds),
         )
         if batch.prompt_embeds:
             result.add_check("prompt_embeds", batch.prompt_embeds, V.list_of_tensors)
@@ -226,6 +224,8 @@ class LatentPreparationStage(PipelineStage):
 
 
 class CosmosLatentPreparationStage(PipelineStage):
+    """Replicates the logic from diffusers' Cosmos2VideoToWorldPipeline.prepare_latents()."""
+
     def __init__(self, scheduler, transformer, vae=None) -> None:
         super().__init__()
         self.scheduler = scheduler
@@ -242,6 +242,7 @@ class CosmosLatentPreparationStage(PipelineStage):
         lat_h = height // _COSMOS_SPATIAL_SCALE
         lat_w = width // _COSMOS_SPATIAL_SCALE
         num_latent_frames = (num_frames - 1) // _COSMOS_TEMPORAL_SCALE + 1
+        # Cosmos transformer expects in_channels - 1 for the latent channels
         shape = (batch_size, self.transformer.config.in_channels - 1, num_latent_frames, lat_h, lat_w)
 
         video: torch.Tensor | None = None
@@ -250,12 +251,13 @@ class CosmosLatentPreparationStage(PipelineStage):
         elif getattr(batch, "pil_image", None) is not None:
             proc = ImageProcessor(vae_scale_factor=_COSMOS_SPATIAL_SCALE)
             video = proc.preprocess(batch.pil_image, height, width).unsqueeze(2).to(device=device, dtype=torch.bfloat16)
-        elif isinstance(getattr(batch, "preprocessed_image", None), torch.Tensor):
+        elif getattr(batch, "preprocessed_image", None) is not None:
             pre = batch.preprocessed_image
-            if pre.dim() == 4:
-                video = pre.unsqueeze(2)
-            elif pre.dim() == 5:
-                video = pre
+            if isinstance(pre, torch.Tensor):
+                if pre.dim() == 4:  # [B, C, H, W] -> [B, C, T, H, W]
+                    video = pre.unsqueeze(2)
+                elif pre.dim() == 5:
+                    video = pre
         else:
             logger.info("CosmosLatentPreparationStage - No video input sources found")
 
@@ -272,16 +274,20 @@ class CosmosLatentPreparationStage(PipelineStage):
                 video = torch.cat([video, pad], dim=2)
 
             if self.vae is not None:
-                conditioning_latents, self.vae = _encode_cosmos_condition_video(
+                self.vae = self.vae.to(device)
+                self.vae = self.vae.to(dtype=video.dtype)
+                conditioning_latents = _encode_cosmos_condition_video(
                     self.vae,
                     video,
                     batch_size,
                     batch.generator,
                     device,
                     dtype,
-                    self.scheduler.sigma_data,
+                    self.scheduler,
                     respect_handles_norm=False,
                 )
+                # Offload VAE to CPU after encoding to save memory
+                self.vae.to("cpu")
 
         if batch.latents is None:
             latents = randn_tensor(
@@ -315,6 +321,7 @@ class CosmosLatentPreparationStage(PipelineStage):
 
 
 class Cosmos25LatentPreparationStage(CosmosLatentPreparationStage):
+
     @staticmethod
     def _arch_invariant_randn(
         shape: tuple[int, ...],
@@ -323,6 +330,7 @@ class Cosmos25LatentPreparationStage(CosmosLatentPreparationStage):
         device: torch.device,
         dtype: torch.dtype,
     ) -> torch.Tensor:
+        """Architecture-invariant RNG (matches cosmos_predict2.misc.arch_invariant_rand)."""
         arr = np.random.RandomState(seed).standard_normal(shape).astype(np.float32)
         return torch.from_numpy(arr).to(device=device, dtype=dtype)
 
@@ -342,31 +350,33 @@ class Cosmos25LatentPreparationStage(CosmosLatentPreparationStage):
         image_conditioning = False
         if getattr(batch, "pil_image", None) is not None:
             proc = ImageProcessor(vae_scale_factor=_COSMOS_SPATIAL_SCALE)
-            video = proc._preprocess_cosmos25(batch.pil_image, height, width).unsqueeze(2).to(
-                device=device, dtype=torch.bfloat16
-            )
+            video = proc._preprocess_cosmos25(batch.pil_image, height, width).unsqueeze(2).to(device=device,
+                                                                                              dtype=torch.bfloat16)
             image_conditioning = True
-        elif isinstance(getattr(batch, "preprocessed_image", None), torch.Tensor):
+        elif getattr(batch, "preprocessed_image", None) is not None:
             pre = batch.preprocessed_image
-            if pre.dim() == 4:
-                video = pre.unsqueeze(2)
-                image_conditioning = True
-            elif pre.dim() == 5:
-                video = pre
-        elif isinstance(getattr(batch, "video_latent", None), torch.Tensor) and batch.video_latent.dim() == 5:
-            video = batch.video_latent
+            if isinstance(pre, torch.Tensor):
+                if pre.dim() == 4:
+                    video = pre.unsqueeze(2)
+                    image_conditioning = True
+                elif pre.dim() == 5:
+                    video = pre
+        elif isinstance(getattr(batch, "video_latent", None), torch.Tensor):
+            if batch.video_latent.dim() == 5:
+                video = batch.video_latent
         else:
             logger.info("CosmosLatentPreparationStage - No video input sources found")
 
         conditioning_latents: torch.Tensor | None = None
         num_cond_latent_frames = 0
         if video is not None:
+            # Avoid missing CUDA fallback kernels in some builds by using fp16 contiguous input.
             video = video.to(device=device, dtype=torch.float16).contiguous()
             num_video_frames = int(video.size(2))
 
             ncf = getattr(batch, "num_cond_frames", None)
             if isinstance(ncf, int) and ncf > 0:
-                num_cond_frames_eff = min(ncf, num_video_frames)
+                num_cond_frames_eff = min(int(ncf), num_video_frames)
             else:
                 num_cond_frames_eff = num_video_frames if image_conditioning else 1
 
@@ -404,22 +414,25 @@ class Cosmos25LatentPreparationStage(CosmosLatentPreparationStage):
                 )
 
             if self.vae is not None:
-                conditioning_latents, self.vae = _encode_cosmos_condition_video(
+                self.vae = self.vae.to(device)
+                self.vae = self.vae.to(dtype=video.dtype)
+                conditioning_latents = _encode_cosmos_condition_video(
                     self.vae,
                     video,
                     batch_size,
                     batch.generator,
                     device,
                     dtype,
-                    self.scheduler.sigma_data,
+                    self.scheduler,
                     respect_handles_norm=True,
                 )
+                # Offload VAE to CPU after encoding to save memory
+                self.vae.to("cpu")
 
         if batch.latents is None:
             seed = int(batch.seed if batch.seed is not None else 0)
-            latents = self._arch_invariant_randn(shape, seed=seed, device=device, dtype=torch.float32).to(
-                torch.bfloat16
-            )
+            latents = self._arch_invariant_randn(shape, seed=seed, device=device,
+                                                 dtype=torch.float32).to(torch.bfloat16)
         else:
             latents = batch.latents.to(device=device, dtype=torch.bfloat16)
 
@@ -467,6 +480,7 @@ class Cosmos25LatentPreparationStage(CosmosLatentPreparationStage):
 
 
 class Cosmos25T2WLatentPreparationStage(PipelineStage):
+
     def __init__(self, scheduler, transformer) -> None:
         super().__init__()
         self.scheduler = scheduler
@@ -487,9 +501,10 @@ class Cosmos25T2WLatentPreparationStage(PipelineStage):
 
         if batch.latents is None:
             seed = int(batch.seed if batch.seed is not None else 0)
-            latents = Cosmos25LatentPreparationStage._arch_invariant_randn(
-                shape, seed=seed, device=device, dtype=torch.float32
-            ).to(torch.bfloat16)
+            latents = Cosmos25LatentPreparationStage._arch_invariant_randn(shape,
+                                                                           seed=seed,
+                                                                           device=device,
+                                                                           dtype=torch.float32).to(torch.bfloat16)
         else:
             latents = batch.latents.to(device=device, dtype=torch.bfloat16)
 
@@ -506,6 +521,7 @@ class Cosmos25T2WLatentPreparationStage(PipelineStage):
 
 
 class Cosmos25DistilledT2WLatentPreparationStage(Cosmos25T2WLatentPreparationStage):
+
     def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
         batch_size = _prompt_batch_size(batch)
         height, width = _require_hw(batch)
@@ -519,19 +535,17 @@ class Cosmos25DistilledT2WLatentPreparationStage(Cosmos25T2WLatentPreparationSta
         )
 
         if batch.latents is None:
-            # Distilled inference samples FP32 noise on the execution device per sample seed.
+            # NVIDIA's released distilled inference creates FP32 noise on the
+            # execution device, then carries the sampler state in FP64.
             seeds = _resolve_batch_seeds(batch, batch_size)
-            latents = torch.stack(
-                [
-                    torch.randn(
-                        shape[1:],
-                        generator=torch.Generator(device=device).manual_seed(seed),
-                        device=device,
-                        dtype=torch.float32,
-                    )
-                    for seed in seeds
-                ]
-            )
+            latents = torch.stack([
+                torch.randn(
+                    shape[1:],
+                    generator=torch.Generator(device=device).manual_seed(seed),
+                    device=device,
+                    dtype=torch.float32,
+                ) for seed in seeds
+            ])
         else:
             latents = batch.latents.to(device=device, dtype=torch.float32)
 
@@ -542,6 +556,7 @@ class Cosmos25DistilledT2WLatentPreparationStage(Cosmos25T2WLatentPreparationSta
 
 
 class Cosmos25DFDV2WLatentPreparationStage(PipelineStage):
+
     def __init__(self, scheduler, transformer, vae) -> None:
         super().__init__()
         self.scheduler = scheduler
@@ -568,19 +583,18 @@ class Cosmos25DFDV2WLatentPreparationStage(PipelineStage):
             width // _COSMOS_SPATIAL_SCALE,
         )
 
+        # FastGen creates BF16 noise directly on the execution device before
+        # encoding the conditioning image. Keep that RNG and cast boundary.
         if batch.latents is None:
             seeds = _resolve_batch_seeds(batch, batch_size)
-            noise = torch.stack(
-                [
-                    torch.randn(
-                        shape[1:],
-                        generator=torch.Generator(device=device).manual_seed(seed),
-                        device=device,
-                        dtype=torch.bfloat16,
-                    )
-                    for seed in seeds
-                ]
-            )
+            noise = torch.stack([
+                torch.randn(
+                    shape[1:],
+                    generator=torch.Generator(device=device).manual_seed(seed),
+                    device=device,
+                    dtype=torch.bfloat16,
+                ) for seed in seeds
+            ])
             latents = self.scheduler.scale_noise(torch.zeros_like(noise), noise=noise)
         else:
             latents = batch.latents.to(device=device, dtype=torch.bfloat16)
@@ -594,8 +608,7 @@ class Cosmos25DFDV2WLatentPreparationStage(PipelineStage):
             img = img[:, :, :1]
         else:
             img = ImageProcessor(vae_scale_factor=_COSMOS_SPATIAL_SCALE)._preprocess_cosmos25(
-                batch.pil_image, height, width
-            ).unsqueeze(2)
+                batch.pil_image, height, width).unsqueeze(2)
 
         if img.shape[0] == 1 and batch_size > 1:
             img = img.repeat(batch_size, 1, 1, 1, 1)
@@ -609,6 +622,8 @@ class Cosmos25DFDV2WLatentPreparationStage(PipelineStage):
             encoded = encoded.latent_dist
 
         if hasattr(encoded, "sample"):
+            # FastGen builds this condition deterministically (``mode="argmax"``);
+            # ``Cosmos25WanVAE`` therefore returns the posterior mean from ``sample``.
             gens = batch.generator if isinstance(batch.generator, list) else None
             samples = []
             for idx in range(batch_size):
@@ -616,7 +631,7 @@ class Cosmos25DFDV2WLatentPreparationStage(PipelineStage):
                 if batch_size == 1:
                     samples.append(encoded.sample(gen))
                 else:
-                    samples.append(self.vae.encode(img[idx : idx + 1]).sample(gen))
+                    samples.append(self.vae.encode(img[idx:idx + 1]).sample(gen))
             cond_latents = torch.cat(samples, dim=0)
         elif hasattr(encoded, "latents"):
             cond_latents = encoded.latents
@@ -626,12 +641,8 @@ class Cosmos25DFDV2WLatentPreparationStage(PipelineStage):
             raise TypeError(f"Unsupported Cosmos25 VAE encoder output: {type(encoded)}")
 
         cfg = getattr(self.vae, "config", None)
-        if (
-            not bool(getattr(self.vae, "handles_latent_norm", False))
-            and cfg is not None
-            and getattr(cfg, "latents_mean", None) is not None
-            and getattr(cfg, "latents_std", None) is not None
-        ):
+        if (not bool(getattr(self.vae, "handles_latent_norm", False)) and cfg is not None
+                and getattr(cfg, "latents_mean", None) is not None and getattr(cfg, "latents_std", None) is not None):
             mean = torch.tensor(cfg.latents_mean, device=device, dtype=cond_latents.dtype).view(1, -1, 1, 1, 1)
             std = torch.tensor(cfg.latents_std, device=device, dtype=cond_latents.dtype).view(1, -1, 1, 1, 1)
             cond_latents = (cond_latents - mean) / std
@@ -663,10 +674,11 @@ class Cosmos25DFDV2WLatentPreparationStage(PipelineStage):
 
 
 class Cosmos25V2WLatentPreparationStage(Cosmos25LatentPreparationStage):
-    pass
+    """Cosmos 2.5 V2W/I2W latent preparation stage (conditioning-aware)."""
 
 
 class Cosmos25AutoLatentPreparationStage(PipelineStage):
+
     def __init__(self, scheduler, transformer, vae=None) -> None:
         super().__init__()
         self._t2w = Cosmos25T2WLatentPreparationStage(scheduler=scheduler, transformer=transformer)
@@ -674,12 +686,9 @@ class Cosmos25AutoLatentPreparationStage(PipelineStage):
 
     @staticmethod
     def _has_conditioning_input(batch: ForwardBatch) -> bool:
-        return (
-            getattr(batch, "pil_image", None) is not None
-            or getattr(batch, "preprocessed_image", None) is not None
-            or bool(getattr(batch, "video_path", None))
-            or isinstance(getattr(batch, "video_latent", None), torch.Tensor)
-        )
+        return (getattr(batch, "pil_image", None) is not None or getattr(batch, "preprocessed_image", None) is not None
+                or bool(getattr(batch, "video_path", None))
+                or isinstance(getattr(batch, "video_latent", None), torch.Tensor))
 
     def _select_delegate(self, batch: ForwardBatch) -> PipelineStage:
         return self._v2w if self._has_conditioning_input(batch) else self._t2w

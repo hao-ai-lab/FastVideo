@@ -40,10 +40,8 @@ class MpsPlatform(Platform):
     @classmethod
     def is_async_output_supported(cls, enforce_eager: bool | None) -> bool:
         if enforce_eager:
-            logger.warning(
-                "To see benefits of async output processing, enable MPS graph. "
-                "Since, enforce-eager is enabled, async output processor cannot be used"
-            )
+            logger.warning("To see benefits of async output processing, enable MPS graph. "
+                           "Since, enforce-eager is enabled, async output processor cannot be used")
             return False
         return True
 
@@ -59,10 +57,8 @@ class MpsPlatform(Platform):
         dtype: torch.dtype,
     ) -> str:
         if selected_backend == AttentionBackendEnum.VIDEO_SPARSE_ATTN:
-            raise NotImplementedError(
-                "VIDEO_SPARSE_ATTN is not supported on MPS. "
-                "Unset FASTVIDEO_ATTENTION_BACKEND or set it to TORCH_SDPA."
-            )
+            raise NotImplementedError("VIDEO_SPARSE_ATTN is not supported on MPS. "
+                                      "Unset FASTVIDEO_ATTENTION_BACKEND or set it to TORCH_SDPA.")
         logger.info("Using Torch SDPA backend for MPS.")
         return "fastvideo.attention.backends.sdpa.SDPABackend"
 

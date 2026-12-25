@@ -31,16 +31,10 @@ class MiniMaxH3AudioDiagonalGaussianDistribution:
         return self.mean
 
     def sample(self, generator: torch.Generator | None = None) -> torch.Tensor:
-        noise_device = self.mean.device
-        if generator is not None and generator.device.type == "cpu":
-            noise_device = torch.device("cpu")
-        noise = torch.randn(
-            self.mean.shape,
-            generator=generator,
-            device=noise_device,
-            dtype=self.mean.dtype,
-        ).to(self.mean.device)
-        return self.mean + self.std * noise
+        device = self.mean.device
+        noise_device = "cpu" if generator is not None and generator.device.type == "cpu" else device
+        noise = torch.randn(self.mean.shape, generator=generator, device=noise_device, dtype=self.mean.dtype)
+        return self.mean + self.std * noise.to(device)
 
 
 @dataclass
@@ -67,7 +61,6 @@ def _module_dtype(module: nn.Module) -> torch.dtype:
 
 def kaiser_sinc_filter1d(cutoff: float, half_width: float, kernel_size: int) -> torch.Tensor:
     """Build the persistent low-pass filter used by alias-free activations."""
-
     half_size = kernel_size // 2
     attenuation = 2.285 * (half_size - 1) * math.pi * (4 * half_width) + 7.95
     if attenuation > 50.0:
@@ -115,8 +108,7 @@ class MiniMaxH3AudioLowPassFilter1d(nn.Module):
 
     def __init__(self, cutoff: float, half_width: float, stride: int, kernel_size: int):
         super().__init__()
-        even = kernel_size % 2 == 0
-        self.pad_left = kernel_size // 2 - int(even)
+        self.pad_left = kernel_size // 2 - int(kernel_size % 2 == 0)
         self.pad_right = kernel_size // 2
         self.stride = stride
         self.register_buffer("filter", kaiser_sinc_filter1d(cutoff, half_width, kernel_size))
@@ -124,12 +116,8 @@ class MiniMaxH3AudioLowPassFilter1d(nn.Module):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_channels = hidden_states.shape[1]
         hidden_states = F.pad(hidden_states, (self.pad_left, self.pad_right), mode="replicate")
-        return F.conv1d(
-            hidden_states,
-            self.filter.expand(num_channels, -1, -1),
-            stride=self.stride,
-            groups=num_channels,
-        )
+        weight = self.filter.expand(num_channels, -1, -1)
+        return F.conv1d(hidden_states, weight, stride=self.stride, groups=num_channels)
 
 
 class MiniMaxH3AudioUpSample1d(nn.Module):
@@ -141,20 +129,13 @@ class MiniMaxH3AudioUpSample1d(nn.Module):
         self.pad = kernel_size // ratio - 1
         self.pad_left = self.pad * self.stride + (kernel_size - self.stride) // 2
         self.pad_right = self.pad * self.stride + (kernel_size - self.stride + 1) // 2
-        self.register_buffer(
-            "filter",
-            kaiser_sinc_filter1d(cutoff=0.5 / ratio, half_width=0.6 / ratio, kernel_size=kernel_size),
-        )
+        self.register_buffer("filter", kaiser_sinc_filter1d(0.5 / ratio, 0.6 / ratio, kernel_size))
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_channels = hidden_states.shape[1]
         hidden_states = F.pad(hidden_states, (self.pad, self.pad), mode="replicate")
-        hidden_states = self.ratio * F.conv_transpose1d(
-            hidden_states,
-            self.filter.expand(num_channels, -1, -1),
-            stride=self.stride,
-            groups=num_channels,
-        )
+        weight = self.filter.expand(num_channels, -1, -1)
+        hidden_states = self.ratio * F.conv_transpose1d(hidden_states, weight, stride=self.stride, groups=num_channels)
         return hidden_states[..., self.pad_left:-self.pad_right]
 
 
@@ -162,12 +143,7 @@ class MiniMaxH3AudioDownSample1d(nn.Module):
 
     def __init__(self, ratio: int, kernel_size: int):
         super().__init__()
-        self.lowpass = MiniMaxH3AudioLowPassFilter1d(
-            cutoff=0.5 / ratio,
-            half_width=0.6 / ratio,
-            stride=ratio,
-            kernel_size=kernel_size,
-        )
+        self.lowpass = MiniMaxH3AudioLowPassFilter1d(0.5 / ratio, 0.6 / ratio, ratio, kernel_size)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.lowpass(hidden_states)
@@ -182,9 +158,7 @@ class MiniMaxH3AudioActivation1d(nn.Module):
         self.downsample = MiniMaxH3AudioDownSample1d(ratio, kernel_size)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        hidden_states = self.upsample(hidden_states)
-        hidden_states = self.act(hidden_states)
-        return self.downsample(hidden_states)
+        return self.downsample(self.act(self.upsample(hidden_states)))
 
 
 class MiniMaxH3AudioResidualUnit(nn.Module):
@@ -193,7 +167,7 @@ class MiniMaxH3AudioResidualUnit(nn.Module):
         super().__init__()
         self.block = nn.Sequential(
             MiniMaxH3AudioSnake1d(dim),
-            _wn_conv1d(dim, dim, kernel_size=7, dilation=dilation, padding=((7 - 1) * dilation) // 2),
+            _wn_conv1d(dim, dim, kernel_size=7, dilation=dilation, padding=3 * dilation),
             MiniMaxH3AudioSnake1d(dim),
             _wn_conv1d(dim, dim, kernel_size=1),
         )
@@ -211,17 +185,9 @@ class MiniMaxH3AudioEncoderBlock(nn.Module):
     def __init__(self, dim: int, stride: int):
         super().__init__()
         self.block = nn.Sequential(
-            MiniMaxH3AudioResidualUnit(dim // 2, dilation=1),
-            MiniMaxH3AudioResidualUnit(dim // 2, dilation=3),
-            MiniMaxH3AudioResidualUnit(dim // 2, dilation=9),
+            *(MiniMaxH3AudioResidualUnit(dim // 2, dilation=dilation) for dilation in (1, 3, 9)),
             MiniMaxH3AudioSnake1d(dim // 2),
-            _wn_conv1d(
-                dim // 2,
-                dim,
-                kernel_size=2 * stride,
-                stride=stride,
-                padding=math.ceil(stride / 2),
-            ),
+            _wn_conv1d(dim // 2, dim, kernel_size=2 * stride, stride=stride, padding=math.ceil(stride / 2)),
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -236,10 +202,7 @@ class MiniMaxH3AudioEncoder(nn.Module):
         for stride in strides:
             d_model *= 2
             block.append(MiniMaxH3AudioEncoderBlock(d_model, stride=stride))
-        block += [
-            MiniMaxH3AudioSnake1d(d_model),
-            _wn_conv1d(d_model, d_latent, kernel_size=3, padding=1),
-        ]
+        block += [MiniMaxH3AudioSnake1d(d_model), _wn_conv1d(d_model, d_latent, kernel_size=3, padding=1)]
         self.block = nn.Sequential(*block)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -278,25 +241,14 @@ class MiniMaxH3AudioCausalAttention(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         batch_size, seq_len, _ = hidden_states.shape
-        qkv = F.linear(
-            hidden_states,
-            self.qkv.weight,
-            torch.cat((self.q_bias, self.zero_k_bias, self.v_bias)),
-        )
-        query, key, value = (qkv.reshape(batch_size, seq_len, 3, self.num_heads, self.head_dim).permute(2, 0, 1, 3,
-                                                                                                        4).unbind(0))
+        qkv = F.linear(hidden_states, self.qkv.weight, torch.cat((self.q_bias, self.zero_k_bias, self.v_bias)))
+        qkv = qkv.reshape(batch_size, seq_len, 3, self.num_heads, self.head_dim).permute(2, 0, 1, 3, 4)
+        query, key, value = (tensor.transpose(1, 2) for tensor in qkv.unbind(0))
 
         # H3's projection is an unusual causal flat stream, not a VAE spatial-attention block.
-        hidden_states = F.scaled_dot_product_attention(
-            query.transpose(1, 2),
-            key.transpose(1, 2),
-            value.transpose(1, 2),
-            dropout_p=0.0,
-            is_causal=True,
-        ).transpose(1, 2)
+        hidden_states = F.scaled_dot_product_attention(query, key, value, dropout_p=0.0, is_causal=True).transpose(1, 2)
         hidden_states = torch.mean(hidden_states, dim=2)
-        hidden_states = F.adaptive_avg_pool1d(hidden_states, self.out_dim)
-        return _linear(self.proj, hidden_states)
+        return _linear(self.proj, F.adaptive_avg_pool1d(hidden_states, self.out_dim))
 
 
 class MiniMaxH3AudioAttnProjection(nn.Module):
@@ -319,22 +271,18 @@ class MiniMaxH3AudioAMPBlock(nn.Module):
 
     def __init__(self, channels: int, kernel_size: int, dilation: tuple[int, ...]):
         super().__init__()
-        self.convs1 = nn.ModuleList([
+        self.convs1 = nn.ModuleList(
             _wn_conv1d(channels, channels, kernel_size, dilation=d, padding=(kernel_size * d - d) // 2)
-            for d in dilation
-        ])
+            for d in dilation)
         self.convs2 = nn.ModuleList(
-            [_wn_conv1d(channels, channels, kernel_size, dilation=1, padding=(kernel_size - 1) // 2) for _ in dilation])
-        self.activations = nn.ModuleList([
-            MiniMaxH3AudioActivation1d(activation=MiniMaxH3AudioSnakeBeta(channels)) for _ in range(2 * len(dilation))
-        ])
+            _wn_conv1d(channels, channels, kernel_size, padding=(kernel_size - 1) // 2) for _ in dilation)
+        self.activations = nn.ModuleList(
+            MiniMaxH3AudioActivation1d(MiniMaxH3AudioSnakeBeta(channels)) for _ in range(2 * len(dilation)))
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         acts1, acts2 = self.activations[::2], self.activations[1::2]
         for conv1, conv2, act1, act2 in zip(self.convs1, self.convs2, acts1, acts2):
-            residual = conv1(act1(hidden_states))
-            residual = conv2(act2(residual))
-            hidden_states = residual + hidden_states
+            hidden_states = conv2(act2(conv1(act1(hidden_states)))) + hidden_states
         return hidden_states
 
 
@@ -354,42 +302,30 @@ class MiniMaxH3AudioBigVGANDecoder(nn.Module):
         self.num_upsamples = len(upsample_rates)
         self.conv_pre = _wn_conv1d(in_channels, upsample_initial_channel, 7, 1, padding=3)
 
+        widths = [upsample_initial_channel // 2**i for i in range(self.num_upsamples + 1)]
         self.ups = nn.ModuleList()
         for i, (rate, kernel) in enumerate(zip(upsample_rates, upsample_kernel_sizes)):
-            self.ups.append(
-                nn.ModuleList([
-                    weight_norm(
-                        nn.ConvTranspose1d(
-                            upsample_initial_channel // (2**i),
-                            upsample_initial_channel // (2**(i + 1)),
-                            kernel,
-                            rate,
-                            padding=(kernel - rate) // 2,
-                        ))
-                ]))
+            conv = nn.ConvTranspose1d(widths[i], widths[i + 1], kernel, rate, padding=(kernel - rate) // 2)
+            self.ups.append(nn.ModuleList([weight_norm(conv)]))
 
-        self.resblocks = nn.ModuleList()
-        for i in range(self.num_upsamples):
-            channels = upsample_initial_channel // (2**(i + 1))
-            for kernel, dilation in zip(resblock_kernel_sizes, resblock_dilation_sizes):
-                self.resblocks.append(MiniMaxH3AudioAMPBlock(channels, kernel, tuple(dilation)))
+        self.resblocks = nn.ModuleList(
+            MiniMaxH3AudioAMPBlock(channels, kernel, tuple(dilation)) for channels in widths[1:]
+            for kernel, dilation in zip(resblock_kernel_sizes, resblock_dilation_sizes))
 
-        self.activation_post = MiniMaxH3AudioActivation1d(activation=MiniMaxH3AudioSnakeBeta(channels))
+        channels = widths[-1]
+        self.activation_post = MiniMaxH3AudioActivation1d(MiniMaxH3AudioSnakeBeta(channels))
         self.conv_post = _wn_conv1d(channels, 1, 7, 1, padding=3, bias=False)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         hidden_states = self.conv_pre(hidden_states)
         for i in range(self.num_upsamples):
             hidden_states = self.ups[i][0](hidden_states)
-            residual = None
-            for j in range(self.num_kernels):
-                block = self.resblocks[i * self.num_kernels + j](hidden_states)
-                residual = block if residual is None else residual + block
+            first = i * self.num_kernels
+            residual = self.resblocks[first](hidden_states)
+            for j in range(first + 1, first + self.num_kernels):
+                residual = residual + self.resblocks[j](hidden_states)
             hidden_states = residual / self.num_kernels
-
-        hidden_states = self.activation_post(hidden_states)
-        hidden_states = self.conv_post(hidden_states)
-        return torch.clamp(hidden_states, min=-1.0, max=1.0)
+        return torch.clamp(self.conv_post(self.activation_post(hidden_states)), min=-1.0, max=1.0)
 
 
 def _is_minimax_h3_audio_vae_decoder(name: str, submodule: nn.Module) -> bool:
@@ -414,18 +350,9 @@ class MiniMaxH3AudioVAE(nn.Module):
         self.sampling_rate = int(arch.sampling_rate)
         self.latent_channels = int(arch.latent_channels)
         self.audio_channels = 1
-        latents_mean = arch.latents_mean if arch.latents_mean is not None else [0.0] * self.latent_channels
-        latents_std = arch.latents_std if arch.latents_std is not None else [1.0] * self.latent_channels
-        self.register_buffer(
-            "latents_mean",
-            torch.tensor(latents_mean, dtype=torch.float32).view(1, -1, 1),
-            persistent=False,
-        )
-        self.register_buffer(
-            "latents_std",
-            torch.tensor(latents_std, dtype=torch.float32).view(1, -1, 1),
-            persistent=False,
-        )
+        for name, values, default in (("latents_mean", arch.latents_mean, 0.0), ("latents_std", arch.latents_std, 1.0)):
+            values = [default] * self.latent_channels if values is None else values
+            self.register_buffer(name, torch.tensor(values, dtype=torch.float32).view(1, -1, 1), persistent=False)
 
         if math.prod(decoder_rates) != self.hop_length:
             raise ValueError(f"`decoder_rates` must upsample by the encoder hop length {self.hop_length}, got "
@@ -434,16 +361,8 @@ class MiniMaxH3AudioVAE(nn.Module):
             raise ValueError(f"`latent_dim` ({arch.latent_dim}) must be a multiple of `latent_channels` "
                              f"({arch.latent_channels}).")
 
-        self.encoder = MiniMaxH3AudioEncoder(
-            d_model=arch.encoder_dim,
-            strides=encoder_rates,
-            d_latent=arch.latent_dim,
-        )
-        self.pre_block = MiniMaxH3AudioAttnProjection(
-            arch.latent_dim,
-            arch.latent_channels,
-            num_heads=arch.num_attention_heads,
-        )
+        self.encoder = MiniMaxH3AudioEncoder(arch.encoder_dim, encoder_rates, arch.latent_dim)
+        self.pre_block = MiniMaxH3AudioAttnProjection(arch.latent_dim, arch.latent_channels, arch.num_attention_heads)
         self.mean_proj = nn.Conv1d(arch.latent_channels, arch.latent_channels, 1)
         self.logs_proj = nn.Conv1d(arch.latent_channels, arch.latent_channels, 1)
 
@@ -469,23 +388,17 @@ class MiniMaxH3AudioVAE(nn.Module):
         if sample.ndim != 3 or sample.shape[1] != 1:
             raise ValueError(f"`sample` must have shape [batch_size, 1, samples], got {tuple(sample.shape)}.")
 
-        right_pad = math.ceil(sample.shape[-1] / self.hop_length) * self.hop_length - sample.shape[-1]
-        if right_pad > 0:
+        if right_pad := -sample.shape[-1] % self.hop_length:
             sample = F.pad(sample, (0, right_pad))
 
         encoder_dtype = _module_dtype(self.encoder)
         hidden_states = self.encoder(sample.to(encoder_dtype))
         hidden_states = self.pre_block(hidden_states.transpose(1, 2)).transpose(1, 2)
-        mean = self.mean_proj(hidden_states)
-        logs = self.logs_proj(hidden_states)
+        mean, logs = self.mean_proj(hidden_states), self.logs_proj(hidden_states)
         if encoder_dtype != torch.float32:
-            mean = mean.float()
-            logs = logs.float()
-
+            mean, logs = mean.float(), logs.float()
         posterior = MiniMaxH3AudioDiagonalGaussianDistribution(mean, logs)
-        if not return_dict:
-            return (posterior, )
-        return MiniMaxH3AudioEncoderOutput(latent_dist=posterior)
+        return MiniMaxH3AudioEncoderOutput(latent_dist=posterior) if return_dict else (posterior, )
 
     def normalize_latents(self, latents: torch.Tensor) -> torch.Tensor:
         return (latents - self.latents_mean) / self.latents_std
@@ -506,10 +419,7 @@ class MiniMaxH3AudioVAE(nn.Module):
         decoded = self.decoder(self.dec_in_proj(latents.to(decoder_dtype)))
         if decoder_dtype != torch.float32:
             decoded = decoded.float()
-
-        if not return_dict:
-            return (decoded, )
-        return MiniMaxH3AudioDecoderOutput(sample=decoded)
+        return MiniMaxH3AudioDecoderOutput(sample=decoded) if return_dict else (decoded, )
 
     def forward(
         self,

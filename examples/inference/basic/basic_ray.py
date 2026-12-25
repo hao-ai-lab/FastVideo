@@ -15,15 +15,13 @@ SCENES = (
 def main() -> None:
     gen = VideoGenerator.from_pretrained(
         "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
-        **{
-            "num_gpus": 2,
-            "use_fsdp_inference": True,
-            "dit_cpu_offload": False,
-            "vae_cpu_offload": False,
-            "text_encoder_cpu_offload": True,
-            "pin_cpu_memory": True,
-            "distributed_executor_backend": "ray",
-        },
+        num_gpus=2,
+        use_fsdp_inference=True,
+        dit_cpu_offload=False,
+        vae_cpu_offload=False,
+        text_encoder_cpu_offload=True,
+        pin_cpu_memory=True,  # set to false if low CPU RAM or hit obscure "CUDA error: Invalid argument"
+        distributed_executor_backend="ray",
     )
     for text in SCENES:
         gen.generate_video(text, output_path="video_samples", save_video=True)

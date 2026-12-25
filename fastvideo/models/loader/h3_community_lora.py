@@ -1,87 +1,96 @@
 # SPDX-License-Identifier: Apache-2.0
 """Convert community MiniMax-H3 LoRAs to FastVideo's native adapter layout.
 
-Community H3 adapters are trained against the original (ComfyUI) layout of the transformer, not the diffusers-style
-module tree FastVideo loads. They differ in four ways that a rename alone cannot bridge:
+Community H3 adapters are trained against the original (ComfyUI) layout of the transformer. They differ from the
+module tree FastVideo loads in four ways that a rename alone cannot bridge:
 
 ``prefixes``
     Trainers wrap the module path: ``diffusion_model.`` (ComfyUI, ai-toolkit, musubi-tuner), ``transformer.`` and
     ``base_model.model.`` (PEFT), ``lora_unet_`` (kohya, which also flattens ``.`` to ``_``).
 
 ``fused qkv``
-    One ``attn.qkv_proj`` of shape ``[3 * 7168, 5376]`` replaces ``to_q``/``to_k``/``to_v``. A LoRA states its delta as
-    ``B @ A`` with ``A [r, in]`` and ``B [3 * 7168, r]``. Splitting ``B`` into three row blocks and pairing each with
-    the shared ``A`` reproduces each projection's delta exactly, because the factorization runs over the input
-    dimension, which a row split leaves alone. The thirds are q, k, v in that order.
+    One ``attn.qkv_proj`` replaces ``to_q``/``to_k``/``to_v``. With ``delta = B @ A``, splitting ``B`` into three row
+    blocks (q, k, v in that order) that share ``A`` reproduces each projection's delta exactly.
 
 ``swapped SwiGLU halves``
-    ``mlp.fc1`` and ``ff.fc_in`` are both ``[2 * 14336, 5376]``, but the two halves are stored in opposite order in
-    the two layouts. Renaming without swapping applies the gate delta to the up projection and vice versa, which
-    type-checks and runs and is quietly wrong.
+    ``mlp.fc1`` and ``ff.fc_in`` store their two halves in opposite order. Renaming without swapping applies the gate
+    delta to the up projection and vice versa, which type-checks and runs and is quietly wrong.
 
 ``module names``
     ``out_proj`` -> ``to_out``, ``mlp.fc1/fc2`` -> ``ff.fc_in/fc_out``, ``blocks`` -> ``transformer_blocks``,
-    ``token_refiner.blocks`` -> ``token_refiner.refiner_blocks``, and the boundary projections
-    (``audio_patch_proj`` -> ``audio_proj_in`` and so on).
-
-:func:`convert_h3_community_lora` returns tensors keyed ``<module>.lora_A.weight`` / ``<module>.lora_B.weight`` /
-``<module>.alpha``, which the regular ``LoRAPipeline`` loader consumes unchanged. Anything it cannot place is
-returned in ``unrecognized`` so the caller can fail loudly instead of silently adapting nothing.
+    ``token_refiner.blocks`` -> ``token_refiner.refiner_blocks``, and the boundary projections.
 """
-
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 import torch
 
-# Dense payload keys (``.diff``, ``.set_weight``, ...) are applied by ``DenseLoRAPatch`` while the checkpoint loads.
-# They are not low-rank, so the converter leaves them alone and does not count them as unrecognized.
+# Dense payload keys are applied by ``DenseLoRAPatch`` while the checkpoint loads. They are not low-rank, so the
+# converter leaves them alone and does not count them as unrecognized.
 _DENSE_SUFFIXES = (".diff", ".diff_b", ".diff_param", ".set_weight", ".set_param", ".dora_scale")
-
-_STRIP_PREFIXES = ("model.diffusion_model.", "diffusion_model.", "base_model.model.", "transformer.", "lora_unet_",
-                   "lora_transformer_")
-
+_WRAPPER_PREFIXES = (
+    "model.diffusion_model.",
+    "diffusion_model.",
+    "base_model.model.",
+    "transformer.",
+    "lora_unet_",
+    "lora_transformer_",
+)
 # ``<module><sep>(lora_A|lora_down|...)[.<adapter name>][.weight]``; kohya writes ``<module>.alpha``.
-_KEY = re.compile(r"^(?P<module>.+?)\.(?P<kind>lora_A|lora_B|lora_down|lora_up|lora_alpha|alpha)"
-                  r"(?:\.[A-Za-z0-9_-]+)?(?:\.weight)?$")
-_KIND = {
-    "lora_A": "A",
-    "lora_down": "A",
-    "lora_B": "B",
-    "lora_up": "B",
-    "alpha": "alpha",
-    "lora_alpha": "alpha",
-}
+_KEY_RE = re.compile(
+    r"^(?P<stem>.+?)\.(?P<role>lora_A|lora_B|lora_down|lora_up|lora_alpha|alpha)(?:\.[A-Za-z0-9_-]+)?(?:\.weight)?$"
+)
+_ROLES = {"lora_A": "A", "lora_down": "A", "lora_B": "B", "lora_up": "B", "alpha": "alpha", "lora_alpha": "alpha"}
 
-# Kohya flattens ``.`` to ``_``, so every separator below accepts both.
-_S = r"[._]"
-_BLOCK = (rf"(?:(?P<refiner>token{_S}refiner{_S}(?:refiner{_S})?blocks)|(?:transformer{_S})?blocks)"
-          rf"{_S}(?P<idx>\d+){_S}")
-_BLOCK_SUBLAYER = re.compile(rf"^{_BLOCK}(?P<layer>"
-                             rf"attn{_S}qkv{_S}proj|attn{_S}out{_S}proj|attn{_S}to{_S}q|attn{_S}to{_S}k|attn{_S}to{_S}v|"
-                             rf"attn{_S}to{_S}out(?:{_S}0)?|mlp{_S}fc1|mlp{_S}fc2|ff{_S}net{_S}0{_S}proj|ff{_S}net{_S}2|"
-                             rf"ff{_S}fc{_S}in|ff{_S}fc{_S}out|adaln{_S}proj{_S}linear)$")
+# Kohya flattens ``.`` to ``_``, so every separator accepts both.
+_SEP = r"[._]"
+_BLOCK_RE = re.compile(
+    rf"^(?:(?P<ref>token{_SEP}refiner{_SEP}(?:refiner{_SEP})?blocks)|(?:transformer{_SEP})?blocks)"
+    rf"{_SEP}(?P<idx>\d+){_SEP}(?P<tail>.+)$"
+)
 
-# Boundary projections of the joint audio-video model, original name -> FastVideo module.
-_TOP_LEVEL = {
-    r"video{S}patch{S}proj": "proj_in",
-    r"audio{S}patch{S}proj": "audio_proj_in",
-    r"condition{S}proj": "context_embedder",
-    r"final{S}layer{S}adaln{S}proj{S}linear": "norm_out.linear",
-    r"final{S}layer{S}video{S}out": "proj_out",
-    r"final{S}layer{S}audio{S}out": "audio_proj_out",
-}
-_TOP_LEVEL_RE = [(re.compile("^" + pattern.replace("{S}", _S) + "$"), target) for pattern, target in _TOP_LEVEL.items()]
 
-# Module names already in FastVideo's native layout (a PEFT/diffusers-style adapter).
-_NATIVE_MODULE = re.compile(r"^(?:transformer_blocks\.\d+|token_refiner\.refiner_blocks\.\d+)\."
-                            r"(?:attn\.(?:to_q|to_k|to_v|to_out)|ff\.(?:fc_in|fc_out)|adaln_proj\.linear)$"
-                            r"|^(?:norm_out\.linear|proj_in|proj_out|audio_proj_in|audio_proj_out|context_embedder)$")
-_NATIVE_TO_OUT_0 = re.compile(r"\.attn\.to_out\.0$")
-_NATIVE_FF_NET = (("ff.net.0.proj", "ff.fc_in"), ("ff.net.2", "ff.fc_out"))
+def _pat(dotted: str) -> re.Pattern[str]:
+    return re.compile("^" + dotted.replace(".", _SEP) + "$")
+
+
+# (pattern in the original layout, FastVideo sublayers, lora_B row transform, layout tag)
+_SUBLAYER_RULES: tuple[tuple[re.Pattern[str], tuple[str, ...], str, str], ...] = tuple(
+    (_pat(src), dst, mode, layout)
+    for src, dst, mode, layout in (
+        ("attn.qkv.proj", ("attn.to_q", "attn.to_k", "attn.to_v"), "split3", "comfy-fused"),
+        ("attn.out.proj", ("attn.to_out",), "id", "comfy-fused"),
+        ("mlp.fc1", ("ff.fc_in",), "swap2", "comfy-fused"),
+        ("mlp.fc2", ("ff.fc_out",), "id", "comfy-fused"),
+        ("attn.to.q", ("attn.to_q",), "id", "native"),
+        ("attn.to.k", ("attn.to_k",), "id", "native"),
+        ("attn.to.v", ("attn.to_v",), "id", "native"),
+        ("attn.to.out.0", ("attn.to_out",), "id", "native"),
+        ("attn.to.out", ("attn.to_out",), "id", "native"),
+        ("ff.net.0.proj", ("ff.fc_in",), "id", "native"),
+        ("ff.fc.in", ("ff.fc_in",), "id", "native"),
+        ("ff.net.2", ("ff.fc_out",), "id", "native"),
+        ("ff.fc.out", ("ff.fc_out",), "id", "native"),
+        ("adaln.proj.linear", ("adaln_proj.linear",), "id", "native"),
+    )
+)
+
+_BOUNDARY_RULES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (_pat(src), dst)
+    for src, dst in (
+        ("video.patch.proj", "proj_in"),
+        ("audio.patch.proj", "audio_proj_in"),
+        ("condition.proj", "context_embedder"),
+        ("final.layer.adaln.proj.linear", "norm_out.linear"),
+        ("final.layer.video.out", "proj_out"),
+        ("final.layer.audio.out", "audio_proj_out"),
+    )
+)
+
+_NATIVE_BOUNDARIES = frozenset(dst for _, dst in _BOUNDARY_RULES)
 
 
 @dataclass(frozen=True)
@@ -96,152 +105,114 @@ class H3LoRAConversion:
     dense_keys: tuple[str, ...] = field(default_factory=tuple)
 
 
-def _strip_prefix(key: str) -> tuple[str, bool]:
-    """Return ``key`` without trainer wrappers and whether a kohya (flattened) prefix was removed."""
-    flattened = False
-    changed = True
-    while changed:
-        changed = False
-        for prefix in _STRIP_PREFIXES:
-            if key.startswith(prefix):
-                flattened = flattened or prefix.startswith("lora_")
-                key = key[len(prefix):]
-                changed = True
-    return key, flattened
+def _peel_wrappers(name: str) -> tuple[str, bool]:
+    """Return ``name`` without trainer wrappers and whether a kohya (flattened) prefix was removed."""
+    is_kohya = False
+    while True:
+        prev = name
+        for pfx in _WRAPPER_PREFIXES:
+            if name.startswith(pfx):
+                is_kohya = is_kohya or pfx.startswith("lora_")
+                name = name[len(pfx):]
+        if name == prev:
+            return name, is_kohya
 
 
-def _block_scope(match: re.Match[str]) -> str:
-    if match.group("refiner"):
-        return f"token_refiner.refiner_blocks.{match.group('idx')}"
-    return f"transformer_blocks.{match.group('idx')}"
-
-
-def _split_rows(count: int) -> Callable[[torch.Tensor], list[torch.Tensor]]:
-
-    def split(b: torch.Tensor) -> list[torch.Tensor]:
-        if b.shape[0] % count:
-            raise ValueError(f"cannot split lora_B with {b.shape[0]} rows into {count} equal parts")
-        step = b.shape[0] // count
-        return [b[i * step:(i + 1) * step] for i in range(count)]
-
-    return split
-
-
-def _swap_halves(b: torch.Tensor) -> list[torch.Tensor]:
-    if b.shape[0] % 2:
-        raise ValueError(f"cannot swap SwiGLU halves of lora_B with {b.shape[0]} rows")
-    half = b.shape[0] // 2
+def _transform_b(b: torch.Tensor, mode: str) -> list[torch.Tensor]:
+    if mode == "id":
+        return [b]
+    rows = b.shape[0]
+    if mode == "split3":
+        if rows % 3:
+            raise ValueError(f"cannot split lora_B with {rows} rows into 3 equal parts")
+        step = rows // 3
+        return [b[i * step:(i + 1) * step] for i in range(3)]
+    # ComfyUI mlp.fc1 stores SwiGLU gate/up halves in opposite order from FastVideo ff.fc_in.
+    if rows % 2:
+        raise ValueError(f"cannot swap SwiGLU halves of lora_B with {rows} rows")
+    half = rows // 2
     return [torch.cat([b[half:], b[:half]], dim=0)]
 
 
-def _identity(b: torch.Tensor) -> list[torch.Tensor]:
-    return [b]
-
-
-# layer name in the original layout -> (FastVideo sublayers, lora_B row transform)
-_LAYER_PLAN: dict[str, tuple[tuple[str, ...], Callable[[torch.Tensor], list[torch.Tensor]]]] = {
-    "attn.qkv_proj": (("attn.to_q", "attn.to_k", "attn.to_v"), _split_rows(3)),
-    "attn.out_proj": (("attn.to_out", ), _identity),
-    "mlp.fc1": (("ff.fc_in", ), _swap_halves),
-    "mlp.fc2": (("ff.fc_out", ), _identity),
-    "attn.to_q": (("attn.to_q", ), _identity),
-    "attn.to_k": (("attn.to_k", ), _identity),
-    "attn.to_v": (("attn.to_v", ), _identity),
-    "attn.to_out": (("attn.to_out", ), _identity),
-    "attn.to_out.0": (("attn.to_out", ), _identity),
-    "ff.net.0.proj": (("ff.fc_in", ), _identity),
-    "ff.net.2": (("ff.fc_out", ), _identity),
-    "ff.fc_in": (("ff.fc_in", ), _identity),
-    "ff.fc_out": (("ff.fc_out", ), _identity),
-    "adaln_proj.linear": (("adaln_proj.linear", ), _identity),
-}
-# Separator-free spelling -> canonical layer name, so ``attn.to_q`` and ``attn_to_q`` resolve alike.
-_LAYER_BY_COLLAPSED_NAME = {re.sub(_S, "", name): name for name in _LAYER_PLAN}
-_FUSED_LAYERS = frozenset({"attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"})
-
-
-def _plan_module(module: str, flattened: bool) -> tuple[tuple[str, ...], Callable[[torch.Tensor], list[torch.Tensor]],
-                                                        str] | None:
-    """Map a source module to (FastVideo module names, B transform, layout tag), or ``None`` if unknown."""
-    block = _BLOCK_SUBLAYER.match(module)
-    if block is not None:
-        layer = _LAYER_BY_COLLAPSED_NAME[re.sub(_S, "", block.group("layer"))]
-        sublayers, transform = _LAYER_PLAN[layer]
-        scope = _block_scope(block)
-        layout = "comfy-fused" if layer in _FUSED_LAYERS else "native"
-        return tuple(f"{scope}.{name}" for name in sublayers), transform, layout
-    for pattern, target in _TOP_LEVEL_RE:
-        if pattern.match(module):
-            return (target, ), _identity, "comfy-fused"
-    if flattened:
+def _resolve_mapping(stem: str, is_kohya: bool) -> tuple[tuple[str, ...], str, str] | None:
+    blk = _BLOCK_RE.match(stem)
+    if blk is not None:
+        tail = blk.group("tail")
+        scope = (
+            f"token_refiner.refiner_blocks.{blk.group('idx')}"
+            if blk.group("ref")
+            else f"transformer_blocks.{blk.group('idx')}"
+        )
+        for pat, subs, mode, layout in _SUBLAYER_RULES:
+            if pat.match(tail):
+                return tuple(f"{scope}.{s}" for s in subs), mode, layout
         return None
-    native = _NATIVE_TO_OUT_0.sub(".attn.to_out", module)
-    for old, new in _NATIVE_FF_NET:
-        native = native.replace(old, new)
-    if _NATIVE_MODULE.match(native):
-        return (native, ), _identity, "native"
+    for pat, target in _BOUNDARY_RULES:
+        if pat.match(stem):
+            return (target,), "id", "comfy-fused"
+    if not is_kohya and stem in _NATIVE_BOUNDARIES:
+        return (stem,), "id", "native"
     return None
 
 
 def convert_h3_community_lora(tensors: Mapping[str, torch.Tensor]) -> H3LoRAConversion:
     """Convert a community H3 adapter state dict to FastVideo-native, per-projection keys.
 
-    Native-layout adapters pass through with only their names normalized. Keys that match no known layout are
-    returned in ``unrecognized`` and are not emitted; the caller decides whether that is fatal.
+    Emits ``<module>.lora_A.weight`` / ``<module>.lora_B.weight`` / ``<module>.alpha``. Keys that match no known layout
+    are returned in ``unrecognized`` and are not emitted; the caller decides whether that is fatal.
     """
-    grouped: dict[str, dict[str, torch.Tensor]] = {}
-    source_keys: dict[str, list[str]] = {}
-    flattened_modules: set[str] = set()
-    unrecognized: list[str] = []
-    dense_keys: list[str] = []
-    for key, tensor in tensors.items():
+    by_stem: dict[str, dict[str, torch.Tensor]] = {}
+    orig_keys: dict[str, list[str]] = {}
+    kohya_stems: set[str] = set()
+    unknown: list[str] = []
+    dense: list[str] = []
+
+    for key, val in tensors.items():
         if key.endswith(_DENSE_SUFFIXES):
-            dense_keys.append(key)
+            dense.append(key)
             continue
-        stripped, flattened = _strip_prefix(key)
-        match = _KEY.match(stripped)
-        if match is None:
-            unrecognized.append(key)
+        clean, is_kohya = _peel_wrappers(key)
+        parsed = _KEY_RE.match(clean)
+        if parsed is None:
+            unknown.append(key)
             continue
-        module = match.group("module")
-        if flattened:
-            flattened_modules.add(module)
-        slot = grouped.setdefault(module, {})
-        kind = _KIND[match.group("kind")]
-        if kind in slot:
-            unrecognized.append(key)
+        stem, role = parsed.group("stem"), _ROLES[parsed.group("role")]
+        if is_kohya:
+            kohya_stems.add(stem)
+        bucket = by_stem.setdefault(stem, {})
+        if role in bucket:
+            unknown.append(key)
             continue
-        slot[kind] = tensor
-        source_keys.setdefault(module, []).append(key)
+        bucket[role] = val
+        orig_keys.setdefault(stem, []).append(key)
 
     out: dict[str, torch.Tensor] = {}
     layouts: set[str] = set()
-    for module, parts in sorted(grouped.items()):
-        plan = _plan_module(module, module in flattened_modules)
-        if plan is None or "A" not in parts or "B" not in parts:
-            unrecognized.extend(source_keys[module])
+
+    for stem, bucket in sorted(by_stem.items()):
+        resolved = _resolve_mapping(stem, stem in kohya_stems)
+        if resolved is None or "A" not in bucket or "B" not in bucket:
+            unknown.extend(orig_keys[stem])
             continue
-        targets, transform, layout = plan
-        a, b = parts["A"], parts["B"]
-        if a.dim() != 2 or b.dim() != 2 or b.shape[1] != a.shape[0]:
-            raise ValueError(f"{module}: lora_A {tuple(a.shape)} and lora_B {tuple(b.shape)} do not share a rank")
+        targets, mode, layout = resolved
+        mat_a, mat_b = bucket["A"], bucket["B"]
+        if mat_a.ndim != 2 or mat_b.ndim != 2 or mat_b.shape[1] != mat_a.shape[0]:
+            raise ValueError(
+                f"{stem}: lora_A {tuple(mat_a.shape)} and lora_B {tuple(mat_b.shape)} do not share a rank"
+            )
         layouts.add(layout)
-        for target, rows in zip(targets, transform(b), strict=True):
-            out[f"{target}.lora_A.weight"] = a.contiguous()
-            out[f"{target}.lora_B.weight"] = rows.contiguous()
-            if "alpha" in parts:
-                out[f"{target}.alpha"] = parts["alpha"]
-    if not layouts:
-        source_format = "unknown"
-    elif len(layouts) == 1:
-        source_format = next(iter(layouts))
-    else:
-        source_format = "mixed"
+        for target, b_part in zip(targets, _transform_b(mat_b, mode), strict=True):
+            out[f"{target}.lora_A.weight"] = mat_a.contiguous()
+            out[f"{target}.lora_B.weight"] = b_part.contiguous()
+            if "alpha" in bucket:
+                out[f"{target}.alpha"] = bucket["alpha"]
+
+    fmt = "unknown" if not layouts else next(iter(layouts)) if len(layouts) == 1 else "mixed"
     return H3LoRAConversion(
         tensors=out,
-        source_format=source_format,
-        source_modules=len(grouped),
+        source_format=fmt,
+        source_modules=len(by_stem),
         target_modules=sum(1 for key in out if key.endswith(".lora_A.weight")),
-        unrecognized=tuple(sorted(unrecognized)),
-        dense_keys=tuple(sorted(dense_keys)),
+        unrecognized=tuple(sorted(unknown)),
+        dense_keys=tuple(sorted(dense)),
     )

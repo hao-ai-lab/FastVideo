@@ -29,9 +29,7 @@ projection and vice versa: no error, no shape mismatch, just a quietly wrong mod
 
 from __future__ import annotations
 
-import argparse
-import logging
-import re
+import argparse, logging, re
 from collections import defaultdict
 from pathlib import Path
 
@@ -42,32 +40,26 @@ from safetensors.torch import save_file
 LOG = logging.getLogger("convert_minimax_h3_comfy_lora")
 
 # MiniMax-H3 geometry. Named rather than inferred so a mismatched file fails loudly.
-HEAD_DIM_TOTAL = 7168          # per-projection output width of q, k and v
-FFN_HALF = 14336               # one SwiGLU half of the fc1 output
+HEAD_DIM_TOTAL = 7168  # per-projection output width of q, k and v
+FFN_HALF = 14336  # one SwiGLU half of the fc1 output
 
-# Applied in order, first match wins. ``token_refiner.blocks`` is listed before the bare
-# ``blocks`` rule, though the anchors already keep them apart.
-#
-# The lookahead matches either a following path segment or the end of the name: these run
-# against module stems, and a top-level module like ``final_layer.adaln_proj.linear`` is
-# the entire stem with nothing after it. Requiring a literal trailing dot silently skips
-# exactly those, which is a miss that shows up only as one unmatched key at load.
-PREFIX_RENAMES: list[tuple[str, str]] = [
-    (r"^token_refiner\.blocks\.(\d+)(?=\.|$)", r"token_refiner.refiner_blocks.\1"),
-    (r"^blocks\.(\d+)(?=\.|$)", r"transformer_blocks.\1"),
-    (r"^final_layer\.adaln_proj\.linear(?=\.|$)", "norm_out.linear"),
-    (r"^final_layer\.video_out(?=\.|$)", "proj_out"),
-    (r"^final_layer\.audio_out(?=\.|$)", "audio_proj_out"),
-    (r"^video_patch_proj(?=\.|$)", "proj_in"),
-    (r"^audio_patch_proj(?=\.|$)", "audio_proj_in"),
-    (r"^condition_proj(?=\.|$)", "context_embedder"),
-    (r"^time_embedder\.proj_in(?=\.|$)", "time_embedder.linear_1"),
-    (r"^time_embedder\.proj_out(?=\.|$)", "time_embedder.linear_2"),
+# Module prefixes; the first match wins.
+PREFIX_RENAMES = [
+    (r"token_refiner\.blocks\.(\d+)", r"token_refiner.refiner_blocks.\1"),
+    (r"blocks\.(\d+)", r"transformer_blocks.\1"),
+    (r"final_layer\.adaln_proj\.linear", "norm_out.linear"),
+    (r"final_layer\.video_out", "proj_out"),
+    (r"final_layer\.audio_out", "audio_proj_out"),
+    (r"video_patch_proj", "proj_in"),
+    (r"audio_patch_proj", "audio_proj_in"),
+    (r"condition_proj", "context_embedder"),
+    (r"time_embedder\.proj_in", "time_embedder.linear_1"),
+    (r"time_embedder\.proj_out", "time_embedder.linear_2"),
 ]
 
 # Module-level renames applied after the prefix rules. ``qkv_proj`` and ``fc1`` are
 # absent here because they need tensor surgery, handled separately.
-MODULE_RENAMES: list[tuple[str, str]] = [
+MODULE_RENAMES = [
     (r"\.attn\.out_proj$", ".attn.to_out.0"),
     (r"\.mlp\.fc2$", ".ff.net.2"),
 ]
@@ -75,9 +67,12 @@ MODULE_RENAMES: list[tuple[str, str]] = [
 
 def rename_module(name: str) -> str:
     for pattern, replacement in PREFIX_RENAMES:
-        new = re.sub(pattern, replacement, name)
-        if new != name:
-            name = new
+        # The lookahead matches either a following path segment or the end of the name: these run against
+        # module stems, and a top-level module like ``final_layer.adaln_proj.linear`` is the entire stem.
+        # Requiring a literal trailing dot silently skips exactly those, which is a miss that shows up only
+        # as one unmatched key at load.
+        name, matched = re.subn(rf"^{pattern}(?=\.|$)", replacement, name)
+        if matched:
             break
     for pattern, replacement in MODULE_RENAMES:
         name = re.sub(pattern, replacement, name)
@@ -86,9 +81,7 @@ def rename_module(name: str) -> str:
 
 def convert(input_path: Path, output_path: Path) -> dict:
     """Rewrite one ComfyUI-layout adapter. Returns a summary of what was emitted."""
-    factors: dict[str, dict[str, torch.Tensor]] = defaultdict(dict)
-    passthrough: dict[str, torch.Tensor] = {}
-
+    factors, passthrough = defaultdict(dict), {}
     with safe_open(input_path, framework="pt") as handle:
         source_meta = handle.metadata() or {}
         for key in handle.keys():
@@ -99,7 +92,7 @@ def convert(input_path: Path, output_path: Path) -> dict:
             else:
                 passthrough[key] = handle.get_tensor(key)
 
-    out: dict[str, torch.Tensor] = {}
+    out = {}
     stats = {"renamed": 0, "qkv_split": 0, "swiglu_swapped": 0, "skipped": 0}
 
     for module, pair in sorted(factors.items()):
@@ -113,9 +106,8 @@ def convert(input_path: Path, output_path: Path) -> dict:
         if module.endswith(".attn.qkv_proj"):
             if b.shape[0] != 3 * HEAD_DIM_TOTAL:
                 raise ValueError(f"{module}: expected lora_B rows {3 * HEAD_DIM_TOTAL}, got {b.shape[0]}")
-            stem = target[:-len(".attn.qkv_proj")] + ".attn"
-            for i, projection in enumerate(("to_q", "to_k", "to_v")):
-                rows = b[i * HEAD_DIM_TOTAL:(i + 1) * HEAD_DIM_TOTAL]
+            stem = target.removesuffix(".qkv_proj")
+            for projection, rows in zip(("to_q", "to_k", "to_v"), b.split(HEAD_DIM_TOTAL)):
                 out[f"{stem}.{projection}.lora_A.weight"] = a.clone().contiguous()
                 out[f"{stem}.{projection}.lora_B.weight"] = rows.contiguous()
             stats["qkv_split"] += 1
@@ -126,7 +118,7 @@ def convert(input_path: Path, output_path: Path) -> dict:
                 raise ValueError(f"{module}: expected lora_B rows {2 * FFN_HALF}, got {b.shape[0]}")
             # The halves are stored in the opposite order in the two repacks.
             b = torch.cat([b[FFN_HALF:], b[:FFN_HALF]], dim=0)
-            target = target[:-len(".mlp.fc1")] + ".ff.net.0.proj"
+            target = target.removesuffix(".mlp.fc1") + ".ff.net.0.proj"
             stats["swiglu_swapped"] += 1
 
         out[f"{target}.lora_A.weight"] = a.contiguous()

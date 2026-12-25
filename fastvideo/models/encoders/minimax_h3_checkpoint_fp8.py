@@ -43,9 +43,7 @@ class MiniMaxH3SerializedFP8Config(QuantizationConfig):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        # Hopper (sm_90) is served by the dequantize-then-BF16 matmul in
-        # ``MiniMaxH3SerializedFP8LinearMethod.apply``; Blackwell keeps the
-        # FlashInfer groupwise FP8 GEMM.
+        # Hopper (sm_90) dequantizes to a BF16 matmul; Blackwell keeps the FlashInfer groupwise FP8 GEMM.
         return 90
 
     @staticmethod
@@ -89,9 +87,7 @@ class MiniMaxH3SerializedFP8Config(QuantizationConfig):
             raise RuntimeError("MiniMax-H3 serialized blockwise FP8 requires GPU capability "
                                f"sm{self.get_min_capability()} or newer, got sm{capability_number}")
         if capability[0] == 9:
-            # Hopper: weights stay FP8-resident and every linear dequantizes its
-            # block-scaled weight to BF16 right before a plain matmul, so neither
-            # the Triton activation quantizer nor the FlashInfer GEMM is needed.
+            # Hopper's BF16 matmul needs neither the Triton activation quantizer nor the FlashInfer GEMM.
             return
         if capability[0] not in (10, 12):
             raise RuntimeError("MiniMax-H3 serialized blockwise FP8 currently adapts SGLang's Blackwell "
@@ -114,33 +110,7 @@ class MiniMaxH3SerializedFP8Config(QuantizationConfig):
 if triton is not None:
 
     @triton.jit
-    def _h3_per_token_group_quant_fp8_row_major(
-        input_ptr,
-        output_ptr,
-        scale_ptr,
-        group_size,
-        eps,
-        fp8_min,
-        fp8_max,
-        BLOCK: tl.constexpr,
-    ):
-        group_id = tl.program_id(0)
-        input_ptr += group_id.to(tl.int64) * group_size
-        output_ptr += group_id.to(tl.int64) * group_size
-        scale_ptr += group_id
-
-        offsets = tl.arange(0, BLOCK)
-        mask = offsets < group_size
-        values = tl.load(input_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-        absmax = tl.maximum(tl.max(tl.abs(values)), eps)
-        scale = absmax / fp8_max
-        quantized = tl.clamp(values / scale, fp8_min, fp8_max).to(output_ptr.dtype.element_ty)
-
-        tl.store(output_ptr + offsets, quantized, mask=mask)
-        tl.store(scale_ptr, scale)
-
-    @triton.jit
-    def _h3_per_token_group_quant_fp8_column_major(
+    def _h3_per_token_group_quant_fp8(
         input_ptr,
         output_ptr,
         scale_ptr,
@@ -150,16 +120,17 @@ if triton is not None:
         eps,
         fp8_min,
         fp8_max,
+        COLUMN_MAJOR: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
         group_id = tl.program_id(0)
         input_ptr += group_id.to(tl.int64) * group_size
         output_ptr += group_id.to(tl.int64) * group_size
-
-        groups_per_row = input_columns // group_size
-        scale_column = group_id % groups_per_row
-        scale_row = group_id // groups_per_row
-        scale_ptr += scale_column * scale_column_stride + scale_row
+        if COLUMN_MAJOR:
+            groups_per_row = input_columns // group_size
+            scale_ptr += (group_id % groups_per_row) * scale_column_stride + group_id // groups_per_row
+        else:
+            scale_ptr += group_id
 
         offsets = tl.arange(0, BLOCK)
         mask = offsets < group_size
@@ -170,14 +141,10 @@ if triton is not None:
 
         tl.store(output_ptr + offsets, quantized, mask=mask)
         tl.store(scale_ptr, scale)
-else:
-    _h3_per_token_group_quant_fp8_row_major = None
-    _h3_per_token_group_quant_fp8_column_major = None
 
 
 def _require_sglang_per_token_group_fp8_quantization() -> None:
-    if (triton is None or _h3_per_token_group_quant_fp8_row_major is None
-            or _h3_per_token_group_quant_fp8_column_major is None):
+    if triton is None:
         raise RuntimeError(
             "MiniMax-H3 serialized blockwise FP8 requires Triton for SGLang-compatible "
             "per-token-group activation quantization")
@@ -201,51 +168,28 @@ def _sglang_per_token_group_quant_fp8(
     quantized = torch.empty_like(input_tensor, dtype=FP8_DTYPE)
     rows, columns = input_tensor.shape
     groups_per_row = columns // group_size
+    scale_shape = (groups_per_row, rows) if column_major_scales else (rows, groups_per_row)
+    scales = torch.empty(scale_shape, device=input_tensor.device, dtype=torch.float32)
     if column_major_scales:
-        scales = torch.empty(
-            (groups_per_row, rows),
-            device=input_tensor.device,
-            dtype=torch.float32,
-        ).permute(1, 0)
-    else:
-        scales = torch.empty(
-            (rows, groups_per_row),
-            device=input_tensor.device,
-            dtype=torch.float32,
-        )
+        scales = scales.permute(1, 0)
 
     if rows:
-        num_groups = input_tensor.numel() // group_size
         block = triton.next_power_of_2(group_size)
-        num_warps = min(max(block // 256, 1), 8)
-        if column_major_scales:
-            _h3_per_token_group_quant_fp8_column_major[(num_groups,)](
-                input_tensor,
-                quantized,
-                scales,
-                group_size,
-                columns,
-                scales.stride(1),
-                1e-10,
-                -448.0,
-                448.0,
-                BLOCK=block,
-                num_warps=num_warps,
-                num_stages=1,
-            )
-        else:
-            _h3_per_token_group_quant_fp8_row_major[(num_groups,)](
-                input_tensor,
-                quantized,
-                scales,
-                group_size,
-                1e-10,
-                -448.0,
-                448.0,
-                BLOCK=block,
-                num_warps=num_warps,
-                num_stages=1,
-            )
+        _h3_per_token_group_quant_fp8[(input_tensor.numel() // group_size,)](
+            input_tensor,
+            quantized,
+            scales,
+            group_size,
+            columns,
+            scales.stride(1),
+            1e-10,
+            -448.0,
+            448.0,
+            COLUMN_MAJOR=column_major_scales,
+            BLOCK=block,
+            num_warps=min(max(block // 256, 1), 8),
+            num_stages=1,
+        )
     return quantized, scales
 
 
@@ -278,7 +222,6 @@ def _flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     input_2d = input_tensor.view(-1, input_tensor.shape[-1])
-    output_shape = [*input_tensor.shape[:-1], weight.shape[0]]
     backend = _get_flashinfer_groupwise_backend(input_tensor.device)
     if input_2d.dtype != torch.bfloat16:
         raise RuntimeError("MiniMax-H3 FlashInfer groupwise FP8 requires BF16 activations; "
@@ -289,25 +232,18 @@ def _flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
 
     gemm_fp8_nt_groupwise = _get_flashinfer_groupwise_fp8_gemm()
     block_n, block_k = block_size
-    q_input, x_scale = _sglang_per_token_group_quant_fp8(
-        input_2d,
-        block_k,
-        column_major_scales=(backend == "trtllm"),
-    )
+    m, k = input_2d.shape
+    n = weight.shape[0]
+    q_input, x_scale = _sglang_per_token_group_quant_fp8(input_2d, block_k, column_major_scales=backend == "trtllm")
     if backend == "cutlass":
-        m, k = input_2d.shape
-        n = weight.shape[0]
         if x_scale.shape == (m, k // block_k):
             x_scale = x_scale.transpose(-1, -2).contiguous()
         if weight_scale.shape == (n // block_n, k // block_k):
             weight_scale = weight_scale.transpose(-1, -2).contiguous()
-        # FlashInfer documents that ``m`` "should be padded to a multiple of 4
-        # before calling this function", and the CUTLASS groupwise module
-        # rejects unaligned m at dispatch (``cutlass gemm.can_implement
-        # failed``). Prompt token counts are arbitrary, so pad the quantized
-        # activation rows and their per-token scales with zeros, then slice
-        # the padded rows off the GEMM output. The trtllm (sm100) route
-        # tolerates any m and stays unpadded.
+        # The CUTLASS groupwise module rejects an ``m`` that is not a multiple of 4 at dispatch
+        # (``cutlass gemm.can_implement failed``). Prompt token counts are arbitrary, so zero-pad the
+        # activation rows and their scales, then slice the padded rows off the GEMM output. The trtllm
+        # (sm100) route tolerates any m and stays unpadded.
         padded_m = (m + 3) // 4 * 4
         if padded_m != m:
             padded_q_input = q_input.new_zeros((padded_m, q_input.shape[1]))
@@ -336,8 +272,8 @@ def _flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
         if padded_m != m:
             output = output[:m]
     else:
-        expected_x_scale_shape = (input_2d.shape[0], input_2d.shape[1] // block_k)
-        expected_weight_scale_shape = (weight.shape[0] // block_n, weight.shape[1] // block_k)
+        expected_x_scale_shape = (m, k // block_k)
+        expected_weight_scale_shape = (n // block_n, weight.shape[1] // block_k)
         if x_scale.shape != expected_x_scale_shape or x_scale.stride(0) != 1:
             raise RuntimeError("FlashInfer TRTLLM block-FP8 activation scale layout mismatch: "
                                f"shape={tuple(x_scale.shape)}, stride={x_scale.stride()}, "
@@ -345,17 +281,11 @@ def _flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
         if weight_scale.shape != expected_weight_scale_shape:
             raise RuntimeError("FlashInfer TRTLLM block-FP8 weight scale layout mismatch: "
                                f"shape={tuple(weight_scale.shape)}, expected={expected_weight_scale_shape}")
-        output = gemm_fp8_nt_groupwise(
-            q_input,
-            weight,
-            x_scale,
-            weight_scale,
-            out_dtype=input_2d.dtype,
-            backend="trtllm",
-        )
+        output = gemm_fp8_nt_groupwise(q_input, weight, x_scale, weight_scale, out_dtype=input_2d.dtype,
+                                       backend="trtllm")
     if bias is not None:
         output += bias
-    return output.to(dtype=input_2d.dtype).view(*output_shape)
+    return output.to(dtype=input_2d.dtype).view(*input_tensor.shape[:-1], n)
 
 
 class MiniMaxH3SerializedFP8LinearMethod(LinearMethodBase):
@@ -393,31 +323,16 @@ class MiniMaxH3SerializedFP8LinearMethod(LinearMethodBase):
         layer.output_size_per_partition = output_size_per_partition
         layer.orig_dtype = params_dtype
 
-        weight_loader = extra_weight_attrs.get("weight_loader")
-        weight = Parameter(
-            torch.empty(output_size_per_partition, input_size_per_partition, dtype=FP8_DTYPE),
-            requires_grad=False,
-        )
-        set_weight_attrs(weight, {
-            "input_dim": 1,
-            "output_dim": 0,
-            "weight_loader": weight_loader,
-        })
-        layer.register_parameter("weight", weight)
-
-        scale = Parameter(
-            torch.empty((output_size_per_partition + block_n - 1) // block_n,
-                        (input_size_per_partition + block_k - 1) // block_k,
-                        dtype=torch.float32),
-            requires_grad=False,
-        )
-        set_weight_attrs(scale, {
-            "input_dim": 1,
-            "output_dim": 0,
-            "weight_loader": weight_loader,
-        })
-        scale.data.fill_(torch.finfo(torch.float32).min)
-        layer.register_parameter("weight_scale_inv", scale)
+        attrs = {"input_dim": 1, "output_dim": 0, "weight_loader": extra_weight_attrs.get("weight_loader")}
+        scale_shape = ((output_size_per_partition + block_n - 1) // block_n,
+                       (input_size_per_partition + block_k - 1) // block_k)
+        for name, tensor in (
+            ("weight", torch.empty(output_size_per_partition, input_size_per_partition, dtype=FP8_DTYPE)),
+            ("weight_scale_inv", torch.full(scale_shape, torch.finfo(torch.float32).min, dtype=torch.float32)),
+        ):
+            parameter = Parameter(tensor, requires_grad=False)
+            set_weight_attrs(parameter, attrs)
+            layer.register_parameter(name, parameter)
         layer.register_parameter("input_scale", None)
 
     def process_weights_after_loading(self, layer: nn.Module) -> None:
@@ -464,23 +379,13 @@ class MiniMaxH3SerializedFP8LinearMethod(LinearMethodBase):
         if not x.is_contiguous():
             x = x.contiguous()
         if capability[0] == 9:
-            # Hopper has no groupwise FP8 GEMM here. FP8 buys residency (the
-            # 66.7 GB BF16 Qwen3-VL encoder halves and fits beside an
-            # FSDP-sharded DiT on 80 GB), not speed: the encoder runs once per
-            # request, and the weights stay FP8 while one layer at a time is
-            # expanded for its matmul. This is not the Blackwell arithmetic --
-            # that path also quantizes activations per token group and runs an
-            # FP8 GEMM -- but it is the same block-scaled weight contract and
-            # is strictly more accurate than the FP8 GEMM.
+            # Hopper has no groupwise FP8 GEMM here. FP8 buys residency (the 66.7 GB BF16 encoder halves and fits
+            # beside an FSDP-sharded DiT on 80 GB), not speed. Unlike the Blackwell path this does not quantize
+            # activations, so it is strictly more accurate than the FP8 GEMM.
             weight = _dequantize_block_fp8_weight(layer.weight, layer.weight_scale_inv, self.weight_block_size, x.dtype)
             return torch.nn.functional.linear(x, weight, bias)
-        return _flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
-            x,
-            layer.weight,
-            self.weight_block_size,
-            layer.weight_scale_inv,
-            bias,
-        )
+        return _flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(x, layer.weight, self.weight_block_size,
+                                                                    layer.weight_scale_inv, bias)
 
 
 def _dequantize_block_fp8_weight(

@@ -9,6 +9,7 @@ from fastvideo.distributed.device_communicators.ulysses_a2a import maybe_create_
 
 
 class CudaCommunicator(DeviceCommunicatorBase):
+
     def __init__(
         self,
         cpu_group: ProcessGroup,
@@ -20,12 +21,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         from fastvideo.distributed.device_communicators.pynccl import PyNcclCommunicator
 
-        self.pynccl_comm: PyNcclCommunicator | None = (
-            PyNcclCommunicator(group=self.cpu_group, device=self.device) if self.world_size > 1 else None
-        )
-        self.ulysses_a2a = maybe_create_helper(
-            self.cpu_group, self.device_group, self.world_size, self.device, self.pynccl_comm
-        )
+        self.pynccl_comm: PyNcclCommunicator | None = (PyNcclCommunicator(group=self.cpu_group, device=self.device)
+                                                       if self.world_size > 1 else None)
+        self.ulysses_a2a = maybe_create_helper(self.cpu_group, self.device_group, self.world_size, self.device,
+                                               self.pynccl_comm)
 
     def all_reduce(self, input_: torch.Tensor, op: dist.ReduceOp | None = None):
         comm = self.pynccl_comm

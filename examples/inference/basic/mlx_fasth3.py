@@ -54,124 +54,55 @@ def _dense_layers(value: str) -> tuple[int, ...]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--model-root", type=Path, default=Path.home() / "models/FastH3-Preview-v0.2",
-                        help="H3 snapshot root (vae/, audio_vae/, text_encoder/, tokenizer/)")
-    parser.add_argument("--mlx-checkpoint", type=Path, required=True,
-                        help="pre-quantized MLX DiT directory (int8/int6/int4 mlx_h3_dit format)")
-    parser.add_argument(
-        "--prompt",
-        required=True,
-        help="H3 text prompt; use (S1) and <d>[Language] words</d> for explicit dialogue",
-    )
-    parser.add_argument("--output-path", type=Path, required=True)
-    parser.add_argument("--height", type=int, default=480)
-    parser.add_argument("--width", type=int, default=832)
-    parser.add_argument("--num-frames", type=int, default=124)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--steps", type=int, default=4, help="denoise steps (trained ladder = 4)")
-    parser.add_argument(
-        "--fast",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="denoise fewer video frames, then use MLX RIFE to restore the target frame count; audio stays full length",
-    )
-    parser.add_argument("--fast-factor", type=int, default=2,
-                        help="temporal reduction target for --fast (default: 2)")
-    parser.add_argument("--fast-sharpen", type=float, default=0.6,
-                        help="unsharp strength after RIFE interpolation (0 disables)")
-    parser.add_argument(
-        "--fast-spatial",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="denoise and decode at height/width // fast-spatial-scale on H3's 32px grid, "
-        "then resample the decoded frames up to the requested size; composes with --fast. "
-        "Trades fine detail for speed",
-    )
-    parser.add_argument("--fast-spatial-scale", type=int, default=2,
-                        help="spatial reduction factor for --fast-spatial (default: 2)")
-    parser.add_argument("--fast-spatial-upsample-mode",
-                        choices=("lanczos", "cubic", "bilinear", "nearest"),
-                        default="lanczos",
-                        help="pixel interpolation kernel for the post-decode upsample")
-    parser.add_argument("--fast-spatial-sharpen", type=float, default=0.4,
-                        help="unsharp strength after the upsample (0 disables)")
-    parser.add_argument("--rife-weights-dir", type=Path, default=None,
-                        help="optional local mlx-community/RIFE-4.25 snapshot")
-    parser.add_argument("--vae-dtype", choices=("fp32", "fp16", "bf16"), default="fp32")
-    parser.add_argument("--video-decode-backend", choices=("h3-vae", "taeh3"), default="h3-vae",
-                        help="full H3 VAE or approximate TAEH3 preview decoder; audio is unchanged")
-    parser.add_argument("--taeh3-checkpoint", type=Path, default=None,
-                        help="local TAEH3 safetensors; otherwise download hash-verified upstream weights")
-    parser.add_argument("--taeh3-chunk-size", type=int, default=5,
-                        help="latent frames per TAEH3 chunk; causal memory persists across chunks")
-    parser.add_argument("--prompt-cache-dir", type=Path, default=None,
-                        help="directory for reusable prompt embedding caches")
-    parser.add_argument(
-        "--tiled-video-decode",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="decode with the reference 256px overlapping VAE tiles (disable only for diagnostics)",
-    )
-    parser.add_argument(
-        "--vsa",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help=(
-            "enable MiniMax H3 VSA; requires a VSA-capable MLX checkpoint "
-            "from --include-vsa"
-        ),
-    )
-    parser.add_argument(
-        "--vsa-sparsity",
-        type=float,
-        default=0.9,
-        help="VSA sparsity in [0, 1); 0.9 is the trained FastH3 policy",
-    )
-    parser.add_argument(
-        "--vsa-tile-size",
-        type=int,
-        default=64,
-        choices=(64, 256),
-        help="VSA tile size in tokens",
-    )
-    parser.add_argument(
-        "--vsa-prefix-mode",
-        choices=("exempt", "compete"),
-        default="exempt",
-        help=(
-            "prefix-key policy: always keep (exempt) or FLOP-matched top-k "
-            "(compete)"
-        ),
-    )
-    parser.add_argument(
-        "--vsa-dense-first-n-steps",
-        type=int,
-        default=0,
-        help="run the first N denoise steps dense",
-    )
-    parser.add_argument(
-        "--vsa-dense-layers",
-        type=_dense_layers,
-        default=(),
-        help="comma-separated layer indices forced dense",
-    )
-    parser.add_argument(
-        "--vsa-impl",
-        choices=("auto", "reference", "simd"),
-        default="auto",
-        help=(
-            "sparse attention implementation; auto uses the SIMD Metal kernel for "
-            "128-token tiles and chunked gather+SDPA otherwise (simd is opt-in for tile 64)"
-        ),
-    )
-    parser.add_argument("--vae-tile-height", type=int, default=256,
-                        help="overlapping video-VAE tile height in pixels")
-    parser.add_argument("--vae-tile-width", type=int, default=256,
-                        help="overlapping video-VAE tile width in pixels")
-    parser.add_argument("--inter-step-cooldown-s", type=float, default=0.0,
-                        help="optional pause between denoise steps")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    add, toggle = parser.add_argument, argparse.BooleanOptionalAction
+    add("--model-root", type=Path, default=Path.home() / "models/FastH3-Preview-v0.2",
+        help="H3 snapshot root (vae/, audio_vae/, text_encoder/, tokenizer/)")
+    add("--mlx-checkpoint", type=Path, required=True,
+        help="pre-quantized MLX DiT directory (int8/int6/int4 mlx_h3_dit format)")
+    add("--prompt", required=True, help="H3 text prompt; use (S1) and <d>[Language] words</d> for explicit dialogue")
+    add("--output-path", type=Path, required=True)
+    add("--height", type=int, default=480)
+    add("--width", type=int, default=832)
+    add("--num-frames", type=int, default=124)
+    add("--seed", type=int, default=0)
+    add("--steps", type=int, default=4, help="denoise steps (trained ladder = 4)")
+    add("--fast", action=toggle, default=False,
+        help="denoise fewer video frames, then use MLX RIFE to restore the target frame count; audio stays full length")
+    add("--fast-factor", type=int, default=2, help="temporal reduction target for --fast (default: 2)")
+    add("--fast-sharpen", type=float, default=0.6, help="unsharp strength after RIFE interpolation (0 disables)")
+    add("--fast-spatial", action=toggle, default=False,
+        help="denoise and decode at height/width // fast-spatial-scale on H3's 32px grid, then resample the decoded "
+        "frames up to the requested size; composes with --fast. Trades fine detail for speed")
+    add("--fast-spatial-scale", type=int, default=2, help="spatial reduction factor for --fast-spatial (default: 2)")
+    add("--fast-spatial-upsample-mode", choices=("lanczos", "cubic", "bilinear", "nearest"), default="lanczos",
+        help="pixel interpolation kernel for the post-decode upsample")
+    add("--fast-spatial-sharpen", type=float, default=0.4, help="unsharp strength after the upsample (0 disables)")
+    add("--rife-weights-dir", type=Path, default=None, help="optional local mlx-community/RIFE-4.25 snapshot")
+    add("--vae-dtype", choices=("fp32", "fp16", "bf16"), default="fp32")
+    add("--video-decode-backend", choices=("h3-vae", "taeh3"), default="h3-vae",
+        help="full H3 VAE or approximate TAEH3 preview decoder; audio is unchanged")
+    add("--taeh3-checkpoint", type=Path, default=None,
+        help="local TAEH3 safetensors; otherwise download hash-verified upstream weights")
+    add("--taeh3-chunk-size", type=int, default=5,
+        help="latent frames per TAEH3 chunk; causal memory persists across chunks")
+    add("--prompt-cache-dir", type=Path, default=None, help="directory for reusable prompt embedding caches")
+    add("--tiled-video-decode", action=toggle, default=True,
+        help="decode with the reference 256px overlapping VAE tiles (disable only for diagnostics)")
+    add("--vsa", action=toggle, default=False,
+        help="enable MiniMax H3 VSA; requires a VSA-capable MLX checkpoint from --include-vsa")
+    add("--vsa-sparsity", type=float, default=0.9, help="VSA sparsity in [0, 1); 0.9 is the trained FastH3 policy")
+    add("--vsa-tile-size", type=int, default=64, choices=(64, 256), help="VSA tile size in tokens")
+    add("--vsa-prefix-mode", choices=("exempt", "compete"), default="exempt",
+        help="prefix-key policy: always keep (exempt) or FLOP-matched top-k (compete)")
+    add("--vsa-dense-first-n-steps", type=int, default=0, help="run the first N denoise steps dense")
+    add("--vsa-dense-layers", type=_dense_layers, default=(), help="comma-separated layer indices forced dense")
+    add("--vsa-impl", choices=("auto", "reference", "simd"), default="auto",
+        help="sparse attention implementation; auto uses the SIMD Metal kernel for 128-token tiles and chunked "
+        "gather+SDPA otherwise (simd is opt-in for tile 64)")
+    add("--vae-tile-height", type=int, default=256, help="overlapping video-VAE tile height in pixels")
+    add("--vae-tile-width", type=int, default=256, help="overlapping video-VAE tile width in pixels")
+    add("--inter-step-cooldown-s", type=float, default=0.0, help="optional pause between denoise steps")
     return parser
 
 
@@ -195,30 +126,18 @@ def run(args: argparse.Namespace) -> None:
         result = pipeline.generate(
             args.prompt,
             output_path=args.output_path,
-            height=args.height,
-            width=args.width,
-            num_frames=args.num_frames,
-            seed=args.seed,
-            num_steps=args.steps,
+            height=args.height, width=args.width, num_frames=args.num_frames, seed=args.seed, num_steps=args.steps,
             tiled_video_decode=args.tiled_video_decode,
-            vae_tile_height=args.vae_tile_height,
-            vae_tile_width=args.vae_tile_width,
+            vae_tile_height=args.vae_tile_height, vae_tile_width=args.vae_tile_width,
             inter_step_cooldown_s=args.inter_step_cooldown_s,
-            fast=args.fast,
-            fast_factor=args.fast_factor,
-            fast_sharpen=args.fast_sharpen,
+            fast=args.fast, fast_factor=args.fast_factor, fast_sharpen=args.fast_sharpen,
             rife_weights_dir=args.rife_weights_dir,
-            fast_spatial=args.fast_spatial,
-            fast_spatial_scale=args.fast_spatial_scale,
+            fast_spatial=args.fast_spatial, fast_spatial_scale=args.fast_spatial_scale,
             fast_spatial_upsample_mode=args.fast_spatial_upsample_mode,
             fast_spatial_sharpen=args.fast_spatial_sharpen,
-            vsa=args.vsa,
-            vsa_sparsity=args.vsa_sparsity,
-            vsa_tile_size=args.vsa_tile_size,
-            vsa_prefix_mode=args.vsa_prefix_mode,
-            vsa_dense_first_n_steps=args.vsa_dense_first_n_steps,
+            vsa=args.vsa, vsa_sparsity=args.vsa_sparsity, vsa_tile_size=args.vsa_tile_size, vsa_impl=args.vsa_impl,
+            vsa_prefix_mode=args.vsa_prefix_mode, vsa_dense_first_n_steps=args.vsa_dense_first_n_steps,
             vsa_dense_layers=args.vsa_dense_layers,
-            vsa_impl=args.vsa_impl,
         )
     finally:
         pipeline.close()

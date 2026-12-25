@@ -1,5 +1,6 @@
 from fastvideo import VideoGenerator
 
+# I2V is triggered just by passing in an image_path argument
 REQUESTS = (
     (
         "Summer beach vacation style, a white cat wearing sunglasses sits on a surfboard. The fluffy-furred feline gazes directly at the camera with a relaxed expression. Blurred beach scenery forms the background featuring crystal-clear waters, distant green hills, and a blue sky dotted with white clouds. The cat assumes a naturally relaxed posture, as if savoring the sea breeze and warm sunlight. A close-up shot highlights the feline's intricate details and the refreshing atmosphere of the seaside.",
@@ -19,11 +20,11 @@ REQUESTS = (
 def main() -> None:
     load_cfg = dict(
         num_gpus=1,
-        use_fsdp_inference=False,
+        use_fsdp_inference=False,  # set to True if GPU is out of memory
         dit_cpu_offload=True,
         vae_cpu_offload=False,
         text_encoder_cpu_offload=True,
-        pin_cpu_memory=True,
+        pin_cpu_memory=True,  # set to false if low CPU RAM or hit obscure "CUDA error: Invalid argument"
     )
     gen = VideoGenerator.from_pretrained("Wan-AI/Wan2.2-TI2V-5B-Diffusers", **load_cfg)
     for text, extra in REQUESTS:

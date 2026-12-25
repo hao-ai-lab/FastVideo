@@ -19,6 +19,13 @@ def request_seed(batch: ForwardBatch) -> int:
 
 
 class PikaH3FlexDenoisingStage(MiniMaxH3DenoisingStage):
+    """Six full-model forwards over Pika's clean-time ladder.
+
+    Pika's adapter is not a PDD student: every rung is an ordinary transformer
+    forward.  What differs from MiniMax-H3 is the ladder and the re-noise step,
+    which draws fresh Gaussian noise from a generator seeded ``seed + 1``.
+    """
+
     def _configure_schedules(
         self,
         batch: ForwardBatch,
@@ -27,22 +34,17 @@ class PikaH3FlexDenoisingStage(MiniMaxH3DenoisingStage):
     ):
         steps = list(fastvideo_args.pipeline_config.pika_denoising_steps)
         if batch.num_inference_steps != len(steps):
-            raise ValueError(
-                f"Pika H3 Flex needs {len(steps)} transformer forwards plus the terminal zero, "
-                f"got num_inference_steps={batch.num_inference_steps}."
-            )
+            raise ValueError(f"Pika H3 Flex needs {len(steps)} transformer forwards plus the terminal zero, "
+                             f"got num_inference_steps={batch.num_inference_steps}.")
         for sched in (self.scheduler, self.audio_scheduler):
             if not getattr(sched, "stochastic_sampling", False):
-                raise ValueError(
-                    "Pika H3 Flex needs the released stochastic (re-noise) scheduler; "
-                    f"{type(sched).__name__} did not load stochastic_sampling=true."
-                )
+                raise ValueError("Pika H3 Flex needs the released stochastic (re-noise) scheduler; "
+                                 f"{type(sched).__name__} did not load stochastic_sampling=true.")
         self._set_shifted_schedule(steps, len(steps) + 1, device, label="Pika H3 Flex")
         return None
 
     @torch.no_grad()
     def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
-        # Pika's stochastic re-noise step draws from a generator seeded one past the request seed.
         gen = torch.Generator(device=get_local_torch_device()).manual_seed(request_seed(batch) + 1)
         self.scheduler.set_noise_generator(gen)
         self.audio_scheduler.set_noise_generator(gen)

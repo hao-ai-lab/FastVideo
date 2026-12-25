@@ -24,16 +24,16 @@ _SR_STAGE = PresetStageSpec(
 
 
 def _hy15_preset(
-    name: str,
-    desc: str,
-    workload: str,
-    height: int,
-    width: int,
-    guidance: float,
-    steps: int,
-    *,
-    stages: tuple[PresetStageSpec, ...] = (_DENOISE_STAGE,),
-    stage_defaults: dict | None = None,
+        name: str,
+        desc: str,
+        workload: str,
+        height: int,
+        width: int,
+        guidance: float,
+        steps: int,
+        *,
+        stages: tuple[PresetStageSpec, ...] = (_DENOISE_STAGE, ),
+        stage_defaults: dict | None = None,
 ) -> InferencePreset:
     return InferencePreset(
         name=name,
@@ -58,12 +58,10 @@ def _hy15_preset(
 
 HUNYUAN15_T2V_480P = _hy15_preset("hunyuan15_t2v_480p", "HunyuanVideo 1.5 T2V at 480p", "t2v", 480, 848, 6.0, 50)
 HUNYUAN15_T2V_720P = _hy15_preset("hunyuan15_t2v_720p", "HunyuanVideo 1.5 T2V at 720p", "t2v", 720, 1280, 6.0, 50)
-HUNYUAN15_I2V_480P_DISTILLED = _hy15_preset(
-    "hunyuan15_i2v_480p_distilled", "HunyuanVideo 1.5 I2V 480p step-distilled", "i2v", 720, 1280, 1.0, 12
-)
-HUNYUAN15_I2V_720P_DISTILLED = _hy15_preset(
-    "hunyuan15_i2v_720p_distilled", "HunyuanVideo 1.5 I2V 720p distilled", "i2v", 720, 1280, 1.0, 50
-)
+HUNYUAN15_I2V_480P_DISTILLED = _hy15_preset("hunyuan15_i2v_480p_distilled", "HunyuanVideo 1.5 I2V 480p step-distilled",
+                                            "i2v", 720, 1280, 1.0, 12)
+HUNYUAN15_I2V_720P_DISTILLED = _hy15_preset("hunyuan15_i2v_720p_distilled", "HunyuanVideo 1.5 I2V 720p distilled",
+                                            "i2v", 720, 1280, 1.0, 50)
 HUNYUAN15_SR_1080P = _hy15_preset(
     "hunyuan15_sr_1080p",
     "HunyuanVideo 1.5 SR to 1080p (two-stage)",
@@ -73,7 +71,11 @@ HUNYUAN15_SR_1080P = _hy15_preset(
     1.0,
     12,
     stages=(_DENOISE_STAGE, _SR_STAGE),
-    stage_defaults={"sr": {"height_sr": 1072, "width_sr": 1920, "num_inference_steps": 8}},
+    stage_defaults={"sr": {
+        "height_sr": 1072,
+        "width_sr": 1920,
+        "num_inference_steps": 8
+    }},
 )
 
 ALL_PRESETS = (

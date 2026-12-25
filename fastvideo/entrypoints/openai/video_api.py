@@ -28,8 +28,10 @@ from fastvideo.entrypoints.openai.protocol import (
     generate_request_id,
 )
 from fastvideo.entrypoints.openai.request_adapter import (
+    DIRECT_FIELDS,
     build_generation_request,
     discard_materialized_media,
+    explicit_video_field,
     prepare_reference_media,
     validate_model_and_lora,
 )
@@ -53,14 +55,7 @@ router = APIRouter(prefix="/v1/videos", tags=["videos"])
 
 _VIDEO_JOB_TASKS: dict[str, asyncio.Task[None]] = {}
 _DELETED_VIDEO_IDS: set[str] = set()
-_JSON_FORM_FIELDS = {
-    "image_reference",
-    "video_reference",
-    "audio_reference",
-    "video_params",
-    "lora",
-    "extra_params",
-}
+_JSON_FORM_FIELDS = {"image_reference", "video_reference", "audio_reference", "video_params", "lora", "extra_params"}
 _VIDEO_EXTENSIONS = {".avi", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".webm"}
 
 
@@ -69,59 +64,34 @@ def _build_generation_kwargs(
     req: VideoGenerationRequest,
     default_request: GenerationRequest | None = None,
 ) -> dict[str, Any]:
-    """Backward-compatible flat projection used by helper-level callers.
+    """Backward-compatible flat projection for code that imported the original FastVideo adapter directly.
 
-    Runtime serving uses :func:`build_generation_request` and the typed
-    ``VideoGenerator.generate`` API. Keeping this helper avoids breaking code
-    that imported the original FastVideo adapter directly.
+    Runtime serving uses :func:`build_generation_request` and the typed ``VideoGenerator.generate`` API.
     """
     kwargs: dict[str, Any] = {}
     if default_request is not None:
         kwargs.update(explicit_request_updates(default_request))
 
     body_set = req.model_fields_set
-    nested_set = req.video_params.model_fields_set if req.video_params is not None else set()
+    names = ["fps"]
     kwargs["prompt"] = req.prompt
     if "size" in body_set and req.size:
         width, height = parse_size(req.size)
         if width is not None and height is not None:
             kwargs["width"], kwargs["height"] = width, height
     else:
-        if "width" in body_set and req.width is not None:
-            kwargs["width"] = req.width
-        elif "video_params" in body_set and "width" in nested_set and req.video_params.width is not None:
-            kwargs["width"] = req.video_params.width
-        if "height" in body_set and req.height is not None:
-            kwargs["height"] = req.height
-        elif "video_params" in body_set and "height" in nested_set and req.video_params.height is not None:
-            kwargs["height"] = req.video_params.height
-
-    if "fps" in body_set and req.fps is not None:
-        kwargs["fps"] = req.fps
-    elif "video_params" in body_set and "fps" in nested_set and req.video_params.fps is not None:
-        kwargs["fps"] = req.video_params.fps
+        names = ["width", "height", "fps"]
+    for name in names:
+        if (value := explicit_video_field(req, name)) is not None:
+            kwargs[name] = value
     kwargs.setdefault("fps", 24)
+    num_frames = explicit_video_field(req, "num_frames")
+    if num_frames is None and "seconds" in body_set and req.seconds is not None:
+        num_frames = int(req.seconds) * int(kwargs["fps"])
+    if num_frames is not None:
+        kwargs["num_frames"] = num_frames
 
-    if "num_frames" in body_set and req.num_frames is not None:
-        kwargs["num_frames"] = req.num_frames
-    elif "video_params" in body_set and "num_frames" in nested_set and req.video_params.num_frames is not None:
-        kwargs["num_frames"] = req.video_params.num_frames
-    elif "seconds" in body_set and req.seconds is not None:
-        kwargs["num_frames"] = int(req.seconds) * int(kwargs["fps"])
-
-    for name in (
-            "seed",
-            "num_inference_steps",
-            "guidance_scale",
-            "guidance_scale_2",
-            "true_cfg_scale",
-            "negative_prompt",
-            "enable_teacache",
-            "max_sequence_length",
-            "boundary_ratio",
-            "audio_start_in_s",
-            "audio_end_in_s",
-    ):
+    for name in DIRECT_FIELDS:
         if name in body_set and getattr(req, name) is not None:
             kwargs[name] = getattr(req, name)
     if "n" in body_set or "num_outputs_per_prompt" in body_set:
@@ -130,19 +100,16 @@ def _build_generation_kwargs(
         kwargs["image_path"] = req.input_reference
 
     kwargs.pop("output_path", None)
-    is_audio = _is_audio_workload()
-    output_dir = os.path.join(os.path.abspath(get_output_dir()), "audio" if is_audio else "videos")
+    media_dir, extension = ("audio", ".wav") if _is_audio_workload() else ("videos", ".mp4")
+    output_dir = os.path.join(os.path.abspath(get_output_dir()), media_dir)
     os.makedirs(output_dir, exist_ok=True)
-    extension = ".wav" if is_audio else ".mp4"
     kwargs["output_path"] = os.path.join(output_dir, f"{request_id}{extension}")
     kwargs["save_video"] = True
     return kwargs
 
 
 def _result_value(result: Any, name: str, default: Any = None) -> Any:
-    if isinstance(result, dict):
-        return result.get(name, default)
-    return getattr(result, name, default)
+    return result.get(name, default) if isinstance(result, dict) else getattr(result, name, default)
 
 
 def _is_audio_workload() -> bool:
@@ -175,31 +142,24 @@ def _remove_artifacts(file_path: str | None, materialized: list[str]) -> None:
 
 
 def _stage_durations(result: Any) -> dict[str, float]:
-    logging_info = _result_value(result, "logging_info")
-    stages = getattr(logging_info, "stages", None)
+    stages = getattr(_result_value(result, "logging_info"), "stages", None)
     if not isinstance(stages, dict):
         return {}
-    durations: dict[str, float] = {}
-    for stage_name, metrics in stages.items():
-        if isinstance(metrics, dict) and metrics.get("execution_time") is not None:
-            durations[str(stage_name)] = float(metrics["execution_time"])
-    return durations
+    return {
+        str(name): float(metrics["execution_time"])
+        for name, metrics in stages.items() if isinstance(metrics, dict) and metrics.get("execution_time") is not None
+    }
 
 
-def _make_video_job(
-    request_id: str,
-    req: VideoGenerationRequest,
-    generation_request: GenerationRequest,
-) -> dict[str, Any]:
+def _make_video_job(request_id: str, req: VideoGenerationRequest,
+                    generation_request: GenerationRequest) -> dict[str, Any]:
     sampling = request_to_sampling_param(generation_request, model_path=get_server_args().model_path)
     is_audio = _is_audio_workload()
     size = None if is_audio else (f"{sampling.width}x{sampling.height}" if sampling.width and sampling.height else None)
     if is_audio and sampling.audio_end_in_s is not None:
-        start = sampling.audio_start_in_s or 0.0
-        seconds = max(1, int(round(sampling.audio_end_in_s - start)))
+        seconds = int(round(sampling.audio_end_in_s - (sampling.audio_start_in_s or 0.0)))
     else:
         seconds = int(round(sampling.num_frames / sampling.fps)) if sampling.fps else int(req.seconds or 4)
-    media_type = "audio/wav" if is_audio else "video/mp4"
     return {
         "id": request_id,
         "object": "video",
@@ -211,7 +171,7 @@ def _make_video_job(
         "size": size,
         "seconds": str(max(1, seconds)),
         "quality": req.quality or "default",
-        "media_type": media_type,
+        "media_type": "audio/wav" if is_audio else "video/mp4",
         # ``file_path`` is a FastVideo compatibility extension. vLLM-Omni's
         # public job shape uses ``file_name`` after completion.
         "file_path": None,
@@ -231,13 +191,7 @@ async def _run_generation(
     async def mark_started() -> None:
         nonlocal started
         started = time.perf_counter()
-        await VIDEO_STORE.update_fields(
-            request_id,
-            {
-                "status": VideoGenerationStatus.IN_PROGRESS,
-                "progress": 0
-            },
-        )
+        await VIDEO_STORE.update_fields(request_id, {"status": VideoGenerationStatus.IN_PROGRESS, "progress": 0})
 
     try:
         result = await get_serving_engine().generate(generation_request, on_start=mark_started, lora=lora)
@@ -285,16 +239,6 @@ async def _run_generation(
         discard_materialized_media(materialized_media or [])
 
 
-def _track_video_job(request_id: str, task: asyncio.Task[None]) -> None:
-    _VIDEO_JOB_TASKS[request_id] = task
-
-    def discard(completed: asyncio.Task[None]) -> None:
-        if _VIDEO_JOB_TASKS.get(request_id) is completed:
-            _VIDEO_JOB_TASKS.pop(request_id, None)
-
-    task.add_done_callback(discard)
-
-
 async def shutdown_video_jobs() -> None:
     """Cancel all transport tasks before the serving engine shuts down."""
     tasks = list(_VIDEO_JOB_TASKS.values())
@@ -306,9 +250,7 @@ async def shutdown_video_jobs() -> None:
             await task
 
 
-def _parse_json_form_value(name: str, value: Any) -> Any:
-    if value is None or not isinstance(value, str) or name not in _JSON_FORM_FIELDS:
-        return value
+def _parse_json(name: str, value: str) -> Any:
     try:
         return json.loads(value)
     except json.JSONDecodeError as error:
@@ -325,9 +267,8 @@ async def _parse_video_request(raw_request: Request) -> VideoGenerationRequest:
         payload: dict[str, Any] = {}
         for name, value in form.multi_items():
             if name == "input_reference" and isinstance(value, UploadFile):
-                uploads_dir = os.path.join(get_output_dir(), "uploads")
                 filename = os.path.basename(value.filename or "reference")
-                target = os.path.join(uploads_dir, f"{generate_request_id()}_{filename}")
+                target = os.path.join(get_output_dir(), "uploads", f"{generate_request_id()}_{filename}")
                 saved_path = await save_image_to_path(value, target)
                 upload_ext = os.path.splitext(filename)[1].lower()
                 if (value.content_type or "").lower().startswith("video/") or upload_ext in _VIDEO_EXTENSIONS:
@@ -335,12 +276,11 @@ async def _parse_video_request(raw_request: Request) -> VideoGenerationRequest:
                 else:
                     payload["input_reference"] = saved_path
                 continue
-            parsed = _parse_json_form_value(name, value)
+            parsed = _parse_json(name, value) if isinstance(value, str) and name in _JSON_FORM_FIELDS else value
             if name in payload:
                 current = payload[name]
-                payload[name] = current + [parsed] if isinstance(current, list) else [current, parsed]
-            else:
-                payload[name] = parsed
+                parsed = current + [parsed] if isinstance(current, list) else [current, parsed]
+            payload[name] = parsed
     else:
         try:
             body = await raw_request.json()
@@ -353,10 +293,7 @@ async def _parse_video_request(raw_request: Request) -> VideoGenerationRequest:
     for name in ("extra_body", "extra_json"):
         extra = payload.pop(name, None)
         if isinstance(extra, str):
-            try:
-                extra = json.loads(extra)
-            except json.JSONDecodeError as error:
-                raise HTTPException(status_code=400, detail=f"{name} is not valid JSON") from error
+            extra = _parse_json(name, extra)
         if extra is not None and not isinstance(extra, dict):
             raise HTTPException(status_code=400, detail=f"{name} must be a JSON object")
         if extra:
@@ -372,9 +309,9 @@ async def _adapt_request(request_id: str,
                          request: VideoGenerationRequest) -> tuple[GenerationRequest, list[str], LoraSelection | None]:
     materialized_media: list[str] = []
     try:
-        get_serving_engine().validate_video_request(request)
-        selection = validate_model_and_lora(request, get_server_args(), get_served_model_name(),
-                                            get_serving_engine().lora_runtime)
+        engine = get_serving_engine()
+        engine.validate_video_request(request)
+        selection = validate_model_and_lora(request, get_server_args(), get_served_model_name(), engine.lora_runtime)
         materialized_media = await prepare_reference_media(request_id,
                                                            request,
                                                            get_output_dir(),
@@ -387,7 +324,7 @@ async def _adapt_request(request_id: str,
             served_model_name=get_served_model_name(),
             output_dir=get_output_dir(),
             default_request=get_default_request(),
-            lora_runtime=get_serving_engine().lora_runtime,
+            lora_runtime=engine.lora_runtime,
         )
         return generation_request, materialized_media, selection
     except Exception as error:
@@ -438,8 +375,14 @@ async def create_video(raw_request: Request) -> VideoResponse:
         raise
     task = asyncio.create_task(_run_generation(request_id, generation_request, materialized_media, lora),
                                name=f"video-job-{request_id}")
-    task.add_done_callback(lambda _: discard_materialized_media(materialized_media))
-    _track_video_job(request_id, task)
+    _VIDEO_JOB_TASKS[request_id] = task
+
+    def finish(completed: asyncio.Task[None]) -> None:
+        if _VIDEO_JOB_TASKS.get(request_id) is completed:
+            _VIDEO_JOB_TASKS.pop(request_id, None)
+        discard_materialized_media(materialized_media)
+
+    task.add_done_callback(finish)
     return VideoResponse(**job)
 
 
@@ -514,11 +457,16 @@ async def list_videos(
     )
 
 
-@router.get("/{video_id}", response_model=VideoResponse)
-async def retrieve_video(video_id: str = Path(...)) -> VideoResponse:
+async def _get_job(video_id: str) -> tuple[dict[str, Any], VideoGenerationStatus]:
     job = await VIDEO_STORE.get(video_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Video not found")
+    return job, VideoGenerationStatus(job.get("status", VideoGenerationStatus.QUEUED))
+
+
+@router.get("/{video_id}", response_model=VideoResponse)
+async def retrieve_video(video_id: str = Path(...)) -> VideoResponse:
+    job, _ = await _get_job(video_id)
     # A failed generation is still a successfully retrieved resource. SDK
     # polling helpers need its terminal status, not a retryable HTTP error.
     return VideoResponse(**job)
@@ -526,24 +474,18 @@ async def retrieve_video(video_id: str = Path(...)) -> VideoResponse:
 
 @router.delete("/{video_id}", response_model=VideoDeleteResponse)
 async def delete_video(video_id: str = Path(...)) -> VideoDeleteResponse:
-    job = await VIDEO_STORE.get(video_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="Video not found")
+    job, status = await _get_job(video_id)
     task = _VIDEO_JOB_TASKS.get(video_id)
-    status = VideoGenerationStatus(job.get("status", VideoGenerationStatus.QUEUED))
     if task is not None and not task.done():
         # The current synchronous generator cannot abort a CUDA call once it
         # starts. Remove the API resource immediately and let the tracked task
         # clean up its artifact on exit while the serving lock stays held.
-        if status is VideoGenerationStatus.QUEUED:
-            task.cancel()
-        else:
+        if status is not VideoGenerationStatus.QUEUED:
             _DELETED_VIDEO_IDS.add(video_id)
-            task.cancel()
+        task.cancel()
     popped = await VIDEO_STORE.pop(video_id)
-    file_path = None if popped is None else popped.get("file_path")
     if status in {VideoGenerationStatus.COMPLETED, VideoGenerationStatus.FAILED}:
-        _remove_artifact(file_path)
+        _remove_artifact(None if popped is None else popped.get("file_path"))
     return VideoDeleteResponse(id=video_id, deleted=True)
 
 
@@ -551,10 +493,7 @@ async def delete_video(video_id: str = Path(...)) -> VideoDeleteResponse:
 async def download_video_content(video_id: str = Path(...), variant: str | None = Query(None)) -> FileResponse:
     if variant not in {None, "video"}:
         raise HTTPException(status_code=400, detail="Only the video content variant is supported")
-    job = await VIDEO_STORE.get(video_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="Video not found")
-    status = VideoGenerationStatus(job.get("status", VideoGenerationStatus.QUEUED))
+    job, status = await _get_job(video_id)
     if status is VideoGenerationStatus.FAILED:
         raise HTTPException(status_code=422, detail="Video generation failed. Check job status for error details.")
     file_path = job.get("file_path")
@@ -570,10 +509,7 @@ async def download_video_content(video_id: str = Path(...), variant: str | None 
 @router.get("/{video_id}/draft_bundle")
 async def download_draft_bundle(video_id: str = Path(...)) -> FileResponse:
     """The MiniMax-H3 draft bundle of a completed job created with ``return_draft_bundle``."""
-    job = await VIDEO_STORE.get(video_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="Video not found")
-    status = VideoGenerationStatus(job.get("status", VideoGenerationStatus.QUEUED))
+    job, status = await _get_job(video_id)
     file_path = job.get("file_path")
     if status is not VideoGenerationStatus.COMPLETED or not file_path:
         raise HTTPException(status_code=404, detail="Generation is not complete")

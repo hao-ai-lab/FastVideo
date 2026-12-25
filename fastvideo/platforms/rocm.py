@@ -34,10 +34,8 @@ def _select_rocm_flash_or_sdpa(head_size: int, dtype: torch.dtype) -> str:
             logger.info("Using Torch SDPA backend.")
             return _SDPA_CLS
     except ImportError:
-        logger.info(
-            "Cannot use FlashAttention backend because the flash_attn package is not found. "
-            "Make sure that flash_attn was built and installed (on by default)."
-        )
+        logger.info("Cannot use FlashAttention backend because the flash_attn package is not found. "
+                    "Make sure that flash_attn was built and installed (on by default).")
         logger.info("Using Torch SDPA backend.")
         return _SDPA_CLS
     logger.info("Using Flash Attention backend.")
@@ -68,10 +66,8 @@ class RocmPlatform(Platform):
     @classmethod
     def is_async_output_supported(cls, enforce_eager: bool | None) -> bool:
         if enforce_eager:
-            logger.warning(
-                "To see benefits of async output processing, enable CUDA graph. "
-                "Since enforce-eager is enabled, async output processor cannot be used"
-            )
+            logger.warning("To see benefits of async output processing, enable CUDA graph. "
+                           "Since enforce-eager is enabled, async output processor cannot be used")
             return False
         return True
 
@@ -108,11 +104,9 @@ class RocmPlatform(Platform):
             try:
                 from fastvideo_kernel import video_sparse_attn  # noqa: F401
             except ImportError as exc:
-                raise ImportError(
-                    "VIDEO_SPARSE_ATTN selected but fastvideo_kernel is not importable. On ROCm it "
-                    "runs through its Triton kernels; build it with fastvideo-kernel/build.sh --rocm "
-                    "or pick a different FASTVIDEO_ATTENTION_BACKEND."
-                ) from exc
+                raise ImportError("VIDEO_SPARSE_ATTN selected but fastvideo_kernel is not importable. On ROCm it "
+                                  "runs through its Triton kernels; build it with fastvideo-kernel/build.sh --rocm "
+                                  "or pick a different FASTVIDEO_ATTENTION_BACKEND.") from exc
             logger.info("Using Video Sparse Attention backend (Triton kernels).")
             return "fastvideo.attention.backends.video_sparse_attn.VideoSparseAttentionBackend"
 
@@ -120,18 +114,14 @@ class RocmPlatform(Platform):
             try:
                 from fastvideo_kernel.block_sparse_attn_256 import block_sparse_attn_256_bshd  # noqa: F401
             except ImportError as exc:
-                raise ImportError(
-                    "VIDEO_SPARSE_ATTN_H3 selected but fastvideo_kernel is not importable. On ROCm "
-                    "its block-sparse kernels run through Triton; build it with "
-                    "fastvideo-kernel/build.sh --rocm or pick a different "
-                    "FASTVIDEO_ATTENTION_BACKEND."
-                ) from exc
+                raise ImportError("VIDEO_SPARSE_ATTN_H3 selected but fastvideo_kernel is not importable. On ROCm "
+                                  "its block-sparse kernels run through Triton; build it with "
+                                  "fastvideo-kernel/build.sh --rocm or pick a different "
+                                  "FASTVIDEO_ATTENTION_BACKEND.") from exc
             if _vsa_cute_opt_in():
-                raise ValueError(
-                    "FASTVIDEO_VSA_CUTEDSL=1 sends VIDEO_SPARSE_ATTN_H3 to the FlashAttention-4 CuTe "
-                    "kernels, which are CUDA-only. Unset it on ROCm, or set FASTVIDEO_VSA_TRITON=1 "
-                    "to keep the Triton kernels."
-                )
+                raise ValueError("FASTVIDEO_VSA_CUTEDSL=1 sends VIDEO_SPARSE_ATTN_H3 to the FlashAttention-4 CuTe "
+                                 "kernels, which are CUDA-only. Unset it on ROCm, or set FASTVIDEO_VSA_TRITON=1 "
+                                 "to keep the Triton kernels.")
             logger.info("Using MiniMax-H3 Video Sparse Attention backend (Triton kernels).")
             return "fastvideo.attention.backends.video_sparse_attn_h3.MiniMaxH3VSABackend"
 

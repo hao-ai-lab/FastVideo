@@ -6,21 +6,21 @@ import json
 import os
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Generator, Iterable
+from collections.abc import Generator
 from contextlib import nullcontext
 from copy import deepcopy
-from typing import Any, cast
+from typing import Any
 
 import torch
 import torch.distributed as dist
-
-import fastvideo.envs as envs
 import torch.nn as nn
-from safetensors.torch import load_file as safetensors_load_file, safe_open
+from safetensors.torch import load_file as safetensors_load_file
+from safetensors.torch import safe_open
 from torch.distributed import init_device_mesh
 from transformers import AutoImageProcessor, AutoProcessor, AutoTokenizer
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
+import fastvideo.envs as envs
 from fastvideo.attention.selector import (
     _active_component_attention_backend_scope,
     _component_attention_backend_scope,
@@ -30,6 +30,7 @@ from fastvideo.attention.selector import (
 from fastvideo.configs.models import EncoderConfig, UpsamplerConfig
 from fastvideo.distributed import get_local_torch_device
 from fastvideo.fastvideo_args import FastVideoArgs
+from fastvideo.hooks.layerwise_offload import enable_layerwise_offload
 from fastvideo.layers.quantization import get_quantization_config
 from fastvideo.logger import init_logger
 from fastvideo.models.hf_transformer_utils import get_diffusers_config
@@ -48,9 +49,75 @@ from fastvideo.models.loader.weight_utils import (
 )
 from fastvideo.models.registry import ModelRegistry
 from fastvideo.utils import PRECISION_TO_TYPE, is_pin_memory_available
-from fastvideo.hooks.layerwise_offload import enable_layerwise_offload
 
 logger = init_logger(__name__)
+
+_MISSING_CLASS_MSG = "Model config does not contain a _class_name attribute. Only diffusers format is supported."
+# Diffusers-format AutoencoderKL checkpoints should match exactly; load strictly so missing/unexpected keys are
+# surfaced early. Kandinsky6SRVAE: a partially loaded KVAE decodes plausible-looking garbage, so it is strict as well.
+_STRICT_VAE_CLASSES = frozenset(
+    {"AutoencoderKL", "AutoencoderKLMiniMaxH3", "Kandinsky6SRVAE", "AutoencoderKLQwenImage21"})
+
+
+def _offload_device() -> torch.device:
+    from fastvideo.platforms import current_platform
+
+    return torch.device("mps") if current_platform.is_mps() else torch.device("cpu")
+
+
+def _strip_keys(config: dict, keys: tuple[str, ...]) -> None:
+    for key in keys:
+        config.pop(key, None)
+
+
+def _read_json(path: str) -> Any:
+    """Parsed JSON at ``path``, or ``{}`` when the file is missing or not valid JSON."""
+    if os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except json.JSONDecodeError:
+            pass
+    return {}
+
+
+def _index_class_name(fastvideo_args: FastVideoArgs, component: str) -> str | None:
+    """The class ``model_index.json`` declares for ``component``.
+
+    Some checkpoints' component config.json omits _class_name even though model_index.json declares it (see
+    composed_pipeline_base.load_modules).
+    """
+    return getattr(fastvideo_args, "_model_index_class_names", {}).get(component)
+
+
+def _pop_class_name(config: dict, fastvideo_args: FastVideoArgs, component: str) -> str | None:
+    name = config.pop("_class_name", None)
+    return name if name is not None else _index_class_name(fastvideo_args, component)
+
+
+def _component_index(model_path: str, prefix: str) -> int:
+    """Zero-based index of a numbered component directory: ``text_encoder`` -> 0, ``text_encoder_2`` -> 1."""
+    base = os.path.basename(os.path.normpath(model_path))
+    if base.startswith(prefix):
+        try:
+            return int(base.split("_")[-1]) - 1
+        except ValueError:
+            pass
+    return 0
+
+
+def _safetensors_in(model_path: str) -> list[str]:
+    return glob.glob(os.path.join(str(model_path), "*.safetensors"))
+
+
+def _merge_safetensors(files: list[str], required_in: str | None = None) -> dict[str, torch.Tensor]:
+    """Load and merge safetensors shards; with ``required_in``, an empty list is an error naming that directory."""
+    if required_in is not None and not files:
+        raise ValueError(f"No safetensors files found in {required_in}")
+    loaded: dict[str, torch.Tensor] = {}
+    for sf_file in files:
+        loaded.update(safetensors_load_file(sf_file))
+    return loaded
 
 
 class ComponentLoader(ABC):
@@ -61,92 +128,47 @@ class ComponentLoader(ABC):
 
     @abstractmethod
     def load(self, model_path: str, fastvideo_args: FastVideoArgs):
-        """
-        Load the component based on the model path, architecture, and inference args.
-
-        Args:
-            model_path: Path to the component model
-            fastvideo_args: FastVideoArgs
-
-        Returns:
-            The loaded component
-        """
+        """Load the component at ``model_path``."""
         raise NotImplementedError
 
     @classmethod
     def for_module_type(cls, module_type: str, transformers_or_diffusers: str) -> "ComponentLoader":
-        """
-        Factory method to create a component loader for a specific module type.
-
-        Args:
-            module_type: Type of module (e.g., "vae", "text_encoder", "transformer", "scheduler")
-            transformers_or_diffusers: Whether the module is from transformers or diffusers
-
-        Returns:
-            A component loader for the specified module type
-        """
-        # Map of module types to their loader classes and expected library
-        module_loaders = {
-            "scheduler": (SchedulerLoader, "diffusers"),
-            "audio_scheduler": (SchedulerLoader, "diffusers"),
-            "transformer": (TransformerLoader, "diffusers"),
-            "transformer_ref": (TransformerLoader, "diffusers"),
-            "sr_transformer": (TransformerLoader, "diffusers"),
-            "transformer_2": (TransformerLoader, "diffusers"),
-            "transformer_3": (TransformerLoader, "diffusers"),
-            "vae": (VAELoader, "diffusers"),
-            "light_vae": (VAELoader, "diffusers"),
-            "audio_vae": (AudioDecoderLoader, "diffusers"),
-            "audio_decoder": (AudioDecoderLoader, "diffusers"),
-            "vocoder": (VocoderLoader, "diffusers"),
-            "text_encoder": (TextEncoderLoader, "transformers"),
-            "text_encoder_2": (TextEncoderLoader, "transformers"),
-            "text_encoder_3": (TextEncoderLoader, "transformers"),
-            "tokenizer": (TokenizerLoader, "transformers"),
-            "tokenizer_2": (TokenizerLoader, "transformers"),
-            "tokenizer_3": (TokenizerLoader, "transformers"),
-            "image_processor": (ImageProcessorLoader, "transformers"),
-            "feature_extractor": (ImageProcessorLoader, "transformers"),
-            "image_encoder": (ImageEncoderLoader, "transformers"),
-            "image_encoder_2": (ImageEncoderLoader, "transformers"),
-            "image_encoder_3": (ImageEncoderLoader, "transformers"),
+        """Create the loader for a module type, checking the library it is declared to come from."""
+        for loader_cls, expected_library, module_types in (
+            (SchedulerLoader, "diffusers", ("scheduler", "audio_scheduler")),
+            (TransformerLoader, "diffusers",
+             ("transformer", "transformer_ref", "sr_transformer", "transformer_2", "transformer_3")),
+            (VAELoader, "diffusers", ("vae", "light_vae")),
+            (AudioDecoderLoader, "diffusers", ("audio_vae", "audio_decoder")),
+            (VocoderLoader, "diffusers", ("vocoder", )),
+            (TextEncoderLoader, "transformers", ("text_encoder", "text_encoder_2", "text_encoder_3")),
+            (TokenizerLoader, "transformers", ("tokenizer", "tokenizer_2", "tokenizer_3")),
+            (ImageProcessorLoader, "transformers", ("image_processor", "feature_extractor")),
+            (ImageEncoderLoader, "transformers", ("image_encoder", "image_encoder_2", "image_encoder_3")),
             # Wan-S2V speech conditioning: wav2vec2 encoder + its feature extractor.
-            "audio_encoder": (AudioEncoderLoader, "transformers"),
-            "audio_processor": (AudioProcessorLoader, "transformers"),
-            "processor": (ProcessorLoader, "transformers"),
-            "upsampler": (UpsamplerLoader, "diffusers"),
-            "upsampler_2": (UpsamplerLoader, "diffusers"),
-            # Stable Audio's `StableAudioMultiConditioner` bundles T5 +
-            # NumberConditioners; not a pure text encoder, so it gets
-            # its own loader.
-            "conditioner": (ConditionerLoader, "fastvideo"),
-            # LTX-2 spatial / temporal upsamplers — share the
-            # UpsamplerLoader path with the upsampler/upsampler_2 keys
-            # so the SR pipeline picks up real weights instead of the
-            # generic config-only loader.
-            "spatial_upsampler": (UpsamplerLoader, "diffusers"),
-            "temporal_upsampler": (UpsamplerLoader, "diffusers"),
-            # Kandinsky6 SR latent-upscaler bank (x2 / x4 entries).
-            # (the official Diffusers save_pretrained writes the library as "kandinsky6", the Hub repo as "diffusers")
-            "latent_upscaler": (UpsamplerLoader, ("diffusers", "kandinsky6")),
-        }
+            (AudioEncoderLoader, "transformers", ("audio_encoder", )),
+            (AudioProcessorLoader, "transformers", ("audio_processor", )),
+            (ProcessorLoader, "transformers", ("processor", )),
+            # LTX-2 spatial / temporal upsamplers share this path so the SR pipeline picks up real weights
+            # instead of the generic config-only loader.
+            (UpsamplerLoader, "diffusers", ("upsampler", "upsampler_2", "spatial_upsampler", "temporal_upsampler")),
+            # Kandinsky6 SR latent-upscaler bank (x2 / x4 entries). The official Diffusers save_pretrained
+            # writes the library as "kandinsky6", the Hub repo as "diffusers".
+            (UpsamplerLoader, ("diffusers", "kandinsky6"), ("latent_upscaler", )),
+            # Stable Audio's `StableAudioMultiConditioner` bundles T5 + NumberConditioners; not a pure text
+            # encoder, so it gets its own loader.
+            (ConditionerLoader, "fastvideo", ("conditioner", )),
+        ):
+            if module_type in module_types:
+                # Allow fastvideo.* libraries for custom implementations (e.g. Cosmos2_5Pipeline)
+                # that aren't available in diffusers/transformers yet
+                if not transformers_or_diffusers.startswith("fastvideo."):
+                    allowed = (expected_library, ) if isinstance(expected_library, str) else expected_library
+                    assert transformers_or_diffusers in allowed, (
+                        f"{module_type} must be loaded from {expected_library}, got {transformers_or_diffusers}")
+                return loader_cls()
 
-        if module_type in module_loaders:
-            loader_cls, expected_library = module_loaders[module_type]
-            # Allow fastvideo.* libraries for custom implementations (e.g. Cosmos2_5Pipeline)
-            # that aren't available in diffusers/transformers yet
-            is_fastvideo_module = transformers_or_diffusers.startswith("fastvideo.")
-            if not is_fastvideo_module:
-                # Assert that the library matches what's expected for this module type
-                allowed = (expected_library, ) if isinstance(expected_library, str) else tuple(expected_library)
-                assert transformers_or_diffusers in allowed, f"{module_type} must be loaded from {expected_library}, got {transformers_or_diffusers}"
-            return loader_cls()
-
-        # For unknown module types, use a generic loader
-        logger.warning(
-            "No specific loader found for module type: %s. Using generic loader.",
-            module_type,
-        )
+        logger.warning("No specific loader found for module type: %s. Using generic loader.", module_type)
         return GenericComponentLoader(transformers_or_diffusers)
 
 
@@ -158,16 +180,9 @@ class TextEncoderLoader(ComponentLoader):
         """A source for weights."""
 
         model_or_path: str
-        """The model ID or path."""
-
-        prefix: str = ""
-        """A prefix to prepend to all weights."""
-
-        fall_back_to_pt: bool = True
-        """Whether .pt weights can be used."""
-
-        allow_patterns_overrides: list[str] | None = None
-        """If defined, weights will load exclusively using these patterns."""
+        prefix: str = ""  # prepended to all weight names
+        fall_back_to_pt: bool = True  # whether .pt weights can be used
+        allow_patterns_overrides: list[str] | None = None  # if set, load exclusively using these patterns
 
     counter_before_loading_weights: float = 0.0
     counter_after_loading_weights: float = 0.0
@@ -178,197 +193,126 @@ class TextEncoderLoader(ComponentLoader):
         fall_back_to_pt: bool,
         allow_patterns_overrides: list[str] | None,
     ) -> tuple[str, list[str], bool]:
-        """Prepare weights for the model.
-
-        If the model is not local, it will be downloaded."""
-        # model_name_or_path = (self._maybe_download_from_modelscope(
-        #     model_name_or_path, revision) or model_name_or_path)
-
-        is_local = os.path.isdir(model_name_or_path)
-        assert is_local, "Model path must be a local directory"
-
-        use_safetensors = False
-        index_file = SAFE_WEIGHTS_INDEX_NAME
-        allow_patterns = ["*.safetensors", "*.bin"]
-
-        if fall_back_to_pt:
-            allow_patterns += ["*.pt"]
-
+        """Return ``(folder, weight files, whether they are safetensors)`` for a local model directory."""
+        assert os.path.isdir(model_name_or_path), "Model path must be a local directory"
+        allow_patterns = ["*.safetensors", "*.bin"] + (["*.pt"] if fall_back_to_pt else [])
         if allow_patterns_overrides is not None:
             allow_patterns = allow_patterns_overrides
 
-        hf_folder = model_name_or_path
-
-        hf_weights_files: list[str] = []
+        use_safetensors = False
+        files: list[str] = []
         for pattern in allow_patterns:
-            hf_weights_files += glob.glob(os.path.join(hf_folder, pattern))
-            if len(hf_weights_files) > 0:
-                if pattern == "*.safetensors":
-                    use_safetensors = True
+            files += glob.glob(os.path.join(model_name_or_path, pattern))
+            if files:
+                use_safetensors = pattern == "*.safetensors"
                 break
 
         if use_safetensors:
-            hf_weights_files = filter_duplicate_safetensors_files(hf_weights_files, hf_folder, index_file)
+            files = filter_duplicate_safetensors_files(files, model_name_or_path, SAFE_WEIGHTS_INDEX_NAME)
         else:
-            hf_weights_files = filter_files_not_needed_for_inference(hf_weights_files)
-
-        if len(hf_weights_files) == 0:
+            files = filter_files_not_needed_for_inference(files)
+        if not files:
             raise RuntimeError(f"Cannot find any model weights with `{model_name_or_path}`")
-
-        return hf_folder, hf_weights_files, use_safetensors
+        return model_name_or_path, files, use_safetensors
 
     def _get_weights_iterator(self, source: "Source", to_cpu: bool) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
-        hf_folder, hf_weights_files, use_safetensors = self._prepare_weights(
-            source.model_or_path,
-            source.fall_back_to_pt,
-            source.allow_patterns_overrides,
-        )
-        if use_safetensors:
-            weights_iterator = safetensors_weights_iterator(hf_weights_files, to_cpu=to_cpu)
-        else:
-            weights_iterator = pt_weights_iterator(hf_weights_files, to_cpu=to_cpu)
-
+        _, files, use_safetensors = self._prepare_weights(source.model_or_path, source.fall_back_to_pt,
+                                                          source.allow_patterns_overrides)
+        iterator_fn = safetensors_weights_iterator if use_safetensors else pt_weights_iterator
+        weights_iterator = iterator_fn(files, to_cpu=to_cpu)
         if self.counter_before_loading_weights == 0.0:
             self.counter_before_loading_weights = time.perf_counter()
-        # Apply the prefix.
         return ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
 
-    def _get_all_weights(
-        self,
-        model: nn.Module,
-        model_path: str,
-        to_cpu: bool,
-    ) -> Generator[tuple[str, torch.Tensor], None, None]:
+    def _get_all_weights(self, model: nn.Module, model_path: str,
+                         to_cpu: bool) -> Generator[tuple[str, torch.Tensor], None, None]:
         primary_weights = TextEncoderLoader.Source(
             model_path,
-            prefix="",
             fall_back_to_pt=getattr(model, "fall_back_to_pt_during_load", True),
             allow_patterns_overrides=getattr(model, "allow_patterns_overrides", None),
         )
         yield from self._get_weights_iterator(primary_weights, to_cpu)
-
-        secondary_weights = cast(
-            Iterable[TextEncoderLoader.Source],
-            getattr(model, "secondary_weights", ()),
-        )
-        for source in secondary_weights:
+        for source in getattr(model, "secondary_weights", ()):
             yield from self._get_weights_iterator(source, to_cpu)
 
-    def load(self, model_path: str, fastvideo_args: FastVideoArgs):
-        """Load the text encoders based on the model path, and inference args."""
-        # model_config: PretrainedConfig = get_hf_config(
-        #     model=model_path,
-        #     trust_remote_code=fastvideo_args.trust_remote_code,
-        #     revision=fastvideo_args.revision,
-        #     model_override_args=None,
-        # )
-        model_config = get_diffusers_config(model=model_path)
-        model_config.pop("_name_or_path", None)
-        model_config.pop("transformers_version", None)
-        model_config.pop("model_type", None)
-        model_config.pop("tokenizer_class", None)
-        model_config.pop("torch_dtype", None)
+    @staticmethod
+    def _add_ltx_config(model_config: dict, model_path: str) -> None:
+        """Fill in the Gemma path and geometry and the connector RoPE options an LTX text encoder needs."""
         repo_root = os.path.dirname(model_path)
-        index_path = os.path.join(repo_root, "model_index.json")
-        gemma_path = ""
-        gemma_path_from_candidate = False
-        if os.path.isfile(index_path):
-            try:
-                with open(index_path, encoding="utf-8") as f:
-                    model_index = json.load(f)
-                gemma_path = model_index.get("gemma_model_path", "")
-            except json.JSONDecodeError:
-                gemma_path = ""
-        if not gemma_path:
-            candidate = os.path.normpath(os.path.join(model_path, "gemma"))
-            if os.path.isdir(candidate):
-                gemma_path = candidate
-                gemma_path_from_candidate = True
-                model_config["gemma_model_path"] = gemma_path
-        if gemma_path and not gemma_path_from_candidate:
+        gemma_path = _read_json(os.path.join(repo_root, "model_index.json")).get("gemma_model_path", "")
+        if gemma_path:
             if not os.path.isabs(gemma_path):
                 model_config["gemma_model_path"] = os.path.normpath(os.path.join(repo_root, gemma_path))
+        else:
+            candidate = os.path.normpath(os.path.join(model_path, "gemma"))
+            if os.path.isdir(candidate):
+                model_config["gemma_model_path"] = gemma_path = candidate
+
         resolved_gemma_path = model_config.get("gemma_model_path", gemma_path)
         gemma_config_path = os.path.join(resolved_gemma_path, "config.json") if resolved_gemma_path else ""
         if os.path.isfile(gemma_config_path):
             try:
                 with open(gemma_config_path, encoding="utf-8") as f:
                     gemma_config = json.load(f)
-                gemma_text_config = gemma_config.get("text_config", gemma_config)
-                gemma_hidden_size = gemma_text_config.get("hidden_size")
-                gemma_num_hidden_layers = gemma_text_config.get("num_hidden_layers")
-                if gemma_hidden_size is not None and gemma_num_hidden_layers is not None:
-                    # LTX feature extraction stacks the embedding output plus
-                    # every Gemma transformer layer. Derive this from the
-                    # packed Gemma config so Gemma 4 never inherits Gemma 3's
-                    # hard-coded 3840x49 geometry.
-                    model_config["hidden_size"] = int(gemma_hidden_size)
-                    model_config["num_hidden_layers"] = int(gemma_num_hidden_layers)
-                    model_config["feature_extractor_in_features"] = (int(gemma_hidden_size) *
-                                                                       (int(gemma_num_hidden_layers) + 1))
+                text_config = gemma_config.get("text_config", gemma_config)
+                hidden_size, num_layers = text_config.get("hidden_size"), text_config.get("num_hidden_layers")
+                if hidden_size is not None and num_layers is not None:
+                    # LTX feature extraction stacks the embedding output plus every Gemma transformer layer. Derive
+                    # this from the packed Gemma config so Gemma 4 never inherits Gemma 3's hard-coded 3840x49
+                    # geometry.
+                    model_config["hidden_size"] = int(hidden_size)
+                    model_config["num_hidden_layers"] = int(num_layers)
+                    model_config["feature_extractor_in_features"] = int(hidden_size) * (int(num_layers) + 1)
                 for field_name in ("num_attention_heads", "pad_token_id", "eos_token_id"):
-                    value = gemma_text_config.get(field_name, gemma_config.get(field_name))
+                    value = text_config.get(field_name, gemma_config.get(field_name))
                     if value is not None:
                         if field_name == "eos_token_id" and isinstance(value, list):
                             value = value[0] if value else 2
                         model_config[field_name] = value
             except (json.JSONDecodeError, OSError, TypeError, ValueError) as exc:
                 logger.warning("Unable to derive LTX Gemma geometry from %s: %s", gemma_config_path, exc)
-        transformer_config_path = os.path.join(repo_root, "transformer", "config.json")
-        if os.path.isfile(transformer_config_path):
-            try:
-                with open(transformer_config_path, encoding="utf-8") as f:
-                    transformer_config = json.load(f)
-                if ("connector_double_precision_rope" not in model_config
-                        or not model_config["connector_double_precision_rope"]):
-                    if transformer_config.get("double_precision_rope") is True:
-                        model_config["connector_double_precision_rope"] = True
-                if "connector_rope_type" not in model_config:
-                    rope_type = transformer_config.get("rope_type")
-                    if rope_type is not None:
-                        model_config["connector_rope_type"] = rope_type
-            except json.JSONDecodeError:
-                pass
+
+        transformer_config = _read_json(os.path.join(repo_root, "transformer", "config.json"))
+        if (not model_config.get("connector_double_precision_rope")
+                and transformer_config.get("double_precision_rope") is True):
+            model_config["connector_double_precision_rope"] = True
+        if "connector_rope_type" not in model_config and transformer_config.get("rope_type") is not None:
+            model_config["connector_rope_type"] = transformer_config["rope_type"]
+
+    def load(self, model_path: str, fastvideo_args: FastVideoArgs):
+        """Load the text encoders based on the model path, and inference args."""
+        model_config = get_diffusers_config(model=model_path)
+        _strip_keys(model_config,
+                    ("_name_or_path", "transformers_version", "model_type", "tokenizer_class", "torch_dtype"))
+        self._add_ltx_config(model_config, model_path)
         logger.info("HF Model config: %s", model_config)
 
-        base = os.path.basename(os.path.normpath(model_path))
-        idx = 0
-        if base.startswith("text_encoder_"):
-            try:
-                idx = int(base.split("_")[-1]) - 1
-            except Exception:
-                idx = 0
+        idx = _component_index(model_path, "text_encoder_")
         encoder_configs = fastvideo_args.pipeline_config.text_encoder_configs
         encoder_precisions = fastvideo_args.pipeline_config.text_encoder_precisions
-        if idx < 0 or idx >= len(encoder_configs):
-            raise IndexError(
-                f"text encoder index {idx} out of range for text_encoder_configs (len={len(encoder_configs)}), model_path={model_path}"
-            )
+        if not 0 <= idx < len(encoder_configs):
+            raise IndexError(f"text encoder index {idx} out of range for text_encoder_configs "
+                             f"(len={len(encoder_configs)}), model_path={model_path}")
         encoder_config = encoder_configs[idx]
-        if (model_config.get("architectures") == ["CLIPModel"] and isinstance(model_config.get("text_config"), dict)):
+        if model_config.get("architectures") == ["CLIPModel"] and isinstance(model_config.get("text_config"), dict):
             valid_arch_fields = {f.name for f in dataclasses.fields(encoder_config.arch_config)}
-            model_config = {
-                key: value
-                for key, value in deepcopy(model_config["text_config"]).items() if key in valid_arch_fields
-            }
+            text_config = deepcopy(model_config["text_config"])
+            model_config = {key: value for key, value in text_config.items() if key in valid_arch_fields}
             model_config["architectures"] = ["CLIPTextModel"]
         encoder_config.update_model_arch(model_config)
         record_resolved_attention_backend(encoder_config)
-        if idx < 0 or idx >= len(encoder_precisions):
-            raise IndexError(
-                f"text encoder index {idx} out of range for text_encoder_precisions (len={len(encoder_precisions)}), model_path={model_path}"
-            )
-        encoder_precision = encoder_precisions[idx]
+        if not 0 <= idx < len(encoder_precisions):
+            raise IndexError(f"text encoder index {idx} out of range for text_encoder_precisions "
+                             f"(len={len(encoder_precisions)}), model_path={model_path}")
 
-        target_device = get_local_torch_device()
         # TODO(will): add support for other dtypes
         return self.load_model(
             model_path,
             encoder_config,
-            target_device,
+            get_local_torch_device(),
             fastvideo_args,
-            encoder_precision,
+            encoder_precisions[idx],
             use_text_encoder_override=True,
         )
 
@@ -385,66 +329,47 @@ class TextEncoderLoader(ComponentLoader):
     ):
         runtime_device = get_local_torch_device()
         device_id = runtime_device.index if runtime_device.index is not None else 0
-        requested_cpu_offload = getattr(fastvideo_args, offload_flag) if cpu_offload is None else cpu_offload
-        disable_cpu_offload = fastvideo_args.disable_offload_on_unified_memory(device_id,
-                                                                               offload_flag=offload_flag)
-
-        if requested_cpu_offload and disable_cpu_offload:
+        if cpu_offload is None:
+            cpu_offload = getattr(fastvideo_args, offload_flag)
+        # Always asked, even without a request: the call also clears the offload flags in ``fastvideo_args``.
+        disable_cpu_offload = fastvideo_args.disable_offload_on_unified_memory(device_id, offload_flag=offload_flag)
+        if cpu_offload and disable_cpu_offload:
             # Direct loader callers can choose a CPU target before the worker
             # applies its device-local policy. Reset both the request and the
             # target so the model is never constructed on the host first.
             logger.info("Disabling %s on unified-memory device %d", offload_flag, device_id)
             cpu_offload = False
             target_device = runtime_device
-        else:
-            cpu_offload = requested_cpu_offload
-        use_cpu_offload = (cpu_offload and len(getattr(model_config, "_fsdp_shard_conditions", [])) > 0)
-
-        from fastvideo.platforms import current_platform
-
+        use_cpu_offload = cpu_offload and len(getattr(model_config, "_fsdp_shard_conditions", [])) > 0
         if cpu_offload:
-            target_device = (torch.device("mps") if current_platform.is_mps() else torch.device("cpu"))
+            target_device = _offload_device()
 
-        with set_default_torch_dtype(PRECISION_TO_TYPE[dtype]):
-            architectures = getattr(model_config, "architectures", [])
-            model_cls, _ = ModelRegistry.resolve_model_cls(architectures)
-            checkpoint_path = _resolve_text_encoder_checkpoint_path(
-                model_path,
-                fastvideo_args,
-                use_text_encoder_override,
-            )
-            checkpoint_quant_config = _configure_text_encoder_quantization(
-                model_config,
-                model_cls,
-                checkpoint_path,
-            )
+        torch_dtype = PRECISION_TO_TYPE[dtype]
+        with set_default_torch_dtype(torch_dtype):
+            model_cls, _ = ModelRegistry.resolve_model_cls(getattr(model_config, "architectures", []))
+            checkpoint_path = _resolve_text_encoder_checkpoint_path(model_path, fastvideo_args,
+                                                                    use_text_encoder_override)
+            checkpoint_quant_config = _configure_text_encoder_quantization(model_config, model_cls, checkpoint_path)
             if checkpoint_quant_config is not None:
                 if fastvideo_args.override_text_encoder_quant is not None:
                     raise ValueError("Serialized checkpoint quantization is selected from checkpoint metadata; "
                                      "override_text_encoder_quant is an online conversion option and must be unset")
-                requested_dtype = PRECISION_TO_TYPE[dtype]
-                if requested_dtype not in checkpoint_quant_config.get_supported_act_dtypes():
+                if torch_dtype not in checkpoint_quant_config.get_supported_act_dtypes():
                     raise ValueError(f"Serialized {checkpoint_quant_config.get_name()} text encoder does not support "
-                                     f"activation dtype {requested_dtype}")
+                                     f"activation dtype {torch_dtype}")
                 checkpoint_quant_config.validate_runtime(runtime_device)
-                logger.info(
-                    "Selected serialized %s text-encoder checkpoint execution from %s",
-                    checkpoint_quant_config.get_name(),
-                    checkpoint_path,
-                )
+                logger.info("Selected serialized %s text-encoder checkpoint execution from %s",
+                            checkpoint_quant_config.get_name(), checkpoint_path)
             elif use_text_encoder_override and fastvideo_args.override_text_encoder_quant is not None:
                 if fastvideo_args.override_text_encoder_safetensors is None:
                     raise ValueError("override_text_encoder_quant is set but override_text_encoder_safetensors is None")
-                quant_cls = get_quantization_config(fastvideo_args.override_text_encoder_quant)
-                model_config.quant_config = quant_cls()
+                model_config.quant_config = get_quantization_config(fastvideo_args.override_text_encoder_quant)()
 
             if getattr(model_cls, "supports_hf_from_pretrained", False):
-                model = model_cls.from_pretrained_local(  # type: ignore[attr-defined]
-                    model_path,
-                    model_config,  # type: ignore[arg-type]
-                    dtype=PRECISION_TO_TYPE[dtype],
-                    device=target_device,
-                )
+                model = model_cls.from_pretrained_local(model_path,
+                                                        model_config,
+                                                        dtype=torch_dtype,
+                                                        device=target_device)
                 # HF passthrough encoders return before FastVideo's FSDP
                 # wrapping path, so the text stage needs their placement to
                 # put token tensors on the same device.
@@ -452,37 +377,23 @@ class TextEncoderLoader(ComponentLoader):
                 return model.eval()
 
             with target_device:
-                model = model_cls(model_config)  # type: ignore
+                model = model_cls(model_config)
 
             weights_to_load = {name for name, _ in model.named_parameters()}
-            if (use_text_encoder_override and fastvideo_args.override_text_encoder_safetensors is not None):
+            if use_text_encoder_override and fastvideo_args.override_text_encoder_safetensors is not None:
                 if os.path.isdir(checkpoint_path):
-                    override_weights = self._get_all_weights(
-                        model,
-                        checkpoint_path,
-                        to_cpu=bool(cpu_offload),
-                    )
+                    weights = self._get_all_weights(model, checkpoint_path, to_cpu=bool(cpu_offload))
                 else:
                     if self.counter_before_loading_weights == 0.0:
                         self.counter_before_loading_weights = time.perf_counter()
-                    override_weights = safetensors_weights_iterator(
-                        [checkpoint_path],
-                        to_cpu=use_cpu_offload,
-                    )
-                loaded_weights: set[str] = model.load_weights(override_weights)  # type: ignore
+                    weights = safetensors_weights_iterator([checkpoint_path], to_cpu=use_cpu_offload)
             else:
-                loaded_weights: set[str] = model.load_weights(
-                    self._get_all_weights(
-                        model,
-                        model_path,
-                        to_cpu=cpu_offload,
-                    ))  # type: ignore
+                weights = self._get_all_weights(model, model_path, to_cpu=cpu_offload)
+            loaded_weights: set[str] = model.load_weights(weights)
 
             self.counter_after_loading_weights = time.perf_counter()
-            logger.info(
-                "Loading weights took %.2f seconds",
-                self.counter_after_loading_weights - self.counter_before_loading_weights,
-            )
+            logger.info("Loading weights took %.2f seconds",
+                        self.counter_after_loading_weights - self.counter_before_loading_weights)
 
             # Strict check for unquantized models and for serialized checkpoint
             # schemes, which track every loaded tensor. It runs before the
@@ -490,15 +401,13 @@ class TextEncoderLoader(ComponentLoader):
             # instead of as one anonymous "not loaded" failure inside a hook.
             weights_not_loaded = weights_to_load - loaded_weights
             if weights_not_loaded and (model_config.quant_config is None or checkpoint_quant_config is not None):
-                raise ValueError("Following weights were not initialized from "
-                                 f"checkpoint: {weights_not_loaded}")
+                raise ValueError(f"Following weights were not initialized from checkpoint: {weights_not_loaded}")
 
             if checkpoint_quant_config is not None:
                 processed_linears = _process_quantized_text_encoder_weights(model, runtime_device)
                 logger.info("Validated %d serialized %s text-encoder linears", processed_linears,
                             checkpoint_quant_config.get_name())
 
-            # Explicitly move model to target device after loading weights
             model = model.to(target_device)
 
             prepare_layerwise = getattr(model, "prepare_layerwise_offload", None)
@@ -509,36 +418,20 @@ class TextEncoderLoader(ComponentLoader):
                 use_cpu_offload = False
                 logger.info("Enabled text-only layerwise H3 encoder with CPU token embeddings")
 
-            from fastvideo.platforms import current_platform
-
             if use_cpu_offload and checkpoint_quant_config is not None:
                 logger.info(
                     "Skipping FSDP CPU offload for serialized %s text encoder; "
-                    "packed uint8 weights are not FSDP-shardable",
-                    checkpoint_quant_config.get_name(),
-                )
+                    "packed uint8 weights are not FSDP-shardable", checkpoint_quant_config.get_name())
             elif use_cpu_offload:
+                from fastvideo.platforms import current_platform
+
                 pin_cpu_memory = fastvideo_args.pin_cpu_memory and is_pin_memory_available()
                 # Disable FSDP for MPS as it's not compatible
                 if current_platform.is_mps():
                     logger.info("Disabling FSDP sharding for MPS platform as it's not compatible")
-                elif current_platform.is_npu():
-                    mesh = init_device_mesh(
-                        "npu",
-                        mesh_shape=(1, dist.get_world_size()),
-                        mesh_dim_names=("offload", "replicate"),
-                    )
-                    shard_model(
-                        model,
-                        cpu_offload=True,
-                        reshard_after_forward=True,
-                        mesh=mesh["offload"],
-                        fsdp_shard_conditions=model._fsdp_shard_conditions,
-                        pin_cpu_memory=pin_cpu_memory,
-                    )
                 else:
                     mesh = init_device_mesh(
-                        "cuda",
+                        "npu" if current_platform.is_npu() else "cuda",
                         mesh_shape=(1, dist.get_world_size()),
                         mesh_dim_names=("offload", "replicate"),
                     )
@@ -556,68 +449,41 @@ class TextEncoderLoader(ComponentLoader):
 class ImageEncoderLoader(TextEncoderLoader):
 
     def load(self, model_path: str, fastvideo_args: FastVideoArgs):
-        """Load the text encoders based on the model path, and inference args."""
-        # model_config: PretrainedConfig = get_hf_config(
-        #     model=model_path,
-        #     trust_remote_code=fastvideo_args.trust_remote_code,
-        #     revision=fastvideo_args.revision,
-        #     model_override_args=None,
-        # )
+        """Load the image encoders based on the model path, and inference args."""
         with open(os.path.join(model_path, "config.json")) as f:
             model_config = json.load(f)
-        model_config.pop("_name_or_path", None)
-        model_config.pop("transformers_version", None)
-        model_config.pop("torch_dtype", None)
-        model_config.pop("model_type", None)
+        _strip_keys(model_config, ("_name_or_path", "transformers_version", "torch_dtype", "model_type"))
         logger.info("HF Model config: %s", model_config)
 
-        base = os.path.basename(os.path.normpath(model_path))
-        index = 0
-        if base.startswith("image_encoder_"):
-            try:
-                index = int(base.split("_")[-1]) - 1
-            except ValueError:
-                index = 0
-
-        encoder_configs = getattr(
-            fastvideo_args.pipeline_config, "image_encoder_configs", None)
-        encoder_precisions = getattr(
-            fastvideo_args.pipeline_config, "image_encoder_precisions", None)
+        index = _component_index(model_path, "image_encoder_")
+        pipeline_config = fastvideo_args.pipeline_config
+        encoder_configs = getattr(pipeline_config, "image_encoder_configs", None)
+        encoder_precisions = getattr(pipeline_config, "image_encoder_precisions", None)
         if encoder_configs is None:
             if index != 0:
-                raise IndexError(
-                    f"image encoder index {index} requires pipeline_config."
-                    "image_encoder_configs")
-            encoder_config = fastvideo_args.pipeline_config.image_encoder_config
-            encoder_precision = fastvideo_args.pipeline_config.image_encoder_precision
+                raise IndexError(f"image encoder index {index} requires pipeline_config.image_encoder_configs")
+            encoder_config = pipeline_config.image_encoder_config
+            encoder_precision = pipeline_config.image_encoder_precision
         else:
-            if index < 0 or index >= len(encoder_configs):
-                raise IndexError(
-                    f"image encoder index {index} out of range for "
-                    f"image_encoder_configs (len={len(encoder_configs)})")
+            if not 0 <= index < len(encoder_configs):
+                raise IndexError(f"image encoder index {index} out of range for image_encoder_configs "
+                                 f"(len={len(encoder_configs)})")
             encoder_config = encoder_configs[index]
-            if encoder_precisions is None or index >= len(
-                    encoder_precisions):
-                raise IndexError(
-                    f"image encoder index {index} has no matching precision")
+            if encoder_precisions is None or index >= len(encoder_precisions):
+                raise IndexError(f"image encoder index {index} has no matching precision")
             encoder_precision = encoder_precisions[index]
         encoder_config.update_model_arch(model_config)
         record_resolved_attention_backend(encoder_config)
 
-        from fastvideo.platforms import current_platform
-
-        if fastvideo_args.image_encoder_cpu_offload:
-            target_device = (torch.device("mps") if current_platform.is_mps() else torch.device("cpu"))
-        else:
-            target_device = get_local_torch_device()
+        cpu_offload = fastvideo_args.image_encoder_cpu_offload
         # TODO(will): add support for other dtypes
         return self.load_model(
             model_path,
             encoder_config,
-            target_device,
+            _offload_device() if cpu_offload else get_local_torch_device(),
             fastvideo_args,
             encoder_precision,
-            cpu_offload=fastvideo_args.image_encoder_cpu_offload,
+            cpu_offload=cpu_offload,
             offload_flag="image_encoder_cpu_offload",
         )
 
@@ -629,10 +495,7 @@ class ProcessorLoader(ComponentLoader):
         from transformers import AutoProcessor
 
         logger.info("Loading processor from %s", model_path)
-        processor = AutoProcessor.from_pretrained(
-            model_path,
-            trust_remote_code=fastvideo_args.trust_remote_code,
-        )
+        processor = AutoProcessor.from_pretrained(model_path, trust_remote_code=fastvideo_args.trust_remote_code)
         logger.info("Loaded processor: %s", processor.__class__.__name__)
         return processor
 
@@ -643,8 +506,7 @@ class AudioEncoderLoader(ComponentLoader):
     Loaded straight from transformers rather than reimplemented: it is small
     (~300M), runs once per generation rather than once per denoising step, and
     is not tensor-parallel sensitive, so a native port would add risk and no
-    throughput. Wan-S2V bundles its encoder inside the model repo, so the path
-    is normally ``<model>/wav2vec2-large-xlsr-53-english``.
+    throughput.
     """
 
     def load(self, model_path: str, fastvideo_args: FastVideoArgs):
@@ -652,9 +514,7 @@ class AudioEncoderLoader(ComponentLoader):
 
         logger.info("Loading audio encoder from %s", model_path)
         encoder = Wav2Vec2Model.from_pretrained(
-            model_path,
-            torch_dtype=PRECISION_TO_TYPE[fastvideo_args.pipeline_config.audio_encoder_precision],
-        )
+            model_path, torch_dtype=PRECISION_TO_TYPE[fastvideo_args.pipeline_config.audio_encoder_precision])
         encoder = encoder.eval().to(get_local_torch_device())
         encoder.requires_grad_(False)
         logger.info("Loaded audio encoder: %s", encoder.__class__.__name__)
@@ -684,16 +544,20 @@ class ImageProcessorLoader(ComponentLoader):
     """Loader for image processor."""
 
     def load(self, model_path: str, fastvideo_args: FastVideoArgs):
-        """Load the image processor based on the model path, and inference args."""
         logger.info("Loading image processor from %s", model_path)
-
-        image_processor = AutoImageProcessor.from_pretrained(model_path, )
+        image_processor = AutoImageProcessor.from_pretrained(model_path)
         logger.info("Loaded image processor: %s", image_processor.__class__.__name__)
         return image_processor
 
 
 class TokenizerLoader(ComponentLoader):
     """Loader for tokenizers."""
+
+    @staticmethod
+    def _load_processor(source: str, log_source: str, **kwargs):
+        processor = AutoProcessor.from_pretrained(source, **kwargs)
+        logger.info("Loaded tokenizer/processor from %s: %s", log_source, processor.__class__.__name__)
+        return processor
 
     def load(self, model_path: str, fastvideo_args: FastVideoArgs):
         """Load the tokenizer based on the model path, and inference args."""
@@ -705,11 +569,7 @@ class TokenizerLoader(ComponentLoader):
         if not os.path.isdir(resolved_model_path):
             ltx2_gemma_path = os.path.normpath(os.path.join(resolved_model_path, "..", "text_encoder", "gemma"))
             if os.path.isdir(ltx2_gemma_path):
-                logger.info(
-                    "Tokenizer directory %s missing; falling back to %s",
-                    resolved_model_path,
-                    ltx2_gemma_path,
-                )
+                logger.info("Tokenizer directory %s missing; falling back to %s", resolved_model_path, ltx2_gemma_path)
                 resolved_model_path = ltx2_gemma_path
 
         # Cosmos2.5 stores an AutoProcessor config in `tokenizer/config.json` (not a tokenizer
@@ -717,24 +577,15 @@ class TokenizerLoader(ComponentLoader):
         tokenizer_cfg_path = os.path.join(resolved_model_path, "config.json")
         if os.path.exists(tokenizer_cfg_path):
             try:
-                with open(tokenizer_cfg_path, "r") as f:
+                with open(tokenizer_cfg_path) as f:
                     tokenizer_cfg = json.load(f)
                 if isinstance(tokenizer_cfg, dict) and (tokenizer_cfg.get("_class_name") == "AutoProcessor"
                                                         or "processor_type" in tokenizer_cfg):
                     src = tokenizer_cfg.get("_name_or_path", "")
                     if isinstance(src, str) and src.strip():
-                        processor = AutoProcessor.from_pretrained(
-                            src.strip(),
-                            trust_remote_code=True,
-                        )
-                        logger.info(
-                            "Loaded tokenizer/processor from %s: %s",
-                            src,
-                            processor.__class__.__name__,
-                        )
-                        return processor
+                        return self._load_processor(src.strip(), src, trust_remote_code=True)
             except Exception:
-                # If parsing fails, fall through to AutoTokenizer below.
+                # If parsing or loading fails, fall through to AutoTokenizer below.
                 pass
 
         # Only Flux2 full's Mistral3 (require_processor=True) must load via
@@ -742,55 +593,33 @@ class TokenizerLoader(ComponentLoader):
         # existing encoders (e.g. HunyuanVideo 1.5 / Qwen2.5-VL) stay on the
         # historical AutoTokenizer path below even if their tokenizer dir happens
         # to ship a processor_config.json.
-        require_processor = False
-        if hasattr(fastvideo_args.pipeline_config, "text_encoder_configs"):
-            try:
-                require_processor = any(
-                    getattr(getattr(cfg, "arch_config", None), "require_processor", False)
-                    for cfg in fastvideo_args.pipeline_config.text_encoder_configs)
-            except Exception:
-                require_processor = False
+        encoder_configs = getattr(fastvideo_args.pipeline_config, "text_encoder_configs", None)
+        try:
+            require_processor = any(
+                getattr(getattr(cfg, "arch_config", None), "require_processor", False) for cfg in encoder_configs)
+        except Exception:
+            require_processor = False
+
+        is_local = os.path.isdir(resolved_model_path)
+
+        def load_local_processor():
+            return self._load_processor(resolved_model_path,
+                                        resolved_model_path,
+                                        local_files_only=is_local,
+                                        trust_remote_code=fastvideo_args.trust_remote_code)
 
         if require_processor and os.path.exists(os.path.join(resolved_model_path, "processor_config.json")):
-            processor = AutoProcessor.from_pretrained(
-                resolved_model_path,
-                local_files_only=os.path.isdir(resolved_model_path),
-                trust_remote_code=fastvideo_args.trust_remote_code,
-            )
-            logger.info(
-                "Loaded tokenizer/processor from %s: %s",
-                resolved_model_path,
-                processor.__class__.__name__,
-            )
-            return processor
+            return load_local_processor()
 
         try:
-            tokenizer = AutoTokenizer.from_pretrained(
-                resolved_model_path,  # "<path to model>/tokenizer"
-                # in v0, this was same string as encoder_name "ClipTextModel"
-                # TODO(will): pass these tokenizer kwargs from inference args? Maybe
-                # other method of config?
-                local_files_only=os.path.isdir(resolved_model_path),
-            )
+            # TODO(will): pass these tokenizer kwargs from inference args? Maybe other method of config?
+            tokenizer = AutoTokenizer.from_pretrained(resolved_model_path, local_files_only=is_local)
         except (OSError, ValueError):
-            tokenizer = AutoProcessor.from_pretrained(
-                resolved_model_path,
-                local_files_only=os.path.isdir(resolved_model_path),
-                trust_remote_code=fastvideo_args.trust_remote_code,
-            )
-            logger.info(
-                "Loaded tokenizer/processor from %s: %s",
-                resolved_model_path,
-                tokenizer.__class__.__name__,
-            )
-            return tokenizer
-        padding_side = None
-        if hasattr(fastvideo_args.pipeline_config, "text_encoder_configs"):
-            try:
-                arch_config = fastvideo_args.pipeline_config.text_encoder_configs[0].arch_config
-                padding_side = getattr(arch_config, "padding_side", None)
-            except Exception:
-                padding_side = None
+            return load_local_processor()
+        try:
+            padding_side = getattr(encoder_configs[0].arch_config, "padding_side", None)
+        except Exception:
+            padding_side = None
         if padding_side:
             tokenizer.padding_side = padding_side
         if tokenizer.pad_token is None and tokenizer.eos_token is not None:
@@ -805,11 +634,8 @@ class VAELoader(ComponentLoader):
     @staticmethod
     def _find_gen3c_tokenizer_checkpoint(model_path: str) -> str | None:
         """Locate tokenizer-backed VAE checkpoint used by GEN3C integration."""
-        candidates = [
-            os.path.join(model_path, "tokenizer.pth"),
-            os.path.join(os.path.dirname(model_path), "tokenizer", "tokenizer.pth"),
-        ]
-        for candidate in candidates:
+        for candidate in (os.path.join(model_path, "tokenizer.pth"),
+                          os.path.join(os.path.dirname(model_path), "tokenizer", "tokenizer.pth")):
             if os.path.exists(candidate):
                 return candidate
         return None
@@ -817,13 +643,9 @@ class VAELoader(ComponentLoader):
     @staticmethod
     def _find_gen3c_jit_tokenizer_dir(model_path: str) -> str | None:
         """Locate official tokenizer JIT assets (encoder/decoder/mean_std)."""
-        candidates = [
-            model_path,
-            os.path.join(os.path.dirname(model_path), "tokenizer"),
-        ]
-        required = ("encoder.jit", "decoder.jit", "mean_std.pt")
-        for directory in candidates:
-            if all(os.path.exists(os.path.join(directory, name)) for name in required):
+        for directory in (model_path, os.path.join(os.path.dirname(model_path), "tokenizer")):
+            if all(os.path.exists(os.path.join(directory, name))
+                   for name in ("encoder.jit", "decoder.jit", "mean_std.pt")):
                 return directory
         return None
 
@@ -858,21 +680,18 @@ class VAELoader(ComponentLoader):
             from fastvideo.models.vaes.minimax_h3_video import MiniMaxH3VideoViTDecoder3d
 
             arch = vae.config
+            decoder_kwargs = {
+                name: getattr(arch, "decoder_" + name)
+                for name in ("num_attention_heads", "attention_head_dim", "num_register_tokens", "ffn_mult",
+                             "rope_theta", "rope_dim_ratio", "norm_eps")
+            }
             with torch.device(device):
-                vae.decoder = MiniMaxH3VideoViTDecoder3d(
-                    in_channels=arch.latent_channels,
-                    out_channels=arch.out_channels,
-                    patch_size=vae.spatial_compression_ratio,
-                    patch_size_t=vae.temporal_compression_ratio,
-                    num_layers=student_layers,
-                    num_attention_heads=arch.decoder_num_attention_heads,
-                    attention_head_dim=arch.decoder_attention_head_dim,
-                    num_register_tokens=arch.decoder_num_register_tokens,
-                    ffn_mult=arch.decoder_ffn_mult,
-                    rope_theta=arch.decoder_rope_theta,
-                    rope_dim_ratio=arch.decoder_rope_dim_ratio,
-                    norm_eps=arch.decoder_norm_eps,
-                ).eval()
+                vae.decoder = MiniMaxH3VideoViTDecoder3d(in_channels=arch.latent_channels,
+                                                         out_channels=arch.out_channels,
+                                                         patch_size=vae.spatial_compression_ratio,
+                                                         patch_size_t=vae.temporal_compression_ratio,
+                                                         num_layers=student_layers,
+                                                         **decoder_kwargs).eval()
         metadata = apply_nvfp4_decoder_checkpoint(vae, checkpoint, freeze=False)
         vae.to(target_device)
         if target_device.type == "cuda":
@@ -900,120 +719,93 @@ class VAELoader(ComponentLoader):
                     "(%d blocks, unit activation scale), bf16 decode autocast", len(names),
                     len(vae.decoder.transformer_blocks))
 
+    def _load_gen3c(self, model_path: str, class_name: str, target_device: torch.device,
+                    pipeline_config) -> nn.Module | None:
+        """Load the tokenizer-backed GEN3C VAE, or ``None`` when no tokenizer checkpoint is present."""
+        from fastvideo.models.vaes.gen3c_tokenizer_vae import AutoencoderKLGen3CTokenizer
+
+        dtype = PRECISION_TO_TYPE[pipeline_config.vae_precision]
+        num_frames = int(getattr(pipeline_config, "num_frames", 121))
+        state_t = int(getattr(pipeline_config, "state_t", 16))
+        target_temporal = max(1, (num_frames - 1) // (state_t - 1)) if state_t > 1 and num_frames > 1 else 8
+        vae_kwargs = {
+            "device": target_device,
+            "dtype": dtype,
+            "target_temporal_compression": target_temporal,
+            "pixel_chunk_duration": num_frames,
+        }
+
+        jit_dir = self._find_gen3c_jit_tokenizer_dir(model_path)
+        if jit_dir is not None:
+            vae = AutoencoderKLGen3CTokenizer.from_jit_tokenizer(jit_dir, **vae_kwargs)
+            logger.info("Loaded GEN3C tokenizer VAE from JIT assets in %s (target temporal compression=%d)", jit_dir,
+                        target_temporal)
+            return vae.eval()
+        tokenizer_ckpt = self._find_gen3c_tokenizer_checkpoint(model_path)
+        if tokenizer_ckpt is not None:
+            vae = AutoencoderKLGen3CTokenizer.from_tokenizer_checkpoint(tokenizer_ckpt, **vae_kwargs)
+            logger.info("Loaded GEN3C tokenizer VAE from %s (target temporal compression=%d)", tokenizer_ckpt,
+                        target_temporal)
+            return vae.eval()
+        logger.warning("GEN3C tokenizer VAE checkpoint not found near %s; falling back to configured class %s.",
+                       model_path, class_name)
+        return None
+
     def load(self, model_path: str, fastvideo_args: FastVideoArgs):
         """Load the VAE based on the model path, and inference args."""
         config = get_diffusers_config(model=model_path)
-        class_name = config.pop("_class_name", None)
+        class_name = _pop_class_name(config, fastvideo_args, "vae")
         config.pop("_name_or_path", None)
-        if class_name is None:
-            class_name = getattr(fastvideo_args, "_model_index_class_names", {}).get("vae")
-        assert class_name is not None, (
-            "Model config does not contain a _class_name attribute. Only diffusers format is supported.")
+        assert class_name is not None, _MISSING_CLASS_MSG
         fastvideo_args.model_paths["vae"] = model_path
-        quantize_dense = (class_name == "AutoencoderKLMiniMaxH3"
-                          and getattr(fastvideo_args, "h3_vae_nvfp4_quantize_dense", False))
-        if quantize_dense and self._h3_nvfp4_decoder_path(class_name, fastvideo_args):
+        is_h3 = class_name == "AutoencoderKLMiniMaxH3"
+        nvfp4_decoder = self._h3_nvfp4_decoder_path(class_name, fastvideo_args)
+        quantize_dense = is_h3 and getattr(fastvideo_args, "h3_vae_nvfp4_quantize_dense", False)
+        if quantize_dense and nvfp4_decoder:
             raise ValueError("h3_vae_nvfp4_quantize_dense and an exported NVFP4 decoder are mutually exclusive")
 
-        from fastvideo.platforms import current_platform
+        target_device = _offload_device() if fastvideo_args.vae_cpu_offload else get_local_torch_device()
+        pipeline_config = fastvideo_args.pipeline_config
+        precision = pipeline_config.vae_precision
+        # LTX-2 uses CausalVideoAutoencoder with nested "vae" config
+        is_ltx2 = class_name == "CausalVideoAutoencoder" and "vae" in config
 
-        if fastvideo_args.vae_cpu_offload:
-            target_device = (torch.device("mps") if current_platform.is_mps() else torch.device("cpu"))
-        else:
-            target_device = get_local_torch_device()
-
-        with set_default_torch_dtype(PRECISION_TO_TYPE[fastvideo_args.pipeline_config.vae_precision] if fastvideo_args.
-                                     pipeline_config.vae_precision else torch.bfloat16):
-            pipeline_name = fastvideo_args.pipeline_config.__class__.__name__
-            is_gen3c = pipeline_name.startswith("Gen3C")
-            is_cosmos25 = pipeline_name == "Cosmos25Config"
+        with set_default_torch_dtype(PRECISION_TO_TYPE[precision] if precision else torch.bfloat16):
+            pipeline_name = pipeline_config.__class__.__name__
 
             # GEN3C: prefer tokenizer-backed VAE checkpoint when available.
             # This aligns latent conditioning with the GEN3C temporal contract.
-            if is_gen3c and class_name in ("AutoencoderKLWan", "AutoencoderKLGen3CTokenizer"):
-                from fastvideo.models.vaes.gen3c_tokenizer_vae import (AutoencoderKLGen3CTokenizer)
-
-                dtype = PRECISION_TO_TYPE[fastvideo_args.pipeline_config.vae_precision]
-                num_frames = int(getattr(fastvideo_args.pipeline_config, "num_frames", 121))
-                state_t = int(getattr(fastvideo_args.pipeline_config, "state_t", 16))
-                if state_t > 1 and num_frames > 1:
-                    target_temporal = max(1, (num_frames - 1) // (state_t - 1))
-                else:
-                    target_temporal = 8
-
-                jit_dir = self._find_gen3c_jit_tokenizer_dir(model_path)
-                if jit_dir is not None:
-                    vae = AutoencoderKLGen3CTokenizer.from_jit_tokenizer(
-                        jit_dir,
-                        device=target_device,
-                        dtype=dtype,
-                        target_temporal_compression=target_temporal,
-                        pixel_chunk_duration=num_frames,
-                    )
-                    logger.info(
-                        "Loaded GEN3C tokenizer VAE from JIT assets in %s (target temporal compression=%d)",
-                        jit_dir,
-                        target_temporal,
-                    )
-                    return vae.eval()
-
-                tokenizer_ckpt = self._find_gen3c_tokenizer_checkpoint(model_path)
-                if tokenizer_ckpt is not None:
-                    vae = AutoencoderKLGen3CTokenizer.from_tokenizer_checkpoint(
-                        tokenizer_ckpt,
-                        device=target_device,
-                        dtype=dtype,
-                        target_temporal_compression=target_temporal,
-                        pixel_chunk_duration=num_frames,
-                    )
-                    logger.info(
-                        "Loaded GEN3C tokenizer VAE from %s (target temporal compression=%d)",
-                        tokenizer_ckpt,
-                        target_temporal,
-                    )
-                    return vae.eval()
-                logger.warning(
-                    "GEN3C tokenizer VAE checkpoint not found near %s; falling back to configured class %s.",
-                    model_path,
-                    class_name,
-                )
+            if pipeline_name.startswith("Gen3C") and class_name in ("AutoencoderKLWan", "AutoencoderKLGen3CTokenizer"):
+                vae = self._load_gen3c(model_path, class_name, target_device, pipeline_config)
+                if vae is not None:
+                    return vae
 
             # Cosmos2.5 uses a Wan2.1 VAE stored as `tokenizer.safetensors` under the VAE folder.
-            if class_name == "AutoencoderKLWan" and is_cosmos25:
+            if class_name == "AutoencoderKLWan" and pipeline_name == "Cosmos25Config":
                 from fastvideo.models.vaes.cosmos25wanvae import Cosmos25WanVAE
 
-                dtype = PRECISION_TO_TYPE[fastvideo_args.pipeline_config.vae_precision]
-                vae = Cosmos25WanVAE(device=target_device, dtype=dtype)
-
+                vae = Cosmos25WanVAE(device=target_device, dtype=PRECISION_TO_TYPE[precision])
                 weight_path = os.path.join(model_path, "tokenizer.safetensors")
                 if not os.path.exists(weight_path):
                     raise FileNotFoundError(f"Missing Cosmos2.5 VAE weights: {weight_path}")
-                sd = safetensors_load_file(weight_path)
-                vae.load_state_dict(sd, strict=False)
+                vae.load_state_dict(safetensors_load_file(weight_path), strict=False)
                 return vae.eval()
 
             if class_name == "LingBotWorld2WanVAE":
-                dtype = PRECISION_TO_TYPE[fastvideo_args.pipeline_config.vae_precision]
-                config.pop("_class_name", None)
-                vae_config = fastvideo_args.pipeline_config.vae_config
+                dtype = PRECISION_TO_TYPE[precision]
+                vae_config = pipeline_config.vae_config
                 vae_config.update_model_arch(config)
                 vae_cls, _ = ModelRegistry.resolve_model_cls(class_name)
                 weight_path = os.path.join(model_path, "Wan2.1_VAE.pth")
                 if not os.path.exists(weight_path):
                     raise FileNotFoundError(f"Missing LingBot World 2 VAE weights: {weight_path}")
-                vae = vae_cls(
-                    vae_config,
-                    checkpoint_path=weight_path,
-                    dtype=dtype,
-                ).to(target_device)
-                return vae.eval()
+                return vae_cls(vae_config, checkpoint_path=weight_path, dtype=dtype).to(target_device).eval()
 
-            # LTX-2 uses CausalVideoAutoencoder with nested "vae" config
-            if class_name == "CausalVideoAutoencoder" and "vae" in config:
+            if is_ltx2:
                 vae_cls, _ = ModelRegistry.resolve_model_cls(class_name)
                 vae = vae_cls(config).to(target_device)
                 if hasattr(vae, "set_tiling_config"):
-                    vae_config = fastvideo_args.pipeline_config.vae_config
+                    vae_config = pipeline_config.vae_config
                     vae.set_tiling_config(
                         spatial_tile_size_in_pixels=getattr(vae_config, "ltx2_spatial_tile_size_in_pixels", 512),
                         spatial_tile_overlap_in_pixels=getattr(vae_config, "ltx2_spatial_tile_overlap_in_pixels", 64),
@@ -1021,71 +813,44 @@ class VAELoader(ComponentLoader):
                         temporal_tile_overlap_in_frames=getattr(vae_config, "ltx2_temporal_tile_overlap_in_frames", 24),
                     )
             else:
-                config.pop("_class_name", None)
-                vae_config = fastvideo_args.pipeline_config.vae_config
+                vae_config = pipeline_config.vae_config
                 vae_config.update_model_arch(config)
                 vae_cls, _ = ModelRegistry.resolve_model_cls(class_name)
                 vae = vae_cls(vae_config)
                 # An NVFP4 H3 decoder is swapped in on the CPU first, so the dense decoder it replaces
                 # never reaches the GPU; the VAE moves to the target device after the swap.
-                if not self._h3_nvfp4_decoder_path(class_name, fastvideo_args):
+                if not nvfp4_decoder:
                     vae = vae.to(target_device)
 
-        # Find all safetensors files
-        safetensors_list = glob.glob(os.path.join(str(model_path), "*.safetensors"))
+        safetensors_list = _safetensors_in(model_path)
         int8_convrot_path = None
-        if class_name == "AutoencoderKLMiniMaxH3":
+        if is_h3:
             from fastvideo.models.vaes.minimax_h3_int8_convrot import (
                 dense_vae_safetensors,
                 int8_convrot_overlay_to_apply,
+                overlay_minimax_h3_int8_convrot_decoder,
             )
             int8_convrot_path = int8_convrot_overlay_to_apply(model_path)
-            if int8_convrot_path is not None and (quantize_dense or self._h3_nvfp4_decoder_path(class_name, fastvideo_args)):
+            if int8_convrot_path is not None and (quantize_dense or nvfp4_decoder):
                 logger.info("Skipping MiniMax-H3 INT8 ConvRot VAE overlay %s: the NVFP4 decoder replaces the "
                             "decoder execution", int8_convrot_path)
                 int8_convrot_path = None
             safetensors_list = dense_vae_safetensors(safetensors_list)
-        if not safetensors_list:
-            raise ValueError(f"No safetensors files found in {model_path}")
-        # Common case: a single `.safetensors` checkpoint file.
-        # Some models may be sharded into multiple files; in that case we merge.
-        loaded = {}
-        for sf_file in safetensors_list:
-            loaded.update(safetensors_load_file(sf_file))
+        loaded = _merge_safetensors(safetensors_list, required_in=model_path)
 
         # LTX-2 CausalVideoAutoencoder needs per_channel_statistics remapping
-        if class_name == "CausalVideoAutoencoder" and "vae" in config:
-            per_channel_prefixes = (
-                "per_channel_statistics.",
-                "vae.per_channel_statistics.",
-            )
-            remapped = {}
-            for key, tensor in loaded.items():
-                remapped[key] = tensor
-                for prefix in per_channel_prefixes:
+        if is_ltx2:
+            for key, tensor in list(loaded.items()):
+                for prefix in ("per_channel_statistics.", "vae.per_channel_statistics."):
                     if key.startswith(prefix):
-                        suffix = key[len(prefix):]
-                        remapped.setdefault(
-                            f"encoder.per_channel_statistics.{suffix}",
-                            tensor,
-                        )
-                        remapped.setdefault(
-                            f"decoder.per_channel_statistics.{suffix}",
-                            tensor,
-                        )
+                        for module in ("encoder", "decoder"):
+                            loaded.setdefault(f"{module}.per_channel_statistics.{key[len(prefix):]}", tensor)
                         break
-            loaded = remapped
 
-        # Diffusers-format AutoencoderKL checkpoints should match exactly; load
-        # strictly so missing/unexpected keys are surfaced early.
-        # Kandinsky6SRVAE: a partially loaded KVAE decodes plausible-looking garbage, so it is strict as well.
-        strict_load = class_name in {"AutoencoderKL", "AutoencoderKLMiniMaxH3", "Kandinsky6SRVAE", "AutoencoderKLQwenImage21"}
-        vae.load_state_dict(loaded, strict=strict_load)
+        vae.load_state_dict(loaded, strict=class_name in _STRICT_VAE_CLASSES)
         del loaded
-        if class_name == "AutoencoderKLMiniMaxH3" and int8_convrot_path is not None:
-            from fastvideo.models.vaes.minimax_h3_int8_convrot import overlay_minimax_h3_int8_convrot_decoder
+        if int8_convrot_path is not None:
             overlay_minimax_h3_int8_convrot_decoder(vae, int8_convrot_path)
-        nvfp4_decoder = self._h3_nvfp4_decoder_path(class_name, fastvideo_args)
         if nvfp4_decoder:
             self._apply_h3_nvfp4_decoder(vae, nvfp4_decoder, target_device)
         elif quantize_dense:
@@ -1097,94 +862,83 @@ class VAELoader(ComponentLoader):
         return vae.eval()
 
 
+def _load_fp32_normalized(model_cls, config: dict, model_path: str, target_device: torch.device, precision: str,
+                          bundled_mmaudio: bool = False) -> nn.Module:
+    """Build an MMAudio VAE or BigVGAN vocoder on the CPU in fp32, normalize its weights, then cast it.
+
+    MMAudio normalizes its magnitude-preserving convolution weights in fp32 and only then casts the whole feature
+    utility module to bf16; canonical BigVGAN likewise removes parametrized weight norm in fp32. Constructing/loading
+    directly in bf16 quantizes the unnormalized checkpoint first and changes the decoded mel trajectory.
+    """
+    with set_default_torch_dtype(torch.float32):
+        model = model_cls(config).to(torch.device("cpu"))
+    loaded = _merge_safetensors(_safetensors_in(model_path))
+    if bundled_mmaudio:
+        loaded = {k: v for k, v in loaded.items() if not k.startswith("vocoder.")}
+    model.load_state_dict(loaded, strict=True)
+    if bundled_mmaudio:
+        # Diffusers removes MPConv normalization before saving this export.
+        model.vae._weights_normalized = True
+    else:
+        model.remove_weight_norm()
+    return model.to(device=target_device, dtype=PRECISION_TO_TYPE[precision]).eval()
+
+
 class AudioDecoderLoader(ComponentLoader):
     """Loader for full audio VAEs and legacy decode-only audio components."""
 
     def load(self, model_path: str, fastvideo_args: FastVideoArgs):
         config = get_diffusers_config(model=model_path)
-        class_name = (config.pop("_class_name", None)
-                      or getattr(fastvideo_args, "_model_index_class_names", {}).get("audio_vae")
+        class_name = (config.pop("_class_name", None) or _index_class_name(fastvideo_args, "audio_vae")
                       or "LTX2AudioDecoder")
         # The K6 Diffusers MMAudioVAE's config.json still nests a `vocoder_config` (checked here, not
         # used for construction -- Kandinsky6AudioVAE itself has no vocoder submodule; the pipeline
         # loads a separate `vocoder` component instead, see Kandinsky6AudioDecodingStage). The
         # checkpoint's audio_vae/*.safetensors correspondingly still bundles a redundant `vocoder.*`
-        # copy of those weights for backward compatibility with pre-split code; filtered out below.
+        # copy of those weights for backward compatibility with pre-split code; filtered out on load.
         bundled_mmaudio = class_name == "MMAudioVAE" and "vocoder_config" in config
         if bundled_mmaudio:
             class_name = "Kandinsky6AudioVAE"
             config["need_vae_encoder"] = True
         model_cls, _ = ModelRegistry.resolve_model_cls(class_name)
         target_device = get_local_torch_device()
+        pipeline_config = fastvideo_args.pipeline_config
 
         if class_name == "AutoencoderKLMiniMaxH3Audio":
-            from fastvideo.platforms import current_platform
-
-            configured_audio_vae = getattr(fastvideo_args.pipeline_config, "audio_vae_config", None)
+            configured_audio_vae = getattr(pipeline_config, "audio_vae_config", None)
             if configured_audio_vae is None:
                 raise ValueError("MiniMax H3 requires audio_vae_config.")
             config.pop("_name_or_path", None)
             audio_vae_config = deepcopy(configured_audio_vae)
             audio_vae_config.update_model_arch(config)
             if getattr(fastvideo_args, "vae_cpu_offload", False):
-                target_device = torch.device("mps") if current_platform.is_mps() else torch.device("cpu")
+                target_device = _offload_device()
             with set_default_torch_dtype(torch.float32):
                 audio_vae = model_cls(audio_vae_config).to(device=target_device, dtype=torch.float32)
-            safetensors_list = glob.glob(os.path.join(str(model_path), "*.safetensors"))
-            if not safetensors_list:
-                raise ValueError(f"No safetensors files found in {model_path}")
-            loaded: dict[str, torch.Tensor] = {}
-            for sf_file in safetensors_list:
-                loaded.update(safetensors_load_file(sf_file))
-            audio_vae.load_state_dict(loaded, strict=True)
+            audio_vae.load_state_dict(_merge_safetensors(_safetensors_in(model_path), required_in=model_path),
+                                      strict=True)
             return audio_vae.eval()
 
         # A preprocessing component may carry the MMAudio encoder in addition
         # to the inference decoder. Feature extraction is defined in fp32 by
         # the published recipe; do not quantize it to decoder inference dtype.
-        needs_encoder = bool(config.get("need_encoder", False))
-        precision_name = (
-            "audio_encoder_precision" if needs_encoder else
-            "audio_decoder_precision")
-        precision = getattr(fastvideo_args.pipeline_config, precision_name,
-                            "fp32" if needs_encoder else "bf16")
-        # MMAudio normalizes its magnitude-preserving convolution weights in
-        # fp32 and only then casts the whole feature utility module to bf16.
-        # Constructing/loading directly in bf16 quantizes the unnormalized
-        # checkpoint first and changes the decoded mel trajectory.
-        # Kandinsky6AudioVAE wraps MMAudioVAE internally (self.vae), so the
-        # same precision constraint applies to it too.
-        _needs_fp32_construction = class_name in ("MMAudioVAE", "Kandinsky6AudioVAE")
-        construction_precision = "fp32" if _needs_fp32_construction else precision
-        construction_device = torch.device("cpu") if _needs_fp32_construction else target_device
-        with set_default_torch_dtype(PRECISION_TO_TYPE[construction_precision]):
-            audio_decoder = model_cls(config).to(construction_device)
-
-        safetensors_list = glob.glob(os.path.join(str(model_path), "*.safetensors"))
-        loaded: dict[str, torch.Tensor] = {}
-        for sf_file in safetensors_list:
-            loaded.update(safetensors_load_file(sf_file))
-
+        if config.get("need_encoder", False):
+            precision = getattr(pipeline_config, "audio_encoder_precision", "fp32")
+        else:
+            precision = getattr(pipeline_config, "audio_decoder_precision", "bf16")
+        # Kandinsky6AudioVAE wraps MMAudioVAE internally (self.vae), so the same precision constraint applies to it.
         if class_name in ("MMAudioVAE", "Kandinsky6AudioVAE"):
-            if bundled_mmaudio:
-                loaded = {k: v for k, v in loaded.items() if not k.startswith("vocoder.")}
-            audio_decoder.load_state_dict(loaded, strict=True)
-            if bundled_mmaudio:
-                # Diffusers removes MPConv normalization before saving this export.
-                audio_decoder.vae._weights_normalized = True
-            else:
-                audio_decoder.remove_weight_norm()
-            return audio_decoder.to(device=target_device, dtype=PRECISION_TO_TYPE[precision]).eval()
+            return _load_fp32_normalized(model_cls, config, model_path, target_device, precision, bundled_mmaudio)
 
+        with set_default_torch_dtype(PRECISION_TO_TYPE[precision]):
+            audio_decoder = model_cls(config).to(target_device)
         decoder_state = {}
-        for name, tensor in loaded.items():
+        for name, tensor in _merge_safetensors(_safetensors_in(model_path)).items():
             if name.startswith("decoder."):
                 decoder_state[name.replace("decoder.", "")] = tensor
             elif name.startswith("per_channel_statistics."):
                 decoder_state[name] = tensor
-
-        target_module = getattr(audio_decoder, "model", audio_decoder)
-        target_module.load_state_dict(decoder_state, strict=False)
+        getattr(audio_decoder, "model", audio_decoder).load_state_dict(decoder_state, strict=False)
         return audio_decoder.eval()
 
 
@@ -1196,19 +950,19 @@ def _mmaudio_vocoder_to_bigvgan(class_name: str, config: dict) -> tuple[str, dic
     """
     if class_name != "MMAudioVocoder":
         return class_name, config
-    config = dict(config)
-    config.setdefault("resblock", "1")
-    config.setdefault("activation", "snakebeta")
-    config.setdefault("snake_logscale", True)
-    config.setdefault("use_bias_at_final", False)
-    config.setdefault("use_tanh_at_final", False)
     # The checkpoint's vocoder/*.safetensors is saved with weight_norm already removed (plain
     # `conv_pre.weight`, not `conv_pre.parametrizations.weight.original0/1`). BigVGANV2's constructor
-    # applies weight_norm parametrization by default; strip it during construction (before
-    # VocoderLoader's subsequent load_state_dict(strict=True) below) so the fresh module's keys match
-    # what's on disk.
-    config.setdefault("weight_norm_removed", True)
-    return "BigVGANV2", config
+    # applies weight_norm parametrization by default; `weight_norm_removed` strips it during construction
+    # (before VocoderLoader's load_state_dict(strict=True)) so the fresh module's keys match what's on disk.
+    defaults = {
+        "resblock": "1",
+        "activation": "snakebeta",
+        "snake_logscale": True,
+        "use_bias_at_final": False,
+        "use_tanh_at_final": False,
+        "weight_norm_removed": True,
+    }
+    return "BigVGANV2", {**defaults, **config}
 
 
 class VocoderLoader(ComponentLoader):
@@ -1218,30 +972,16 @@ class VocoderLoader(ComponentLoader):
         config = get_diffusers_config(model=model_path)
         class_name = config.pop("_class_name", None) or "LTX2Vocoder"
         class_name, config = _mmaudio_vocoder_to_bigvgan(class_name, config)
-
         model_cls, _ = ModelRegistry.resolve_model_cls(class_name)
         target_device = get_local_torch_device()
-
         precision = getattr(fastvideo_args.pipeline_config, "vocoder_precision", "bf16")
-        # Canonical BigVGAN likewise removes parametrized weight norm in fp32
-        # before the official MMAudio feature module is cast to bf16.
-        construction_precision = "fp32" if class_name == "BigVGANV2" else precision
-        construction_device = torch.device("cpu") if class_name == "BigVGANV2" else target_device
-        with set_default_torch_dtype(PRECISION_TO_TYPE[construction_precision]):
-            vocoder = model_cls(config).to(construction_device)
-
-        safetensors_list = glob.glob(os.path.join(str(model_path), "*.safetensors"))
-        loaded: dict[str, torch.Tensor] = {}
-        for sf_file in safetensors_list:
-            loaded.update(safetensors_load_file(sf_file))
-
         if class_name == "BigVGANV2":
-            vocoder.load_state_dict(loaded, strict=True)
-            vocoder.remove_weight_norm()
-            return vocoder.to(device=target_device, dtype=PRECISION_TO_TYPE[precision]).eval()
+            return _load_fp32_normalized(model_cls, config, model_path, target_device, precision)
 
-        target_module = getattr(vocoder, "model", vocoder)
-        target_module.load_state_dict(loaded, strict=False)
+        with set_default_torch_dtype(PRECISION_TO_TYPE[precision]):
+            vocoder = model_cls(config).to(target_device)
+        loaded = _merge_safetensors(_safetensors_in(model_path))
+        getattr(vocoder, "model", vocoder).load_state_dict(loaded, strict=False)
         return vocoder.eval()
 
 
@@ -1264,16 +1004,10 @@ class TransformerLoader(ComponentLoader):
         """Load the transformer based on the model path, and inference args."""
         config = get_diffusers_config(model=model_path)
         hf_config = deepcopy(config)
-        cls_name = config.pop("_class_name", None)
+        cls_name = _pop_class_name(config, fastvideo_args, "transformer")
         config.pop("_name_or_path", None)
         if cls_name is None:
-            # Some checkpoints' component config.json omits _class_name even
-            # though model_index.json declares it (see composed_pipeline_base
-            # .load_modules); fall back to that before giving up.
-            cls_name = getattr(fastvideo_args, "_model_index_class_names", {}).get("transformer")
-        if cls_name is None:
-            raise ValueError("Model config does not contain a _class_name attribute. "
-                             "Only diffusers format is supported.")
+            raise ValueError(_MISSING_CLASS_MSG)
 
         logger.info("transformer cls_name: %s", cls_name)
         if fastvideo_args.override_transformer_cls_name is not None:
@@ -1281,9 +1015,10 @@ class TransformerLoader(ComponentLoader):
             logger.info("Overriding transformer cls_name to %s", cls_name)
 
         fastvideo_args.model_paths["transformer"] = model_path
+        pipeline_config = fastvideo_args.pipeline_config
 
         # Config from Diffusers supersedes fastvideo's model config
-        dit_config = deepcopy(fastvideo_args.pipeline_config.dit_config)
+        dit_config = deepcopy(pipeline_config.dit_config)
         dit_config.update_model_arch(config)
         if getattr(fastvideo_args, "h3_vsa_fp4", None):
             from fastvideo.configs.models.dits.minimax_h3 import MiniMaxH3Config
@@ -1307,14 +1042,14 @@ class TransformerLoader(ComponentLoader):
         # without the flag and keeps both. The scope is exception-safe and
         # needs no env mutation or selector cache flush (the request is part
         # of the resolution cache key).
-        _qat_generator_only = hasattr(fastvideo_args, "_loading_teacher_critic_model")
-        if _qat_generator_only:
+        qat_generator_only = hasattr(fastvideo_args, "_loading_teacher_critic_model")
+        attention_context: Any = nullcontext()
+        if qat_generator_only:
             dit_config.quant_config = None
+            attention_context = _component_attention_backend_scope(None, component="transformer")
 
         model_cls, _ = ModelRegistry.resolve_model_cls(cls_name)
-
-        # Find all safetensors files
-        safetensors_list = glob.glob(os.path.join(str(model_path), "*.safetensors"))
+        safetensors_list = _safetensors_in(model_path)
         if not safetensors_list:
             raise ValueError(f"No safetensors files found in {model_path}")
         from fastvideo.layers.quantization.nvfp4_config import dense_transformer_safetensors
@@ -1323,43 +1058,29 @@ class TransformerLoader(ComponentLoader):
         # arch_config can infer architecture from weight keys (e.g. Flux2 layer counts)
         update_fn = getattr(dit_config.arch_config, "update_from_weight_keys", None)
         if callable(update_fn):
-            weight_keys = _collect_safetensors_keys(safetensors_list)
-            update_fn(weight_keys)
+            update_fn(_collect_safetensors_keys(safetensors_list))
 
         # Check if we should use custom initialization weights
         custom_weights_path = getattr(fastvideo_args, "init_weights_from_safetensors", None)
-        use_custom_weights = (custom_weights_path and os.path.exists(custom_weights_path)
-                              and not hasattr(fastvideo_args, "_loading_teacher_critic_model"))
-
-        if use_custom_weights:
+        if custom_weights_path and os.path.exists(custom_weights_path) and not qat_generator_only:
             if "transformer_2" in model_path:
                 custom_weights_path = getattr(fastvideo_args, "init_weights_from_safetensors_2", None)
-            assert custom_weights_path is not None, ("Custom initialization weights must be provided")
+            assert custom_weights_path is not None, "Custom initialization weights must be provided"
             if os.path.isdir(custom_weights_path):
-                safetensors_list = glob.glob(os.path.join(str(custom_weights_path), "*.safetensors"))
+                safetensors_list = _safetensors_in(custom_weights_path)
             else:
                 assert custom_weights_path.endswith(".safetensors"), (
                     "Custom initialization weights must be a safetensors file")
                 safetensors_list = [custom_weights_path]
+        logger.info("Loading model from %s safetensors files: %s", len(safetensors_list), safetensors_list)
 
-        logger.info(
-            "Loading model from %s safetensors files: %s",
-            len(safetensors_list),
-            safetensors_list,
-        )
-
-        default_dtype = PRECISION_TO_TYPE[fastvideo_args.pipeline_config.dit_precision]
-
-        # Load the model using FSDP loader
+        default_dtype = PRECISION_TO_TYPE[pipeline_config.dit_precision]
         logger.info("Loading model from %s, default_dtype: %s", cls_name, default_dtype)
         assert fastvideo_args.hsdp_shard_dim is not None
         # Cosmos2.5 checkpoints can include extra entries not present in the
         # instantiated model (e.g. pos_embedder ranges / *_extra_state). Load
         # non-strictly for Cosmos2.5 only; keep upstream strict behavior for others.
-        strict_load = not (cls_name.startswith("Cosmos25") or cls_name == "Cosmos25Transformer3DModel"
-                           or getattr(fastvideo_args.pipeline_config, "prefix", "") == "Cosmos25")
-        attention_context = (_component_attention_backend_scope(None, component="transformer")
-                             if _qat_generator_only else nullcontext())
+        strict_load = not (cls_name.startswith("Cosmos25") or getattr(pipeline_config, "prefix", "") == "Cosmos25")
         # MiniMax-H3 encoder split: the DiT only exists on the denoise ranks, so
         # FSDP has to shard over them instead of over the world group.
         device_mesh = None
@@ -1379,17 +1100,17 @@ class TransformerLoader(ComponentLoader):
                         os.environ.get("RANK", "0"),
                         resolved.name if resolved else "automatic selection",
                         local_main_process_only=False)
+            unsharded_inference = fastvideo_args.inference_mode and not fastvideo_args.use_fsdp_inference
             # Layerwise offload keeps every block's weights in pinned host memory, so load them on the CPU and
             # attach the hooks before anything moves to the GPU; loading on the GPU first would need the whole
             # DiT resident once, which is exactly what offload exists to avoid on small cards.
             packed_kandinsky6 = (cls_name == "Kandinsky6Transformer3DModel"
                                  and getattr(dit_config.quant_config, "layer_profile", None) == "kandinsky6")
-            layerwise_load = ((cls_name.startswith("MiniMaxH3") or packed_kandinsky6)
-                              and fastvideo_args.inference_mode and fastvideo_args.dit_layerwise_offload
-                              and not fastvideo_args.use_fsdp_inference)
+            layerwise_load = ((cls_name.startswith("MiniMaxH3") or packed_kandinsky6) and unsharded_inference
+                              and fastvideo_args.dit_layerwise_offload)
             # The AdaLN host cache also needs the projection weights to stay off the device from the start.
             adaln_table = envs.FASTVIDEO_H3_ADALN_TABLE.get() or None
-            adaln_host_cache = (fastvideo_args.inference_mode and not fastvideo_args.use_fsdp_inference
+            adaln_host_cache = (unsharded_inference
                                 and (envs.FASTVIDEO_H3_ADALN_CACHE.get() or adaln_table is not None))
             from fastvideo.platforms import current_platform
             adaln_resident_cache = (adaln_host_cache and adaln_table is None
@@ -1434,8 +1155,7 @@ class TransformerLoader(ComponentLoader):
                 pre_fsdp_transform=getattr(fastvideo_args, "_pre_fsdp_transform", None),
             )
 
-        total_params = sum(p.numel() for p in model.parameters())
-        logger.info("Loaded model with %.2fB parameters", total_params / 1e9)
+        logger.info("Loaded model with %.2fB parameters", sum(p.numel() for p in model.parameters()) / 1e9)
 
         first_name, first_parameter = next(model.named_parameters())
         dtype_selector = getattr(model, "_get_parameter_dtype", None)
@@ -1454,8 +1174,7 @@ class TransformerLoader(ComponentLoader):
 
         if fastvideo_args.inference_mode and fastvideo_args.dit_layerwise_offload:
             # Check if model has nn.ModuleList for layerwise offload compatibility
-            has_module_list = any(isinstance(m, nn.ModuleList) for m in model.children())
-            if has_module_list:
+            if any(isinstance(m, nn.ModuleList) for m in model.children()):
                 enable_layerwise_offload(model)
                 # Blocks now hold placeholders; the remaining (non-block) weights and buffers belong on the GPU.
                 model = model.to(get_local_torch_device())
@@ -1465,6 +1184,7 @@ class TransformerLoader(ComponentLoader):
                     "nn.ModuleList structure. Skipping layerwise offload.", cls_name)
                 if layerwise_load:
                     model = model.to(get_local_torch_device())
+
         # FASTVIDEO_H3_SPLICE_TRANSFORMER=<transformer dir>: a second checkpoint of the same architecture
         # runs denoising steps FASTVIDEO_H3_SPLICE_FROM_STEP (default 4) onward.
         # Only the primary ``transformer`` component splices; the spliced load itself never does.
@@ -1488,27 +1208,23 @@ class SchedulerLoader(ComponentLoader):
     def load(self, model_path: str, fastvideo_args: FastVideoArgs):
         """Load the scheduler based on the model path, and inference args."""
         config = get_diffusers_config(model=model_path)
-
-        class_name = config.pop("_class_name", None)
-        if class_name is None:
-            class_name = getattr(fastvideo_args, "_model_index_class_names", {}).get("scheduler")
-        assert class_name is not None, (
-            "Model config does not contain a _class_name attribute. Only diffusers format is supported.")
-
+        class_name = _pop_class_name(config, fastvideo_args, "scheduler")
+        assert class_name is not None, _MISSING_CLASS_MSG
         scheduler_cls, _ = ModelRegistry.resolve_model_cls(class_name)
 
+        pipeline_config = fastvideo_args.pipeline_config
         if getattr(scheduler_cls, "is_piflow", False):
             overrides = {
                 name: value
                 for name in ("eps", "final_step_size_scale", "num_policy_substeps")
-                if (value := getattr(fastvideo_args.pipeline_config, "piflow_" + name, None)) is not None
+                if (value := getattr(pipeline_config, "piflow_" + name, None)) is not None
             }
             # Retain the checkpoint shift, not the base K6 pipeline default.
             return scheduler_cls.from_config(config, **overrides)
 
         scheduler = scheduler_cls(**config)
-        if fastvideo_args.pipeline_config.flow_shift is not None:
-            scheduler.set_shift(fastvideo_args.pipeline_config.flow_shift)
+        if pipeline_config.flow_shift is not None:
+            scheduler.set_shift(pipeline_config.flow_shift)
         return scheduler
 
 
@@ -1516,11 +1232,6 @@ class ConditionerLoader(ComponentLoader):
     """Loader for multi-conditioner components (e.g. Stable Audio's
     `StableAudioMultiConditioner`, which bundles T5 + NumberConditioners
     and is neither a pure text encoder nor a Diffusers-shaped module).
-    Reads `<subfolder>/config.json` to resolve the class via
-    `ModelRegistry`, instantiates with no args (the class pulls its own
-    defaults from its FastVideo config), then loads
-    `diffusion_pytorch_model.safetensors` non-strictly so externally
-    fetched sub-encoders (T5) don't trip the missing-key check.
     """
 
     def load(self, model_path: str, fastvideo_args: FastVideoArgs):
@@ -1536,32 +1247,29 @@ class ConditionerLoader(ComponentLoader):
         precision = getattr(fastvideo_args.pipeline_config, "precision", "fp16")
         target_dtype = PRECISION_TO_TYPE.get(precision, torch.float16)
 
-        # Without this merge the model falls back to its dataclass
-        # defaults (e.g. SA-1.0's 3-conditioner spec — wrong for SA-small).
-        from dataclasses import fields as _fields
-        from fastvideo.configs.models.encoders import (
-            StableAudioConditionerConfig, )
+        model_args = ()
         if model_cls.__name__ == "StableAudioMultiConditioner":
+            # Without this merge the model falls back to its dataclass
+            # defaults (e.g. SA-1.0's 3-conditioner spec — wrong for SA-small).
+            from fastvideo.configs.models.encoders import StableAudioConditionerConfig
+
             cond_config = StableAudioConditionerConfig()
             # `update_model_arch` is strict (raises on unknown keys); the
             # converter writes a few non-arch keys (`_class_name`,
             # `_diffusers_version`, `_name_or_path`) that must be filtered
             # out first.
-            valid = {f.name for f in _fields(cond_config.arch_config)}
+            valid = {f.name for f in dataclasses.fields(cond_config.arch_config)}
             cond_config.update_model_arch({k: v for k, v in config.items() if k in valid})
-            with set_default_torch_dtype(target_dtype):
-                model = model_cls(cond_config)
-        else:
-            with set_default_torch_dtype(target_dtype):
-                model = model_cls()
+            model_args = (cond_config, )
+        with set_default_torch_dtype(target_dtype):
+            model = model_cls(*model_args)
 
         weights = os.path.join(str(model_path), "diffusion_pytorch_model.safetensors")
         if not os.path.isfile(weights):
             raise FileNotFoundError(f"Conditioner weights not found: {weights}")
-        state = safetensors_load_file(weights)
         # Non-strict: T5 weights live outside this checkpoint (fetched in
         # the conditioner's `__init__` from the standard HF repo).
-        model.load_state_dict(state, strict=False)
+        model.load_state_dict(safetensors_load_file(weights), strict=False)
         return model.to(device=target_device, dtype=target_dtype).eval()
 
 
@@ -1574,20 +1282,16 @@ class UpsamplerLoader(ComponentLoader):
         # Some bundles (e.g. Kandinsky6 SR's latent_upscaler) declare the class only in model_index.json, whose
         # entries are keyed by the component directory name.
         component_name = os.path.basename(os.path.normpath(str(model_path)))
-        class_name = (config_dict.pop("_class_name", None)
-                      or getattr(fastvideo_args, "_model_index_class_names", {}).get(component_name))
-
+        class_name = config_dict.pop("_class_name", None) or _index_class_name(fastvideo_args, component_name)
         if class_name is None:
-            raise ValueError("Model config does not contain a _class_name attribute. "
-                             "Only diffusers format is supported.")
+            raise ValueError(_MISSING_CLASS_MSG)
 
         # The base PipelineConfig declares ``upsampler_config`` as a
         # single ``UpsamplerConfig`` instance, but Hunyuan15 narrows it
         # to a tuple of two configs (one per SR target). We only treat
-        # the attribute as a multi-config when it actually is one;
-        # otherwise the LTX-2 branch below handles the single-class
-        # path that takes the diffusers config dict directly.
-        upsampler_config_attr = getattr(fastvideo_args.pipeline_config, "upsampler_config", None)
+        # the attribute as a multi-config when it actually is one.
+        pipeline_config = fastvideo_args.pipeline_config
+        upsampler_config_attr = getattr(pipeline_config, "upsampler_config", None)
         single_config = False
         if isinstance(upsampler_config_attr, list | tuple):
             try:
@@ -1612,37 +1316,22 @@ class UpsamplerLoader(ComponentLoader):
                                  f"upsampler config for class {class_name}")
 
         model_cls, _ = ModelRegistry.resolve_model_cls(class_name)
-        upsampler_precision = getattr(fastvideo_args.pipeline_config, "upsampler_precision", "bf16")
+        precision = getattr(pipeline_config, "upsampler_precision", "bf16")
         # Build directly in the target precision: large upsamplers (the Kandinsky6 SR bank has 3.7B parameters)
         # would otherwise be materialised and initialised in fp32 first.
-        with (set_default_torch_dtype(PRECISION_TO_TYPE[upsampler_precision]) if single_config else nullcontext()):
+        with set_default_torch_dtype(PRECISION_TO_TYPE[precision]) if single_config else nullcontext():
             model = model_cls(upsampler_cfg)
+        model = model.to(get_local_torch_device(), dtype=PRECISION_TO_TYPE[precision])
 
-        target_device = get_local_torch_device()
-        model = model.to(target_device, dtype=PRECISION_TO_TYPE[upsampler_precision])
-
-        safetensors_list = glob.glob(os.path.join(str(model_path), "*.safetensors"))
-        if not safetensors_list:
-            raise ValueError(f"No safetensors files found in {model_path}")
-
-        if len(safetensors_list) == 1:
-            loaded = safetensors_load_file(safetensors_list[0])
-        else:
-            loaded = {}
-            for sf_file in safetensors_list:
-                loaded.update(safetensors_load_file(sf_file))
-
+        loaded = _merge_safetensors(_safetensors_in(model_path), required_in=model_path)
         # The LTX-2 latent upsampler wrapper exposes the actual conv
         # stack at ``self.model``; checkpoint state_dicts may be saved
         # without the ``model.`` prefix when the inner module was
-        # serialised directly. Strip / forward as needed so both layouts
-        # load cleanly.
-        target_module = getattr(model, "model", model)
+        # serialised directly. Strip it when every key has it so both
+        # layouts load cleanly.
         if loaded and all(k.startswith("model.") for k in loaded):
-            stripped = {k[len("model."):]: v for k, v in loaded.items()}
-            target_module.load_state_dict(stripped, strict=True)
-        else:
-            target_module.load_state_dict(loaded, strict=True)
+            loaded = {k[len("model."):]: v for k, v in loaded.items()}
+        getattr(model, "model", model).load_state_dict(loaded, strict=True)
 
         if single_config:
             model.requires_grad_(False)
@@ -1658,11 +1347,7 @@ class GenericComponentLoader(ComponentLoader):
 
     def load(self, model_path: str, fastvideo_args: FastVideoArgs):
         """Load a generic component based on the model path, and inference args."""
-        logger.warning(
-            "Using generic loader for %s with library %s",
-            model_path,
-            self.library,
-        )
+        logger.warning("Using generic loader for %s with library %s", model_path, self.library)
 
         if self.library == "transformers":
             from transformers import AutoModel
@@ -1672,27 +1357,18 @@ class GenericComponentLoader(ComponentLoader):
                 trust_remote_code=fastvideo_args.trust_remote_code,
                 revision=fastvideo_args.revision,
             )
-            logger.info(
-                "Loaded generic transformers model: %s",
-                model.__class__.__name__,
-            )
+            logger.info("Loaded generic transformers model: %s", model.__class__.__name__)
             return model
-        elif self.library == "diffusers":
+        if self.library == "diffusers":
             logger.warning("Generic loading for diffusers components is not fully implemented")
-
-            model_config = get_diffusers_config(model=model_path)
-            logger.info("Diffusers Model config: %s", model_config)
+            logger.info("Diffusers Model config: %s", get_diffusers_config(model=model_path))
             # This is a placeholder - in a real implementation, you'd need to handle this properly
             return None
-        else:
-            raise ValueError(f"Unsupported library: {self.library}")
+        raise ValueError(f"Unsupported library: {self.library}")
 
 
 class PipelineComponentLoader:
-    """
-    Utility class for loading pipeline components.
-    This replaces the chain of if-else statements in load_pipeline_module.
-    """
+    """Utility class for loading pipeline components."""
 
     @staticmethod
     def load_module(
@@ -1701,27 +1377,9 @@ class PipelineComponentLoader:
         transformers_or_diffusers: str,
         fastvideo_args: FastVideoArgs,
     ):
-        """
-        Load a pipeline module.
-
-        Args:
-            module_name: Name of the module (e.g., "vae", "text_encoder", "transformer", "scheduler")
-            component_model_path: Path to the component model
-            transformers_or_diffusers: Whether the module is from transformers or diffusers
-            pipeline_args: Inference arguments
-
-        Returns:
-            The loaded module
-        """
-        logger.info(
-            "Loading %s using %s from %s",
-            module_name,
-            transformers_or_diffusers,
-            component_model_path,
-        )
-
+        """Load one pipeline module; ``transformers_or_diffusers`` is the library its model index declares."""
+        logger.info("Loading %s using %s from %s", module_name, transformers_or_diffusers, component_model_path)
         module_name = module_name.rsplit("/", 1)[-1]
-        # Get the appropriate loader for this module type
         loader = ComponentLoader.for_module_type(module_name, transformers_or_diffusers)
 
         # Resolve this component's attention backend ONCE, here, from the
@@ -1734,12 +1392,11 @@ class PipelineComponentLoader:
         # function doing it after the fact, because a loader may narrow it for
         # one component: the DMD teacher/critic transformers build dense inside
         # a nested scope (see `record_resolved_attention_backend`).
-        if _active_component_attention_backend_scope() is not None:
-            attention_context = nullcontext()
-        else:
+        attention_context: Any = nullcontext()
+        if _active_component_attention_backend_scope() is None:
             resolved = coerce_attn_backend(getattr(fastvideo_args, "attention_backend", None))
-            attention_context = (_component_attention_backend_scope(resolved, component=module_name)
-                                 if resolved is not None else nullcontext())
+            if resolved is not None:
+                attention_context = _component_attention_backend_scope(resolved, component=module_name)
 
         with attention_context:
             return loader.load(component_model_path, fastvideo_args)

@@ -80,6 +80,7 @@ def _quantize_rowwise(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 class FP8QuantizeMethod(QuantizeMethodBase):
+
     def __init__(self, granularity: str = "tensor"):
         super().__init__()
         self.granularity = granularity
@@ -159,6 +160,7 @@ class FP8QuantizeMethod(QuantizeMethodBase):
 
 
 class FP8Config(QuantizationConfig):
+
     def __init__(self, granularity: str = "tensor"):
         super().__init__()
         if granularity not in ("tensor", "channel"):

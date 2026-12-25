@@ -12,6 +12,7 @@ from fastvideo.platforms.interface import CpuArchEnum
 
 
 class CpuCommunicator(DeviceCommunicatorBase):
+
     def __init__(
         self,
         cpu_group: ProcessGroup,
@@ -24,11 +25,8 @@ class CpuCommunicator(DeviceCommunicatorBase):
 
         from fastvideo.platforms import current_platform
 
-        if (
-            current_platform.get_cpu_architecture() == CpuArchEnum.X86
-            and hasattr(torch.ops._C, "init_shm_manager")
-            and unique_name.startswith("tp")
-        ):
+        if (current_platform.get_cpu_architecture() == CpuArchEnum.X86 and hasattr(torch.ops._C, "init_shm_manager")
+                and unique_name.startswith("tp")):
             self.dist_module = _CPUSHMDistributed(self)  # type: ignore[assignment]
 
     def all_reduce(self, input_: torch.Tensor, op: dist.ReduceOp | None = ReduceOp.SUM) -> torch.Tensor:
@@ -49,11 +47,12 @@ class CpuCommunicator(DeviceCommunicatorBase):
         shape = input_.size()
         gathered = torch.empty((shape[0] * self.world_size, *shape[1:]), dtype=input_.dtype, device=input_.device)
         self.dist_module.all_gather_into_tensor(gathered, input_, group=self.device_group)
-        target_shape = (*shape[:axis], self.world_size * shape[axis], *shape[axis + 1 :])
+        target_shape = (*shape[:axis], self.world_size * shape[axis], *shape[axis + 1:])
         return gathered.reshape((self.world_size, *shape)).movedim(0, axis).reshape(target_shape)
 
 
 class _CPUSHMDistributed:
+
     def __init__(self, communicator: CpuCommunicator):
         self.communicator = communicator
         ranks_tag = "-".join(str(r) for r in communicator.ranks)

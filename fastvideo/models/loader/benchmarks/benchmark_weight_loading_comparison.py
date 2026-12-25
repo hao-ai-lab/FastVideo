@@ -32,98 +32,75 @@ from fastvideo.distributed.parallel_state import (
     get_node_group,
     maybe_init_distributed_environment_and_model_parallel,
 )
-from fastvideo.models.loader.weight_utils import (
-    SAFETENSORS_TO_TORCH_DTYPE,
-    resolve_safetensors_files,
-)
+from fastvideo.models.loader.weight_utils import SAFETENSORS_TO_TORCH_DTYPE, resolve_safetensors_files
 
 
 def load_independent(files: list[str], device: str):
     """Before-PR behavior: every rank reads every tensor from disk to GPU."""
-    for st_file in files:
-        with safe_open(st_file, framework="pt", device=device) as f:
-            for name in f.keys():  # noqa: SIM118
-                param = f.get_tensor(name)
-                yield name, param
+    for path in files:
+        with safe_open(path, framework="pt", device=device) as handle:
+            for key in handle.keys():  # noqa: SIM118
+                yield key, handle.get_tensor(key)
 
 
 def load_broadcast(files: list[str], device: str, node_group, async_op: bool = False):
     """After-PR behavior: rank 0 reads from disk, broadcasts to other ranks."""
     # The broadcast source is node-group rank 0, which is not always on CUDA device 0.
-    is_leader = node_group.rank_in_group == 0
-    handles = []
-    for st_file in files:
-        with safe_open(st_file, framework="pt", device=device) as f:
-            for name in f.keys():  # noqa: SIM118
-                if is_leader:
-                    param = f.get_tensor(name)
+    leader = node_group.rank_in_group == 0
+    use_bcast = node_group.world_size > 1
+    group = node_group.device_group if use_bcast else None
+    src_rank = dist.get_global_rank(group, 0) if use_bcast else 0
+    pending = []
+    for path in files:
+        with safe_open(path, framework="pt", device=device) as handle:
+            for key in handle.keys():  # noqa: SIM118
+                if leader:
+                    tensor = handle.get_tensor(key)
                 else:
-                    sl = f.get_slice(name)
-                    shape = sl.get_shape()
-                    dtype = SAFETENSORS_TO_TORCH_DTYPE[sl.get_dtype()]
-                    param = torch.empty(shape, device=device, dtype=dtype)
-                if node_group.world_size > 1:
-                    group = node_group.device_group
+                    meta = handle.get_slice(key)
+                    dtype = SAFETENSORS_TO_TORCH_DTYPE[meta.get_dtype()]
+                    tensor = torch.empty(meta.get_shape(), device=device, dtype=dtype)
+                if use_bcast:
+                    work = dist.broadcast(tensor, src=src_rank, async_op=async_op, group=group)
                     if async_op:
-                        handle = dist.broadcast(
-                            param,
-                            src=dist.get_global_rank(group, 0),
-                            async_op=True,
-                            group=group,
-                        )
-                        handles.append(handle)
-                    else:
-                        dist.broadcast(
-                            param,
-                            src=dist.get_global_rank(group, 0),
-                            group=group,
-                        )
-                yield name, param
-        if async_op:
-            for handle in handles:
-                handle.wait()
-            handles.clear()
+                        pending.append(work)
+                yield key, tensor
+        for work in pending:
+            work.wait()
+        pending.clear()
 
 
 def run_benchmark(label, loader_fn, files, warmup, repeats):
     rank = dist.get_rank()
-
-    # Count tensors/bytes on first pass
-    total_params = 0
-    total_bytes = 0
-    for name, tensor in loader_fn(files):
-        total_params += 1
-        total_bytes += tensor.nelement() * tensor.element_size()
+    n_tensors, n_bytes = 0, 0
+    for _, tensor in loader_fn(files):
+        n_tensors += 1
+        n_bytes += tensor.nelement() * tensor.element_size()
     dist.barrier()
 
-    # Warmup
     for _ in range(warmup):
         for _ in loader_fn(files):
             pass
         dist.barrier()
 
-    # Timed runs
-    times = []
+    durations: list[float] = []
     for _ in range(repeats):
         dist.barrier()
         torch.cuda.synchronize()
-        t0 = time.perf_counter()
+        start = time.perf_counter()
         for _ in loader_fn(files):
             pass
         torch.cuda.synchronize()
         dist.barrier()
-        times.append(time.perf_counter() - t0)
+        durations.append(time.perf_counter() - start)
 
-    if rank == 0:
-        avg = sum(times) / len(times)
-        best = min(times)
-        throughput = total_bytes / avg / 1e9
-        print(f"  {label:30s}  "
-              f"avg {avg:.3f}s  best {best:.3f}s  "
-              f"throughput {throughput:.2f} GB/s  "
-              f"({total_params} tensors, {total_bytes/1e9:.2f} GB)")
-        return avg, best, throughput, total_bytes
-    return None, None, None, None
+    if rank != 0:
+        return None, None, None, None
+    mean_s, min_s = sum(durations) / len(durations), min(durations)
+    gb_per_s = n_bytes / mean_s / 1e9
+    print(f"  {label:30s}  avg {mean_s:.3f}s  best {min_s:.3f}s  throughput {gb_per_s:.2f} GB/s  "
+          f"({n_tensors} tensors, {n_bytes / 1e9:.2f} GB)")
+    return mean_s, min_s, gb_per_s, n_bytes
 
 
 def main():
@@ -134,72 +111,38 @@ def main():
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
 
-    load_path = args.model_path
-    if args.subfolder:
-        load_path = os.path.join(load_path, args.subfolder)
-
-    files = resolve_safetensors_files(load_path)
+    target_dir = os.path.join(args.model_path, args.subfolder) if args.subfolder else args.model_path
+    files = resolve_safetensors_files(target_dir)
 
     maybe_init_distributed_environment_and_model_parallel(1, 1)
-    rank = dist.get_rank()
-    world_size = dist.get_world_size()
-    node_group = get_node_group()
-    local_rank = node_group.local_rank
-    device = f"cuda:{local_rank}"
+    rank, world_size, node_group = dist.get_rank(), dist.get_world_size(), get_node_group()
+    device = f"cuda:{node_group.local_rank}"
 
     if rank == 0:
-        print(f"\n{'='*72}")
-        print(f"Weight Loading Benchmark: {load_path}")
+        print(f"\n{'=' * 72}\nWeight Loading Benchmark: {target_dir}")
         print(f"GPUs: {world_size}  |  safetensors files: {len(files)}  "
-              f"|  warmup: {args.warmup}  |  repeats: {args.repeats}")
-        print(f"{'='*72}")
+              f"|  warmup: {args.warmup}  |  repeats: {args.repeats}\n{'=' * 72}")
 
-    # --- Before PR: every rank reads independently ---
-    before_avg, before_best, before_tp, total_bytes = run_benchmark(
-        "before (independent read)",
-        lambda f: load_independent(f, device),
-        files,
-        args.warmup,
-        args.repeats,
+    cases = (
+        ("before (independent read)", lambda f: load_independent(f, device)),
+        ("after  (sync broadcast)", lambda f: load_broadcast(f, device, node_group, async_op=False)),
+        ("after  (async broadcast)", lambda f: load_broadcast(f, device, node_group, async_op=True)),
     )
-
-    # Clear GPU memory between benchmarks
-    torch.cuda.empty_cache()
-    dist.barrier()
-
-    # --- After PR: rank 0 reads, sync broadcasts ---
-    after_sync_avg, after_sync_best, after_sync_tp, _ = run_benchmark(
-        "after  (sync broadcast)",
-        lambda f: load_broadcast(f, device, node_group, async_op=False),
-        files,
-        args.warmup,
-        args.repeats,
-    )
-
-    # Clear GPU memory between benchmarks
-    torch.cuda.empty_cache()
-    dist.barrier()
-
-    # --- After PR: rank 0 reads, async broadcasts ---
-    after_async_avg, after_async_best, after_async_tp, _ = run_benchmark(
-        "after  (async broadcast)",
-        lambda f: load_broadcast(f, device, node_group, async_op=True),
-        files,
-        args.warmup,
-        args.repeats,
-    )
+    avgs: list[float | None] = []
+    for idx, (label, fn) in enumerate(cases):
+        if idx > 0:
+            # Clear GPU memory between benchmarks
+            torch.cuda.empty_cache()
+            dist.barrier()
+        avgs.append(run_benchmark(label, fn, files, args.warmup, args.repeats)[0])
 
     if rank == 0:
-        print(f"{'─'*72}")
-        if before_avg and after_sync_avg:
-            sync_speedup = before_avg / after_sync_avg
-            print(f"  sync  speedup: {sync_speedup:.2f}x  "
-                  f"(saved {before_avg - after_sync_avg:.3f}s)")
-        if before_avg and after_async_avg:
-            async_speedup = before_avg / after_async_avg
-            print(f"  async speedup: {async_speedup:.2f}x  "
-                  f"(saved {before_avg - after_async_avg:.3f}s)")
-        print(f"{'='*72}\n")
+        baseline, sync_avg, async_avg = avgs
+        print(f"{'─' * 72}")
+        for tag, cand in (("sync ", sync_avg), ("async", async_avg)):
+            if baseline and cand:
+                print(f"  {tag} speedup: {baseline / cand:.2f}x  (saved {baseline - cand:.3f}s)")
+        print(f"{'=' * 72}\n")
 
     cleanup_dist_env_and_memory()
 

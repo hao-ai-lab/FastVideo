@@ -57,37 +57,22 @@ CASES = ("first_frame", "first_last_frame", "storyboard", "continue_scene", "con
 RESOLUTIONS = ("480p", "768p")
 BUCKET_FRAMES = re.compile(r"bucket=\d+x\d+-(\d+)f")
 ROW_COLUMNS = [
-    "id",
-    "vae_latent_shape",
-    "audio_latent_shape",
-    "text_embedding_bytes",
-    "text_embedding_shape",
-    "text_token_tags_bytes",
-    "text_token_tags_shape",
-    "reference_video_latent_rows_bytes",
-    "reference_video_latent_rows_shape",
-    "reference_audio_latent_rows_bytes",
-    "reference_audio_latent_rows_shape",
-    "reference_media_types",
-    "reference_has_audio",
-    "reference_num_latent_frames",
-    "reference_latent_heights",
-    "reference_latent_widths",
-    "reference_num_audio_latents",
-    "width",
-    "height",
-    "num_frames",
+    "id", "vae_latent_shape", "audio_latent_shape", "text_embedding_bytes", "text_embedding_shape",
+    "text_token_tags_bytes", "text_token_tags_shape", "reference_video_latent_rows_bytes",
+    "reference_video_latent_rows_shape", "reference_audio_latent_rows_bytes", "reference_audio_latent_rows_shape",
+    "reference_media_types", "reference_has_audio", "reference_num_latent_frames", "reference_latent_heights",
+    "reference_latent_widths", "reference_num_audio_latents", "width", "height", "num_frames",
 ]
+Row = dict[str, Any]
 
 
-# --------------------------------------------------------------------------- plan
 def clip_seed(base_seed: int, clip_id: str) -> int:
     digest = hashlib.sha256(f"{base_seed}:{clip_id}".encode()).digest()
     return int.from_bytes(digest[:4], "little") & 0x7FFFFFFF
 
 
-def load_manifest(path: str, cases: list[str], max_frames: int) -> dict[tuple[str, str], list[dict[str, Any]]]:
-    groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+def load_manifest(path: str, cases: list[str], max_frames: int) -> dict[tuple[str, str], list[Row]]:
+    groups: dict[tuple[str, str], list[Row]] = defaultdict(list)
     with open(path) as handle:
         for line in handle:
             entry = json.loads(line)
@@ -100,10 +85,8 @@ def load_manifest(path: str, cases: list[str], max_frames: int) -> dict[tuple[st
     return groups
 
 
-def select_clips(groups: dict[tuple[str, str], list[dict[str, Any]]],
-                 seed: int,
-                 per_group: int,
-                 exclude_sources: frozenset[str] = frozenset()) -> list[dict[str, Any]]:
+def select_clips(groups: dict[tuple[str, str], list[Row]], seed: int, per_group: int,
+                 exclude_sources: frozenset[str] = frozenset()) -> list[Row]:
     """Per group: seeded shuffle, drop excluded source clips, take ``per_group``; interleave the groups."""
     picked = []
     for key in sorted(groups):
@@ -119,24 +102,20 @@ def select_clips(groups: dict[tuple[str, str], list[dict[str, Any]]],
                 source_id = entry["id"].split(":", 1)[-1]
                 clip_id = f"omniref-{entry['case']}-{source_id}-{entry['resolution']}"
                 plan.append({
-                    "id": clip_id,
-                    "source": source_id,
-                    "case": entry["case"],
-                    "resolution": entry["resolution"],
-                    "parquet": entry["parquet"],
-                    "seed": clip_seed(seed, clip_id)
+                    "id": clip_id, "source": source_id, "case": entry["case"], "resolution": entry["resolution"],
+                    "parquet": entry["parquet"], "seed": clip_seed(seed, clip_id)
                 })
     return plan
 
 
-def clip_plan(args: argparse.Namespace) -> list[dict[str, Any]]:
+def clip_plan(args: argparse.Namespace) -> list[Row]:
     """The full deterministic plan; shard ``s`` takes every ``num_shards``-th entry from ``s``."""
     groups = load_manifest(args.manifest, args.cases, args.max_frames)
-    if args.eval_dir is None:
-        return select_clips(groups, args.seed, args.per_group)[args.shard::args.num_shards]
-    # A held-out set: no source clip (at either resolution) of the main plan.
-    main_plan = select_clips(groups, args.exclude_seed, args.exclude_per_group)
-    excluded = frozenset(clip["source"] for clip in main_plan)
+    excluded: frozenset[str] = frozenset()
+    if args.eval_dir is not None:
+        # A held-out set: no source clip (at either resolution) of the main plan.
+        main_plan = select_clips(groups, args.exclude_seed, args.exclude_per_group)
+        excluded = frozenset(clip["source"] for clip in main_plan)
     return select_clips(groups, args.seed, args.per_group, excluded)[args.shard::args.num_shards]
 
 
@@ -149,7 +128,7 @@ def existing_ids(data_dir: Path) -> set[str]:
     return done
 
 
-def write_part(data_dir: Path, shard: int, rows: list[dict[str, Any]]) -> Path:
+def write_part(data_dir: Path, shard: int, rows: list[Row]) -> Path:
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -160,8 +139,7 @@ def write_part(data_dir: Path, shard: int, rows: list[dict[str, Any]]) -> Path:
     return path
 
 
-# --------------------------------------------------------------------------- rows
-def _tensor(row: dict[str, Any], name: str) -> torch.Tensor:
+def _tensor(row: Row, name: str) -> torch.Tensor:
     shape = [int(value) for value in row[f"{name}_shape"]]
     array = np.frombuffer(row[f"{name}_bytes"], dtype=np.float32)
     if array.size != int(np.prod(shape, dtype=np.int64)):
@@ -169,7 +147,7 @@ def _tensor(row: dict[str, Any], name: str) -> torch.Tensor:
     return torch.from_numpy(array.reshape(shape).copy())
 
 
-def read_row(parquet: str) -> dict[str, Any]:
+def read_row(parquet: str) -> Row:
     import pyarrow.parquet as pq
 
     rows = pq.read_table(parquet, columns=ROW_COLUMNS).to_pylist()
@@ -178,23 +156,18 @@ def read_row(parquet: str) -> dict[str, Any]:
     return rows[0]
 
 
-def prepared_references(row: dict[str, Any]) -> list[Any]:
+def prepared_references(row: Row) -> list[Any]:
     from fastvideo.pipelines.basic.minimax_h3.reference import MiniMaxH3PreparedReference
 
     fields = ("reference_media_types", "reference_has_audio", "reference_num_latent_frames",
               "reference_latent_heights", "reference_latent_widths", "reference_num_audio_latents")
     return [
-        MiniMaxH3PreparedReference(media_type=media_type,
-                                   has_audio=bool(has_audio),
-                                   num_latent_frames=int(frames),
-                                   latent_height=int(height),
-                                   latent_width=int(width),
-                                   num_audio_latents=int(audio))
+        MiniMaxH3PreparedReference(media_type=media_type, has_audio=bool(has_audio), num_latent_frames=int(frames),
+                                   latent_height=int(height), latent_width=int(width), num_audio_latents=int(audio))
         for media_type, has_audio, frames, height, width, audio in zip(*(row[name] for name in fields), strict=True)
     ]
 
 
-# --------------------------------------------------------------------------- generation
 class OmniRefLatentGenerator:
     """Single-rank (or SPMD) pipeline driver that injects precomputed Ref2VA conditioning."""
 
@@ -204,29 +177,19 @@ class OmniRefLatentGenerator:
                                    PipelineSelection)
 
         world_size = int(os.environ.setdefault("WORLD_SIZE", "1"))
-        os.environ.setdefault("RANK", "0")
-        os.environ.setdefault("LOCAL_RANK", "0")
-        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-        os.environ.setdefault("MASTER_PORT", str(args.master_port))
+        for name, value in (("RANK", "0"), ("LOCAL_RANK", "0"), ("MASTER_ADDR", "127.0.0.1"),
+                            ("MASTER_PORT", str(args.master_port))):
+            os.environ.setdefault(name, value)
         config = GeneratorConfig(
             model_path=args.model_path,
             engine=EngineConfig(
-                num_gpus=world_size,
-                execution_backend="external_launcher",
-                use_fsdp_inference=world_size > 1,
+                num_gpus=world_size, execution_backend="external_launcher", use_fsdp_inference=world_size > 1,
                 parallelism=ParallelismConfig(tp_size=1, sp_size=world_size),
-                offload=OffloadConfig(dit=False,
-                                      dit_layerwise=False,
-                                      text_encoder=True,
-                                      vae=True,
-                                      pin_cpu_memory=False,
-                                      lazy_module_load=True),
-            ),
+                offload=OffloadConfig(dit=False, dit_layerwise=False, text_encoder=True, vae=True,
+                                      pin_cpu_memory=False, lazy_module_load=True)),
             pipeline=PipelineSelection(
                 workload_type="i2v",
-                components=ComponentConfig(override_pipeline_cls_name="MiniMaxH3Ref2VAModularPipeline"),
-            ),
-        )
+                components=ComponentConfig(override_pipeline_cls_name="MiniMaxH3Ref2VAModularPipeline")))
         self.generator = VideoGenerator.from_config(config)
         worker = self.generator.executor.worker.worker
         self.pipeline = worker.pipeline
@@ -237,7 +200,7 @@ class OmniRefLatentGenerator:
         self.denoise = self.pipeline._stage_name_mapping["denoising_stage"]
         self.scheduler = self.pipeline.get_module("scheduler")
 
-    def _geometry(self, row: dict[str, Any]) -> tuple[int, int, int, int]:
+    def _geometry(self, row: Row) -> tuple[int, int, int, int]:
         from fastvideo.pipelines.basic.minimax_h3.packing import audio_latent_num_frames, video_latent_num_frames
 
         arch = self.fastvideo_args.pipeline_config.vae_config.arch_config
@@ -252,15 +215,14 @@ class OmniRefLatentGenerator:
             raise ValueError(f"{num_audio} audio latents disagree with the row's {row['audio_latent_shape']}")
         return (*geometry, num_audio)
 
-    def _batch(self, row: dict[str, Any], seed: int) -> Any:
+    def _batch(self, row: Row, seed: int) -> Any:
         """The ForwardBatch ``MiniMaxH3LatentPreparationStage`` would hand to denoising."""
         from diffusers.utils.torch_utils import randn_tensor
 
         from fastvideo.distributed import get_local_torch_device
-        from fastvideo.pipelines.basic.minimax_h3.packing import (MINIMAX_H3_AUDIO_CHANNELS,
-                                                                  MINIMAX_H3_KEYFRAME_NOISE_AUG,
-                                                                  build_ref2va_packed_sequence, h3_dit_patch_size,
-                                                                  keyframe_condition_noise, patchify_video_latents)
+        from fastvideo.pipelines.basic.minimax_h3.packing import (
+            MINIMAX_H3_AUDIO_CHANNELS, MINIMAX_H3_KEYFRAME_NOISE_AUG, build_ref2va_packed_sequence, h3_dit_patch_size,
+            keyframe_condition_noise, patchify_video_latents)
         from fastvideo.pipelines.basic.minimax_h3.stages.minimax_h3_latent_preparation import MINIMAX_H3_LAYOUT_KEY
         from fastvideo.pipelines.pipeline_batch_info import ForwardBatch
 
@@ -281,28 +243,19 @@ class OmniRefLatentGenerator:
         noise = keyframe_condition_noise(shapes, patch, channels, generator=generator, device=device)
         clean = _tensor(row, "reference_video_latent_rows").to(device)
         condition_video = self.scheduler.scale_noise(clean, MINIMAX_H3_KEYFRAME_NOISE_AUG, noise)
-        video_noise = randn_tensor((1, channels, frames, height, width),
-                                   generator=generator,
-                                   device=device,
+        video_noise = randn_tensor((1, channels, frames, height, width), generator=generator, device=device,
                                    dtype=torch.float32)
-        audio_rows = randn_tensor((num_audio * MINIMAX_H3_AUDIO_CHANNELS, audio_channels),
-                                  generator=generator,
-                                  device=device,
-                                  dtype=torch.float32)
+        audio_rows = randn_tensor((num_audio * MINIMAX_H3_AUDIO_CHANNELS, audio_channels), generator=generator,
+                                  device=device, dtype=torch.float32)
         condition_audio = _tensor(row, "reference_audio_latent_rows").to(device)
         video_rows = torch.cat((condition_video, patchify_video_latents(video_noise, patch)))
         audio_rows = torch.cat((condition_audio, audio_rows))
         if video_rows.shape[0] != layout.video_indices.numel() or audio_rows.shape[0] != layout.audio_indices.numel():
             raise ValueError("packed rows do not match the Ref2VA layout")
 
-        batch = ForwardBatch(data_type="video",
-                             prompt="",
-                             seed=seed,
-                             num_frames=int(row["num_frames"]),
-                             height=int(row["height"]),
-                             width=int(row["width"]),
-                             num_inference_steps=len(args.pipeline_config.pdd_step_indices) - 1,
-                             guidance_scale=1.0,
+        batch = ForwardBatch(data_type="video", prompt="", seed=seed, num_frames=int(row["num_frames"]),
+                             height=int(row["height"]), width=int(row["width"]),
+                             num_inference_steps=len(args.pipeline_config.pdd_step_indices) - 1, guidance_scale=1.0,
                              VSA_sparsity=float(args.VSA_sparsity))
         batch.generator = generator
         batch.prompt_embeds = [embeds]
@@ -313,7 +266,7 @@ class OmniRefLatentGenerator:
         return batch
 
     @torch.no_grad()
-    def generate(self, row: dict[str, Any], seed: int) -> torch.Tensor:
+    def generate(self, row: Row, seed: int) -> torch.Tensor:
         """Normalized target-video latent ``[24, T, H, W]`` (float32, CPU)."""
         from fastvideo.pipelines.basic.minimax_h3.packing import h3_dit_patch_size, unpatchify_video_tokens
         from fastvideo.pipelines.basic.minimax_h3.stages.minimax_h3_latent_preparation import MINIMAX_H3_LAYOUT_KEY
@@ -348,8 +301,7 @@ class OmniRefLatentGenerator:
         self.generator.shutdown()
 
 
-# --------------------------------------------------------------------------- preview
-def first_reference_latent(row: dict[str, Any], patch: tuple[int, int, int]) -> torch.Tensor | None:
+def first_reference_latent(row: Row, patch: tuple[int, int, int]) -> torch.Tensor | None:
     from fastvideo.pipelines.basic.minimax_h3.packing import unpatchify_video_tokens
 
     references = [ref for ref in prepared_references(row) if ref.media_type != "audio"]
@@ -361,7 +313,7 @@ def first_reference_latent(row: dict[str, Any], patch: tuple[int, int, int]) -> 
     return unpatchify_video_tokens(rows, ref.num_latent_frames, ref.latent_height, ref.latent_width, 24, patch)[0]
 
 
-def write_preview(driver: OmniRefLatentGenerator, clip: dict[str, Any], row: dict[str, Any], saved: bytes,
+def write_preview(driver: OmniRefLatentGenerator, clip: Row, row: Row, saved: bytes,
                   shape: list[int], preview_dir: Path) -> None:
     """Decode the serialized latent, the dataset target and the first reference for a visual check."""
     import imageio.v2 as imageio
@@ -370,7 +322,8 @@ def write_preview(driver: OmniRefLatentGenerator, clip: dict[str, Any], row: dic
     from fastvideo.pipelines.basic.minimax_h3.packing import h3_dit_patch_size
 
     preview_dir.mkdir(parents=True, exist_ok=True)
-    generated = driver.decode(torch.from_numpy(np.frombuffer(saved, dtype=np.float32).reshape(shape).copy()))
+    values = np.frombuffer(saved, dtype=np.float32)
+    generated = driver.decode(torch.from_numpy(values.reshape(shape).copy()))
     target_row = pq.read_table(clip["parquet"], columns=["vae_latent_bytes", "vae_latent_shape"]).to_pylist()[0]
     target_latent = _tensor(target_row, "vae_latent")
     target = driver.decode(target_latent)
@@ -378,20 +331,18 @@ def write_preview(driver: OmniRefLatentGenerator, clip: dict[str, Any], row: dic
     imageio.mimsave(f"{stem}.mp4", list(np.concatenate((generated, target), axis=2)), fps=24, format="mp4")
     reference = first_reference_latent(row, h3_dit_patch_size(driver.fastvideo_args))
     if reference is not None:
-        frames = driver.decode(reference)
-        imageio.mimsave(f"{stem}.reference.mp4", list(frames), fps=24, format="mp4")
+        imageio.mimsave(f"{stem}.reference.mp4", list(driver.decode(reference)), fps=24, format="mp4")
     stats = {
         "id": clip["id"],
-        "generated_mean": float(np.frombuffer(saved, dtype=np.float32).mean()),
-        "generated_std": float(np.frombuffer(saved, dtype=np.float32).std()),
+        "generated_mean": float(values.mean()),
+        "generated_std": float(values.std()),
         "target_mean": float(target_latent.mean()),
         "target_std": float(target_latent.std()),
     }
     print(json.dumps({"preview": str(stem), **stats}), flush=True)
 
 
-# --------------------------------------------------------------------------- main
-def append_eval_manifest(path: Path, entry: dict[str, Any]) -> None:
+def append_eval_manifest(path: Path, entry: Row) -> None:
     """Append one row under an exclusive lock, rereading so shard processes don't drop each other's rows."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path.with_suffix(".lock"), "a") as lock:
@@ -407,7 +358,7 @@ def append_eval_manifest(path: Path, entry: dict[str, Any]) -> None:
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def run_eval(args: argparse.Namespace, plan: list[dict[str, Any]]) -> None:
+def run_eval(args: argparse.Namespace, plan: list[Row]) -> None:
     """Write raw (denormalized) ``[1, 24, T, H, W]`` latents, as the decode stage decodes them, plus a manifest."""
     eval_dir = Path(args.eval_dir)
     eval_dir.mkdir(parents=True, exist_ok=True)
@@ -438,11 +389,8 @@ def run_eval(args: argparse.Namespace, plan: list[dict[str, Any]]) -> None:
                 manifest_path, {
                     "file": name,
                     **{key: clip[key] for key in ("id", "source", "case", "resolution", "parquet", "seed")},
-                    "width": int(row["width"]),
-                    "height": int(row["height"]),
-                    "num_frames": int(row["num_frames"]),
-                    "shape": list(raw.shape),
-                    "dtype": "float32",
+                    "width": int(row["width"]), "height": int(row["height"]), "num_frames": int(row["num_frames"]),
+                    "shape": list(raw.shape), "dtype": "float32",
                     "space": "raw (denormalized; decode-stage input)",
                     "generator": args.generator_name,
                 })
@@ -467,8 +415,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--master-port", type=int, default=29500)
     parser.add_argument("--preview-dir", default=None, help="decode the first --preview clips here as MP4")
     parser.add_argument("--preview", type=int, default=0)
-    parser.add_argument("--eval-dir",
-                        default=None,
+    parser.add_argument("--eval-dir", default=None,
                         help="held-out mode: write raw [1, 24, T, H, W] .pt latents and manifest.json here, from "
                         "source clips outside the main plan (--exclude-seed / --exclude-per-group)")
     parser.add_argument("--exclude-seed", type=int, default=20261007)
@@ -495,7 +442,7 @@ def main() -> None:
     if not todo:
         return
     driver = OmniRefLatentGenerator(args)
-    pending: list[dict[str, Any]] = []
+    pending: list[Row] = []
     previews = 0
     for clip in todo:
         start = time.perf_counter()
@@ -514,17 +461,11 @@ def main() -> None:
             "vae_latent_dtype": "float32",
             "generator": args.generator_name,
             "case": clip["case"],
-            "width": int(row["width"]),
-            "height": int(row["height"]),
-            "num_frames": int(row["num_frames"]),
+            "width": int(row["width"]), "height": int(row["height"]), "num_frames": int(row["num_frames"]),
             "seed": int(clip["seed"]),
         }
-        print(json.dumps({
-            "id": clip["id"],
-            "shape": record["vae_latent_shape"],
-            "seconds": round(time.perf_counter() - start, 1)
-        }),
-              flush=True)
+        print(json.dumps({"id": clip["id"], "shape": record["vae_latent_shape"],
+                          "seconds": round(time.perf_counter() - start, 1)}), flush=True)
         if not driver.is_output_rank:
             continue
         pending.append(record)

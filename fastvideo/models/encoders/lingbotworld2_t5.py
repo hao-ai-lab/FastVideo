@@ -18,26 +18,22 @@ from fastvideo.models.loader.weight_utils import default_weight_loader
 
 
 def basic_clean(text: str) -> str:
-    """Apply LingBot World 2's ftfy/html cleanup before tokenization."""
-    text = ftfy.fix_text(text)
-    text = html.unescape(html.unescape(text))
-    return text.strip()
+    return html.unescape(html.unescape(ftfy.fix_text(text))).strip()
 
 
 def whitespace_clean(text: str) -> str:
-    """Collapse all whitespace runs to single spaces."""
     return " ".join(text.split())
 
 
 def canonicalize(text: str, keep_punctuation_exact_string: str | None = None) -> str:
     """Normalize prompts with LingBot World 2's optional punctuation handling."""
     text = text.replace("_", " ")
+    no_punctuation = str.maketrans("", "", string.punctuation)
     if keep_punctuation_exact_string:
         text = keep_punctuation_exact_string.join(
-            part.translate(str.maketrans("", "", string.punctuation))
-            for part in text.split(keep_punctuation_exact_string))
+            part.translate(no_punctuation) for part in text.split(keep_punctuation_exact_string))
     else:
-        text = text.translate(str.maketrans("", "", string.punctuation))
+        text = text.translate(no_punctuation)
     return " ".join(text.lower().split())
 
 
@@ -47,15 +43,14 @@ def lingbotworld2_whitespace_preprocess(prompt: str) -> str:
 
 
 class GELU(nn.Module):
-    """T5 gated GELU approximation used by the source checkpoint."""
+    """T5 gated GELU (tanh) approximation used by the source checkpoint."""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply the tanh GELU approximation."""
         return 0.5 * x * (1.0 + torch.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * torch.pow(x, 3.0))))
 
 
 class T5LayerNorm(nn.Module):
-    """T5 RMS-style layer norm with source-compatible parameter name."""
+    """T5 RMS-style layer norm: normalize in fp32, then apply the learned scale."""
 
     def __init__(self, dim: int, eps: float = 1e-6):
         super().__init__()
@@ -64,7 +59,6 @@ class T5LayerNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Normalize in fp32 and apply the learned scale."""
         x = x * torch.rsqrt(x.float().pow(2).mean(dim=-1, keepdim=True) + self.eps)
         if self.weight.dtype in (torch.float16, torch.bfloat16):
             x = x.type_as(self.weight)
@@ -72,8 +66,6 @@ class T5LayerNorm(nn.Module):
 
 
 class T5Attention(nn.Module):
-    """LingBot World 2 source T5 attention block."""
-
     def __init__(self, dim: int, dim_attn: int, num_heads: int, dropout: float = 0.1):
         super().__init__()
         assert dim_attn % num_heads == 0
@@ -87,14 +79,7 @@ class T5Attention(nn.Module):
         self.o = nn.Linear(dim_attn, dim, bias=False)
         self.dropout = nn.Dropout(dropout)
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        context: torch.Tensor | None = None,
-        mask: torch.Tensor | None = None,
-        pos_bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Project QKV, add relative bias/mask, and return attended states."""
+    def forward(self, x, context=None, mask=None, pos_bias=None) -> torch.Tensor:
         context = x if context is None else context
         b, n, c = x.size(0), self.num_heads, self.head_dim
         q = self.q(x).view(b, -1, n, c)
@@ -114,8 +99,6 @@ class T5Attention(nn.Module):
 
 
 class T5FeedForward(nn.Module):
-    """LingBot World 2 source T5 gated feed-forward block."""
-
     def __init__(self, dim: int, dim_ffn: int, dropout: float = 0.1):
         super().__init__()
         self.dim = dim
@@ -126,11 +109,7 @@ class T5FeedForward(nn.Module):
         self.dropout = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply the gated feed-forward projection."""
-        x = self.fc1(x) * self.gate(x)
-        x = self.dropout(x)
-        x = self.fc2(x)
-        return self.dropout(x)
+        return self.dropout(self.fc2(self.dropout(self.fc1(x) * self.gate(x))))
 
 
 class T5RelativeEmbedding(nn.Module):
@@ -145,44 +124,30 @@ class T5RelativeEmbedding(nn.Module):
         self.embedding = nn.Embedding(num_buckets, num_heads)
 
     def forward(self, lq: int, lk: int) -> torch.Tensor:
-        """Build a relative-position bias tensor for attention logits."""
         device = self.embedding.weight.device
         rel_pos = torch.arange(lk, device=device).unsqueeze(0) - torch.arange(lq, device=device).unsqueeze(1)
-        rel_pos = self._relative_position_bucket(rel_pos)
-        rel_pos_embeds = self.embedding(rel_pos)
-        return rel_pos_embeds.permute(2, 0, 1).unsqueeze(0).contiguous()
+        return self.embedding(self._relative_position_bucket(rel_pos)).permute(2, 0, 1).unsqueeze(0).contiguous()
 
     def _relative_position_bucket(self, rel_pos: torch.Tensor) -> torch.Tensor:
-        """Map token offsets to T5 relative-position buckets."""
+        num_buckets, rel_buckets = self.num_buckets, 0
         if self.bidirectional:
-            num_buckets = self.num_buckets // 2
+            num_buckets //= 2
             rel_buckets = (rel_pos > 0).long() * num_buckets
             rel_pos = torch.abs(rel_pos)
         else:
-            num_buckets = self.num_buckets
-            rel_buckets = 0
             rel_pos = -torch.min(rel_pos, torch.zeros_like(rel_pos))
         max_exact = num_buckets // 2
         rel_pos_large = max_exact + (torch.log(rel_pos.float() / max_exact) / math.log(self.max_dist / max_exact) *
                                      (num_buckets - max_exact)).long()
-        rel_pos_large = torch.min(rel_pos_large, torch.full_like(rel_pos_large, num_buckets - 1))
-        rel_buckets += torch.where(rel_pos < max_exact, rel_pos, rel_pos_large)
+        rel_buckets += torch.where(rel_pos < max_exact, rel_pos, rel_pos_large.clamp(max=num_buckets - 1))
         return rel_buckets
 
 
 class T5SelfAttention(nn.Module):
     """One source-compatible UMT5 encoder block."""
 
-    def __init__(
-        self,
-        dim: int,
-        dim_attn: int,
-        dim_ffn: int,
-        num_heads: int,
-        num_buckets: int,
-        shared_pos: bool = False,
-        dropout: float = 0.1,
-    ):
+    def __init__(self, dim: int, dim_attn: int, dim_ffn: int, num_heads: int, num_buckets: int,
+                 shared_pos: bool = False, dropout: float = 0.1):
         super().__init__()
         self.norm1 = T5LayerNorm(dim)
         self.attn = T5Attention(dim, dim_attn, num_heads, dropout)
@@ -190,11 +155,7 @@ class T5SelfAttention(nn.Module):
         self.ffn = T5FeedForward(dim, dim_ffn, dropout)
         self.pos_embedding = None if shared_pos else T5RelativeEmbedding(num_buckets, num_heads, bidirectional=True)
 
-    def forward(self,
-                x: torch.Tensor,
-                mask: torch.Tensor | None = None,
-                pos_bias: torch.Tensor | None = None) -> torch.Tensor:
-        """Run self-attention and feed-forward residual updates."""
+    def forward(self, x, mask=None, pos_bias=None) -> torch.Tensor:
         e = pos_bias if self.pos_embedding is None else self.pos_embedding(x.size(1), x.size(1))
         x = self._fp16_clamp(x + self.attn(self.norm1(x), mask=mask, pos_bias=e))
         return self._fp16_clamp(x + self.ffn(self.norm2(x)))
@@ -219,28 +180,13 @@ class LingBotWorld2T5EncoderModel(TextEncoder):
         arch = config.arch_config
         self.token_embedding = nn.Embedding(arch.vocab_size, arch.dim)
         self.dropout = nn.Dropout(arch.dropout)
-        self.blocks = nn.ModuleList([
-            T5SelfAttention(
-                arch.dim,
-                arch.dim_attn,
-                arch.dim_ffn,
-                arch.num_heads,
-                arch.num_buckets,
-                shared_pos=False,
-                dropout=arch.dropout,
-            ) for _ in range(arch.num_layers)
-        ])
+        self.blocks = nn.ModuleList(
+            T5SelfAttention(arch.dim, arch.dim_attn, arch.dim_ffn, arch.num_heads, arch.num_buckets,
+                            shared_pos=False, dropout=arch.dropout) for _ in range(arch.num_layers))
         self.norm = T5LayerNorm(arch.dim)
 
-    def forward(
-        self,
-        input_ids: torch.Tensor | None,
-        position_ids: torch.Tensor | None = None,
-        attention_mask: torch.Tensor | None = None,
-        inputs_embeds: torch.Tensor | None = None,
-        output_hidden_states: bool | None = None,
-        **kwargs,
-    ) -> BaseEncoderOutput:
+    def forward(self, input_ids, position_ids=None, attention_mask=None, inputs_embeds=None, output_hidden_states=None,
+                **kwargs) -> BaseEncoderOutput:
         """Encode token ids and return source-compatible hidden states."""
         del position_ids, inputs_embeds, output_hidden_states, kwargs
         assert input_ids is not None
@@ -255,12 +201,10 @@ class LingBotWorld2T5EncoderModel(TextEncoder):
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
         for name, loaded_weight in weights:
-            if name not in params_dict:
-                continue
-            param = params_dict[name]
-            weight_loader = getattr(param, "weight_loader", default_weight_loader)
-            weight_loader(param, loaded_weight)
-            loaded_params.add(name)
+            if name in params_dict:
+                param = params_dict[name]
+                getattr(param, "weight_loader", default_weight_loader)(param, loaded_weight)
+                loaded_params.add(name)
         return loaded_params
 
 

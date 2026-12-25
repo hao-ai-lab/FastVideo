@@ -47,11 +47,11 @@ from fastvideo.models.encoders.minimax_h3_checkpoint_nvfp4 import (
     serialized_nvfp4_quantization_config,
 )
 
-LANGUAGE_PREFIX = re.compile(
-    r"^model\.layers\.(?P<layer>\d+)\.(?P<proj>" +
-    "|".join(re.escape(name) for name in LANGUAGE_PROJECTIONS) + r")$")
+_PROJECTIONS = "|".join(re.escape(name) for name in LANGUAGE_PROJECTIONS)
+LANGUAGE_PREFIX = re.compile(rf"^model\.layers\.(?P<layer>\d+)\.(?P<proj>{_PROJECTIONS})$")
 COMFY_QUANT_SUFFIX = ".comfy_quant"
 WEIGHT_SUFFIXES = (".weight", ".weight_scale", ".weight_scale_2")
+EMBEDDING_KEYS = ("model.embed_tokens.weight", "model.embed_tokens.weight_scale")
 EXPECTED_LAYERS = 50
 ARCH = MiniMaxH3Qwen3VLArchConfig()
 KV_SIZE = ARCH.num_key_value_heads * ARCH.head_dim
@@ -76,8 +76,7 @@ PROJECTION_SHAPES = {
 # key``, so it is rejected here before a shard is written.
 LOADER_DESTINATION = re.compile(
     r"^(?:model\.embed_tokens\.(?:comfy_quant|weight|weight_scale)"
-    r"|model\.layers\.\d+\.(?:" + "|".join(re.escape(name) for name in LANGUAGE_PROJECTIONS) +
-    r")\.(?:comfy_quant|weight|weight_scale|weight_scale_2|pre_quant_scale)"
+    rf"|model\.layers\.\d+\.(?:{_PROJECTIONS})\.(?:comfy_quant|weight|weight_scale|weight_scale_2|pre_quant_scale)"
     r"|model\.layers\.\d+\.(?:input_layernorm|post_attention_layernorm|self_attn\.(?:q_norm|k_norm))\.weight"
     r"|model\.norm\.weight"
     r"|model\.language_model\.norm\.weight"
@@ -97,19 +96,22 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
+_NAME_PREFIXES = {
+    "model.layers.": "model.language_model.layers.",
+    "model.embed_tokens.": "model.language_model.embed_tokens.",
+    # The truncated conditioner keeps the final norm at ``language_model.norm``
+    # and builds it as ``None``, so the loader only accepts the
+    # ``language_model.norm.weight`` spelling as an omitted key
+    # (``MiniMaxH3Qwen3VLConditioner._is_omitted_checkpoint_key``).
+    "model.norm.": "model.language_model.norm.",
+    "visual.": "model.visual.",
+}
+
+
 def fastvideo_name(name: str) -> str:
-    if name.startswith("model.layers."):
-        return "model.language_model.layers." + name[len("model.layers."):]
-    if name.startswith("model.embed_tokens."):
-        return "model.language_model.embed_tokens." + name[len("model.embed_tokens."):]
-    if name.startswith("model.norm."):
-        # The truncated conditioner keeps the final norm at ``language_model.norm``
-        # and builds it as ``None``, so the loader only accepts the
-        # ``language_model.norm.weight`` spelling as an omitted key
-        # (``MiniMaxH3Qwen3VLConditioner._is_omitted_checkpoint_key``).
-        return "model.language_model.norm." + name[len("model.norm."):]
-    if name.startswith("visual."):
-        return "model." + name
+    for source, target in _NAME_PREFIXES.items():
+        if name.startswith(source):
+            return target + name[len(source):]
     return name
 
 
@@ -139,15 +141,13 @@ def inspect_source(handle) -> tuple[set[str], set[str]]:
             if marker["format"] != "int8_tensorwise":
                 raise ValueError(f"Expected an int8_tensorwise token embedding, got {marker['format']!r}")
             continue
-        match = LANGUAGE_PREFIX.match(prefix)
-        if match is None or marker["format"] != "nvfp4":
+        if LANGUAGE_PREFIX.match(prefix) is None or marker["format"] != "nvfp4":
             raise ValueError(f"Unsupported quantized tensor {prefix} with format {marker['format']!r}")
         quantized.add(prefix)
 
     expected = {
         f"model.layers.{layer}.{projection}"
-        for layer in range(EXPECTED_LAYERS)
-        for projection in LANGUAGE_PROJECTIONS
+        for layer in range(EXPECTED_LAYERS) for projection in LANGUAGE_PROJECTIONS
     }
     missing = sorted(expected - quantized)
     extra = sorted(quantized - expected)
@@ -157,44 +157,30 @@ def inspect_source(handle) -> tuple[set[str], set[str]]:
         absent = [suffix for suffix in WEIGHT_SUFFIXES if prefix + suffix not in keys]
         if absent:
             raise ValueError(f"Quantized linear {prefix} is missing {absent}")
-        projection = LANGUAGE_PREFIX.fullmatch(prefix)["proj"]
-        output_size, input_size = PROJECTION_SHAPES[projection]
-        expected_shapes = {
-            ".weight": nvfp4_packed_weight_shape(output_size, input_size),
-            ".weight_scale": nvfp4_scale_shape(output_size, input_size),
-            ".weight_scale_2": (),
-        }
-        expected_dtypes = {
-            ".weight": torch.uint8,
-            ".weight_scale": torch.float8_e4m3fn,
-            ".weight_scale_2": torch.float32,
-        }
-        for suffix in WEIGHT_SUFFIXES:
+        output_size, input_size = PROJECTION_SHAPES[LANGUAGE_PREFIX.fullmatch(prefix)["proj"]]
+        shapes = (nvfp4_packed_weight_shape(output_size, input_size), nvfp4_scale_shape(output_size, input_size), ())
+        dtypes = (torch.uint8, torch.float8_e4m3fn, torch.float32)
+        for suffix, shape, dtype in zip(WEIGHT_SUFFIXES, shapes, dtypes, strict=True):
             tensor = handle.get_tensor(prefix + suffix)
-            if tuple(tensor.shape) != expected_shapes[suffix] or tensor.dtype != expected_dtypes[suffix]:
-                raise ValueError(
-                    f"Unexpected {prefix + suffix} shape or dtype: got {tuple(tensor.shape)} {tensor.dtype}, "
-                    f"expected {expected_shapes[suffix]} {expected_dtypes[suffix]}"
-                )
-    for name in ("model.embed_tokens.weight", "model.embed_tokens.weight_scale"):
+            if tuple(tensor.shape) != shape or tensor.dtype != dtype:
+                raise ValueError(f"Unexpected {prefix + suffix} shape or dtype: got {tuple(tensor.shape)} "
+                                 f"{tensor.dtype}, expected {shape} {dtype}")
+    for name in EMBEDDING_KEYS:
         if name not in keys:
             raise ValueError(f"Comfy checkpoint is missing {name}")
-    embedding = handle.get_tensor("model.embed_tokens.weight")
-    embedding_scale = handle.get_tensor("model.embed_tokens.weight_scale")
+    embedding, embedding_scale = (handle.get_tensor(name) for name in EMBEDDING_KEYS)
     if embedding.shape != (ARCH.vocab_size, ARCH.hidden_size) or embedding.dtype != torch.int8:
         raise ValueError(f"Unexpected token embedding shape or dtype: {tuple(embedding.shape)} {embedding.dtype}")
     if embedding_scale.shape != (ARCH.vocab_size, 1) or embedding_scale.dtype != torch.float32:
-        raise ValueError(
-            f"Unexpected token embedding scale shape or dtype: {tuple(embedding_scale.shape)} {embedding_scale.dtype}"
-        )
+        raise ValueError("Unexpected token embedding scale shape or dtype: "
+                         f"{tuple(embedding_scale.shape)} {embedding_scale.dtype}")
     pre_scaled = {name[:-len(".pre_quant_scale")] for name in keys if name.endswith(".pre_quant_scale")}
     unknown_pre_scales = sorted(pre_scaled - quantized)
     if unknown_pre_scales:
         raise ValueError(f"pre_quant_scale found on unquantized tensors {unknown_pre_scales[:2]}")
     for prefix in pre_scaled:
-        projection = LANGUAGE_PREFIX.fullmatch(prefix)["proj"]
         pre_scale = handle.get_tensor(prefix + ".pre_quant_scale")
-        input_size = PROJECTION_SHAPES[projection][1]
+        input_size = PROJECTION_SHAPES[LANGUAGE_PREFIX.fullmatch(prefix)["proj"]][1]
         if pre_scale.shape != (input_size, ) or pre_scale.dtype != torch.bfloat16:
             raise ValueError(f"Unexpected {prefix}.pre_quant_scale shape or dtype")
     return quantized, pre_scaled
@@ -253,23 +239,17 @@ def main() -> None:
     try:
         with safe_open(args.src, framework="pt", device="cpu") as handle:
             quantized, pre_scaled = inspect_source(handle)
-            embedding = dequantize_embedding(
-                handle.get_tensor("model.embed_tokens.weight"),
-                handle.get_tensor("model.embed_tokens.weight_scale"),
-            )
-            writer.add("model.language_model.embed_tokens.weight", embedding)
+            writer.add("model.language_model.embed_tokens.weight",
+                       dequantize_embedding(*(handle.get_tensor(name) for name in EMBEDDING_KEYS)))
 
             input_sizes: dict[str, int] = {}
             for name in sorted(handle.keys()):
-                if name.endswith(COMFY_QUANT_SUFFIX) or name in {
-                        "model.embed_tokens.weight", "model.embed_tokens.weight_scale"
-                }:
+                if name.endswith(COMFY_QUANT_SUFFIX) or name in EMBEDDING_KEYS:
                     continue
                 prefix = name.rsplit(".", 1)[0]
                 tensor = handle.get_tensor(name)
                 if prefix in quantized and name.endswith(WEIGHT_SUFFIXES):
-                    target_name, target_tensor = convert_quantized_tensor(name, tensor)
-                    writer.add(target_name, target_tensor)
+                    writer.add(*convert_quantized_tensor(name, tensor))
                     if name.endswith(".weight"):
                         input_sizes[prefix] = tensor.shape[1] * 2
                         quantized_count += 1
@@ -278,14 +258,14 @@ def main() -> None:
                     copied_count += 1
 
             for prefix in sorted(quantized):
-                target = fastvideo_name(prefix) + ".pre_quant_scale"
                 if prefix in pre_scaled:
                     pre_scale = handle.get_tensor(prefix + ".pre_quant_scale")
                     if pre_scale.dtype != torch.bfloat16 or pre_scale.shape != (input_sizes[prefix], ):
                         raise ValueError(f"Unexpected {prefix}.pre_quant_scale shape or dtype")
                     # It was already copied in the general branch above.
                     continue
-                writer.add(target, torch.ones(input_sizes[prefix], dtype=torch.bfloat16))
+                writer.add(fastvideo_name(prefix) + ".pre_quant_scale",
+                           torch.ones(input_sizes[prefix], dtype=torch.bfloat16))
             writer.finish()
 
         producer = {
@@ -299,10 +279,7 @@ def main() -> None:
         config = {
             "architectures": ["Qwen3VLForConditionalGeneration"],
             "num_hidden_layers_override": EXPECTED_LAYERS,
-            "quantization_config": serialized_nvfp4_quantization_config(
-                pre_quant_scale=True,
-                producer=producer,
-            ),
+            "quantization_config": serialized_nvfp4_quantization_config(pre_quant_scale=True, producer=producer),
         }
         (staging / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
         os.replace(staging, args.dst)

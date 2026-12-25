@@ -39,10 +39,8 @@ def _registered_summary(model_family: str) -> str:
 def register_preset(preset: InferencePreset) -> None:
     key = (preset.model_family, preset.name, preset.version)
     if key in _PRESET_REGISTRY:
-        raise ValueError(
-            f"Duplicate preset registration: model_family={key[0]!r}, "
-            f"name={key[1]!r}, version={key[2]!r}"
-        )
+        raise ValueError(f"Duplicate preset registration: model_family={key[0]!r}, "
+                         f"name={key[1]!r}, version={key[2]!r}")
     _PRESET_REGISTRY[key] = preset
 
 

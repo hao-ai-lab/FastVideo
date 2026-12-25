@@ -43,7 +43,6 @@ from __future__ import annotations
 
 import os
 import time
-from collections import OrderedDict
 from pathlib import Path
 
 import torch._inductor.config as _inductor
@@ -67,48 +66,30 @@ _inductor.coordinate_descent_tuning = True
 _inductor.coordinate_descent_check_all_directions = True
 _inductor.epilogue_fusion = False
 
-MODEL_ID = os.path.expandvars(os.path.expanduser(os.getenv("LTX23_MODEL_PATH",
-                                                           "FastVideo/LTX-2.3-Distilled-Diffusers")))
+MODEL_ID = os.path.expandvars(
+    os.path.expanduser(os.getenv("LTX23_MODEL_PATH", "FastVideo/LTX-2.3-Distilled-Diffusers")))
 OUTPUT_DIR = Path(os.getenv("LTX23_OUTPUT_DIR", "outputs_video/ltx2_3_distilled_i2v"))
 I2V_IMAGE = os.getenv("LTX23_I2V_IMAGE", "")
-DEFAULT_PROMPT = ("A fashion model takes a slow step forward and shifts her weight, "
-                  "the soft fabric of her clothing swaying and rippling with the "
-                  "motion, her hair shifting gently, soft even studio lighting on a "
+DEFAULT_PROMPT = ("A fashion model takes a slow step forward and shifts her weight, the soft fabric of her clothing "
+                  "swaying and rippling with the motion, her hair shifting gently, soft even studio lighting on a "
                   "clean light background, elegant slow-motion runway feel.")
 PROMPT = os.getenv("LTX23_I2V_PROMPT", DEFAULT_PROMPT)
 
-# Per-stage timing helpers --------------------------------------------------
 
-
-def _print_stage_breakdown(result: dict, label: str) -> float | None:
-    """Print stage execution times and return the sum, or None if missing."""
-    logging_info = result.get("logging_info")
-    stages = getattr(logging_info, "stages", None) if logging_info else None
+def _print_stage_breakdown(result: dict, label: str, stage_times: dict[str, list[float]]) -> None:
+    """Print stage execution times and append them to ``stage_times``."""
+    stages = getattr(result.get("logging_info"), "stages", None)
     if not stages:
         print(f"  [{label}] stage breakdown unavailable")
-        return None
+        return
     print(f"  [{label}] stage breakdown:")
     total = 0.0
     for name, metrics in stages.items():
         exec_s = float(metrics.get("execution_time", 0.0))
         total += exec_s
+        stage_times.setdefault(name, []).append(exec_s)
         print(f"    - {name}: {exec_s:.3f}s")
     print(f"    - stage_sum: {total:.3f}s")
-    return total
-
-
-def _collect_stage_times(
-    result: dict,
-    stage_times: dict[str, list[float]],
-    stage_order: OrderedDict[str, None],
-) -> None:
-    logging_info = result.get("logging_info")
-    stages = getattr(logging_info, "stages", None) if logging_info else None
-    if not stages:
-        return
-    for name, metrics in stages.items():
-        stage_order.setdefault(name, None)
-        stage_times.setdefault(name, []).append(float(metrics.get("execution_time", 0.0)))
 
 
 def _resolve_refine_upsampler(model_root: str) -> Path:
@@ -119,9 +100,6 @@ def _resolve_refine_upsampler(model_root: str) -> Path:
             return cand
     raise FileNotFoundError(f"No refine upsampler directory under {model_root}. "
                             f"Expected `{model_root}/spatial_upscaler/config.json`.")
-
-
-# Main ---------------------------------------------------------------------
 
 
 def main() -> None:
@@ -143,12 +121,7 @@ def main() -> None:
     # mode="default" — Inductor's default schedule matches max-autotune on
     # this pipeline (denoise/refine/decode all within ~5 ms, n=2) while
     # saving ~7 min of cold compile on a single GB200.
-    torch_compile_kwargs = {
-        "backend": "inductor",
-        "fullgraph": True,
-        "mode": "default",
-        "dynamic": False,
-    }
+    torch_compile_kwargs = {"backend": "inductor", "fullgraph": True, "mode": "default", "dynamic": False}
 
     # Loading the pipeline config *with model_path* binds model-specific
     # tuning (notably VAE precision/decoder defaults) into the config. Without
@@ -205,24 +178,16 @@ def main() -> None:
         save_video=True,
     )
 
-    warmup_runs = 2
-    measured_runs = 2
+    warmup_runs = measured_runs = 2
     warmup_secs: list[float] = []
     measured_secs: list[float] = []
     stage_times: dict[str, list[float]] = {}
-    stage_order: OrderedDict[str, None] = OrderedDict()
 
     try:
-        # Warmup: untimed (but we still wall-clock them so the first compile
-        # cost is visible to the reader).
         for w in range(warmup_runs):
             t0 = time.perf_counter()
             print(f"\n[warmup {w + 1}/{warmup_runs}] compiling + generating…")
-            generator.generate_video(
-                output_path=str(OUTPUT_DIR / f"_warmup_{w + 1}.mp4"),
-                seed=7,
-                **common_kwargs,
-            )
+            generator.generate_video(output_path=str(OUTPUT_DIR / f"_warmup_{w + 1}.mp4"), seed=7, **common_kwargs)
             dt = time.perf_counter() - t0
             warmup_secs.append(dt)
             print(f"[warmup {w + 1}/{warmup_runs}] wall={dt:.1f}s")
@@ -231,39 +196,27 @@ def main() -> None:
         for w in range(warmup_runs):
             (OUTPUT_DIR / f"_warmup_{w + 1}.mp4").unlink(missing_ok=True)
 
-        # Measured.
         for m in range(measured_runs):
             out_path = OUTPUT_DIR / f"output_ltx2_3_distilled_i2v_run_{m + 1}.mp4"
             print(f"\n[measured {m + 1}/{measured_runs}] generating: {out_path}")
             t0 = time.perf_counter()
-            result = generator.generate_video(
-                output_path=str(out_path),
-                seed=2002 + m,
-                **common_kwargs,
-            )
+            result = generator.generate_video(output_path=str(out_path), seed=2002 + m, **common_kwargs)
             wall = time.perf_counter() - t0
             e2e = (result.get("e2e_latency") if isinstance(result, dict) else None) or wall
             measured_secs.append(e2e)
             print(f"[measured {m + 1}/{measured_runs}] e2e={e2e:.2f}s wall={wall:.2f}s")
             if isinstance(result, dict):
-                _print_stage_breakdown(result, f"measured {m + 1}")
-                _collect_stage_times(result, stage_times, stage_order)
+                _print_stage_breakdown(result, f"measured {m + 1}", stage_times)
 
-        # Summary.
         print("\n=== summary ===")
         print(f"warmup wall-times:      {[round(x, 1) for x in warmup_secs]}")
-        if measured_secs:
-            avg = sum(measured_secs) / len(measured_secs)
-            print(f"measured e2e (n={len(measured_secs)}): "
-                  f"{[round(x, 2) for x in measured_secs]} -> avg {avg:.2f}s")
+        avg = sum(measured_secs) / len(measured_secs)
+        print(f"measured e2e (n={len(measured_secs)}): {[round(x, 2) for x in measured_secs]} -> avg {avg:.2f}s")
         if stage_times:
             print(f"average stage times over {measured_runs} measured runs:")
             avg_total = 0.0
-            for name in stage_order:
-                vals = stage_times.get(name) or []
-                if not vals:
-                    continue
-                avg_v = sum(vals) / len(vals)
+            for name, times in stage_times.items():
+                avg_v = sum(times) / len(times)
                 avg_total += avg_v
                 print(f"  - {name}: {avg_v:.3f}s")
             print(f"  - stage_sum_avg: {avg_total:.3f}s")

@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
+# ([32, 64, ..., 256]) was copied from FlashAttentionBackend in the
 
 import torch
 from dataclasses import dataclass
 from torch.nn import functional as F
-from fastvideo.attention.backends.abstract import (  # FlashAttentionMetadata,
-    AttentionBackend, AttentionImpl, AttentionMetadata, AttentionMetadataBuilder, PackedSequenceMetadata)
+from fastvideo.attention.backends.abstract import (AttentionBackend, AttentionImpl, AttentionMetadata,
+                                                   AttentionMetadataBuilder, PackedSequenceMetadata)
 from fastvideo.logger import init_logger
 
 logger = init_logger(__name__)
@@ -16,12 +17,9 @@ class SDPABackend(AttentionBackend):
 
     @staticmethod
     def get_supported_head_sizes() -> list[int] | None:
-        # torch.nn.functional.scaled_dot_product_attention is head-size
-        # agnostic: the math backend handles any size and the fused kernels
-        # fall back internally when they cannot. The previous list
-        # ([32, 64, ..., 256]) was copied from FlashAttentionBackend in the
-        # v1 refactor (#270) and wrongly excluded sizes such as 80 (e.g.
-        # CLIP vision encoders). None means "no restriction".
+        # None means "no restriction": SDPA is head-size agnostic (the math
+        # backend handles any size, e.g. CLIP vision encoders' 80, and the
+        # fused kernels fall back internally when they cannot).
         return None
 
     @staticmethod
@@ -31,10 +29,6 @@ class SDPABackend(AttentionBackend):
     @staticmethod
     def get_impl_cls() -> type["SDPAImpl"]:
         return SDPAImpl
-
-    # @staticmethod
-    # def get_metadata_cls() -> Type["AttentionMetadata"]:
-    #     return FlashAttentionMetadata
 
 
 @dataclass
@@ -58,12 +52,10 @@ class SDPAMetadataBuilder(AttentionMetadataBuilder):
             current_timestep: int,
             attn_mask: torch.Tensor,
     ) -> SDPAMetadata:
-        # Store the mask exactly as passed. The metadata is cross-backend:
-        # call sites (HYWorld, HunyuanVideo15) build SDPAMetadata while the
-        # layer's selector may pick FLASH_ATTN, and the shared convention for
-        # padding masks is the tokenizer-style 2D [batch, key_len]. Any
-        # reshaping for torch.sdpa happens inside the SDPA impl
-        # (_normalize_attn_mask_for_sdpa).
+        # Store the mask exactly as passed: call sites (HYWorld, HunyuanVideo15)
+        # build SDPAMetadata while the layer's selector may pick FLASH_ATTN, and
+        # the shared convention for padding masks is the tokenizer-style 2D
+        # [batch, key_len]. _normalize_attn_mask_for_sdpa reshapes for torch.sdpa.
         return SDPAMetadata(current_timestep=current_timestep, attn_mask=attn_mask)
 
 
@@ -134,12 +126,12 @@ class SDPAImpl(AttentionImpl):
                 raise ValueError("Packed SDPA uses document boundaries and cannot also take an attention mask")
             if query.shape[0] != 1 or key.shape[0] != 1 or value.shape[0] != 1:
                 raise ValueError("Packed SDPA expects flattened Q/K/V with physical batch size 1")
-            if query.shape[1] != packed_sequence.total_query_tokens + packed_sequence.pad_tokens:
+            query_tokens, key_value_tokens = packed_sequence.total_query_tokens, packed_sequence.total_key_value_tokens
+            pad_tokens = packed_sequence.pad_tokens
+            if query.shape[1] != query_tokens + pad_tokens:
                 raise ValueError("Packed SDPA query length does not match its document lengths plus padding: "
-                                 f"{query.shape[1]} != {packed_sequence.total_query_tokens} "
-                                 f"+ {packed_sequence.pad_tokens}")
-            if (key.shape[1] != packed_sequence.total_key_value_tokens + packed_sequence.pad_tokens
-                    or value.shape[1] != key.shape[1]):
+                                 f"{query.shape[1]} != {query_tokens} + {pad_tokens}")
+            if key.shape[1] != key_value_tokens + pad_tokens or value.shape[1] != key.shape[1]:
                 raise ValueError("Packed SDPA key/value lengths do not match their document lengths")
 
             # A block-diagonal [total,total] mask is prohibitive for H3. Run
@@ -147,46 +139,34 @@ class SDPAImpl(AttentionImpl):
             # lengths are host metadata, so this introduces no CUDA sync.
             # Trailing capacity rows are never passed as queries or keys.
             outputs = []
-            query_start = 0
-            key_start = 0
+            query_start = key_start = 0
             for query_length, key_length in zip(packed_sequence.query_lengths,
                                                 packed_sequence.key_value_lengths,
                                                 strict=True):
-                query_part = query[:, query_start:query_start + query_length].transpose(1, 2)
-                key_part = key[:, key_start:key_start + key_length].transpose(1, 2)
-                value_part = value[:, key_start:key_start + key_length].transpose(1, 2)
-                kwargs = {
-                    "attn_mask": None,
-                    "dropout_p": self.dropout,
-                    "is_causal": self.causal,
-                    "scale": self.softmax_scale,
-                }
-                if query_part.shape[1] != key_part.shape[1]:
-                    kwargs["enable_gqa"] = True
                 outputs.append(
-                    torch.nn.functional.scaled_dot_product_attention(query_part, key_part, value_part,
-                                                                     **kwargs).transpose(1, 2))
+                    self._sdpa(query[:, query_start:query_start + query_length],
+                               key[:, key_start:key_start + key_length], value[:, key_start:key_start + key_length]))
                 query_start += query_length
                 key_start += key_length
             output = torch.cat(outputs, dim=1)
-            return F.pad(output, (0, 0, 0, 0, 0, packed_sequence.pad_tokens)) if packed_sequence.pad_tokens else output
+            return F.pad(output, (0, 0, 0, 0, 0, pad_tokens)) if pad_tokens else output
 
-        # transpose to bs, heads, seq_len, head_dim
-        query = query.transpose(1, 2)
-        key = key.transpose(1, 2)
-        value = value.transpose(1, 2)
+        attn_mask = getattr(attn_metadata, "attn_mask", None) if attn_metadata is not None else None
+        return self._sdpa(query, key, value, attn_mask)
 
-        attn_mask = attn_metadata.attn_mask if (attn_metadata is not None
-                                                and hasattr(attn_metadata, "attn_mask")) else None
-        attn_mask = _normalize_attn_mask_for_sdpa(attn_mask, query, key)
-        attn_kwargs = {
-            "attn_mask": attn_mask,
+    def _sdpa(self,
+              query: torch.Tensor,
+              key: torch.Tensor,
+              value: torch.Tensor,
+              attn_mask: torch.Tensor | None = None) -> torch.Tensor:
+        """torch SDPA on ``[batch, seq_len, heads, head_dim]`` tensors."""
+        query, key, value = query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2)
+        kwargs = {
+            "attn_mask": _normalize_attn_mask_for_sdpa(attn_mask, query, key),
             "dropout_p": self.dropout,
             "is_causal": self.causal,
-            "scale": self.softmax_scale
+            "scale": self.softmax_scale,
         }
         if query.shape[1] != key.shape[1]:
-            attn_kwargs["enable_gqa"] = True
-        output = torch.nn.functional.scaled_dot_product_attention(query, key, value, **attn_kwargs)
-        output = output.transpose(1, 2)
-        return output
+            kwargs["enable_gqa"] = True
+        return F.scaled_dot_product_attention(query, key, value, **kwargs).transpose(1, 2)

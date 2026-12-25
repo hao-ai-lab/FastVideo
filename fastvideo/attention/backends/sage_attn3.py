@@ -1,19 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
+
 import torch
 from sageattn3 import sageattn3_blackwell
 
-from fastvideo.attention.backends.abstract import (
-    AttentionBackend,
-    AttentionImpl,
-    AttentionMetadata,
-    AttentionMetadataBuilder,
-)
+from fastvideo.attention.backends.abstract import (AttentionBackend, AttentionImpl, AttentionMetadata,
+                                                   AttentionMetadataBuilder)
 from fastvideo.logger import init_logger
 
 logger = init_logger(__name__)
 
 
 class SageAttention3Backend(AttentionBackend):
+
     accept_output_buffer: bool = True
 
     @staticmethod
@@ -38,6 +36,7 @@ class SageAttention3Backend(AttentionBackend):
 
 
 class SageAttention3Impl(AttentionImpl):
+
     def __init__(
         self,
         num_heads: int,
@@ -48,7 +47,6 @@ class SageAttention3Impl(AttentionImpl):
         prefix: str = "",
         **extra_impl_args,
     ) -> None:
-        _ = (num_heads, head_size, num_kv_heads, prefix)
         self.causal = causal
         self.softmax_scale = softmax_scale
         self.dropout = extra_impl_args.get("dropout_p", 0.0)
@@ -58,9 +56,12 @@ class SageAttention3Impl(AttentionImpl):
         qkv: torch.Tensor,
         attn_metadata: AttentionMetadata,
     ) -> torch.Tensor:
-        _ = attn_metadata
-        # SageAttention3 expects contiguous [B, H, L, D]; keep stride match for torch.compile fake op.
-        return qkv.transpose(1, 2).contiguous()
+        """Transpose stacked QKV from [3B, L, H, D] to [3B, H, L, D].
+
+        The .contiguous() is required: sageattn_blackwell's fake kernel returns empty_like(q),
+        so the op's output strides must match contiguous q under torch.compile.
+        """
+        return qkv.permute(0, 2, 1, 3).contiguous()
 
     def forward(
         self,
@@ -69,7 +70,7 @@ class SageAttention3Impl(AttentionImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata,
     ) -> torch.Tensor:
-        _ = attn_metadata
+        """Input is already [B, H, L, D] and contiguous from preprocess_qkv."""
         return sageattn3_blackwell(query, key, value, is_causal=self.causal)
 
     def postprocess_output(
@@ -77,5 +78,5 @@ class SageAttention3Impl(AttentionImpl):
         output: torch.Tensor,
         attn_metadata: AttentionMetadata,
     ) -> torch.Tensor:
-        _ = attn_metadata
-        return output.transpose(1, 2).contiguous()
+        """Transpose output from [B, H, L, D] back to [B, L, H, D]."""
+        return output.permute(0, 2, 1, 3).contiguous()

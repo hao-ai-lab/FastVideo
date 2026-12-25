@@ -17,7 +17,7 @@ from typing import Any
 from fastvideo import envs
 from fastvideo.api.schema import GeneratorConfig, LoRAAdapterConfig, ServeConfig, ServeLoRAConfig
 from fastvideo.fastvideo_args import WorkloadType
-from fastvideo.layers.quantization.nvfp4_config import (H3_NVFP4_DIT_EXPORT_FILENAME, find_minimax_h3_nvfp4_dit_export)
+from fastvideo.layers.quantization.nvfp4_config import H3_NVFP4_DIT_EXPORT_FILENAME, find_minimax_h3_nvfp4_dit_export
 from fastvideo.logger import init_logger
 from fastvideo.models.loader.lora_patch import DenseLoRAPatch
 from fastvideo.registry import get_model_info
@@ -31,12 +31,11 @@ _SCALE_KEYS = ("scale", "lora_scale")
 
 
 class LoraRequestError(ValueError):
-    """A request's LoRA selection cannot be served; the message is the client-facing reason."""
+    """The message is the client-facing reason."""
 
 
 @dataclass(frozen=True)
 class LoraSelection:
-    """A validated request selection with its strength resolved."""
     id: str
     strength: float
 
@@ -45,9 +44,7 @@ def adapters_attach_as_side_branch(generator: GeneratorConfig) -> bool:
     """Whether adapters attach beside the base weights, so a request can change them on the running server.
 
     That holds with ``FASTVIDEO_LORA_SIDE_BRANCH=1`` and for a packed NVFP4 export, whose linears have no dense
-    weight to merge into. The export is looked for where the transformer loads from: ``transformer_weights`` when
-    set, otherwise the pipeline's transformer partition (``transformer_ref`` for Ref2VA). A Hugging Face model id
-    is resolved to its snapshot first, fetching only the packed transformer file.
+    weight to merge into. For a Hugging Face model id only the packed transformer file is fetched.
     """
     if envs.FASTVIDEO_LORA_SIDE_BRANCH.get():
         return True
@@ -67,7 +64,7 @@ def adapters_attach_as_side_branch(generator: GeneratorConfig) -> bool:
 
 
 def _transformer_partition(generator: GeneratorConfig) -> str:
-    """The model directory the selected pipeline loads its transformer from."""
+    """The model directory the selected pipeline loads its transformer from (``transformer_ref`` for Ref2VA)."""
     workload = generator.pipeline.workload_type
     try:
         pipeline_cls = get_model_info(
@@ -85,11 +82,7 @@ def _transformer_partition(generator: GeneratorConfig) -> str:
 
 
 def check_adapter_file(adapter: LoRAAdapterConfig) -> None:
-    """Raise ``ValueError`` for an adapter the pipeline would refuse before changing any weight.
-
-    The adapter must resolve to a safetensors file, and must carry no dense payload, which can only be applied
-    when the model loads.
-    """
+    """Raise ``ValueError`` for an adapter the pipeline would refuse; a dense payload only applies at model load."""
     local_path = maybe_download_lora(adapter.path)
     if not os.path.isfile(local_path):
         raise ValueError(f"LoRA adapter {adapter.id!r} resolves to {local_path!r}, which is not a file")
@@ -99,11 +92,10 @@ def check_adapter_file(adapter: LoRAAdapterConfig) -> None:
 
 
 def build_lora_runtime(serve_config: ServeConfig) -> LoraRuntime | None:
-    """The runtime for the serve config's allow-list, or ``None`` without one; raises ``ValueError`` at startup.
+    """The runtime for the serve config's allow-list, or ``None`` without one.
 
     Per-request adapters are served only where the quantized linears take adapters as side branches, so a switch
-    rewrites only the few linears a packed export leaves unquantized; the pipeline restores those from their original
-    weights. Every adapter is checked here so that an unusable one stops the server.
+    rewrites only the few linears a packed export leaves unquantized. An unusable adapter stops the server here.
     """
     if serve_config.lora is None or not serve_config.lora.adapters:
         return None
@@ -122,16 +114,9 @@ def _first(body: dict[str, Any], keys: tuple[str, ...]) -> Any:
 
 def _adapter_info(adapter: LoRAAdapterConfig) -> dict[str, Any]:
     """What a client may select; never the local load path."""
-    entry: dict[str, Any] = {
-        "id": adapter.id,
-        "default_strength": adapter.default_strength,
-        "min_strength": adapter.min_strength,
-        "max_strength": adapter.max_strength,
-    }
-    for key in ("description", "license", "source_url"):
-        if getattr(adapter, key):
-            entry[key] = getattr(adapter, key)
-    return entry
+    fields = ("id", "default_strength", "min_strength", "max_strength")
+    optional = [key for key in ("description", "license", "source_url") if getattr(adapter, key)]
+    return {key: getattr(adapter, key) for key in (*fields, *optional)}
 
 
 @dataclass
@@ -151,12 +136,8 @@ class LoraRuntime:
 
     def info(self) -> dict[str, Any]:
         """The ``lora`` block of ``GET /v1/model_info``."""
-        return {
-            "supported": True,
-            "runtime_switching": True,
-            "base_strength": 0.0,
-            "adapters": [_adapter_info(adapter) for adapter in self.config.adapters],
-        }
+        adapters = [_adapter_info(adapter) for adapter in self.config.adapters]
+        return {"supported": True, "runtime_switching": True, "base_strength": 0.0, "adapters": adapters}
 
     def resolve(self, body: dict[str, Any] | None) -> LoraSelection | None:
         """Validate a request's ``lora`` object against the allow-list."""
@@ -184,8 +165,7 @@ class LoraRuntime:
     def apply(self, generator: Any, selection: LoraSelection | None) -> None:
         """Make the selection current on ``generator``; ``None`` sets the current adapter to strength 0.
 
-        Raises when the generator cannot be cleared back to the base model after a failed change, so the server
-        never renders with an adapter nobody asked for.
+        Raises when a failed change cannot be cleared, so the server never renders with an adapter nobody asked for.
         """
         if self.unknown_state:
             # The layers may hold part of an adapter, and a retried selection the pipeline already recorded would
@@ -195,19 +175,15 @@ class LoraRuntime:
                 raise RuntimeError("A failed LoRA adapter change left this server's adapter state unknown, and "
                                    "clearing the adapter to restore the base model failed too.")
         if selection is None:
-            if self.current_id is None or self.current_strength == 0.0:
-                return
-            self._set(generator, self.current_id, 0.0)
-            return
-        if self.current_id == selection.id and self.current_strength == selection.strength:
-            return
-        self._set(generator, selection.id, selection.strength)
+            if self.current_id is not None and self.current_strength != 0.0:
+                self._set(generator, self.current_id, 0.0)
+        elif self.current_id != selection.id or self.current_strength != selection.strength:
+            self._set(generator, selection.id, selection.strength)
 
     def invalidate(self) -> None:
         """Mark the adapter state unknown after a generation failed with an adapter set.
 
-        Applying a held adapter to a transformer that just loaded happens inside generation, so a failed generation
-        may have dropped it; the next request clears before it selects anything.
+        A held adapter is applied to a just-loaded transformer inside generation, so the failure may have dropped it.
         """
         if self.current_id is not None:
             self.unknown_state = True
@@ -231,13 +207,10 @@ class LoraRuntime:
             self._clear(generator)
             raise LoraRequestError(f"LoRA adapter {adapter_id!r} could not be applied on this server.") from error
         self.loaded.add(adapter_id)
-        self.current_id = adapter_id
-        self.current_strength = strength
-        self.unknown_state = False
+        self.current_id, self.current_strength, self.unknown_state = adapter_id, strength, False
 
     def _clear(self, generator: Any) -> None:
-        self.current_id = None
-        self.current_strength = None
+        self.current_id = self.current_strength = None
         try:
             generator.clear_lora_adapter()
         except (BrokenPipeError, EOFError):

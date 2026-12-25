@@ -3,10 +3,8 @@
 
 The client's Media Source Extensions player needs a continuous fMP4
 byte stream: first an *initialization segment* (``ftyp`` + ``moov``),
-then one or more *media segments* (``moof`` + ``mdat``). We pipe raw
-RGB frames into an ffmpeg subprocess configured for fragmented output
-via ``-movflags empty_moov+default_base_moof+frag_keyframe+faststart``
-and stream the bytes back out.
+then one or more *media segments* (``moof`` + ``mdat``). An ffmpeg
+subprocess turns raw RGB frames into that fragmented output.
 """
 from __future__ import annotations
 
@@ -24,11 +22,7 @@ if TYPE_CHECKING:
 
 @dataclass
 class FragmentedMP4Chunk:
-    """A single fMP4 byte chunk emitted by :class:`FragmentedMP4Encoder`.
-
-    ``kind`` identifies whether the chunk is the init segment (must be
-    fed into the client's ``SourceBuffer`` first) or a media fragment.
-    """
+    """One fMP4 byte chunk; the init segment must be fed into the client's ``SourceBuffer`` first."""
 
     kind: Literal["init", "media"]
     data: bytes
@@ -39,14 +33,10 @@ class FragmentedMP4Chunk:
 class FragmentedMP4Encoder:
     """Stream RGB frames in, fMP4 chunks out.
 
-    One encoder covers one segment. The server creates a new encoder
-    per :class:`ltx2_segment_start`` boundary so each segment becomes
-    one media fragment the client can append independently.
+    One encoder covers one segment, so each segment becomes one media
+    fragment the client can append independently::
 
-    Example::
-
-        encoder = FragmentedMP4Encoder(width=1024, height=576, fps=24,
-                                        segment_idx=0)
+        encoder = FragmentedMP4Encoder(width=1024, height=576, fps=24, segment_idx=0)
         async with encoder:
             async for chunk in encoder.encode(frames):
                 await websocket.send_bytes(chunk.data)
@@ -86,34 +76,11 @@ class FragmentedMP4Encoder:
 
     def _spawn(self) -> None:
         args = [
-            self._ffmpeg_path,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-s",
-            f"{self.width}x{self.height}",
-            "-r",
-            str(self.fps),
-            "-i",
-            "-",
-            "-c:v",
-            "libx264",
-            "-preset",
-            self._preset,
-            "-tune",
-            "zerolatency",
-            "-pix_fmt",
-            self._pixel_format_out,
-            "-movflags",
-            "empty_moov+default_base_moof+frag_keyframe+faststart",
-            "-f",
-            "mp4",
-            *self._extra_args,
-            "-",
+            self._ffmpeg_path, "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s",
+            f"{self.width}x{self.height}", "-r",
+            str(self.fps), "-i", "-", "-c:v", "libx264", "-preset", self._preset, "-tune", "zerolatency", "-pix_fmt",
+            self._pixel_format_out, "-movflags", "empty_moov+default_base_moof+frag_keyframe+faststart", "-f", "mp4",
+            *self._extra_args, "-"
         ]
         # stderr → DEVNULL: with -loglevel error on, the only thing
         # stderr would carry is unsolicited warnings. Piping without a
@@ -126,16 +93,12 @@ class FragmentedMP4Encoder:
             bufsize=0,
         )
 
-    async def encode(
-        self,
-        frames: list[np.ndarray] | AsyncIterator[np.ndarray],
-    ) -> AsyncIterator[FragmentedMP4Chunk]:
+    async def encode(self, frames: list[np.ndarray] | AsyncIterator[np.ndarray]) -> AsyncIterator[FragmentedMP4Chunk]:
         """Feed frames into ffmpeg and yield fMP4 chunks as they appear."""
         if self._proc is None:
             self._spawn()
         assert self._proc is not None and self._proc.stdin is not None
         proc = self._proc
-
         loop = asyncio.get_running_loop()
 
         async def _writer() -> None:
@@ -161,7 +124,7 @@ class FragmentedMP4Encoder:
                 data = await loop.run_in_executor(None, reader.read, chunk_size)
                 if not data:
                     break
-                kind: Literal["init", "media"] = "init" if not self._init_emitted else "media"
+                kind: Literal["init", "media"] = "media" if self._init_emitted else "init"
                 self._init_emitted = True
                 yield FragmentedMP4Chunk(
                     kind=kind,
@@ -173,21 +136,15 @@ class FragmentedMP4Encoder:
             await writer_task
 
     async def close(self) -> None:
-        if self._proc is None:
+        proc, self._proc = self._proc, None
+        if proc is None:
             return
-        proc = self._proc
-        self._proc = None
-        try:
+        with contextlib.suppress(BrokenPipeError):
             if proc.stdin and not proc.stdin.closed:
                 proc.stdin.close()
-        except BrokenPipeError:
-            pass
         loop = asyncio.get_running_loop()
         try:
-            await asyncio.wait_for(
-                loop.run_in_executor(None, proc.wait),
-                timeout=5.0,
-            )
+            await asyncio.wait_for(loop.run_in_executor(None, proc.wait), timeout=5.0)
         except asyncio.TimeoutError:
             proc.kill()
             await loop.run_in_executor(None, proc.wait)
@@ -207,7 +164,4 @@ def _write_frame(stdin, frame: np.ndarray) -> None:
         stdin.write(frame.tobytes())
 
 
-__all__ = [
-    "FragmentedMP4Chunk",
-    "FragmentedMP4Encoder",
-]
+__all__ = ["FragmentedMP4Chunk", "FragmentedMP4Encoder"]

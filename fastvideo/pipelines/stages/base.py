@@ -16,36 +16,38 @@ logger = init_logger(__name__)
 
 
 class StageVerificationError(Exception):
-    pass
+    """Exception raised when stage verification fails."""
 
 
 class PipelineStage(ABC):
+    """Abstract base class for all pipeline stages: one discrete step of the diffusion process."""
     performance_component_metric: str | None = None
+    # Deferred modules this stage is the last user of, installed by the
+    # pipeline under ``lazy_module_load``. Released once __call__ returns.
+    # Living here rather than in the pipeline's stage loop means a pipeline
+    # that overrides forward still frees, since __call__ is the one entry
+    # point subclasses are told not to override.
     _lazy_modules_to_release: tuple[LazyModule, ...] = ()
 
     def verify_input(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> VerificationResult:
+        """Verify the input for the stage. Subclasses add checks to the result; the default verifies nothing."""
         return VerificationResult()
 
     def verify_output(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> VerificationResult:
+        """Verify the output for the stage. Subclasses add checks to the result; the default verifies nothing."""
         return VerificationResult()
 
-    def _run_verification(
-        self,
-        verification_result: VerificationResult,
-        stage_name: str,
-        verification_type: str,
-    ) -> None:
+    def _run_verification(self, verification_result: VerificationResult, stage_name: str,
+                          verification_type: str) -> None:
+        """Raise StageVerificationError if any check failed; ``verification_type`` is "input" or "output"."""
         if verification_result.is_valid():
             return
-        failed = verification_result.get_failed_fields()
-        if not failed:
-            return
-        msg = (
-            f"{verification_type.capitalize()} verification failed for {stage_name}: "
-            f"Failed fields: {', '.join(failed)}\n"
-            f"Details: {verification_result.get_failure_summary()}"
-        )
-        raise StageVerificationError(msg)
+        failed_fields = verification_result.get_failed_fields()
+        if failed_fields:
+            detailed_summary = verification_result.get_failure_summary()
+            raise StageVerificationError(f"{verification_type.capitalize()} verification failed for {stage_name}: "
+                                         f"Failed fields: {', '.join(failed_fields)}\n"
+                                         f"Details: {detailed_summary}")
 
     @property
     def device(self) -> torch.device:
@@ -55,94 +57,97 @@ class PipelineStage(ABC):
         self._enable_logging = enable
 
     def __call__(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
-        cls_name = type(self).__name__
-        stage_key = getattr(self, "_pipeline_stage_name", cls_name)
-        stage_label = f"{stage_key}|{cls_name}"
-        verify = getattr(fastvideo_args, "enable_stage_verification", False)
+        """Run the stage with optional verification and logging. Should not be overridden by subclasses."""
+        stage_class_name = self.__class__.__name__
+        stage_key = getattr(self, "_pipeline_stage_name", stage_class_name)
+        stage_name = f"{stage_key}|{stage_class_name}"
+        enable_verification = getattr(fastvideo_args, 'enable_stage_verification', False)
 
-        if verify:
+        if enable_verification:
             try:
-                self._run_verification(self.verify_input(batch, fastvideo_args), stage_label, "input")
-            except Exception as exc:
-                logger.error("Input verification failed for %s: %s", stage_label, exc)
+                self._run_verification(self.verify_input(batch, fastvideo_args), stage_name, "input")
+            except Exception as e:
+                logger.error("Input verification failed for %s: %s", stage_name, str(e))
                 raise
 
+        # One BaseException net: KeyboardInterrupt inside verify_output must
+        # still free this stage's deferred modules (OOM is already an Exception).
         try:
-            output = self._run_stage(batch, fastvideo_args, stage_key, cls_name, stage_label)
-            if verify:
+            result = self._execute(batch, fastvideo_args, stage_key, stage_class_name, stage_name)
+            if enable_verification:
                 try:
-                    self._run_verification(self.verify_output(output, fastvideo_args), stage_label, "output")
-                except Exception as exc:
-                    logger.error("Output verification failed for %s: %s", stage_label, exc)
+                    self._run_verification(self.verify_output(result, fastvideo_args), stage_name, "output")
+                except Exception as e:
+                    logger.error("Output verification failed for %s: %s", stage_name, str(e))
                     raise
         except BaseException:
-            self._release_deferred_modules(stage_label)
+            self._release_deferred_modules(stage_name)
             raise
 
-        self._release_deferred_modules(stage_label)
-        return output
+        self._release_deferred_modules(stage_name)
+        return result
 
-    def _run_stage(
+    def _execute(
         self,
         batch: ForwardBatch,
         fastvideo_args: FastVideoArgs,
         stage_key: str,
-        cls_name: str,
-        stage_label: str,
+        stage_class_name: str,
+        stage_name: str,
     ) -> ForwardBatch:
+        """Run forward, with the optional timing and logging wrapper."""
         if not envs.FASTVIDEO_STAGE_LOGGING.get():
             return self.forward(batch, fastvideo_args)
 
-        logger.info("[%s] Starting execution", stage_label)
-        has_cuda = torch.cuda.is_available()
-        if has_cuda:
-            torch.cuda.synchronize()
-        t0 = time.perf_counter()
-
+        logger.info("[%s] Starting execution", stage_name)
+        torch.cuda.synchronize()
+        start_time = time.perf_counter()
         try:
             result = self.forward(batch, fastvideo_args)
-        except Exception as exc:
-            if has_cuda:
-                torch.cuda.synchronize()
-            elapsed_ms = (time.perf_counter() - t0) * 1000
-            logger.error("[%s] Error during execution after %s ms: %s", stage_label, elapsed_ms, exc)
-            logger.error("[%s] Traceback: %s", stage_label, traceback.format_exc())
-            raise
-
-        if has_cuda:
             torch.cuda.synchronize()
-        elapsed = time.perf_counter() - t0
-        logger.info("[%s] Execution completed in %s ms", stage_label, elapsed * 1000)
-
-        if has_cuda:
-            gib = 1024**3
-            mib = 1024**2
-            peak_alloc = torch.cuda.max_memory_allocated()
-            peak_res = torch.cuda.max_memory_reserved()
-            logger.info(
-                "[%s] Memory peak_allocated=%.2f GiB reserved=%.2f GiB resident_after=%.2f GiB",
-                stage_label,
-                peak_alloc / gib,
-                torch.cuda.memory_reserved() / gib,
-                torch.cuda.memory_allocated() / gib,
-            )
-            batch.logging_info.add_stage_metric(stage_key, "peak_allocated_mb", peak_alloc / mib)
-            batch.logging_info.add_stage_metric(stage_key, "peak_reserved_mb", peak_res / mib)
-            torch.cuda.reset_peak_memory_stats()
-
-        batch.logging_info.add_stage_execution_time(stage_key, elapsed)
-        batch.logging_info.add_stage_metric(stage_key, "stage_class", cls_name)
-        if self.performance_component_metric is not None:
-            batch.logging_info.add_stage_metric(stage_key, "component_metric", self.performance_component_metric)
+            execution_time = time.perf_counter() - start_time
+            logger.info("[%s] Execution completed in %s ms", stage_name, execution_time * 1000)
+            if torch.cuda.is_available():
+                gib = 1024**3
+                logger.info("[%s] Memory peak_allocated=%.2f GiB reserved=%.2f GiB resident_after=%.2f GiB", stage_name,
+                            torch.cuda.max_memory_allocated() / gib,
+                            torch.cuda.memory_reserved() / gib,
+                            torch.cuda.memory_allocated() / gib)
+                batch.logging_info.add_stage_metric(stage_key, "peak_allocated_mb",
+                                                    torch.cuda.max_memory_allocated() / 1024**2)
+                batch.logging_info.add_stage_metric(stage_key, "peak_reserved_mb",
+                                                    torch.cuda.max_memory_reserved() / 1024**2)
+                torch.cuda.reset_peak_memory_stats()
+            batch.logging_info.add_stage_execution_time(stage_key, execution_time)
+            batch.logging_info.add_stage_metric(stage_key, "stage_class", stage_class_name)
+            component_metric = self.performance_component_metric
+            if component_metric is not None:
+                batch.logging_info.add_stage_metric(stage_key, "component_metric", component_metric)
+        except Exception as e:
+            torch.cuda.synchronize()
+            execution_time = time.perf_counter() - start_time
+            logger.error("[%s] Error during execution after %s ms: %s", stage_name, execution_time * 1000, e)
+            logger.error("[%s] Traceback: %s", stage_name, traceback.format_exc())
+            raise
         return result
 
-    def _release_deferred_modules(self, stage_label: str) -> None:
-        for mod in self._lazy_modules_to_release:
+    def _release_deferred_modules(self, stage_name: str) -> None:
+        """Free the deferred components this stage is the last user of.
+
+        Called on the way out whether or not the stage succeeded. A stage that
+        raises after materializing a multi-gigabyte component would otherwise
+        keep it for the life of the generator, and the retry that a
+        memory-constrained caller is most likely to attempt would start from a
+        worse position than the request that just failed.
+        """
+        for lazy_module in self._lazy_modules_to_release:
             try:
-                mod.release()
+                lazy_module.release()
             except Exception:
-                logger.exception("Failed to release deferred module after %s", stage_label)
+                # Never let cleanup replace the exception being propagated.
+                logger.exception("Failed to release deferred module after %s", stage_name)
 
     @abstractmethod
     def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
+        """The stage's processing; returns the updated batch."""
         raise NotImplementedError

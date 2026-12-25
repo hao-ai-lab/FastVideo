@@ -1,14 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Teacher-forcing SFT method (TFSFT; algorithm layer)."""
+
 from __future__ import annotations
 
 from typing import Any
 
 import torch
 
-from fastvideo.train.methods.fine_tuning.dfsft import DiffusionForcingSFTMethod
+from fastvideo.train.methods.fine_tuning.dfsft import (
+    DiffusionForcingSFTMethod, )
 
 
 class TeacherForcingSFTMethod(DiffusionForcingSFTMethod):
+
     def _predict_noise(
         self,
         noisy_latents: torch.Tensor,

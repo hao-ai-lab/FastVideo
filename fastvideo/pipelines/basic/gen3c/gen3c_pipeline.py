@@ -25,6 +25,9 @@ class Gen3CPipeline(ComposedPipelineBase):
         sched = self.modules.get("scheduler")
         if sched is not None and hasattr(sched, "precondition_inputs"):
             return
+        # GEN3C denoising uses EDM preconditioning terms. The converted
+        # model_index may point to FlowMatch scheduler configs that don't
+        # expose precondition_inputs, so force the official EDM scheduler here.
         logger.warning(
             "Replacing loaded scheduler (%s) with EDMEulerScheduler for GEN3C parity.",
             type(sched).__name__ if sched is not None else "None",

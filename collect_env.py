@@ -5,16 +5,18 @@
 # code borrowed from https://github.com/pytorch/pytorch/blob/main/torch/utils/collect_env.py
 # and vllm: https://github.com/vllm-project/vllm/blob/main/vllm/collect_env.py
 
+# This script outputs relevant system environment info.
+# Run it with: python collect_env.py
+# Requires Python 3.10+ (matches fastvideo); uses shutil.which (Python 3.3+).
 import datetime
+import importlib.util
 import locale
 import os
+import platform as std_platform
 import re
 import shutil
 import subprocess
 import sys
-# This script outputs relevant system environment info.
-# Run it with: python collect_env.py
-# Requires Python 3.10+ (matches fastvideo); uses shutil.which (Python 3.3+).
 from collections import namedtuple
 
 from fastvideo.envs import environment_variables
@@ -25,40 +27,40 @@ try:
 except (ImportError, NameError, AttributeError, OSError):
     TORCH_AVAILABLE = False
 
-# System Environment Information
 SystemEnv = namedtuple(
-    'SystemEnv',
+    "SystemEnv",
     [
-        'torch_version',
-        'is_debug_build',
-        'cuda_compiled_version',
-        'gcc_version',
-        'clang_version',
-        'cmake_version',
-        'os',
-        'libc_version',
-        'python_version',
-        'python_platform',
-        'is_cuda_available',
-        'cuda_runtime_version',
-        'cuda_module_loading',
-        'nvidia_driver_version',
-        'nvidia_gpu_models',
-        'cudnn_version',
-        'pip_version',  # 'pip' or 'pip3'
-        'pip_packages',
-        'conda_packages',
-        'hip_compiled_version',
-        'hip_runtime_version',
-        'miopen_runtime_version',
-        'caching_allocator_config',
-        'is_xnnpack_available',
-        'cpu_info',
-        'fastvideo_version',
-        'fastvideo_build_flags',
-        'gpu_topo',
-        'env_vars',
-    ])
+        "torch_version",
+        "is_debug_build",
+        "cuda_compiled_version",
+        "gcc_version",
+        "clang_version",
+        "cmake_version",
+        "os",
+        "libc_version",
+        "python_version",
+        "python_platform",
+        "is_cuda_available",
+        "cuda_runtime_version",
+        "cuda_module_loading",
+        "nvidia_driver_version",
+        "nvidia_gpu_models",
+        "cudnn_version",
+        "pip_version",  # "pip" or "pip3"
+        "pip_packages",
+        "conda_packages",
+        "hip_compiled_version",
+        "hip_runtime_version",
+        "miopen_runtime_version",
+        "caching_allocator_config",
+        "is_xnnpack_available",
+        "cpu_info",
+        "fastvideo_version",
+        "fastvideo_build_flags",
+        "gpu_topo",
+        "env_vars",
+    ],
+)
 
 DEFAULT_CONDA_PATTERNS = {
     "torch",
@@ -96,627 +98,382 @@ DEFAULT_PIP_PATTERNS = {
     "pynvml",
 }
 
+env_info_fmt = ("PyTorch version: {torch_version}\n"
+                "Is debug build: {is_debug_build}\n"
+                "CUDA used to build PyTorch: {cuda_compiled_version}\n"
+                "ROCM used to build PyTorch: {hip_compiled_version}\n\n"
+                "OS: {os}\n"
+                "GCC version: {gcc_version}\n"
+                "Clang version: {clang_version}\n"
+                "CMake version: {cmake_version}\n"
+                "Libc version: {libc_version}\n\n"
+                "Python version: {python_version}\n"
+                "Python platform: {python_platform}\n"
+                "Is CUDA available: {is_cuda_available}\n"
+                "CUDA runtime version: {cuda_runtime_version}\n"
+                "CUDA_MODULE_LOADING set to: {cuda_module_loading}\n"
+                "GPU models and configuration: {nvidia_gpu_models}\n"
+                "Nvidia driver version: {nvidia_driver_version}\n"
+                "cuDNN version: {cudnn_version}\n"
+                "HIP runtime version: {hip_runtime_version}\n"
+                "MIOpen runtime version: {miopen_runtime_version}\n"
+                "Is XNNPACK available: {is_xnnpack_available}\n\n"
+                "CPU:\n"
+                "{cpu_info}\n\n"
+                "Versions of relevant libraries:\n"
+                "{pip_packages}\n"
+                "{conda_packages}\n"
+                "FastVideo Version: {fastvideo_version}\n"
+                "FastVideo Build Flags:\n"
+                "{fastvideo_build_flags}\n"
+                "GPU Topology:\n"
+                "{gpu_topo}\n\n"
+                "{env_vars}")
+
+
+def get_platform():
+    for tag in ("linux", "win32", "cygwin", "darwin"):
+        if sys.platform.startswith(tag):
+            return tag
+    return sys.platform
+
 
 def run(command):
     """Return (return-code, stdout, stderr)."""
-    shell = True if type(command) is str else False
-    p = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=shell)
-    raw_output, raw_err = p.communicate()
-    rc = p.returncode
-    if get_platform() == 'win32':
-        enc = 'oem'
-    else:
-        enc = locale.getpreferredencoding()
-    output = raw_output.decode(enc)
-    if command == 'nvidia-smi topo -m':
-        # don't remove the leading whitespace of `nvidia-smi topo -m`
-        #   because they are meaningful
-        output = output.rstrip()
-    else:
-        output = output.strip()
-    err = raw_err.decode(enc)
-    return rc, output, err.strip()
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=type(command) is str)
+    raw_out, raw_err = proc.communicate()
+    encoding = "oem" if get_platform() == "win32" else locale.getpreferredencoding()
+    stdout = raw_out.decode(encoding)
+    # Keep the leading whitespace of `nvidia-smi topo -m`: it is meaningful.
+    stdout = stdout.rstrip() if command == "nvidia-smi topo -m" else stdout.strip()
+    return proc.returncode, stdout, raw_err.decode(encoding).strip()
 
 
 def run_and_read_all(run_lambda, command):
     """Run command using run_lambda; reads and returns entire output if rc is 0."""
-    rc, out, _ = run_lambda(command)
-    if rc != 0:
-        return None
-    return out
+    code, text, _ = run_lambda(command)
+    return text if code == 0 else None
 
 
 def run_and_parse_first_match(run_lambda, command, regex):
     """Run command using run_lambda, returns the first regex match if it exists."""
-    rc, out, _ = run_lambda(command)
-    if rc != 0:
+    text = run_and_read_all(run_lambda, command)
+    if text is None:
         return None
-    match = re.search(regex, out)
-    if match is None:
-        return None
-    return match.group(1)
+    found = re.search(regex, text)
+    return found.group(1) if found else None
 
 
 def run_and_return_first_line(run_lambda, command):
-    """Run command using run_lambda and returns first line if output is not empty."""
-    rc, out, _ = run_lambda(command)
-    if rc != 0:
-        return None
-    return out.split('\n')[0]
+    text = run_and_read_all(run_lambda, command)
+    return text.split("\n")[0] if text is not None else None
 
 
 def get_conda_packages(run_lambda, patterns=None):
-    if patterns is None:
-        patterns = DEFAULT_CONDA_PATTERNS
-    conda = os.environ.get('CONDA_EXE', 'conda')
-    out = run_and_read_all(run_lambda, "{} list".format(conda))
-    if out is None:
-        return out
-
-    return "\n".join(line for line in out.splitlines()
-                     if not line.startswith("#") and any(name in line for name in patterns))
+    wanted = DEFAULT_CONDA_PATTERNS if patterns is None else patterns
+    exe = os.environ.get("CONDA_EXE", "conda")
+    raw = run_and_read_all(run_lambda, f"{exe} list")
+    if raw is None:
+        return None
+    return "\n".join(ln for ln in raw.splitlines() if not ln.startswith("#") and any(p in ln for p in wanted))
 
 
 def get_gcc_version(run_lambda):
-    return run_and_parse_first_match(run_lambda, 'gcc --version', r'gcc (.*)')
+    return run_and_parse_first_match(run_lambda, "gcc --version", r"gcc (.*)")
 
 
 def get_clang_version(run_lambda):
-    return run_and_parse_first_match(run_lambda, 'clang --version', r'clang version (.*)')
+    return run_and_parse_first_match(run_lambda, "clang --version", r"clang version (.*)")
 
 
 def get_cmake_version(run_lambda):
-    return run_and_parse_first_match(run_lambda, 'cmake --version', r'cmake (.*)')
-
-
-def get_nvidia_driver_version(run_lambda):
-    if get_platform() == 'darwin':
-        cmd = 'kextstat | grep -i cuda'
-        return run_and_parse_first_match(run_lambda, cmd, r'com[.]nvidia[.]CUDA [(](.*?)[)]')
-    smi = get_nvidia_smi()
-    return run_and_parse_first_match(run_lambda, smi, r'Driver Version: (.*?) ')
-
-
-def get_gpu_info(run_lambda):
-    if get_platform() == 'darwin' or (TORCH_AVAILABLE and hasattr(torch.version, 'hip')
-                                      and torch.version.hip is not None):
-        if TORCH_AVAILABLE and torch.cuda.is_available():
-            if torch.version.hip is not None:
-                prop = torch.cuda.get_device_properties(0)
-                if hasattr(prop, "gcnArchName"):
-                    gcnArch = " ({})".format(prop.gcnArchName)
-                else:
-                    gcnArch = "NoGCNArchNameOnOldPyTorch"
-            else:
-                gcnArch = ""
-            return torch.cuda.get_device_name(None) + gcnArch
-        return None
-    smi = get_nvidia_smi()
-    uuid_regex = re.compile(r' \(UUID: .+?\)')
-    rc, out, _ = run_lambda(smi + ' -L')
-    if rc != 0:
-        return None
-    # Anonymize GPUs by removing their UUID
-    return re.sub(uuid_regex, '', out)
-
-
-def get_running_cuda_version(run_lambda):
-    return run_and_parse_first_match(run_lambda, 'nvcc --version', r'release .+ V(.*)')
-
-
-def get_cudnn_version(run_lambda):
-    """Return a list of libcudnn.so; it's hard to tell which one is being used."""
-    if get_platform() == 'win32':
-        system_root = os.environ.get('SYSTEMROOT', 'C:\\Windows')
-        cuda_path = os.environ.get('CUDA_PATH', "%CUDA_PATH%")
-        where_cmd = os.path.join(system_root, 'System32', 'where')
-        cudnn_cmd = '{} /R "{}\\bin" cudnn*.dll'.format(where_cmd, cuda_path)
-    elif get_platform() == 'darwin':
-        # CUDA libraries and drivers can be found in /usr/local/cuda/. See
-        # https://docs.nvidia.com/cuda/cuda-installation-guide-mac-os-x/index.html#install
-        # https://docs.nvidia.com/deeplearning/sdk/cudnn-install/index.html#installmac
-        # Use CUDNN_LIBRARY when cudnn library is installed elsewhere.
-        cudnn_cmd = 'ls /usr/local/cuda/lib/libcudnn*'
-    else:
-        cudnn_cmd = 'ldconfig -p | grep libcudnn | rev | cut -d" " -f1 | rev'
-    rc, out, _ = run_lambda(cudnn_cmd)
-    # find will return 1 if there are permission errors or if not found
-    if len(out) == 0 or (rc != 1 and rc != 0):
-        l = os.environ.get('CUDNN_LIBRARY')
-        if l is not None and os.path.isfile(l):
-            return os.path.realpath(l)
-        return None
-    files_set = set()
-    for fn in out.split('\n'):
-        fn = os.path.realpath(fn)  # eliminate symbolic links
-        if os.path.isfile(fn):
-            files_set.add(fn)
-    if not files_set:
-        return None
-    # Alphabetize the result because the order is non-deterministic otherwise
-    files = sorted(files_set)
-    if len(files) == 1:
-        return files[0]
-    result = '\n'.join(files)
-    return 'Probably one of the following:\n{}'.format(result)
+    return run_and_parse_first_match(run_lambda, "cmake --version", r"cmake (.*)")
 
 
 def get_nvidia_smi():
     # Note: nvidia-smi is currently available only on Windows and Linux
-    smi = 'nvidia-smi'
-    if get_platform() == 'win32':
-        system_root = os.environ.get('SYSTEMROOT', 'C:\\Windows')
-        program_files_root = os.environ.get('PROGRAMFILES', 'C:\\Program Files')
-        legacy_path = os.path.join(program_files_root, 'NVIDIA Corporation', 'NVSMI', smi)
-        new_path = os.path.join(system_root, 'System32', smi)
-        smis = [new_path, legacy_path]
-        for candidate_smi in smis:
-            if os.path.exists(candidate_smi):
-                smi = '"{}"'.format(candidate_smi)
-                break
-    return smi
+    if get_platform() != "win32":
+        return "nvidia-smi"
+    sys_root = os.environ.get("SYSTEMROOT", "C:\\Windows")
+    prog_files = os.environ.get("PROGRAMFILES", "C:\\Program Files")
+    for candidate in (
+            os.path.join(sys_root, "System32", "nvidia-smi"),
+            os.path.join(prog_files, "NVIDIA Corporation", "NVSMI", "nvidia-smi"),
+    ):
+        if os.path.exists(candidate):
+            return f'"{candidate}"'
+    return "nvidia-smi"
+
+
+def get_nvidia_driver_version(run_lambda):
+    if get_platform() == "darwin":
+        return run_and_parse_first_match(run_lambda, "kextstat | grep -i cuda", r"com[.]nvidia[.]CUDA [(](.*?)[)]")
+    return run_and_parse_first_match(run_lambda, get_nvidia_smi(), r"Driver Version: (.*?) ")
+
+
+def get_gpu_info(run_lambda):
+    has_hip = TORCH_AVAILABLE and getattr(torch.version, "hip", None) is not None
+    if get_platform() == "darwin" or has_hip:
+        if not (TORCH_AVAILABLE and torch.cuda.is_available()):
+            return None
+        suffix = ""
+        if has_hip:
+            props = torch.cuda.get_device_properties(0)
+            suffix = f" ({props.gcnArchName})" if hasattr(props, "gcnArchName") else "NoGCNArchNameOnOldPyTorch"
+        return torch.cuda.get_device_name(None) + suffix
+    text = run_and_read_all(run_lambda, get_nvidia_smi() + " -L")
+    # Anonymize GPUs by removing their UUID
+    return None if text is None else re.sub(r" \(UUID: .+?\)", "", text)
+
+
+def get_running_cuda_version(run_lambda):
+    return run_and_parse_first_match(run_lambda, "nvcc --version", r"release .+ V(.*)")
+
+
+def get_cudnn_version(run_lambda):
+    """Return a list of libcudnn.so; it's hard to tell which one is being used."""
+    plat = get_platform()
+    if plat == "win32":
+        sys_root = os.environ.get("SYSTEMROOT", "C:\\Windows")
+        cuda_dir = os.environ.get("CUDA_PATH", "%CUDA_PATH%")
+        cmd = f'{os.path.join(sys_root, "System32", "where")} /R "{cuda_dir}\\bin" cudnn*.dll'
+    elif plat == "darwin":
+        # CUDA libraries and drivers can be found in /usr/local/cuda/. See
+        # https://docs.nvidia.com/cuda/cuda-installation-guide-mac-os-x/index.html#install
+        # https://docs.nvidia.com/deeplearning/sdk/cudnn-install/index.html#installmac
+        # Use CUDNN_LIBRARY when cudnn library is installed elsewhere.
+        cmd = "ls /usr/local/cuda/lib/libcudnn*"
+    else:
+        cmd = 'ldconfig -p | grep libcudnn | rev | cut -d" " -f1 | rev'
+    code, text, _ = run_lambda(cmd)
+    # find will return 1 if there are permission errors or if not found
+    if not text or code not in (0, 1):
+        env_lib = os.environ.get("CUDNN_LIBRARY")
+        return os.path.realpath(env_lib) if env_lib and os.path.isfile(env_lib) else None
+    # Sorted because the order is non-deterministic otherwise
+    resolved = sorted(p for p in {os.path.realpath(p) for p in text.split("\n")} if os.path.isfile(p))
+    if not resolved:
+        return None
+    if len(resolved) == 1:
+        return resolved[0]
+    return "Probably one of the following:\n" + "\n".join(resolved)
 
 
 def get_fastvideo_version():
     return ""
-    from fastvideo import __version__, __version_tuple__
-
-    if __version__ == "dev":
-        return "N/A (dev)"
-    version_str = __version_tuple__[-1]
-    if isinstance(version_str, str) and version_str.startswith('g'):
-        # it's a dev build
-        if '.' in version_str:
-            # it's a dev build containing local changes
-            git_sha = version_str.split('.')[0][1:]
-            date = version_str.split('.')[-1][1:]
-            return f"{__version__} (git sha: {git_sha}, date: {date})"
-        else:
-            # it's a dev build without local changes
-            git_sha = version_str[1:]  # type: ignore
-            return f"{__version__} (git sha: {git_sha})"
-    return __version__
 
 
 def summarize_fastvideo_build_flags():
-    # This could be a static method if the flags are constant, or dynamic if you need to check environment variables, etc.
-    return 'CUDA Archs: {}; ROCm: {}; Neuron: {}'.format(
-        os.environ.get('TORCH_CUDA_ARCH_LIST', 'Not Set'),
-        'Enabled' if os.environ.get('ROCM_HOME') else 'Disabled',
-        'Enabled' if os.environ.get('NEURON_CORES') else 'Disabled',
-    )
+    archs = os.environ.get("TORCH_CUDA_ARCH_LIST", "Not Set")
+    rocm = "Enabled" if os.environ.get("ROCM_HOME") else "Disabled"
+    neuron = "Enabled" if os.environ.get("NEURON_CORES") else "Disabled"
+    return f"CUDA Archs: {archs}; ROCm: {rocm}; Neuron: {neuron}"
 
 
 def get_gpu_topo(run_lambda):
-    output = None
-
-    if get_platform() == 'linux':
-        output = run_and_read_all(run_lambda, 'nvidia-smi topo -m')
-        if output is None:
-            output = run_and_read_all(run_lambda, 'rocm-smi --showtopo')
-
-    return output
-
-
-# example outputs of CPU infos
-#  * linux
-#    Architecture:            x86_64
-#      CPU op-mode(s):        32-bit, 64-bit
-#      Address sizes:         46 bits physical, 48 bits virtual
-#      Byte Order:            Little Endian
-#    CPU(s):                  128
-#      On-line CPU(s) list:   0-127
-#    Vendor ID:               GenuineIntel
-#      Model name:            Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz
-#        CPU family:          6
-#        Model:               106
-#        Thread(s) per core:  2
-#        Core(s) per socket:  32
-#        Socket(s):           2
-#        Stepping:            6
-#        BogoMIPS:            5799.78
-#        Flags:               fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr
-#                             sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc arch_perfmon rep_good nopl
-#                             xtopology nonstop_tsc cpuid aperfmperf tsc_known_freq pni pclmulqdq monitor ssse3 fma cx16
-#                             pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand
-#                             hypervisor lahf_lm abm 3dnowprefetch invpcid_single ssbd ibrs ibpb stibp ibrs_enhanced
-#                             fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid avx512f avx512dq rdseed adx smap
-#                             avx512ifma clflushopt clwb avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1
-#                             xsaves wbnoinvd ida arat avx512vbmi pku ospke avx512_vbmi2 gfni vaes vpclmulqdq
-#                             avx512_vnni avx512_bitalg tme avx512_vpopcntdq rdpid md_clear flush_l1d arch_capabilities
-#    Virtualization features:
-#      Hypervisor vendor:     KVM
-#      Virtualization type:   full
-#    Caches (sum of all):
-#      L1d:                   3 MiB (64 instances)
-#      L1i:                   2 MiB (64 instances)
-#      L2:                    80 MiB (64 instances)
-#      L3:                    108 MiB (2 instances)
-#    NUMA:
-#      NUMA node(s):          2
-#      NUMA node0 CPU(s):     0-31,64-95
-#      NUMA node1 CPU(s):     32-63,96-127
-#    Vulnerabilities:
-#      Itlb multihit:         Not affected
-#      L1tf:                  Not affected
-#      Mds:                   Not affected
-#      Meltdown:              Not affected
-#      Mmio stale data:       Vulnerable: Clear CPU buffers attempted, no microcode; SMT Host state unknown
-#      Retbleed:              Not affected
-#      Spec store bypass:     Mitigation; Speculative Store Bypass disabled via prctl and seccomp
-#      Spectre v1:            Mitigation; usercopy/swapgs barriers and __user pointer sanitization
-#      Spectre v2:            Mitigation; Enhanced IBRS, IBPB conditional, RSB filling, PBRSB-eIBRS SW sequence
-#      Srbds:                 Not affected
-#      Tsx async abort:       Not affected
-#  * win32
-#    Architecture=9
-#    CurrentClockSpeed=2900
-#    DeviceID=CPU0
-#    Family=179
-#    L2CacheSize=40960
-#    L2CacheSpeed=
-#    Manufacturer=GenuineIntel
-#    MaxClockSpeed=2900
-#    Name=Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz
-#    ProcessorType=3
-#    Revision=27142
-#
-#    Architecture=9
-#    CurrentClockSpeed=2900
-#    DeviceID=CPU1
-#    Family=179
-#    L2CacheSize=40960
-#    L2CacheSpeed=
-#    Manufacturer=GenuineIntel
-#    MaxClockSpeed=2900
-#    Name=Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz
-#    ProcessorType=3
-#    Revision=27142
+    if get_platform() != "linux":
+        return None
+    topo = run_and_read_all(run_lambda, "nvidia-smi topo -m")
+    return topo if topo is not None else run_and_read_all(run_lambda, "rocm-smi --showtopo")
 
 
 def get_cpu_info(run_lambda):
-    rc, out, err = 0, '', ''
-    if get_platform() == 'linux':
-        rc, out, err = run_lambda('lscpu')
-    elif get_platform() == 'win32':
-        rc, out, err = run_lambda('wmic cpu get Name,Manufacturer,Family,Architecture,ProcessorType,DeviceID, \
-        CurrentClockSpeed,MaxClockSpeed,L2CacheSize,L2CacheSpeed,Revision /VALUE')
-    elif get_platform() == 'darwin':
-        rc, out, err = run_lambda("sysctl -n machdep.cpu.brand_string")
-    cpu_info = 'None'
-    if rc == 0:
-        cpu_info = out
-    else:
-        cpu_info = err
-    return cpu_info
-
-
-def get_platform():
-    if sys.platform.startswith('linux'):
-        return 'linux'
-    elif sys.platform.startswith('win32'):
-        return 'win32'
-    elif sys.platform.startswith('cygwin'):
-        return 'cygwin'
-    elif sys.platform.startswith('darwin'):
-        return 'darwin'
-    else:
-        return sys.platform
+    cmds = {
+        "linux":
+        "lscpu",
+        "win32": ("wmic cpu get Name,Manufacturer,Family,Architecture,ProcessorType,DeviceID,         "
+                  "CurrentClockSpeed,MaxClockSpeed,L2CacheSize,L2CacheSpeed,Revision /VALUE"),
+        "darwin":
+        "sysctl -n machdep.cpu.brand_string",
+    }
+    cmd = cmds.get(get_platform())
+    if cmd is None:
+        return ""
+    code, out, err = run_lambda(cmd)
+    return out if code == 0 else err
 
 
 def get_mac_version(run_lambda):
-    return run_and_parse_first_match(run_lambda, 'sw_vers -productVersion', r'(.*)')
+    return run_and_parse_first_match(run_lambda, "sw_vers -productVersion", r"(.*)")
 
 
 def get_windows_version(run_lambda):
-    system_root = os.environ.get('SYSTEMROOT', 'C:\\Windows')
-    wmic_cmd = os.path.join(system_root, 'System32', 'Wbem', 'wmic')
-    findstr_cmd = os.path.join(system_root, 'System32', 'findstr')
-    return run_and_read_all(run_lambda, '{} os get Caption | {} /v Caption'.format(wmic_cmd, findstr_cmd))
+    sys_root = os.environ.get("SYSTEMROOT", "C:\\Windows")
+    wmic = os.path.join(sys_root, "System32", "Wbem", "wmic")
+    findstr = os.path.join(sys_root, "System32", "findstr")
+    return run_and_read_all(run_lambda, f"{wmic} os get Caption | {findstr} /v Caption")
 
 
 def get_lsb_version(run_lambda):
-    return run_and_parse_first_match(run_lambda, 'lsb_release -a', r'Description:\t(.*)')
+    return run_and_parse_first_match(run_lambda, "lsb_release -a", r"Description:\t(.*)")
 
 
 def check_release_file(run_lambda):
-    return run_and_parse_first_match(run_lambda, 'cat /etc/*-release', r'PRETTY_NAME="(.*)"')
+    return run_and_parse_first_match(run_lambda, "cat /etc/*-release", r'PRETTY_NAME="(.*)"')
 
 
 def get_os(run_lambda):
-    from platform import machine
-    platform = get_platform()
-
-    if platform == 'win32' or platform == 'cygwin':
+    plat = get_platform()
+    arch = std_platform.machine()
+    if plat in ("win32", "cygwin"):
         return get_windows_version(run_lambda)
-
-    if platform == 'darwin':
-        version = get_mac_version(run_lambda)
-        if version is None:
-            return None
-        return 'macOS {} ({})'.format(version, machine())
-
-    if platform == 'linux':
-        # Ubuntu/Debian based
-        desc = get_lsb_version(run_lambda)
-        if desc is not None:
-            return '{} ({})'.format(desc, machine())
-
-        # Try reading /etc/*-release
-        desc = check_release_file(run_lambda)
-        if desc is not None:
-            return '{} ({})'.format(desc, machine())
-
-        return '{} ({})'.format(platform, machine())
-
-    # Unknown platform
-    return platform
+    if plat == "darwin":
+        ver = get_mac_version(run_lambda)
+        return None if ver is None else f"macOS {ver} ({arch})"
+    if plat == "linux":
+        for probe in (get_lsb_version, check_release_file):  # Ubuntu/Debian based first, then /etc/*-release
+            desc = probe(run_lambda)
+            if desc is not None:
+                return f"{desc} ({arch})"
+        return f"{plat} ({arch})"
+    return plat
 
 
 def get_python_platform():
-    import platform
-    return platform.platform()
+    return std_platform.platform()
 
 
 def get_libc_version():
-    import platform
-    if get_platform() != 'linux':
-        return 'N/A'
-    return '-'.join(platform.libc_ver())
+    return "-".join(std_platform.libc_ver()) if get_platform() == "linux" else "N/A"
 
 
 def get_pip_packages(run_lambda, patterns=None):
     """Return `pip list` output. Note: will also find conda-installed pytorch and numpy packages."""
-    if patterns is None:
-        patterns = DEFAULT_PIP_PATTERNS
-
-    def run_with_pip():
-        try:
-            import importlib.util
-            pip_spec = importlib.util.find_spec('pip')
-            pip_available = pip_spec is not None
-        except ImportError:
-            pip_available = False
-
-        if pip_available:
-            cmd = [sys.executable, '-mpip', 'list', '--format=freeze']
-        elif shutil.which("uv") is not None:
-            cmd = ["uv", "pip", "list", "--format=freeze"]
-        else:
-            raise RuntimeError("Could not collect pip list output (pip or uv module not available)")
-
-        out = run_and_read_all(run_lambda, cmd)
-        return "\n".join(line for line in out.splitlines() if any(name in line for name in patterns))
-
-    pip_version = 'pip3' if sys.version[0] == '3' else 'pip'
-    out = run_with_pip()
-    return pip_version, out
+    wanted = DEFAULT_PIP_PATTERNS if patterns is None else patterns
+    try:
+        has_pip = importlib.util.find_spec("pip") is not None
+    except ImportError:
+        has_pip = False
+    if has_pip:
+        cmd = [sys.executable, "-mpip", "list", "--format=freeze"]
+    elif shutil.which("uv") is not None:
+        cmd = ["uv", "pip", "list", "--format=freeze"]
+    else:
+        raise RuntimeError("Could not collect pip list output (pip or uv module not available)")
+    raw = run_and_read_all(run_lambda, cmd)
+    filtered = "\n".join(ln for ln in raw.splitlines() if any(p in ln for p in wanted))
+    pip_tag = "pip3" if sys.version[0] == "3" else "pip"
+    return pip_tag, filtered
 
 
 def get_cachingallocator_config():
-    ca_config = os.environ.get('PYTORCH_CUDA_ALLOC_CONF', '')
-    return ca_config
+    return os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
 
 
 def get_cuda_module_loading_config():
     if TORCH_AVAILABLE and torch.cuda.is_available():
         torch.cuda.init()
-        config = os.environ.get('CUDA_MODULE_LOADING', '')
-        return config
-    else:
-        return "N/A"
+        return os.environ.get("CUDA_MODULE_LOADING", "")
+    return "N/A"
 
 
 def is_xnnpack_available():
-    if TORCH_AVAILABLE:
-        import torch.backends.xnnpack
-        return str(torch.backends.xnnpack.enabled)  # type: ignore[attr-defined]
-    else:
+    if not TORCH_AVAILABLE:
         return "N/A"
+    import torch.backends.xnnpack
+    return str(torch.backends.xnnpack.enabled)  # type: ignore[attr-defined]
 
 
 def get_env_vars():
-    env_vars = ''
-    secret_terms = ('secret', 'token', 'api', 'access', 'password')
-    report_prefix = ("TORCH", "NCCL", "PYTORCH", "CUDA", "CUBLAS", "CUDNN", "OMP_", "MKL_", "NVIDIA")
+    hidden = ("secret", "token", "api", "access", "password")
+    prefixes = ("TORCH", "NCCL", "PYTORCH", "CUDA", "CUBLAS", "CUDNN", "OMP_", "MKL_", "NVIDIA")
+    lines = []
     for k, v in os.environ.items():
-        if any(term in k.lower() for term in secret_terms):
+        if any(word in k.lower() for word in hidden):
             continue
         if k in environment_variables:
-            env_vars = env_vars + "{}={}".format(k, v) + "\n"
-        if k.startswith(report_prefix):
-            env_vars = env_vars + "{}={}".format(k, v) + "\n"
+            lines.append(f"{k}={v}\n")
+        if k.startswith(prefixes):
+            lines.append(f"{k}={v}\n")
+    return "".join(lines)
 
-    return env_vars
+
+def _torch_build_info():
+    if not TORCH_AVAILABLE:
+        return ("N/A", ) * 7
+    ver = torch.__version__
+    dbg = str(torch.version.debug)
+    cuda_ok = str(torch.cuda.is_available())
+    hip = getattr(torch.version, "hip", None)
+    if hip is None:
+        return ver, dbg, cuda_ok, torch.version.cuda, "N/A", "N/A", "N/A"
+    cfg_lines = torch._C._show_config().split("\n")
+    hip_rt = next((ln.rsplit(None, 1)[-1] for ln in cfg_lines if "HIP Runtime" in ln), "N/A")
+    miopen_rt = next((ln.rsplit(None, 1)[-1] for ln in cfg_lines if "MIOpen" in ln), "N/A")
+    return ver, dbg, cuda_ok, "N/A", hip, hip_rt, miopen_rt
 
 
 def get_env_info():
-    run_lambda = run
-    pip_version, pip_list_output = get_pip_packages(run_lambda)
-
-    if TORCH_AVAILABLE:
-        version_str = torch.__version__
-        debug_mode_str = str(torch.version.debug)
-        cuda_available_str = str(torch.cuda.is_available())
-        cuda_version_str = torch.version.cuda
-        if not hasattr(torch.version, 'hip') or torch.version.hip is None:  # cuda version
-            hip_compiled_version = hip_runtime_version = miopen_runtime_version = 'N/A'
-        else:  # HIP version
-
-            def get_version_or_na(cfg, prefix):
-                _lst = [s.rsplit(None, 1)[-1] for s in cfg if prefix in s]
-                return _lst[0] if _lst else 'N/A'
-
-            cfg = torch._C._show_config().split('\n')
-            hip_runtime_version = get_version_or_na(cfg, 'HIP Runtime')
-            miopen_runtime_version = get_version_or_na(cfg, 'MIOpen')
-            cuda_version_str = 'N/A'
-            hip_compiled_version = torch.version.hip
-    else:
-        version_str = debug_mode_str = cuda_available_str = cuda_version_str = 'N/A'
-        hip_compiled_version = hip_runtime_version = miopen_runtime_version = 'N/A'
-
-    sys_version = sys.version.replace("\n", " ")
-
-    conda_packages = get_conda_packages(run_lambda)
-
-    fastvideo_version = get_fastvideo_version()
-    fastvideo_build_flags = summarize_fastvideo_build_flags()
-    gpu_topo = get_gpu_topo(run_lambda)
-
+    pip_ver, pip_pkgs = get_pip_packages(run)
+    torch_ver, dbg, cuda_ok, cuda_ver, hip_ver, hip_rt, miopen_rt = _torch_build_info()
+    conda_pkgs, gpu_topo = get_conda_packages(run), get_gpu_topo(run)
+    py_ver = f"{sys.version.replace(chr(10), ' ')} ({sys.maxsize.bit_length() + 1}-bit runtime)"
     return SystemEnv(
-        torch_version=version_str,
-        is_debug_build=debug_mode_str,
-        python_version='{} ({}-bit runtime)'.format(sys_version,
-                                                    sys.maxsize.bit_length() + 1),
+        torch_version=torch_ver,
+        is_debug_build=dbg,
+        python_version=py_ver,
         python_platform=get_python_platform(),
-        is_cuda_available=cuda_available_str,
-        cuda_compiled_version=cuda_version_str,
-        cuda_runtime_version=get_running_cuda_version(run_lambda),
+        is_cuda_available=cuda_ok,
+        cuda_compiled_version=cuda_ver,
+        cuda_runtime_version=get_running_cuda_version(run),
         cuda_module_loading=get_cuda_module_loading_config(),
-        nvidia_gpu_models=get_gpu_info(run_lambda),
-        nvidia_driver_version=get_nvidia_driver_version(run_lambda),
-        cudnn_version=get_cudnn_version(run_lambda),
-        hip_compiled_version=hip_compiled_version,
-        hip_runtime_version=hip_runtime_version,
-        miopen_runtime_version=miopen_runtime_version,
-        pip_version=pip_version,
-        pip_packages=pip_list_output,
-        conda_packages=conda_packages,
-        os=get_os(run_lambda),
+        nvidia_gpu_models=get_gpu_info(run),
+        nvidia_driver_version=get_nvidia_driver_version(run),
+        cudnn_version=get_cudnn_version(run),
+        hip_compiled_version=hip_ver,
+        hip_runtime_version=hip_rt,
+        miopen_runtime_version=miopen_rt,
+        pip_version=pip_ver,
+        pip_packages=pip_pkgs,
+        conda_packages=conda_pkgs,
+        os=get_os(run),
         libc_version=get_libc_version(),
-        gcc_version=get_gcc_version(run_lambda),
-        clang_version=get_clang_version(run_lambda),
-        cmake_version=get_cmake_version(run_lambda),
+        gcc_version=get_gcc_version(run),
+        clang_version=get_clang_version(run),
+        cmake_version=get_cmake_version(run),
         caching_allocator_config=get_cachingallocator_config(),
         is_xnnpack_available=is_xnnpack_available(),
-        cpu_info=get_cpu_info(run_lambda),
-        fastvideo_version=fastvideo_version,
-        fastvideo_build_flags=fastvideo_build_flags,
+        cpu_info=get_cpu_info(run),
+        fastvideo_version=get_fastvideo_version(),
+        fastvideo_build_flags=summarize_fastvideo_build_flags(),
         gpu_topo=gpu_topo,
         env_vars=get_env_vars(),
     )
 
 
-env_info_fmt = """
-PyTorch version: {torch_version}
-Is debug build: {is_debug_build}
-CUDA used to build PyTorch: {cuda_compiled_version}
-ROCM used to build PyTorch: {hip_compiled_version}
-
-OS: {os}
-GCC version: {gcc_version}
-Clang version: {clang_version}
-CMake version: {cmake_version}
-Libc version: {libc_version}
-
-Python version: {python_version}
-Python platform: {python_platform}
-Is CUDA available: {is_cuda_available}
-CUDA runtime version: {cuda_runtime_version}
-CUDA_MODULE_LOADING set to: {cuda_module_loading}
-GPU models and configuration: {nvidia_gpu_models}
-Nvidia driver version: {nvidia_driver_version}
-cuDNN version: {cudnn_version}
-HIP runtime version: {hip_runtime_version}
-MIOpen runtime version: {miopen_runtime_version}
-Is XNNPACK available: {is_xnnpack_available}
-
-CPU:
-{cpu_info}
-
-Versions of relevant libraries:
-{pip_packages}
-{conda_packages}
-""".strip()
-
-# both the above code and the following code use `strip()` to
-# remove leading/trailing whitespaces, so we need to add a newline
-# in between to separate the two sections
-env_info_fmt += "\n"
-
-env_info_fmt += """
-FastVideo Version: {fastvideo_version}
-FastVideo Build Flags:
-{fastvideo_build_flags}
-GPU Topology:
-{gpu_topo}
-
-{env_vars}
-""".strip()
-
-
 def pretty_str(envinfo):
-
-    def replace_nones(dct, replacement='Could not collect'):
-        for key in dct.keys():
-            if dct[key] is not None:
-                continue
-            dct[key] = replacement
-        return dct
-
-    def replace_bools(dct, true='Yes', false='No'):
-        for key in dct.keys():
-            if dct[key] is True:
-                dct[key] = true
-            elif dct[key] is False:
-                dct[key] = false
-        return dct
-
-    def prepend(text, tag='[prepend]'):
-        lines = text.split('\n')
-        updated_lines = [tag + line for line in lines]
-        return '\n'.join(updated_lines)
-
-    def replace_if_empty(text, replacement='No relevant packages'):
-        if text is not None and len(text) == 0:
-            return replacement
-        return text
-
-    def maybe_start_on_next_line(string):
-        # If `string` is multiline, prepend a \n to it.
-        if string is not None and len(string.split('\n')) > 1:
-            return '\n{}\n'.format(string)
-        return string
-
-    mutable_dict = envinfo._asdict()
-
-    # If nvidia_gpu_models is multiline, start on the next line
-    mutable_dict['nvidia_gpu_models'] = \
-        maybe_start_on_next_line(envinfo.nvidia_gpu_models)
+    fields = envinfo._asdict()
+    models = envinfo.nvidia_gpu_models
+    if models is not None and "\n" in models:
+        fields["nvidia_gpu_models"] = f"\n{models}\n"
 
     # If the machine doesn't have CUDA, report some fields as 'No CUDA'
-    dynamic_cuda_fields = [
-        'cuda_runtime_version',
-        'nvidia_gpu_models',
-        'nvidia_driver_version',
-    ]
-    all_cuda_fields = dynamic_cuda_fields + ['cudnn_version']
-    all_dynamic_cuda_fields_missing = all(mutable_dict[field] is None for field in dynamic_cuda_fields)
-    if TORCH_AVAILABLE and not torch.cuda.is_available() and all_dynamic_cuda_fields_missing:
-        for field in all_cuda_fields:
-            mutable_dict[field] = 'No CUDA'
+    dyn_cuda = ("cuda_runtime_version", "nvidia_gpu_models", "nvidia_driver_version")
+    if TORCH_AVAILABLE and not torch.cuda.is_available() and all(fields[k] is None for k in dyn_cuda):
+        for k in (*dyn_cuda, "cudnn_version"):
+            fields[k] = "No CUDA"
         if envinfo.cuda_compiled_version is None:
-            mutable_dict['cuda_compiled_version'] = 'None'
+            fields["cuda_compiled_version"] = "None"
 
-    # Replace True with Yes, False with No
-    mutable_dict = replace_bools(mutable_dict)
+    for k, val in list(fields.items()):
+        if val is True:
+            fields[k] = "Yes"
+        elif val is False:
+            fields[k] = "No"
+        elif val is None:
+            fields[k] = "Could not collect"
 
-    # Replace all None objects with 'Could not collect'
-    mutable_dict = replace_nones(mutable_dict)
+    # Packages that were None show up as e.g. '[conda] Could not collect'
+    for pkg_key, prefix in (("pip_packages", f"[{envinfo.pip_version}] "), ("conda_packages", "[conda] ")):
+        text = fields[pkg_key]
+        if text == "":
+            text = "No relevant packages"
+        if text:
+            text = "\n".join(prefix + ln for ln in text.split("\n"))
+        fields[pkg_key] = text
 
-    # If either of these are '', replace with 'No relevant packages'
-    mutable_dict['pip_packages'] = replace_if_empty(mutable_dict['pip_packages'])
-    mutable_dict['conda_packages'] = replace_if_empty(mutable_dict['conda_packages'])
-
-    # Tag conda and pip packages with a prefix
-    # If they were previously None, they'll show up as ie '[conda] Could not collect'
-    if mutable_dict['pip_packages']:
-        mutable_dict['pip_packages'] = prepend(mutable_dict['pip_packages'], '[{}] '.format(envinfo.pip_version))
-    if mutable_dict['conda_packages']:
-        mutable_dict['conda_packages'] = prepend(mutable_dict['conda_packages'], '[conda] ')
-    mutable_dict['cpu_info'] = envinfo.cpu_info
-    return env_info_fmt.format(**mutable_dict)
+    fields["cpu_info"] = envinfo.cpu_info
+    return env_info_fmt.format(**fields)
 
 
 def get_pretty_env_info():
@@ -725,20 +482,20 @@ def get_pretty_env_info():
 
 def main():
     print("Collecting environment information...")
-    output = get_pretty_env_info()
-    print(output)
+    print(get_pretty_env_info())
 
-    if TORCH_AVAILABLE and hasattr(torch, 'utils') and hasattr(torch.utils, '_crash_handler'):
-        minidump_dir = torch.utils._crash_handler.DEFAULT_MINIDUMP_DIR
-        if sys.platform == "linux" and os.path.exists(minidump_dir):
-            dumps = [os.path.join(minidump_dir, dump) for dump in os.listdir(minidump_dir)]
-            latest = max(dumps, key=os.path.getctime)
-            ctime = os.path.getctime(latest)
-            creation_time = datetime.datetime.fromtimestamp(ctime).strftime('%Y-%m-%d %H:%M:%S')
-            msg = "\n*** Detected a minidump at {} created on {}, ".format(latest, creation_time) + \
-                  "if this is related to your bug please include it when you file a report ***"
-            print(msg, file=sys.stderr)
+    if TORCH_AVAILABLE and hasattr(torch, "utils") and hasattr(torch.utils, "_crash_handler"):
+        dump_dir = torch.utils._crash_handler.DEFAULT_MINIDUMP_DIR
+        if sys.platform == "linux" and os.path.exists(dump_dir):
+            entries = [os.path.join(dump_dir, name) for name in os.listdir(dump_dir)]
+            newest = max(entries, key=os.path.getctime)
+            stamp = datetime.datetime.fromtimestamp(os.path.getctime(newest)).strftime("%Y-%m-%d %H:%M:%S")
+            print(
+                f"\n*** Detected a minidump at {newest} created on {stamp}, "
+                "if this is related to your bug please include it when you file a report ***",
+                file=sys.stderr,
+            )
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

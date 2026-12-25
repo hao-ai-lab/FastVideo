@@ -3,6 +3,7 @@ import functools
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
@@ -14,8 +15,6 @@ try:
     from fastvideo_kernel import video_sparse_attn_bshd
 except ImportError:
     video_sparse_attn_bshd = None
-
-from typing import Any
 
 import fastvideo.envs as envs
 from fastvideo.attention.backends.abstract import (AttentionBackend, AttentionImpl, AttentionMetadata,
@@ -39,14 +38,10 @@ def get_tile_partition_indices(
     T, H, W = dit_seq_shape
     ts, hs, ws = tile_size
     indices = torch.arange(T * H * W, device=device, dtype=torch.long).reshape(T, H, W)
-    ls = []
-    for t in range(math.ceil(T / ts)):
-        for h in range(math.ceil(H / hs)):
-            for w in range(math.ceil(W / ws)):
-                ls.append(indices[t * ts:min(t * ts + ts, T), h * hs:min(h * hs + hs, H),
-                                  w * ws:min(w * ws + ws, W)].flatten())
-    index = torch.cat(ls, dim=0)
-    return index
+    return torch.cat([
+        indices[t:t + ts, h:h + hs, w:w + ws].flatten() for t in range(0, T, ts) for h in range(0, H, hs)
+        for w in range(0, W, ws)
+    ])
 
 
 @functools.lru_cache(maxsize=10)
@@ -65,53 +60,28 @@ def construct_variable_block_sizes(
     device: torch.device,
     tile_size: tuple[int, int, int] = VSA_TILE_SIZE,
 ) -> torch.LongTensor:
-    """
-    Compute the number of valid (non‑padded) tokens inside every
-    (ts_t × ts_h × ts_w) tile after padding ‑‑ flattened in the order
-    (t‑tile, h‑tile, w‑tile) that `rearrange` uses.
+    """Valid (non-padded) token count of every padded tile, flattened in ``(t, h, w)`` tile order."""
 
-    Returns
-    -------
-    torch.LongTensor  # shape: [∏ full_window_size]
-    """
-    # unpack
-    t, h, w = dit_seq_shape
-    ts_t, ts_h, ts_w = tile_size
-    n_t, n_h, n_w = num_tiles
-
-    def _sizes(dim_len: int, tile: int, n_tiles: int) -> torch.LongTensor:
-        """Vector with the size of each tile along one dimension."""
+    def _sizes(dim_len: int, tile: int, n_tiles: int) -> torch.Tensor:
         sizes = torch.full((n_tiles, ), tile, dtype=torch.int, device=device)
         # size of last (possibly partial) tile
         remainder = dim_len - (n_tiles - 1) * tile
         sizes[-1] = remainder if remainder > 0 else tile
         return sizes
 
-    t_sizes = _sizes(t, ts_t, n_t)  # [n_t]
-    h_sizes = _sizes(h, ts_h, n_h)  # [n_h]
-    w_sizes = _sizes(w, ts_w, n_w)  # [n_w]
-
-    # broadcast‑multiply to get voxels per tile, then flatten
-    block_sizes = (
-        t_sizes[:, None, None]  # [n_t, 1,   1]
-        * h_sizes[None, :, None]  # [1,   n_h, 1]
-        * w_sizes[None, None, :]  # [1,   1,   n_w]
-    ).reshape(-1)  # [n_t * n_h * n_w]
-
-    return block_sizes
+    t, h, w = dit_seq_shape
+    ts_t, ts_h, ts_w = tile_size
+    n_t, n_h, n_w = num_tiles
+    t_sizes, h_sizes, w_sizes = _sizes(t, ts_t, n_t), _sizes(h, ts_h, n_h), _sizes(w, ts_w, n_w)
+    return (t_sizes[:, None, None] * h_sizes[None, :, None] * w_sizes[None, None, :]).reshape(-1)
 
 
 @functools.lru_cache(maxsize=10)
-def get_non_pad_index(
-    variable_block_sizes: torch.LongTensor,
-    max_block_size: int,
-):
-    n_win = variable_block_sizes.shape[0]
+def get_non_pad_index(variable_block_sizes: torch.LongTensor, max_block_size: int):
     device = variable_block_sizes.device
-    starts_pad = torch.arange(n_win, device=device) * max_block_size
-    index_pad = starts_pad[:, None] + torch.arange(max_block_size, device=device)[None, :]
-    index_mask = torch.arange(max_block_size, device=device)[None, :] < variable_block_sizes[:, None]
-    return index_pad[index_mask]
+    starts = torch.arange(variable_block_sizes.shape[0], device=device) * max_block_size
+    offsets = torch.arange(max_block_size, device=device)[None, :]
+    return (starts[:, None] + offsets)[offsets < variable_block_sizes[:, None]]
 
 
 class VideoSparseAttentionBackend(AttentionBackend):
@@ -149,8 +119,8 @@ class VideoSparseAttentionMetadata(AttentionMetadata):
     reverse_tile_partition_indices: torch.LongTensor
     variable_block_sizes: torch.LongTensor
     non_pad_index: torch.LongTensor
-    # Precomputed fancy index that fuses ``x[:, non_pad_index][:, reverse_tile_partition_indices]``
-    # in postprocess_output().  Avoids materializing the intermediate
+    # ``non_pad_index[reverse_tile_partition_indices]``: one fancy index in
+    # postprocess_output() avoids materializing the intermediate
     # ``[B, len(non_pad_index), H, D]`` tensor on every layer.
     untile_combined_index: torch.LongTensor
     # Per-step shared padded buffer used by tile().  Inference can reuse this
@@ -197,7 +167,7 @@ def scatter_into_tile_buf(
     is scoped to that forward: VSA-H3 does so unconditionally, and Wan VSA
     exposes the choice through ``cache_tile_buf`` (training defaults it off).
     """
-    if (buf is None or buf.shape != target_shape or buf.dtype != x.dtype or buf.device != x.device):
+    if buf is None or buf.shape != target_shape or buf.dtype != x.dtype or buf.device != x.device:
         buf = torch.zeros(target_shape, device=x.device, dtype=x.dtype)
     buf[:, dst_index] = x if src_index is None else x[:, src_index]
     return buf
@@ -214,9 +184,7 @@ def _get_tile_to_bhsd() -> Callable[..., Any] | None:
 
 def _can_fuse_vsa64_layout(x: torch.Tensor, metadata: VideoSparseAttentionMetadata) -> bool:
     """Restrict the fused layout to the validated SM100 BF16 inference route."""
-    if envs.FASTVIDEO_DISABLE_VSA64_FUSED_LAYOUT.get():
-        return False
-    if _get_tile_to_bhsd() is None:
+    if envs.FASTVIDEO_DISABLE_VSA64_FUSED_LAYOUT.get() or _get_tile_to_bhsd() is None:
         return False
     return (math.prod(VSA_TILE_SIZE) == 64 and metadata.cache_tile_buf and not torch.is_grad_enabled()
             and not x.requires_grad and x.is_cuda and x.dtype == torch.bfloat16 and x.ndim == 4
@@ -242,31 +210,26 @@ class VideoSparseAttentionMetadataBuilder(AttentionMetadataBuilder):
         cache_tile_buf: bool = True,
         **kwargs: dict[str, Any],
     ) -> VideoSparseAttentionMetadata:
-        patch_size = patch_size
-        dit_seq_shape = (raw_latent_shape[0] // patch_size[0], raw_latent_shape[1] // patch_size[1],
-                         raw_latent_shape[2] // patch_size[2])
-
-        num_tiles = (math.ceil(dit_seq_shape[0] / VSA_TILE_SIZE[0]), math.ceil(dit_seq_shape[1] / VSA_TILE_SIZE[1]),
-                     math.ceil(dit_seq_shape[2] / VSA_TILE_SIZE[2]))
-        total_seq_length = math.prod(dit_seq_shape)
+        t, h, w = (raw_latent_shape[axis] // patch_size[axis] for axis in range(3))
+        dit_seq_shape = (t, h, w)
+        num_tiles = tuple(math.ceil(n / tile) for n, tile in zip(dit_seq_shape, VSA_TILE_SIZE, strict=True))
 
         tile_partition_indices = get_tile_partition_indices(dit_seq_shape, VSA_TILE_SIZE, device)
         reverse_tile_partition_indices = get_reverse_tile_partition_indices(dit_seq_shape, VSA_TILE_SIZE, device)
-        variable_block_sizes = construct_variable_block_sizes(dit_seq_shape, num_tiles, device)
+        variable_block_sizes = construct_variable_block_sizes(dit_seq_shape, num_tiles, device)  # type: ignore
         non_pad_index = get_non_pad_index(variable_block_sizes, math.prod(VSA_TILE_SIZE))
-        untile_combined_index = non_pad_index[reverse_tile_partition_indices]
 
         return VideoSparseAttentionMetadata(
             current_timestep=current_timestep,
             dit_seq_shape=dit_seq_shape,  # type: ignore
-            VSA_sparsity=VSA_sparsity,  # type: ignore
+            VSA_sparsity=VSA_sparsity,
             num_tiles=num_tiles,  # type: ignore
-            total_seq_length=total_seq_length,  # type: ignore
-            tile_partition_indices=tile_partition_indices,  # type: ignore
+            total_seq_length=math.prod(dit_seq_shape),
+            tile_partition_indices=tile_partition_indices,
             reverse_tile_partition_indices=reverse_tile_partition_indices,
             variable_block_sizes=variable_block_sizes,
             non_pad_index=non_pad_index,
-            untile_combined_index=untile_combined_index,
+            untile_combined_index=non_pad_index[reverse_tile_partition_indices],
             cache_tile_buf=cache_tile_buf)
 
 
@@ -283,8 +246,7 @@ class VideoSparseAttentionImpl(AttentionImpl):
         **extra_impl_args,
     ) -> None:
         self.prefix = prefix
-        sp_group = get_sp_group()
-        self.sp_size = sp_group.world_size
+        self.sp_size = get_sp_group().world_size
 
     def tile(self, x: torch.Tensor, attn_metadata: VideoSparseAttentionMetadata) -> torch.Tensor:
         """Tile ``x`` into ``attn_metadata.tile_buf`` and return it.
@@ -299,36 +261,21 @@ class VideoSparseAttentionImpl(AttentionImpl):
         directly to this buffer. Both paths consume the result before the next
         layer reuses it; future callers must preserve this contract.
         """
-        num_tiles = attn_metadata.num_tiles
-        t_padded_size = num_tiles[0] * VSA_TILE_SIZE[0]
-        h_padded_size = num_tiles[1] * VSA_TILE_SIZE[1]
-        w_padded_size = num_tiles[2] * VSA_TILE_SIZE[2]
-        target_shape = (x.shape[0], t_padded_size * h_padded_size * w_padded_size, x.shape[-2], x.shape[-1])
-
-        if not attn_metadata.cache_tile_buf:
-            return scatter_into_tile_buf(x, target_shape, attn_metadata.non_pad_index, None,
-                                         attn_metadata.tile_partition_indices)
-
-        # Buffer scoped to the per-step metadata (lazily allocated on the
-        # first VSA layer's call within a denoising step), which keeps reuse
-        # safe across concurrent requests.
-        buf = scatter_into_tile_buf(x, target_shape, attn_metadata.non_pad_index, attn_metadata.tile_buf,
+        t, h, w = (n * tile for n, tile in zip(attn_metadata.num_tiles, VSA_TILE_SIZE, strict=True))
+        target_shape = (x.shape[0], t * h * w, x.shape[-2], x.shape[-1])
+        # The buffer is scoped to the per-step metadata, which keeps reuse safe
+        # across concurrent requests.
+        cached = attn_metadata.tile_buf if attn_metadata.cache_tile_buf else None
+        buf = scatter_into_tile_buf(x, target_shape, attn_metadata.non_pad_index, cached,
                                     attn_metadata.tile_partition_indices)
-        attn_metadata.tile_buf = buf
+        if attn_metadata.cache_tile_buf:
+            attn_metadata.tile_buf = buf
         return buf
 
     def untile(self, x: torch.Tensor, untile_combined_index: torch.LongTensor) -> torch.Tensor:
-        # Single fancy index using precomputed combined indices; avoids
-        # the intermediate ``[B, len(non_pad_index), H, D]`` tensor that
-        # the two-step ``x[:, non_pad_index][:, reverse_tile_partition_indices]``
-        # would allocate on every layer.
         return x[:, untile_combined_index]
 
-    def preprocess_qkv(
-        self,
-        qkv: torch.Tensor,
-        attn_metadata: VideoSparseAttentionMetadata,
-    ) -> torch.Tensor:
+    def preprocess_qkv(self, qkv: torch.Tensor, attn_metadata: VideoSparseAttentionMetadata) -> torch.Tensor:
         """Tile QKV; aliasing contract: see ``tile()``."""
         attn_metadata.fused_layout_active = _can_fuse_vsa64_layout(qkv, attn_metadata)
         if not attn_metadata.fused_layout_active:
@@ -358,11 +305,7 @@ class VideoSparseAttentionImpl(AttentionImpl):
         )
         return buffer
 
-    def postprocess_output(
-        self,
-        output: torch.Tensor,
-        attn_metadata: VideoSparseAttentionMetadata,
-    ) -> torch.Tensor:
+    def postprocess_output(self, output: torch.Tensor, attn_metadata: VideoSparseAttentionMetadata) -> torch.Tensor:
         return self.untile(output, attn_metadata.untile_combined_index)
 
     def forward(  # type: ignore[override]
@@ -375,37 +318,29 @@ class VideoSparseAttentionImpl(AttentionImpl):
     ) -> torch.Tensor:
         block_elements = math.prod(VSA_TILE_SIZE)
         cur_topk = _compute_cur_topk(attn_metadata)
-
+        block_sizes = attn_metadata.variable_block_sizes
         # 256-element tiles auto-route to the FA4 CuTe BSHD fastpath, which
         # consumes [B, S, H, D] directly -- skip the transpose round-trip.
-        if block_elements == 256 and video_sparse_attn_bshd is not None:
-            return video_sparse_attn_bshd(query,
-                                          key,
-                                          value,
-                                          attn_metadata.variable_block_sizes,
-                                          attn_metadata.variable_block_sizes,
-                                          cur_topk,
-                                          block_size=VSA_TILE_SIZE,
-                                          compress_attn_weight=gate_compress)
-
-        if video_sparse_attn is None:
+        use_bshd = block_elements == 256 and video_sparse_attn_bshd is not None
+        kernel = video_sparse_attn_bshd if use_bshd else video_sparse_attn
+        if kernel is None:
             raise NotImplementedError("video_sparse_attn is not installed")
+
         # The SM100 inference preprocessing path already emits BHSD. Other
         # shapes, architectures, training, and the benchmark disable switch
         # retain the original BSHD scatter/transpose path.
-        padded_sequence = attn_metadata.variable_block_sizes.numel() * block_elements
-        if not (attn_metadata.fused_layout_active and query.shape[2] == padded_sequence):
-            query = query.transpose(1, 2).contiguous()
-            key = key.transpose(1, 2).contiguous()
-            value = value.transpose(1, 2).contiguous()
+        if not use_bshd and not (attn_metadata.fused_layout_active
+                                 and query.shape[2] == block_sizes.numel() * block_elements):
+            query, key, value = (x.transpose(1, 2).contiguous() for x in (query, key, value))
             # The coarse/sparse combine only reads the gate elementwise at
             # block resolution, so its transposed view needs no contiguous copy.
             gate_compress = gate_compress.transpose(1, 2)
-        return video_sparse_attn(query,
-                                 key,
-                                 value,
-                                 attn_metadata.variable_block_sizes,
-                                 attn_metadata.variable_block_sizes,
-                                 cur_topk,
-                                 block_size=VSA_TILE_SIZE,
-                                 compress_attn_weight=gate_compress).transpose(1, 2)
+        output = kernel(query,
+                        key,
+                        value,
+                        block_sizes,
+                        block_sizes,
+                        cur_topk,
+                        block_size=VSA_TILE_SIZE,
+                        compress_attn_weight=gate_compress)
+        return output if use_bshd else output.transpose(1, 2)

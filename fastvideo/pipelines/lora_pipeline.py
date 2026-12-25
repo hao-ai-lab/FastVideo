@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 from collections import defaultdict
-from collections.abc import Hashable
+from collections.abc import Callable, Generator, Hashable, Iterable
 from contextlib import nullcontext
 import math
 from typing import Any
-from collections.abc import Generator, Iterable
 
 import torch
 import torch.distributed as dist
@@ -17,11 +16,7 @@ from fastvideo.distributed import get_local_torch_device
 from fastvideo.fastvideo_args import FastVideoArgs, TrainingArgs
 from fastvideo.hooks.hooks import ModuleHookManager
 from fastvideo.hooks.layerwise_offload import LayerwiseOffloadHook
-from fastvideo.layers.lora.linear import (
-    BaseLayerWithLoRA,
-    get_lora_layer,
-    replace_submodule,
-)
+from fastvideo.layers.lora.linear import BaseLayerWithLoRA, get_lora_layer, replace_submodule
 from fastvideo.logger import init_logger
 from fastvideo.models.loader.lora_patch import DenseLoRAPatch, normalize_lora_key
 from fastvideo.models.loader.utils import get_param_names_mapping
@@ -33,14 +28,9 @@ logger = init_logger(__name__)
 
 
 def _get_hook_ctx(module: nn.Module | None):
-    if module is None:
-        return nullcontext()
-    hook_mgr = ModuleHookManager.get_from(module)
-    if hook_mgr is not None:
-        offload_hook = hook_mgr.forward_hooks.get(LayerwiseOffloadHook.name())
-        if offload_hook is not None:
-            return offload_hook.mutate_params_scope()  # type: ignore
-    return nullcontext()
+    hook_mgr = ModuleHookManager.get_from(module) if module is not None else None
+    offload_hook = hook_mgr.forward_hooks.get(LayerwiseOffloadHook.name()) if hook_mgr is not None else None
+    return offload_hook.mutate_params_scope() if offload_hook is not None else nullcontext()  # type: ignore
 
 
 def _awaits_packing(layer: nn.Module) -> bool:
@@ -48,14 +38,12 @@ def _awaits_packing(layer: nn.Module) -> bool:
     from fastvideo.layers.quantization.mxfp8_config import MXFP8QuantizeMethod
     from fastvideo.layers.quantization.nvfp4_config import NVFP4QuantizeMethod
 
+    packed_buffers = ((NVFP4QuantizeMethod, "_nvfp4_weight"), (MXFP8QuantizeMethod, "_mxfp8_weight"))
     for submodule in getattr(layer, "base_layer", layer).modules():
         quant_method = getattr(submodule, "quant_method", None)
-        has_weight = getattr(submodule, "weight", None) is not None
-        if isinstance(quant_method, NVFP4QuantizeMethod) and has_weight and getattr(submodule, "_nvfp4_weight",
-                                                                                    None) is None:
-            return True
-        if isinstance(quant_method, MXFP8QuantizeMethod) and has_weight and getattr(submodule, "_mxfp8_weight",
-                                                                                    None) is None:
+        if getattr(submodule, "weight", None) is not None and any(
+                isinstance(quant_method, method) and getattr(submodule, packed, None) is None
+                for method, packed in packed_buffers):
             return True
     return False
 
@@ -84,10 +72,8 @@ def _convert_quantized_weights_after_lora_change(modules: Iterable[nn.Module], s
     """
     if skip:
         return
-    from fastvideo.layers.quantization.mxfp8_config import MXFP8QuantizeMethod
-    from fastvideo.layers.quantization.mxfp8_config import convert_model_to_mxfp8
-    from fastvideo.layers.quantization.nvfp4_config import NVFP4QuantizeMethod
-    from fastvideo.layers.quantization.nvfp4_config import convert_model_to_nvfp4
+    from fastvideo.layers.quantization.mxfp8_config import MXFP8QuantizeMethod, convert_model_to_mxfp8
+    from fastvideo.layers.quantization.nvfp4_config import NVFP4QuantizeMethod, convert_model_to_nvfp4
 
     for module in modules:
         for submodule in module.modules():
@@ -103,16 +89,16 @@ def _convert_quantized_weights_after_lora_change(modules: Iterable[nn.Module], s
 def _named_module_by_prefix(module: nn.Module,
                             prefixes: list[str]) -> list[tuple[str | None, list[tuple[str, nn.Module]]]]:
     none_list: list[tuple[str, nn.Module]] = []
-    prefix_list: list[tuple[str, list[tuple[str, nn.Module]]]] = [(prefix, []) for prefix in prefixes]
+    by_prefix: dict[str, list[tuple[str, nn.Module]]] = {prefix: [] for prefix in prefixes}
     for name, submodule in module.named_modules():
-        for cur_prefix, cur_list in prefix_list:
-            # we should exclude e.g. block.1 and block.12.attn
-            if name.startswith(cur_prefix + "."):
-                cur_list.append((name, submodule))
+        for prefix, members in by_prefix.items():
+            # the dot keeps block.1 from claiming block.12.attn
+            if name.startswith(prefix + "."):
+                members.append((name, submodule))
                 break
         else:
             none_list.append((name, submodule))
-    return prefix_list + [(None, none_list)]  # type: ignore
+    return [*by_prefix.items(), (None, none_list)]
 
 
 class LoRAModelLayers:
@@ -126,27 +112,18 @@ class LoRAModelLayers:
         self.block_mapping = dict(block_list)
 
     def add_lora_layer(self, block_name: str | None, layer_name: str, layer: BaseLayerWithLoRA):
+        self.lora_layers_to_block[layer_name] = block_name
         if block_name is None:
             self.other_lora_layers[layer_name] = layer
-            self.lora_layers_to_block[layer_name] = None
         else:
-            if block_name not in self.block_to_lora_layers:
-                self.block_to_lora_layers[block_name] = {}
-            self.block_to_lora_layers[block_name][layer_name] = layer
-            self.lora_layers_to_block[layer_name] = block_name
+            self.block_to_lora_layers.setdefault(block_name, {})[layer_name] = layer
 
-    def all_lora_layers(self, ) -> Generator[tuple[str, BaseLayerWithLoRA], Any, None]:
+    def all_lora_layers(self) -> Generator[tuple[str, BaseLayerWithLoRA], Any, None]:
         for block_layers in self.block_to_lora_layers.values():
-            for name, layer in block_layers.items():
-                yield name, layer
-        for name, layer in self.other_lora_layers.items():
-            yield name, layer
+            yield from block_layers.items()
+        yield from self.other_lora_layers.items()
 
-    def lora_layers_by_block(self, ) -> Generator[
-            tuple[nn.Module | None, dict[str, BaseLayerWithLoRA]],
-            Any,
-            None,
-    ]:
+    def lora_layers_by_block(self) -> Generator[tuple[nn.Module | None, dict[str, BaseLayerWithLoRA]], Any, None]:
         for block_name, layers in self.block_to_lora_layers.items():
             yield self.block_mapping[block_name], layers
         yield None, self.other_lora_layers
@@ -163,14 +140,27 @@ def _on_unified_memory(device: torch.device | None) -> bool:
         return False
 
 
+def _for_each_lora_block(lora_layers: dict[str, LoRAModelLayers], change: Callable[[dict[str, BaseLayerWithLoRA]],
+                                                                                   None]) -> None:
+    """Run ``change`` on each block's LoRA layers, then repack that block's quantized buffers."""
+    for transformer_lora_layers in lora_layers.values():
+        for module, layers in transformer_lora_layers.lora_layers_by_block():
+            with _get_hook_ctx(module):
+                change(layers)
+                # Repack inside the offload scope, while the block's parameters are resident.
+                repack_scope = [module] if module is not None else list(layers.values())
+                _convert_quantized_weights_after_lora_change(repack_scope,
+                                                             skip=_all_side_branch(layers.values(), repack_scope))
+
+
 class LoRAPipeline(ComposedPipelineBase):
     """
     Pipeline that supports injecting LoRA adapters into the diffusion transformer.
     TODO: support training.
     """
 
-    lora_adapters: dict[str, dict[str, torch.Tensor]] = defaultdict(
-        dict)  # state dicts of loaded lora adapters (includes lora_A, lora_B, and lora_alpha)
+    # nickname -> loaded adapter state dict (lora_A, lora_B, and lora_alpha)
+    lora_adapters: dict[str, dict[str, torch.Tensor]] = defaultdict(dict)
     cur_adapter_name: str = ""
     cur_adapter_path: str = ""
     cur_adapter_strength: float = 1.0
@@ -218,25 +208,17 @@ class LoRAPipeline(ComposedPipelineBase):
         self.cur_adapter_path = ""
         self.cur_adapter_strength = 1.0
         self._coverage_deferred = set()
-        # build list of trainable transformers
         for transformer_name in self.trainable_transformer_names:
-            if (transformer_name in self.modules and self.modules[transformer_name] is not None):
-                self.trainable_transformer_modules[transformer_name] = (self.modules[transformer_name])
-            # check for transformer_2 in case of Wan2.2 MoE or fake_score_transformer_2
             if transformer_name.endswith("_2"):
                 raise ValueError(
                     f"trainable_transformer_name override in pipelines should not include _2 suffix: {transformer_name}"
                 )
+            # transformer_2 is Wan2.2 MoE; there is also fake_score_transformer_2
+            for name in (transformer_name, transformer_name + "_2"):
+                if self.modules.get(name) is not None:
+                    self.trainable_transformer_modules[name] = self.modules[name]
 
-            secondary_transformer_name = transformer_name + "_2"
-            if (secondary_transformer_name in self.modules and self.modules[secondary_transformer_name] is not None):
-                self.trainable_transformer_modules[secondary_transformer_name] = self.modules[
-                    secondary_transformer_name]
-
-        logger.info(
-            "trainable_transformer_modules: %s",
-            self.trainable_transformer_modules.keys(),
-        )
+        logger.info("trainable_transformer_modules: %s", self.trainable_transformer_modules.keys())
 
         # Only override the pipeline class's own default when the caller actually set
         # one. Assigning unconditionally erases per-model defaults, and a model that
@@ -255,34 +237,16 @@ class LoRAPipeline(ComposedPipelineBase):
                 self.fastvideo_args.lora_alpha = self.fastvideo_args.lora_rank
             self.lora_rank = self.fastvideo_args.lora_rank  # type: ignore
             self.lora_alpha = self.fastvideo_args.lora_alpha  # type: ignore
-            logger.info(
-                "Using LoRA training with rank %d and alpha %d",
-                self.lora_rank,
-                self.lora_alpha,
-            )
+            logger.info("Using LoRA training with rank %d and alpha %d", self.lora_rank, self.lora_alpha)
             if self.lora_target_modules is None:
                 self.lora_target_modules = [
-                    "q_proj",
-                    "k_proj",
-                    "v_proj",
-                    "o_proj",
-                    "to_q",
-                    "to_k",
-                    "to_v",
-                    "to_out",
-                    "to_qkv",
-                    "to_gate_compress",
+                    "q_proj", "k_proj", "v_proj", "o_proj", "to_q", "to_k", "to_v", "to_out", "to_qkv",
+                    "to_gate_compress"
                 ]
-                logger.info(
-                    "Using default lora_target_modules for all transformers: %s",
-                    self.lora_target_modules,
-                )
+                logger.info("Using default lora_target_modules for all transformers: %s", self.lora_target_modules)
             else:
-                logger.warning(
-                    "Using custom lora_target_modules for all transformers, which may not be intended: %s",
-                    self.lora_target_modules,
-                )
-
+                logger.warning("Using custom lora_target_modules for all transformers, which may not be intended: %s",
+                               self.lora_target_modules)
             self.convert_to_lora_layers()
         # Inference
         elif not self.training_mode and self.lora_path is not None:
@@ -326,9 +290,7 @@ class LoRAPipeline(ComposedPipelineBase):
             logger.info("LoRA %s attached to %s after it loaded", self.lora_path, module_name)
 
     def is_target_layer(self, module_name: str) -> bool:
-        if self.lora_target_modules is None:
-            return True
-        return any(target_name in module_name for target_name in self.lora_target_modules)
+        return self.lora_target_modules is None or any(name in module_name for name in self.lora_target_modules)
 
     def convert_adapter_state_dict(self, state_dict: dict[str, torch.Tensor],
                                    lora_path: str) -> dict[str, torch.Tensor]:
@@ -356,16 +318,12 @@ class LoRAPipeline(ComposedPipelineBase):
             # A released or not yet loaded transformer has no LoRA layers, so nothing can be matched yet.
             logger.info("Deferring the LoRA coverage check for %r: %s not loaded", lora_path, ", ".join(released))
             return False
-        lora_a = {key[:-len(".lora_A")] for key in adapter if key.endswith(".lora_A")}
-        lora_b = {key[:-len(".lora_B")] for key in adapter if key.endswith(".lora_B")}
+        lora_a = {key.removesuffix(".lora_A") for key in adapter if key.endswith(".lora_A")}
+        lora_b = {key.removesuffix(".lora_B") for key in adapter if key.endswith(".lora_B")}
         # A module with only one factor is never applied, so it counts as unmatched, not as covered.
         adapter_modules = lora_a | lora_b
         complete = lora_a & lora_b
-        layer_names = {
-            name
-            for transformer_layers in self.lora_layers.values()
-            for name, _ in transformer_layers.all_lora_layers()
-        }
+        layer_names = {name for layers in self.lora_layers.values() for name, _ in layers.all_lora_layers()}
         unmatched = sorted(adapter_modules - (complete & layer_names))
         matched = len(adapter_modules) - len(unmatched)
         fraction = matched / len(adapter_modules) if adapter_modules else 0.0
@@ -380,35 +338,23 @@ class LoRAPipeline(ComposedPipelineBase):
             "probably for a different model or layout.")
 
     def set_trainable(self) -> None:
+        if not (self.training_mode and getattr(self.fastvideo_args, "lora_training", False)):
+            super().set_trainable()
+            return
 
-        def set_lora_grads(lora_layers: LoRAModelLayers, device_mesh: DeviceMesh):
-            for name, layer in lora_layers.all_lora_layers():
+        device_mesh: DeviceMesh = init_device_mesh("cuda", (dist.get_world_size(), 1),
+                                                   mesh_dim_names=["fake", "replicate"])
+        for transformer_name, transformer_module in self.trainable_transformer_modules.items():
+            transformer_module.train()
+            transformer_module.requires_grad_(False)
+            if transformer_name not in self.lora_layers:
+                raise ValueError(f"Transformer {transformer_name} should be trainable but not found in lora_layers")
+            for _, layer in self.lora_layers[transformer_name].all_lora_layers():
                 layer.lora_A.requires_grad_(True)
                 layer.lora_B.requires_grad_(True)
                 layer.base_layer.requires_grad_(False)
                 layer.lora_A = nn.Parameter(DTensor.from_local(layer.lora_A, device_mesh=device_mesh))
                 layer.lora_B = nn.Parameter(DTensor.from_local(layer.lora_B, device_mesh=device_mesh))
-
-        is_lora_training = self.training_mode and getattr(self.fastvideo_args, "lora_training", False)
-        if not is_lora_training:
-            super().set_trainable()
-            return
-
-        device_mesh = init_device_mesh(
-            "cuda",
-            (dist.get_world_size(), 1),
-            mesh_dim_names=["fake", "replicate"],
-        )
-        for (
-                transformer_name,
-                transformer_module,
-        ) in self.trainable_transformer_modules.items():
-            transformer_module.train()
-            transformer_module.requires_grad_(False)
-            if transformer_name in self.lora_layers:
-                set_lora_grads(self.lora_layers[transformer_name], device_mesh)
-            else:
-                raise ValueError(f"Transformer {transformer_name} should be trainable but not found in lora_layers")
 
     def _exclude_lora_layers_for(self, transformer_name: str, transformer_module: Any) -> list[str]:
         excluded = self.exclude_lora_layers.get(transformer_name)
@@ -434,11 +380,7 @@ class LoRAPipeline(ComposedPipelineBase):
         self.cur_adapter_path = ""
         self._setting_constructor_adapter = True
         try:
-            self.set_lora_adapter(
-                self.lora_nickname,
-                self.lora_path,
-                strength=self.lora_strength,
-            )
+            self.set_lora_adapter(self.lora_nickname, self.lora_path, strength=self.lora_strength)
         finally:
             self._setting_constructor_adapter = False
 
@@ -487,48 +429,30 @@ class LoRAPipeline(ComposedPipelineBase):
             if isinstance(submodule, nn.ModuleList):
                 block_list = [(f"{name}.{i}", m) for i, m in enumerate(submodule)]
                 break
-        self.lora_layers[transformer_name] = LoRAModelLayers(block_list)
+        lora_layers = self.lora_layers[transformer_name] = LoRAModelLayers(block_list)
         logger.info("Converting %s to LoRA Transformer", transformer_name)
         converted_count = 0
-        for block_name, block_modules in _named_module_by_prefix(
-                transformer_module,
-                list(self.lora_layers[transformer_name].block_mapping),
-        ):
+        for block_name, block_modules in _named_module_by_prefix(transformer_module, list(lora_layers.block_mapping)):
             if block_name is not None and (not self.fastvideo_args.training_mode
                                            and self.fastvideo_args.dit_layerwise_offload):
-                scope_ctx = _get_hook_ctx(self.lora_layers[transformer_name].block_mapping[block_name])
+                scope_ctx = _get_hook_ctx(lora_layers.block_mapping[block_name])
             else:
                 scope_ctx = nullcontext()
             with scope_ctx:
                 for name, layer in block_modules:
-                    if not self.is_target_layer(name):
+                    if not self.is_target_layer(name) or any(excluded in name for excluded in excluded_lora_layers):
                         continue
-
-                    excluded = False
-                    for exclude_layer in excluded_lora_layers:
-                        if exclude_layer in name:
-                            excluded = True
-                            break
-                    if excluded:
+                    layer = get_lora_layer(layer,
+                                           lora_rank=self.lora_rank,
+                                           lora_alpha=self.lora_alpha,
+                                           training_mode=self.training_mode)
+                    if layer is None:
                         continue
-
-                    layer = get_lora_layer(
-                        layer,
-                        lora_rank=self.lora_rank,
-                        lora_alpha=self.lora_alpha,
-                        training_mode=self.training_mode,
-                    )
-                    if layer is not None:
-                        block_name_split = name.split(".", 2)
-                        if len(block_name_split) > 2:
-                            block_name = (block_name_split[0] + "." + block_name_split[1])
-                        else:
-                            block_name = None
-                        if (block_name not in self.lora_layers[transformer_name].block_mapping):
-                            block_name = None
-                        self.lora_layers[transformer_name].add_lora_layer(block_name, name, layer)
-                        replace_submodule(transformer_module, name, layer)
-                        converted_count += 1
+                    parts = name.split(".", 2)
+                    owner = f"{parts[0]}.{parts[1]}" if len(parts) > 2 else None
+                    lora_layers.add_lora_layer(owner if owner in lora_layers.block_mapping else None, name, layer)
+                    replace_submodule(transformer_module, name, layer)
+                    converted_count += 1
         logger.info("Converted %d layers to LoRA layers", converted_count)
 
     def _defer_lora_until_loaded(self, transformer_name: str, transformer_module: Any) -> None:
@@ -554,20 +478,14 @@ class LoRAPipeline(ComposedPipelineBase):
         transformer_module.set_materialize_transform(_lora_after_load)
 
     def convert_to_lora_layers(self) -> None:
-        """
-        Unified method to convert the transformer to a LoRA transformer.
-        """
         if self.lora_initialized:
             return
         self.lora_initialized = True
-        for (
-                transformer_name,
-                transformer_module,
-        ) in self.trainable_transformer_modules.items():
+        for transformer_name, transformer_module in self.trainable_transformer_modules.items():
             if is_lazy_module(transformer_module):
                 self._defer_lora_until_loaded(transformer_name, transformer_module)
-                continue
-            self._convert_one_transformer(transformer_name, transformer_module)
+            else:
+                self._convert_one_transformer(transformer_name, transformer_module)
 
     def set_lora_adapter(self,
                          lora_nickname: str,
@@ -583,14 +501,12 @@ class LoRAPipeline(ComposedPipelineBase):
                 so their dense payload receives the same scale.
             accumulate: Add this adapter to an already merged pure low-rank adapter.
         """
-
         if not math.isfinite(strength):
             raise ValueError(f"LoRA strength must be finite, got {strength}")
 
         requested_path = lora_path or self.lora_adapter_paths.get(lora_nickname)
-        exact_current_adapter = (self.cur_adapter_name == lora_nickname and self.cur_adapter_path == requested_path
-                                 and self.cur_adapter_strength == strength and not accumulate)
-        if exact_current_adapter:
+        if (self.cur_adapter_name == lora_nickname and self.cur_adapter_path == requested_path
+                and self.cur_adapter_strength == strength and not accumulate):
             return
 
         if not self.lora_initialized:
@@ -629,41 +545,32 @@ class LoRAPipeline(ComposedPipelineBase):
                 param_names_mapping_fn = get_param_names_mapping(param_names_mapping)
                 lora_param_names_mapping_fn = get_param_names_mapping(lora_param_names_mapping)
 
-                # Extract alpha values and weights in a single pass
-                to_merge_params: defaultdict[Hashable, dict[Any, Any]] = (defaultdict(dict))
+                to_merge_params: defaultdict[Hashable, dict[Any, Any]] = defaultdict(dict)
                 for name, weight in lora_state_dict.items():
-                    # Extract weights (lora_A, lora_B, and lora_alpha)
                     normalized = normalize_lora_key(name)
                     if normalized is None:
                         continue
-                    name = normalized
-                    name = name.replace(".weight", "")
+                    name = normalized.replace(".weight", "")
 
                     if "lora_alpha" in name:
-                        # Store alpha with minimal mapping - same processing as lora_A/lora_B
-                        # but store in lora_adapters with ".lora_alpha" suffix
-                        layer_name = name.replace(".lora_alpha", "")
-                        layer_name, _, _ = lora_param_names_mapping_fn(layer_name)
+                        # Mapped like its lora_A/lora_B, so all three share one target name.
+                        layer_name, _, _ = lora_param_names_mapping_fn(name.replace(".lora_alpha", ""))
                         target_name, _, _ = param_names_mapping_fn(layer_name)
-                        # Store alpha alongside weights with same target_name base
-                        alpha_key = target_name + ".lora_alpha"
-                        self.lora_adapters[lora_nickname][alpha_key] = (weight.item() if weight.numel() == 1 else float(
-                            weight.mean()))
+                        alpha = weight.item() if weight.numel() == 1 else float(weight.mean())
+                        self.lora_adapters[lora_nickname][target_name + ".lora_alpha"] = alpha
                         continue
 
                     name, _, _ = lora_param_names_mapping_fn(name)
-                    target_name, merge_index, num_params_to_merge = (param_names_mapping_fn(name))
+                    target_name, merge_index, num_params_to_merge = param_names_mapping_fn(name)
                     # for (in_dim, r) @ (r, out_dim), we only merge (r, out_dim * n) where n is the number of linear layers to fuse
                     # see param mapping in HunyuanVideoArchConfig
                     if merge_index is not None and "lora_B" in name:
                         to_merge_params[target_name][merge_index] = weight
-                        if len(to_merge_params[target_name]) == num_params_to_merge:
-                            # cat at output dim according to the merge_index order
-                            sorted_tensors = [to_merge_params[target_name][i] for i in range(num_params_to_merge)]
-                            weight = torch.cat(sorted_tensors, dim=1)
-                            del to_merge_params[target_name]
-                        else:
+                        if len(to_merge_params[target_name]) != num_params_to_merge:
                             continue
+                        # cat at output dim according to the merge_index order
+                        parts = to_merge_params.pop(target_name)
+                        weight = torch.cat([parts[i] for i in range(num_params_to_merge)], dim=1)
 
                     if target_name in self.lora_adapters[lora_nickname]:
                         raise ValueError(f"Target name {target_name} already exists in lora_adapters[{lora_nickname}]")
@@ -689,83 +596,51 @@ class LoRAPipeline(ComposedPipelineBase):
         # Recorded only once every layer holds it, so retrying after a failure part-way through changes them again.
         self.cur_adapter_name = ""
 
-        # Merge the new adapter
         adapted_count = 0
         consumed: set[str] = set()
         untouched: list[str] = []
-        for (
-                transformer_name,
-                transformer_lora_layers,
-        ) in self.lora_layers.items():
-            for (
-                    module,
-                    layers,
-            ) in transformer_lora_layers.lora_layers_by_block():
-                with _get_hook_ctx(module):
-                    for name, layer in layers.items():
-                        lora_A_name = name + ".lora_A"
-                        lora_B_name = name + ".lora_B"
-                        lora_alpha_name = name + ".lora_alpha"
-                        if (lora_A_name in self.lora_adapters[lora_nickname]
-                                and lora_B_name in self.lora_adapters[lora_nickname]):
-                            # Get alpha value for this layer (defaults to None if not present)
-                            lora_A = self.lora_adapters[lora_nickname][lora_A_name]
-                            lora_B = self.lora_adapters[lora_nickname][lora_B_name]
-                            # Simple lookup - alpha stored with same naming scheme as lora_A/lora_B
-                            alpha = self.lora_adapters[lora_nickname].get(lora_alpha_name)
-                            try:
-                                layer.set_lora_weights(
-                                    lora_A,
-                                    lora_B,
-                                    lora_alpha=alpha,
-                                    training_mode=self.fastvideo_args.training_mode,
-                                    lora_path=lora_path,
-                                    strength=strength,
-                                    accumulate=accumulate,
-                                )
-                            except Exception as e:
-                                logger.error(
-                                    "Error setting LoRA weights for layer %s: %s",
-                                    name,
-                                    str(e),
-                                )
-                                raise e
-                            adapted_count += 1
-                            consumed.update((lora_A_name, lora_B_name, lora_alpha_name))
-                        else:
-                            untouched.append(name)
-                            if not accumulate:
-                                # An earlier adapter may be merged here; disabling alone would keep its delta.
-                                # unmerge_lora_weights is a no-op on a disabled layer.
-                                layer.disable_lora = False
-                                layer.unmerge_lora_weights()
-                                layer._clear_lora_history()
-                                layer.disable_lora = True
-                            elif not layer._active_loras:
-                                layer.disable_lora = True
-                    # Repack inside the offload scope, while the block's parameters are resident.
-                    repack_scope = [module] if module is not None else list(layers.values())
-                    _convert_quantized_weights_after_lora_change(repack_scope,
-                                                                 skip=_all_side_branch(layers.values(), repack_scope))
+
+        def apply_adapter(layers: dict[str, BaseLayerWithLoRA]) -> None:
+            nonlocal adapted_count
+            for name, layer in layers.items():
+                adapter = self.lora_adapters[lora_nickname]
+                lora_A_name, lora_B_name, lora_alpha_name = (f"{name}.lora_{part}" for part in ("A", "B", "alpha"))
+                if lora_A_name in adapter and lora_B_name in adapter:
+                    try:
+                        layer.set_lora_weights(
+                            adapter[lora_A_name],
+                            adapter[lora_B_name],
+                            lora_alpha=adapter.get(lora_alpha_name),
+                            training_mode=self.fastvideo_args.training_mode,
+                            lora_path=lora_path,
+                            strength=strength,
+                            accumulate=accumulate,
+                        )
+                    except Exception as e:
+                        logger.error("Error setting LoRA weights for layer %s: %s", name, str(e))
+                        raise e
+                    adapted_count += 1
+                    consumed.update((lora_A_name, lora_B_name, lora_alpha_name))
+                    continue
+                untouched.append(name)
+                if not accumulate:
+                    # An earlier adapter may be merged here; disabling alone would keep its delta.
+                    # unmerge_lora_weights is a no-op on a disabled layer.
+                    layer.disable_lora = False
+                    layer.unmerge_lora_weights()
+                    layer._clear_lora_history()
+                    layer.disable_lora = True
+                elif not layer._active_loras:
+                    layer.disable_lora = True
+
+        _for_each_lora_block(self.lora_layers, apply_adapter)
         self.cur_adapter_name = lora_nickname
         self.cur_adapter_strength = strength
         if untouched and rank == 0:
-            logger.warning(
-                "LoRA adapter %s has no weights for %d wrapped layers; LoRA is disabled on them (e.g. %s).",
-                lora_path,
-                len(untouched),
-                ", ".join(untouched[:5]),
-            )
-        logger.info(
-            "Rank %d: LoRA adapter %s applied to %d layers",
-            rank,
-            lora_path,
-            adapted_count,
-        )
-        # The loop above reports model layers the adapter has nothing for. This is the
-        # other direction -- adapter weights that reached no layer -- which is the
-        # quieter failure: the adapter loads, generation runs, and the result is simply
-        # a partially-applied model with nothing in the log to say so.
+            logger.warning("LoRA adapter %s has no weights for %d wrapped layers; LoRA is disabled on them (e.g. %s).",
+                           lora_path, len(untouched), ", ".join(untouched[:5]))
+        logger.info("Rank %d: LoRA adapter %s applied to %d layers", rank, lora_path, adapted_count)
+        # The other direction: adapter weights that reached no layer leave the model only partially adapted.
         if rank == 0:
             unmatched = sorted(set(self.lora_adapters[lora_nickname]) - consumed)
             for target in unmatched:
@@ -778,21 +653,12 @@ class LoRAPipeline(ComposedPipelineBase):
 
     def merge_lora_weights(self) -> None:
         """Merge LoRA weights, then repack the packed quantized buffers for the merged state."""
-        for (
-                transformer_name,
-                transformer_lora_layers,
-        ) in self.lora_layers.items():
-            for (
-                    module,
-                    layers,
-            ) in transformer_lora_layers.lora_layers_by_block():
-                with _get_hook_ctx(module):
-                    for name, layer in layers.items():
-                        layer.merge_lora_weights()
-                    # Repack inside the offload scope, while the block's parameters are resident.
-                    repack_scope = [module] if module is not None else list(layers.values())
-                    _convert_quantized_weights_after_lora_change(repack_scope,
-                                                                 skip=_all_side_branch(layers.values(), repack_scope))
+
+        def merge(layers: dict[str, BaseLayerWithLoRA]) -> None:
+            for layer in layers.values():
+                layer.merge_lora_weights()
+
+        _for_each_lora_block(self.lora_layers, merge)
 
     def clear_lora_adapter(self) -> None:
         """Return every LoRA layer to its base weights without reading an adapter, then restore the constructor adapter.
@@ -801,19 +667,16 @@ class LoRAPipeline(ComposedPipelineBase):
         factors, so the result does not depend on which adapter, if any, the layers hold or how a change failed.
         Loaded adapters stay in memory for a later ``set_lora_adapter``.
         """
-        for transformer_lora_layers in self.lora_layers.values():
-            for module, layers in transformer_lora_layers.lora_layers_by_block():
-                with _get_hook_ctx(module):
-                    for layer in layers.values():
-                        layer.disable_lora = False
-                        layer.unmerge_lora_weights()
-                        layer.lora_A = None
-                        layer.lora_B = None
-                        layer._clear_lora_history()
-                    # Repack inside the offload scope, while the block's parameters are resident.
-                    repack_scope = [module] if module is not None else list(layers.values())
-                    _convert_quantized_weights_after_lora_change(repack_scope,
-                                                                 skip=_all_side_branch(layers.values(), repack_scope))
+
+        def clear(layers: dict[str, BaseLayerWithLoRA]) -> None:
+            for layer in layers.values():
+                layer.disable_lora = False
+                layer.unmerge_lora_weights()
+                layer.lora_A = None
+                layer.lora_B = None
+                layer._clear_lora_history()
+
+        _for_each_lora_block(self.lora_layers, clear)
         self.cur_adapter_name = ""
         self.cur_adapter_path = ""
         self._runtime_adapter = None
@@ -821,18 +684,9 @@ class LoRAPipeline(ComposedPipelineBase):
 
     def unmerge_lora_weights(self) -> None:
         """Unmerge LoRA weights, then repack the packed quantized buffers for the unmerged state."""
-        for (
-                transformer_name,
-                transformer_lora_layers,
-        ) in self.lora_layers.items():
-            for (
-                    module,
-                    layers,
-            ) in transformer_lora_layers.lora_layers_by_block():
-                with _get_hook_ctx(module):
-                    for name, layer in layers.items():
-                        layer.unmerge_lora_weights()
-                    # Repack inside the offload scope, while the block's parameters are resident.
-                    repack_scope = [module] if module is not None else list(layers.values())
-                    _convert_quantized_weights_after_lora_change(repack_scope,
-                                                                 skip=_all_side_branch(layers.values(), repack_scope))
+
+        def unmerge(layers: dict[str, BaseLayerWithLoRA]) -> None:
+            for layer in layers.values():
+                layer.unmerge_lora_weights()
+
+        _for_each_lora_block(self.lora_layers, unmerge)

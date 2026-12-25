@@ -1,20 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Safetensors files for exported NVFP4 MiniMax-H3 video decoders.
 
-Two formats share one file layout: tensors are prefixed ``decoder.`` or
-``post_quant_conv.``; the header holds ``format`` and ``nvfp4_metadata`` (JSON).
-
-* ``fastvideo_h3_decoder_nvfp4_deploy_v1``: NVFP4 linears as bf16 master
-  weights, packed at load (``NVFP4DecoderLinear.freeze``).
-* ``fastvideo_h3_decoder_nvfp4_packed_v1``: the frozen layers' buffers as
-  written by ``freeze`` on a Blackwell GPU, loaded as is. Per NVFP4 linear
-  ``<name>``: ``<name>.packed_weight`` (uint8 ``[out, in/2]``, two E2M1 codes per
-  byte, FlashInfer ``fp4_quantize`` order), ``<name>.weight_inv_scale`` (E4M3
-  per-16 block scales, FlashInfer ``SfLayout.layout_128x4`` swizzle),
-  ``<name>.weight_global_sf`` (fp32 scalar), ``<name>.bias`` (in the compute
-  dtype, which is exactly how inference consumes it) and ``<name>.input_amax``
-  (fp32 static activation range). Every other tensor keeps the dtype it is
-  stored with in the trained decoder, so outputs stay bit-identical.
+Tensors are prefixed ``decoder.`` or ``post_quant_conv.``; the header holds ``format`` and ``nvfp4_metadata`` (JSON).
+``fastvideo_h3_decoder_nvfp4_deploy_v1`` stores bf16 master weights, packed at load (``NVFP4DecoderLinear.freeze``);
+``fastvideo_h3_decoder_nvfp4_packed_v1`` stores the buffers ``freeze`` wrote on a Blackwell GPU (``PACKED_LAYOUT``) and
+loads them as is. Every other tensor keeps its trained dtype, so outputs stay bit-identical.
 """
 from __future__ import annotations
 
@@ -56,8 +46,8 @@ def write_nvfp4_decoder_safetensors(path: str, checkpoint: dict[str, Any]) -> No
         f"{group}.{key}": value.detach().contiguous().cpu().clone()
         for group in GROUPS for key, value in checkpoint[group].items()
     }
-    header = {"format": checkpoint["format"], "nvfp4_metadata": json.dumps(checkpoint["metadata"])}
-    save_file(tensors, path, metadata=header)
+    save_file(tensors, path, metadata={"format": checkpoint["format"],
+                                       "nvfp4_metadata": json.dumps(checkpoint["metadata"])})
 
 
 def read_nvfp4_decoder_safetensors(path: str, device: torch.device | str = "cpu") -> dict[str, Any]:
@@ -78,8 +68,7 @@ def read_nvfp4_decoder_safetensors(path: str, device: torch.device | str = "cpu"
     for group in GROUPS:
         prefix = f"{group}."
         checkpoint[group] = {key[len(prefix):]: value for key, value in tensors.items() if key.startswith(prefix)}
-    unknown = [key for key in tensors if not key.startswith(tuple(f"{group}." for group in GROUPS))]
-    if unknown:
+    if unknown := [key for key in tensors if not key.startswith(tuple(f"{group}." for group in GROUPS))]:
         raise ValueError(f"{path} has tensors outside {GROUPS}: {unknown[:5]}")
     return checkpoint
 
@@ -98,10 +87,9 @@ def packed_nvfp4_decoder_checkpoint(vae: nn.Module, metadata: dict[str, Any]) ->
             state[f"{name}.{buffer}"] = getattr(layer, buffer)
         if layer.bias is not None:
             state[f"{name}.bias"] = layer.bias.detach().to(layer.compute_dtype)
-    packed_metadata = {**metadata, "packed_layout": PACKED_LAYOUT, "num_linears": len(layers)}
     return {
         "format": NVFP4_DECODER_PACKED_FORMAT,
-        "metadata": packed_metadata,
+        "metadata": {**metadata, "packed_layout": PACKED_LAYOUT, "num_linears": len(layers)},
         "decoder": state,
         "post_quant_conv": dict(vae.post_quant_conv.state_dict()),
     }
@@ -110,8 +98,7 @@ def packed_nvfp4_decoder_checkpoint(vae: nn.Module, metadata: dict[str, Any]) ->
 def apply_packed_nvfp4_decoder(vae: nn.Module, checkpoint: dict[str, Any]) -> None:
     """Replace the (already depth-cut) dense decoder linears with frozen layers built from packed tensors.
 
-    The dense linears are dropped one at a time, so no full-precision copy of a quantized weight is
-    ever made. Everything else is loaded strictly.
+    Dense linears are dropped one at a time, so no full-precision copy of a quantized weight is ever made.
     """
     metadata = checkpoint["metadata"]
     decoder = vae.decoder
@@ -123,13 +110,11 @@ def apply_packed_nvfp4_decoder(vae: nn.Module, checkpoint: dict[str, Any]) -> No
         if act_scale != "static":
             # Only static scaling reads input_amax, so a file may omit it; the strict load still needs the key.
             state.setdefault(f"{name}.input_amax", torch.zeros((), dtype=torch.float32))
-        required = PACKED_BUFFERS + ("input_amax", )
-        missing = [f"{name}.{buffer}" for buffer in required if f"{name}.{buffer}" not in state]
-        if missing:
+        keys = [f"{name}.{buffer}" for buffer in (*PACKED_BUFFERS, "input_amax")]
+        if missing := [key for key in keys if key not in state]:
             raise ValueError(f"the packed NVFP4 decoder does not fit this VAE's architecture: missing {missing}")
         parent_name, _, child = name.rpartition(".")
-        parent = decoder.get_submodule(parent_name)
-        dense = parent[int(child)] if child.isdigit() else getattr(parent, child)
+        dense = decoder.get_submodule(name)
         packed = state.pop(f"{name}.packed_weight")
         if packed.shape[0] != dense.out_features:
             raise ValueError(f"the packed NVFP4 decoder does not fit this VAE's architecture: {name} has "
@@ -143,10 +128,7 @@ def apply_packed_nvfp4_decoder(vae: nn.Module, checkpoint: dict[str, Any]) -> No
                                                rotation_group=metadata.get("rotation_group"),
                                                compute_dtype=torch.bfloat16,
                                                act_scale=act_scale)
-        if child.isdigit():
-            parent[int(child)] = layer
-        else:
-            setattr(parent, child, layer)
+        setattr(decoder.get_submodule(parent_name), child, layer)
         del dense
     enable_fused_blocks(decoder)
     try:

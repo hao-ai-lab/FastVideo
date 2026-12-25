@@ -8,7 +8,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from fastvideo.models.schedulers.scheduling_self_forcing_flow_match import (SelfForcingFlowMatchScheduler)
+from fastvideo.models.schedulers.scheduling_self_forcing_flow_match import SelfForcingFlowMatchScheduler
 from fastvideo.train.methods.base import LogScalar, TrainingMethod
 from fastvideo.train.models.base import ModelBase
 from fastvideo.train.utils.checkpoint import _FullModelState
@@ -17,20 +17,13 @@ from fastvideo.train.utils.optimizer import build_optimizer_and_scheduler
 
 class CausalConsistencyDistillationMethod(TrainingMethod):
 
-    def __init__(
-        self,
-        *,
-        cfg: Any,
-        role_models: dict[str, ModelBase],
-    ) -> None:
+    def __init__(self, *, cfg: Any, role_models: dict[str, ModelBase]) -> None:
         super().__init__(cfg=cfg, role_models=role_models)
 
         for role in ("student", "teacher", "ema"):
             if role not in role_models:
-                raise ValueError(f"Causal-CD requires role {role!r} "
-                                 "(student trainable; teacher + ema frozen, "
-                                 "both initialized from the student's "
-                                 "checkpoint)")
+                raise ValueError(f"Causal-CD requires role {role!r} (student trainable; teacher + ema frozen, "
+                                 "both initialized from the student's checkpoint)")
         if not self.student._trainable:
             raise ValueError("Causal-CD requires student to be trainable")
         self.teacher = role_models["teacher"]
@@ -58,8 +51,6 @@ class CausalConsistencyDistillationMethod(TrainingMethod):
         )
         self._init_optimizers_and_schedulers()
 
-    # ------------------------------------------------------------------
-
     @property
     def _optimizer_dict(self) -> dict[str, Any]:
         return {"student": self._student_optimizer}
@@ -85,40 +76,30 @@ class CausalConsistencyDistillationMethod(TrainingMethod):
         states["roles.ema.transformer"] = _FullModelState(self.ema_model.transformer)
         return states
 
-    # ------------------------------------------------------------------
-
     def single_train_step(
         self,
         batch: dict[str, Any],
         iteration: int,
     ) -> tuple[dict[str, torch.Tensor], dict[str, Any], dict[str, LogScalar]]:
         del iteration
-        training_batch = self.student.prepare_batch(
-            batch,
-            generator=self.cuda_generator,
-            latents_source="data",
-        )
+        training_batch = self.student.prepare_batch(batch, generator=self.cuda_generator, latents_source="data")
         clean_latents = training_batch.latents
         if not torch.is_tensor(clean_latents) or clean_latents.ndim != 5:
             raise ValueError("Causal-CD expects [B, T, C, H, W] latents")
 
-        batch_size, num_latents = int(clean_latents.shape[0]), int(clean_latents.shape[1])
         device = clean_latents.device
-
         sigmas = self._sf_scheduler.sigmas.to(device)
         timesteps = self._sf_scheduler.timesteps.to(device)
         idx = torch.randint(0, self._discrete_cd_n - 1, (1, ), generator=self.cuda_generator, device=device).squeeze(0)
         t, t_next = timesteps[idx], timesteps[idx + 1]
         sigma_t, sigma_t_next = sigmas[idx], sigmas[idx + 1]
-        t_pf = t * torch.ones(batch_size, num_latents, device=device)
-        t_next_pf = t_next * torch.ones(batch_size, num_latents, device=device)
+        per_frame = torch.ones(clean_latents.shape[:2], device=device)
+        t_pf, t_next_pf = t * per_frame, t_next * per_frame
 
-        noise = torch.randn(
-            clean_latents.shape,
-            generator=self.cuda_generator,
-            device=device,
-            dtype=clean_latents.dtype,
-        )
+        noise = torch.randn(clean_latents.shape,
+                            generator=self.cuda_generator,
+                            device=device,
+                            dtype=clean_latents.dtype)
         latent_t = (1.0 - sigma_t) * clean_latents + sigma_t * noise
 
         # Set before any forward: predict_noise feeds batch.timesteps into
@@ -126,49 +107,30 @@ class CausalConsistencyDistillationMethod(TrainingMethod):
         # passes below must not see the stale timesteps from prepare_batch.
         training_batch.timesteps = t_pf
 
+        def predict_flow(model: ModelBase, latents: torch.Tensor, timestep: torch.Tensor, *,
+                         conditional: bool) -> torch.Tensor:
+            return model.predict_noise(latents,
+                                       timestep,
+                                       training_batch,
+                                       conditional=conditional,
+                                       cfg_uncond=None,
+                                       attn_kind=self._attn_kind,
+                                       clean_x=clean_latents)
+
         with torch.no_grad():
-            v_cond = self._predict_flow(self.teacher,
-                                        latent_t,
-                                        t_pf,
-                                        training_batch,
-                                        conditional=True,
-                                        clean_x=clean_latents)
-            v_uncond = self._predict_flow(self.teacher,
-                                          latent_t,
-                                          t_pf,
-                                          training_batch,
-                                          conditional=False,
-                                          clean_x=clean_latents)
+            v_cond = predict_flow(self.teacher, latent_t, t_pf, conditional=True)
+            v_uncond = predict_flow(self.teacher, latent_t, t_pf, conditional=False)
             v_pred = v_uncond + self._guidance_scale * (v_cond - v_uncond)
-            dt = ((t - t_next) / float(self.student.num_train_timesteps))
-            latent_t_next = latent_t - dt * v_pred
+            latent_t_next = latent_t - (t - t_next) / float(self.student.num_train_timesteps) * v_pred
 
-        flow_student = self._predict_flow(self.student,
-                                          latent_t,
-                                          t_pf,
-                                          training_batch,
-                                          conditional=True,
-                                          clean_x=clean_latents)
-        x0_t = latent_t - sigma_t * flow_student
-
+        x0_t = latent_t - sigma_t * predict_flow(self.student, latent_t, t_pf, conditional=True)
         with torch.no_grad():
-            flow_ema = self._predict_flow(self.ema_model,
-                                          latent_t_next,
-                                          t_next_pf,
-                                          training_batch,
-                                          conditional=True,
-                                          clean_x=clean_latents)
+            flow_ema = predict_flow(self.ema_model, latent_t_next, t_next_pf, conditional=True)
             x0_t_next = latent_t_next - sigma_t_next * flow_ema
 
         loss = F.mse_loss(x0_t.float(), x0_t_next.float())
-
-        loss_map = {"total_loss": loss, "causal_cd_loss": loss}
-        attn_metadata = (training_batch.attn_metadata_vsa if self._attn_kind == "vsa" else training_batch.attn_metadata)
-        outputs: dict[str, Any] = {"_fv_backward": (t_pf, attn_metadata)}
-        metrics: dict[str, LogScalar] = {}
-        return loss_map, outputs, metrics
-
-    # ------------------------------------------------------------------
+        attn_metadata = training_batch.attn_metadata_vsa if self._attn_kind == "vsa" else training_batch.attn_metadata
+        return {"total_loss": loss, "causal_cd_loss": loss}, {"_fv_backward": (t_pf, attn_metadata)}, {}
 
     def backward(
         self,
@@ -189,28 +151,6 @@ class CausalConsistencyDistillationMethod(TrainingMethod):
         if iteration >= self._ema_start_step:
             self._update_ema()
 
-    # ------------------------------------------------------------------
-    # Internal helpers
-    # ------------------------------------------------------------------
-
-    def _predict_flow(
-        self,
-        model: ModelBase,
-        latents: torch.Tensor,
-        timestep: torch.Tensor,
-        batch: Any,
-        *,
-        conditional: bool,
-        clean_x: torch.Tensor,
-    ) -> torch.Tensor:
-        return model.predict_noise(latents,
-                                   timestep,
-                                   batch,
-                                   conditional=conditional,
-                                   cfg_uncond=None,
-                                   attn_kind=self._attn_kind,
-                                   clean_x=clean_x)
-
     @torch.no_grad()
     def _update_ema(self) -> None:
         decay = self._ema_decay
@@ -223,12 +163,8 @@ class CausalConsistencyDistillationMethod(TrainingMethod):
         student_lr = float(tc.optimizer.learning_rate)
         if student_lr <= 0.0:
             raise ValueError("training.learning_rate must be > 0 for causal-cd")
-        student_params = [p for p in self.student.transformer.parameters() if p.requires_grad]
-        (
-            self._student_optimizer,
-            self._student_lr_scheduler,
-        ) = build_optimizer_and_scheduler(
-            params=student_params,
+        self._student_optimizer, self._student_lr_scheduler = build_optimizer_and_scheduler(
+            params=[p for p in self.student.transformer.parameters() if p.requires_grad],
             optimizer_config=tc.optimizer,
             loop_config=tc.loop,
             learning_rate=student_lr,

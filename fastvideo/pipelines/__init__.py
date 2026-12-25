@@ -27,6 +27,8 @@ def build_pipeline(
     type_label = pipeline_type.value if isinstance(pipeline_type, PipelineType) else pipeline_type
     logger.info("Building pipeline of type: %s", type_label)
 
+    # Resolve the concrete pipeline from the small Hub manifest before
+    # downloading large component weights.
     info = get_model_info(
         model_path=model_path,
         pipeline_type=pipeline_type,

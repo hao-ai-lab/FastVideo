@@ -22,7 +22,7 @@ class MiniMaxH3AudioVAEArchConfig(VAEArchConfig):
     decoder_rates: tuple[int, ...] | list[int] = (5, 5, 2, 2, 2, 2, 2)
     decoder_kernel_sizes: tuple[int, ...] | list[int] = (9, 9, 4, 4, 4, 4, 4)
     resblock_kernel_sizes: tuple[int, ...] | list[int] = (3, 7, 11)
-    resblock_dilation_sizes: tuple[tuple[int, ...], ...] | list[list[int]] = ((1, 3, 5),) * 3
+    resblock_dilation_sizes: tuple[tuple[int, ...], ...] | list[list[int]] = ((1, 3, 5), ) * 3
 
     sampling_rate: int = 32000
     latents_mean: tuple[float, ...] | list[float] | None = None

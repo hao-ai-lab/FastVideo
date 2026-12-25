@@ -63,7 +63,7 @@ class SnapshotState(BaseModel):
 
 
 ClientMessage = Annotated[
-    Union[
+    Union[  # noqa: UP007 - Annotated requires Union for discriminator
         SessionInitV2,
         SegmentPromptSource,
         SeedPromptsUpdated,
@@ -167,7 +167,7 @@ class ErrorMessage(BaseModel):
     retryable: bool = False
 
 
-ServerMessage = Union[
+ServerMessage = Union[  # noqa: UP007 - pydantic Union handling
     QueueStatus,
     GpuAssigned,
     Ltx2StreamStart,

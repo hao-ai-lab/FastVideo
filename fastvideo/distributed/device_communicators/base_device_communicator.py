@@ -9,7 +9,9 @@ from torch.distributed import ProcessGroup, ReduceOp
 
 
 class DistributedAutograd:
+
     class AllReduce(torch.autograd.Function):
+
         @staticmethod
         def forward(ctx: Any, group: ProcessGroup, input_: Tensor, op: dist.ReduceOp | None = None) -> Tensor:
             ctx.group = group
@@ -25,6 +27,7 @@ class DistributedAutograd:
             return None, grad, None
 
     class AllGather(torch.autograd.Function):
+
         @staticmethod
         def forward(ctx: Any, group: ProcessGroup, input_: Tensor, world_size: int, dim: int) -> Tensor:
             ctx.group = group
@@ -36,7 +39,7 @@ class DistributedAutograd:
             shape = src.shape
             gathered = torch.empty((shape[0] * world_size, *shape[1:]), dtype=src.dtype, device=src.device)
             dist.all_gather_into_tensor(gathered, src, group=group)
-            merged_shape = (*shape[:dim], world_size * shape[dim], *shape[dim + 1 :])
+            merged_shape = (*shape[:dim], world_size * shape[dim], *shape[dim + 1:])
             return gathered.reshape((world_size, *shape)).movedim(0, dim).reshape(merged_shape)
 
         @staticmethod
@@ -44,15 +47,17 @@ class DistributedAutograd:
             d = ctx.dim
             w = ctx.world_size
             chunk = grad_output.size(d) // w
-            split_shape = (*grad_output.shape[:d], w, chunk, *grad_output.shape[d + 1 :])
+            split_shape = (*grad_output.shape[:d], w, chunk, *grad_output.shape[d + 1:])
             sharded = grad_output.reshape(split_shape).movedim(d, 0).contiguous()
             grad_in = torch.empty(ctx.input_shape, dtype=grad_output.dtype, device=grad_output.device)
             dist.reduce_scatter_tensor(grad_in, sharded, group=ctx.group)
             return None, grad_in, None, None
 
     class Slice(torch.autograd.Function):
+
         @staticmethod
-        def forward(ctx: Any, group: ProcessGroup, input_: Tensor, world_size: int, dim: int, scale_grad: bool) -> Tensor:
+        def forward(ctx: Any, group: ProcessGroup, input_: Tensor, world_size: int, dim: int,
+                    scale_grad: bool) -> Tensor:
             ctx.group = group
             ctx.world_size = world_size
             ctx.dim = dim
@@ -76,6 +81,7 @@ class DistributedAutograd:
             return None, full.movedim(0, ctx.dim), None, None, None
 
     class AllToAll4D(torch.autograd.Function):
+
         @staticmethod
         def forward(
             ctx: Any,
@@ -104,34 +110,26 @@ class DistributedAutograd:
             if (scatter_dim, gather_dim) == (1, 2):
                 bs, seqlen, h_local, hd = input_.shape
                 s_local = seqlen // world_size
-                send = (
-                    input_.transpose(0, 2)
-                    .contiguous()
-                    .reshape(h_local, world_size, s_local, bs, hd)
-                    .transpose(0, 1)
-                    .reshape(h_local * world_size, s_local, bs, hd)
-                    .contiguous()
-                )
+                send = (input_.transpose(0, 2).contiguous().reshape(h_local, world_size, s_local, bs, hd).transpose(
+                    0, 1).reshape(h_local * world_size, s_local, bs, hd).contiguous())
                 recv = torch.empty_like(send)
                 dist.all_to_all_single(recv, send, group=group)
                 return recv.transpose(0, 2).contiguous()
 
-            raise RuntimeError(
-                f"Invalid scatter_dim={scatter_dim}, gather_dim={gather_dim}. "
-                "Only (scatter_dim=2, gather_dim=1) and (scatter_dim=1, gather_dim=2) are supported."
-            )
+            raise RuntimeError(f"Invalid scatter_dim={scatter_dim}, gather_dim={gather_dim}. "
+                               "Only (scatter_dim=2, gather_dim=1) and (scatter_dim=1, gather_dim=2) are supported.")
 
         @staticmethod
         def backward(ctx: Any, grad_output: Tensor) -> tuple[None, Tensor, None, None, None]:
             if ctx.world_size == 1:
                 return None, grad_output, None, None, None
-            grad = DistributedAutograd.AllToAll4D.apply(
-                ctx.group, grad_output, ctx.world_size, ctx.gather_dim, ctx.scatter_dim
-            )
+            grad = DistributedAutograd.AllToAll4D.apply(ctx.group, grad_output, ctx.world_size, ctx.gather_dim,
+                                                        ctx.scatter_dim)
             return None, grad, None, None, None
 
 
 class DeviceCommunicatorBase:
+
     def __init__(
         self,
         cpu_group: ProcessGroup,

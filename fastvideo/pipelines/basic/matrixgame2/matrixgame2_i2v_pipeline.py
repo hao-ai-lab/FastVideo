@@ -61,7 +61,8 @@ class MatrixGame2I2VPipeline(LoRAPipeline, ComposedPipelineBase):
         self.add_stage("decoding_stage", DecodingStage(vae=vae))
 
 
-# Legacy alias for HF model_index.json declarations using MatrixGamePipeline.
+# Legacy alias for HF model_index.json files that still declare
+# ``"_class_name": "MatrixGamePipeline"``.
 class MatrixGamePipeline(MatrixGame2I2VPipeline):
     pass
 

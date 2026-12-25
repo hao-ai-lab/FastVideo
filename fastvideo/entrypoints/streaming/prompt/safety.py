@@ -1,13 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Optional prompt safety filter.
 
-Uses a fastText classifier to score prompts against a banned-content
-rubric. Only loaded when ``ServeConfig.streaming.safety.enabled`` is
-True and fastText is installed — users who don't need it see no
-runtime cost.
-
-Install: ``pip install fastvideo[prompt-safety]`` (ships fasttext as an
-optional extra) or install fasttext directly.
+Scores prompts with a fastText classifier. Only loaded when
+``ServeConfig.streaming.safety.enabled`` is True and fastText is installed
+(``pip install fastvideo[prompt-safety]``).
 """
 from __future__ import annotations
 
@@ -40,12 +36,7 @@ class SafetyResult:
 
 
 class PromptSafetyFilter:
-    """Minimal fastText-backed prompt safety filter.
-
-    Loads the classifier lazily on first use so the streaming server
-    can construct the filter eagerly at startup without paying the
-    model-load cost when safety is disabled.
-    """
+    """Minimal fastText-backed prompt safety filter; loads the classifier lazily on first use."""
 
     def __init__(
         self,
@@ -67,37 +58,19 @@ class PromptSafetyFilter:
 
     def classify(self, prompt: str) -> SafetyResult:
         if not self.enabled:
-            return SafetyResult(
-                prompt=prompt,
-                decision=SafetyDecision.UNAVAILABLE,
-                reason="safety filter not enabled",
-            )
+            return SafetyResult(prompt, SafetyDecision.UNAVAILABLE, reason="safety filter not enabled")
         model = self._ensure_loaded()
         if model is None:
-            return SafetyResult(
-                prompt=prompt,
-                decision=SafetyDecision.UNAVAILABLE,
-                reason="fastText model unavailable",
-            )
+            return SafetyResult(prompt, SafetyDecision.UNAVAILABLE, reason="fastText model unavailable")
         try:
             labels, probs = model.predict(prompt.replace("\n", " "), k=1)
         except Exception as exc:  # pragma: no cover - defensive
             logger.warning("safety: classifier failed: %s", exc)
-            return SafetyResult(
-                prompt=prompt,
-                decision=SafetyDecision.UNAVAILABLE,
-                reason=f"classifier error: {exc}",
-            )
+            return SafetyResult(prompt, SafetyDecision.UNAVAILABLE, reason=f"classifier error: {exc}")
         label = labels[0].removeprefix("__label__") if labels else None
         score = float(probs[0]) if len(probs) else 0.0
-        decision = (SafetyDecision.BLOCK if
-                    (label == "unsafe" and score >= self._block_threshold) else SafetyDecision.ALLOW)
-        return SafetyResult(
-            prompt=prompt,
-            decision=decision,
-            score=score,
-            label=label,
-        )
+        blocked = label == "unsafe" and score >= self._block_threshold
+        return SafetyResult(prompt, SafetyDecision.BLOCK if blocked else SafetyDecision.ALLOW, score, label)
 
     def _ensure_loaded(self) -> Any | None:
         if self._model is not None:
@@ -105,10 +78,8 @@ class PromptSafetyFilter:
         if self._load_attempted:
             return None
         with self._load_lock:
-            if self._model is not None:
+            if self._model is not None or self._load_attempted:
                 return self._model
-            if self._load_attempted:
-                return None
             self._load_attempted = True
             if self._classifier_path is None:
                 return None
@@ -126,10 +97,7 @@ class PromptSafetyFilter:
             return self._model
 
 
-def first_blocked(
-    filter_: PromptSafetyFilter,
-    prompts: list[str],
-) -> SafetyResult | None:
+def first_blocked(filter_: PromptSafetyFilter, prompts: list[str]) -> SafetyResult | None:
     """Return the first prompt the filter blocks, or ``None``."""
     for prompt in prompts:
         result = filter_.classify(prompt)
@@ -138,9 +106,4 @@ def first_blocked(
     return None
 
 
-__all__ = [
-    "PromptSafetyFilter",
-    "SafetyDecision",
-    "SafetyResult",
-    "first_blocked",
-]
+__all__ = ["PromptSafetyFilter", "SafetyDecision", "SafetyResult", "first_blocked"]

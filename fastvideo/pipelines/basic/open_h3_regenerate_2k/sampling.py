@@ -14,10 +14,7 @@ def shifted_grid(start: float, steps: int, shift: float = REFINE_SHIFT) -> list[
     if steps < 1:
         raise ValueError(f"steps must be positive, got {steps}.")
     base = start / (shift - (shift - 1.0) * start)
-    mid = [
-        shift * u / (1.0 + (shift - 1.0) * u)
-        for u in (base * (1.0 - k / steps) for k in range(1, steps))
-    ]
+    mid = [shift * u / (1.0 + (shift - 1.0) * u) for u in (base * (1.0 - k / steps) for k in range(1, steps))]
     return [start, *mid, 0.0]
 
 

@@ -1,10 +1,5 @@
 """FastH3 V2 NVFP4 on one RTX PRO 6000 (sm_120): build, convert, time generations."""
-import json
-import os
-import pathlib
-import shlex
-import subprocess
-import time
+import json, os, pathlib, shlex, statistics, subprocess, time
 
 import modal
 
@@ -32,6 +27,23 @@ image = (
           "HF_HUB_ENABLE_HF_TRANSFER": "1"})
 )
 app = modal.App("h3-pro6000-fastest", image=image)
+
+PROMPTS = {
+    "kitesurf": ("A kite surfer carves hard across choppy bay water while the camera dives alongside; spray hisses off "
+                 "the board edge, the sail flaps and snaps in the wind, and gulls cry overhead."),
+    "chef": ("(S1) In a bright home kitchen, a chef looks straight at the camera and says <d>[English] Fold the eggs "
+             "gently and taste before you salt.</d> A pot simmers behind her with soft bubbling and no music."),
+}
+FAST_ENV = {"FASTVIDEO_H3_VSA_FP4": "1", "FASTVIDEO_MINIMAX_H3_FUSIONS": "all", "FASTVIDEO_NVFP4_MM_BACKEND": "cutlass",
+            "FASTVIDEO_H3_VAE_TILE_BATCH": "28"}
+# run_variant settings for 480p 5 s correctness clips and 768p 10 s timed runs.
+CLIP_480P = dict(attention="VIDEO_SPARSE_ATTN_H3", decode="h3-vae", vae_compile=False, height=480, width=832,
+                 num_frames=124, warmups=0, prompts=("kitesurf",), sparsity=0.8, steps=9)
+RUN_768P = dict(attention="VIDEO_SPARSE_ATTN_H3", decode="h3-vae", vae_compile=True, height=768, width=1344,
+                num_frames=243, warmups=1, env=FAST_ENV)
+# Memory placements for the one-GPU ladder.
+SEQ_LOAD = {"h3_sequential_load": True}
+OFFLOAD_ALL = {"text_encoder": True, "vae": True, "dit_layerwise": True}
 
 
 def _sh(cmd: str, **kw) -> str:
@@ -95,12 +107,28 @@ def _build_light_int8_vae() -> str:
     return f"light decoder keys={len(light_keys)} total={len(tensors)} blocks={len(blocks)}"
 
 
+def _link(link, target):
+    if not link.exists():
+        link.symlink_to(target)
+
+
+def _assemble(root, base, components):
+    """Model folder: the small components of ``base`` plus the chosen transformer / text encoder / VAE."""
+    root.mkdir(parents=True, exist_ok=True)
+    for item in base.iterdir():
+        if item.name not in components and not item.name.startswith("."):
+            _link(root / item.name, item)
+    for name, target in components.items():
+        _link(root / name, target)
+
+
 @app.function(gpu="RTX-PRO-6000", memory=131072, cpu=8, timeout=10800, volumes={"/vol": volume})
 def convert(minimal: bool = True) -> dict:
     _install_kernel()
     report = {}
-    os.makedirs("/vol/fv", exist_ok=True)
-    if not os.path.exists("/vol/fv/text_encoder_nvfp4/config.json"):
+    fv, v2 = pathlib.Path("/vol/fv"), pathlib.Path("/vol/v2-nvfp4")
+    fv.mkdir(parents=True, exist_ok=True)
+    if not (fv / "text_encoder_nvfp4/config.json").exists():
         report["text_encoder"] = _sh(
             "cd /src/fastvideo && python scripts/checkpoint_conversion/convert_minimax_h3_text_encoder_nvfp4.py "
             "--src /vol/v2-nvfp4/text_encoder --dst /vol/fv/text_encoder_nvfp4")[-1500:]
@@ -113,77 +141,45 @@ def convert(minimal: bool = True) -> dict:
             continue
         if minimal and name not in ("transformer_vsa", "v4_transformer_vsa"):
             continue
-        if not os.path.exists(f"/vol/fv/{name}/config.json"):
+        if not (fv / name / "config.json").exists():
             report[name] = _sh(
                 "cd /src/fastvideo && python scripts/checkpoint_conversion/convert_minimax_h3_modelopt_nvfp4_dit.py "
                 f"--src /vol/{src}/transformer --dst /vol/fv/{name} {flag}")[-1500:]
             volume.commit()
-    # VAE folders: official dense shards, plus Comfy's int8-convrot overlay variant.
-    for vae_name in (() if minimal else ("vae_dense", "vae_int8")):
-        target = pathlib.Path(f"/vol/fv/{vae_name}")
-        target.mkdir(parents=True, exist_ok=True)
-        for item in pathlib.Path("/vol/official/vae").iterdir():
-            link = target / item.name
-            if not link.exists():
-                link.symlink_to(item)
-    int8 = pathlib.Path("/vol/fv/vae_int8/minimax_h3_video_vae_int8_convrot.safetensors")
-    if not minimal and not int8.exists():
-        int8.symlink_to("/vol/comfy/vae/minimax_h3_video_vae_int8_convrot.safetensors")
+    if not minimal:
+        # VAE folders: official dense shards, plus Comfy's int8-convrot overlay variant.
+        for vae_name in ("vae_dense", "vae_int8"):
+            (fv / vae_name).mkdir(parents=True, exist_ok=True)
+            for item in pathlib.Path("/vol/official/vae").iterdir():
+                _link(fv / vae_name / item.name, item)
+        _link(fv / "vae_int8/minimax_h3_video_vae_int8_convrot.safetensors",
+              "/vol/comfy/vae/minimax_h3_video_vae_int8_convrot.safetensors")
     report["light_vae"] = _build_light_int8_vae()
-    # Model folders: V2 small components + chosen transformer / text encoder / VAE.
     # 4-step VSA-0.9 model: its own manifest/schedulers, shared text encoder, VAEs and audio VAE.
-    root = pathlib.Path("/vol/fv/v4_vsa_light")
     if pathlib.Path("/vol/v4-nvfp4/fastvideo_inference.json").exists():
-        root.mkdir(parents=True, exist_ok=True)
-        for item in pathlib.Path("/vol/v4-nvfp4").iterdir():
-            if item.name in ("transformer", "text_encoder", "vae", "audio_vae") or item.name.startswith("."):
-                continue
-            if not (root / item.name).exists():
-                (root / item.name).symlink_to(item)
-        for comp, src in (("transformer", "/vol/fv/v4_transformer_vsa"), ("text_encoder", "/vol/fv/text_encoder_nvfp4"),
-                          ("vae", "/vol/fv/vae_light_int8"), ("audio_vae", "/vol/v2-nvfp4/audio_vae")):
-            if not (root / comp).exists():
-                (root / comp).symlink_to(src)
+        _assemble(fv / "v4_vsa_light", pathlib.Path("/vol/v4-nvfp4"),
+                  {"transformer": fv / "v4_transformer_vsa", "text_encoder": fv / "text_encoder_nvfp4",
+                   "vae": fv / "vae_light_int8", "audio_vae": v2 / "audio_vae"})
     model_sets = (("v2_vsa_light", "transformer_vsa", "vae_light_int8"),
                   ("v2_full_light", "transformer_full", "vae_light_int8"),
-                                    ("v2_full_int8", "transformer_full", "vae_int8"),
-                                    ("v2_full_dense", "transformer_full", "vae_dense"),
-                                    ("v2_ffn_int8", "transformer_ffn", "vae_int8"))
+                  ("v2_full_int8", "transformer_full", "vae_int8"),
+                  ("v2_full_dense", "transformer_full", "vae_dense"),
+                  ("v2_ffn_int8", "transformer_ffn", "vae_int8"))
     for model, transformer, vae in (model_sets[:1] if minimal else model_sets):
-        root = pathlib.Path(f"/vol/fv/{model}")
-        root.mkdir(parents=True, exist_ok=True)
-        for item in pathlib.Path("/vol/v2-nvfp4").iterdir():
-            if item.name in ("transformer", "text_encoder", "vae") or item.name.startswith("."):
-                continue
-            link = root / item.name
-            if not link.exists():
-                link.symlink_to(item)
-        for comp, src in (("transformer", transformer), ("text_encoder", "text_encoder_nvfp4"), ("vae", vae)):
-            link = root / comp
-            if not link.exists():
-                link.symlink_to(f"/vol/fv/{src}")
+        _assemble(fv / model, v2,
+                  {"transformer": fv / transformer, "text_encoder": fv / "text_encoder_nvfp4", "vae": fv / vae})
     volume.commit()
     report["models"] = _sh("ls -la /vol/fv /vol/fv/v2_vsa_light")
     # Are V2's VSA compression gates trained (nonzero)?
-    import torch
     from safetensors import safe_open
-    index = json.loads(pathlib.Path("/vol/v2-nvfp4/transformer/diffusion_pytorch_model.safetensors.index.json").read_text())
-    gate_stats = {}
+    index = json.loads((v2 / "transformer/diffusion_pytorch_model.safetensors.index.json").read_text())
+    report["gate_stats"] = gate_stats = {}
     for blk in (0, 25, 49):
         key = f"transformer_blocks.{blk}.attn.to_gate_compress.weight"
-        with safe_open(f"/vol/v2-nvfp4/transformer/{index['weight_map'][key]}", framework="pt") as reader:
+        with safe_open(str(v2 / "transformer" / index["weight_map"][key]), framework="pt") as reader:
             w = reader.get_tensor(key).float()
         gate_stats[blk] = {"abs_mean": w.abs().mean().item(), "nonzero_frac": (w != 0).float().mean().item()}
-    report["gate_stats"] = gate_stats
     return report
-
-
-PROMPTS = {
-    "kitesurf": ("A kite surfer carves hard across choppy bay water while the camera dives alongside; spray hisses off "
-                 "the board edge, the sail flaps and snaps in the wind, and gulls cry overhead."),
-    "chef": ("(S1) In a bright home kitchen, a chef looks straight at the camera and says <d>[English] Fold the eggs "
-             "gently and taste before you salt.</d> A pot simmers behind her with soft bubbling and no music."),
-}
 
 
 @app.function(gpu="RTX-PRO-6000", memory=131072, cpu=8, timeout=5400, volumes={"/vol": volume})
@@ -199,12 +195,11 @@ def run_variant(name: str, model: str, profile: str, attention: str, decode: str
     import torch
     from fastvideo import VideoGenerator
 
-    if attention == "VIDEO_SPARSE_ATTN_H3":
-        os.environ["FASTVIDEO_VSA_TRITON"] = "1"
     experimental = {"attention_backend": attention, "h3_sequential_load": False, "inference_torch_compile": False,
                     "vae_parallel_decode": parallel_decode, "video_decode_backend": decode}
     if attention == "VIDEO_SPARSE_ATTN_H3":
-        experimental.update({"VSA_sparsity": sparsity, "VSA_tile_size": 64})
+        os.environ["FASTVIDEO_VSA_TRITON"] = "1"
+        experimental.update(VSA_sparsity=sparsity, VSA_tile_size=64)
     experimental.update(experimental_extra or {})
     config = {
         "model_path": f"/vol/fv/{model}",
@@ -222,16 +217,18 @@ def run_variant(name: str, model: str, profile: str, attention: str, decode: str
     out_dir = pathlib.Path(f"/vol/outputs/{name}")
     out_dir.mkdir(parents=True, exist_ok=True)
     results = {"name": name, "load_s": round(load_s, 1), "env": env or {}, "shape": [height, width, num_frames],
-               "num_gpus": num_gpus,
-               "runs": []}
+               "num_gpus": num_gpus, "runs": []}
+
+    def make_request(pid, h, w, frames, clip):
+        return {"prompt": texts[pid], "negative_prompt": "",
+                "sampling": {"seed": 20260929, "height": h, "width": w, "num_frames": frames, "fps": 24,
+                             "num_inference_steps": steps, "guidance_scale": 1.0, "batch_cfg": False},
+                "output": {"output_path": str(out_dir / clip), "save_video": True, "return_frames": False}}
+
     try:
         # Optional runs at other shapes first (e.g. a 480p correctness clip), same loaded model.
         for j, (ph, pw, pf, pid) in enumerate(pre_runs):
-            request = {"prompt": texts[pid], "negative_prompt": "",
-                       "sampling": {"seed": 20260929, "height": ph, "width": pw, "num_frames": pf, "fps": 24,
-                                    "num_inference_steps": steps, "guidance_scale": 1.0, "batch_cfg": False},
-                       "output": {"output_path": str(out_dir / f"pre{j:02d}_{pid}_{ph}p.mp4"), "save_video": True,
-                                  "return_frames": False}}
+            request = make_request(pid, ph, pw, pf, f"pre{j:02d}_{pid}_{ph}p.mp4")
             t = time.perf_counter()
             result = generator.generate(request)
             results.setdefault("pre_runs", []).append({"shape": [ph, pw, pf], "prompt": pid,
@@ -246,12 +243,7 @@ def run_variant(name: str, model: str, profile: str, attention: str, decode: str
         distinct = list(dict.fromkeys(prompts))
         order = [distinct[i % len(distinct)] for i in range(warmups)] + list(prompts)
         for i, pid in enumerate(order):
-            prompt = texts[pid]
-            request = {"prompt": prompt, "negative_prompt": "",
-                       "sampling": {"seed": 20260929, "height": height, "width": width, "num_frames": num_frames, "fps": 24,
-                                    "num_inference_steps": steps, "guidance_scale": 1.0, "batch_cfg": False},
-                       "output": {"output_path": str(out_dir / f"{i:02d}_{pid}.mp4"), "save_video": True,
-                                  "return_frames": False}}
+            request = make_request(pid, height, width, num_frames, f"{i:02d}_{pid}.mp4")
             torch.cuda.synchronize()
             t = time.perf_counter()
             result = generator.generate(request)
@@ -277,35 +269,29 @@ SHAPES = [
 ]
 
 
-@app.function(gpu="RTX-PRO-6000", memory=65536, cpu=8, timeout=3600, volumes={"/vol": volume}, image=bench_image)
-def bench_block() -> dict:
+def _bench_code():
     _install_kernel()
     import sys
     sys.path.insert(0, "/root")
     import bench_code
-    report = {"check": bench_code.check_tile64()}
-    report.update(bench_code.run(SHAPES))
-    return json.loads(json.dumps(report, default=str))
+    return bench_code
+
+
+@app.function(gpu="RTX-PRO-6000", memory=65536, cpu=8, timeout=3600, volumes={"/vol": volume}, image=bench_image)
+def bench_block() -> dict:
+    bench = _bench_code()
+    return json.loads(json.dumps({"check": bench.check_tile64(), **bench.run(SHAPES)}, default=str))
 
 
 @app.function(gpu="RTX-PRO-6000", memory=65536, cpu=8, timeout=1800, volumes={"/vol": volume}, image=bench_image)
 def density_fn() -> dict:
-    _install_kernel()
-    import sys
-    sys.path.insert(0, "/root")
-    import bench_code
-    return json.loads(json.dumps(bench_code.density_study(), default=str))
+    return json.loads(json.dumps(_bench_code().density_study(), default=str))
 
 
 @app.function(gpu="RTX-PRO-6000", memory=65536, cpu=8, timeout=1800, volumes={"/vol": volume}, image=bench_image)
 def kcheck_fn() -> dict:
-    _install_kernel()
-    import sys
-    sys.path.insert(0, "/root")
-    import bench_code
-    out = {"check": bench_code.check_tile64()}
-    out["density"] = bench_code.density_study()
-    return json.loads(json.dumps(out, default=str))
+    bench = _bench_code()
+    return json.loads(json.dumps({"check": bench.check_tile64(), "density": bench.density_study()}, default=str))
 
 
 @app.function(gpu="RTX-PRO-6000:2", memory=229376, cpu=16, timeout=5400, volumes={"/vol": volume})
@@ -326,16 +312,14 @@ def run_variant4(*args, **kwargs) -> dict:
 @app.function(gpu="RTX-PRO-6000:8", memory=196608, cpu=16, timeout=2 * 3600, volumes={"/vol": volume})
 def bench8_pair(prompt_texts: dict, timed: tuple, warmups: int, models: tuple = ("v2", "v2_profile")) -> list:
     """8-GPU 10 s 768p V2 8-step benchmark, then a stage-profiled pass, in one container (shared compile caches)."""
-    specs = {"v2": ("sp8_v2_8step_768p10s_1k", "v2_vsa_light", 0.8, 9, {}, timed, warmups),
+    specs = {"v2": ("sp8_v2_8step_768p10s_1k", {}, timed, warmups),
              # One warm + one profiled generation; CUDA-event spans log per DiT forward as H3_STAGE_MS.
-             "v2_profile": ("sp8_v2_8step_profile", "v2_vsa_light", 0.8, 9, {"FASTVIDEO_H3_SP_PROFILE": "1"},
-                            timed[:1], 1)}
+             "v2_profile": ("sp8_v2_8step_profile", {"FASTVIDEO_H3_SP_PROFILE": "1"}, timed[:1], 1)}
     out = []
     for m in models:
-        name, model, sparsity, steps, extra_env, prompts, warm = specs[m]
-        r = run_variant.local(name, model, "h3_dit_vsa", attention="VIDEO_SPARSE_ATTN_H3", decode="h3-vae",
-                              vae_compile=True, height=768, width=1344, num_frames=243, warmups=warm,
-                              env={**FAST_ENV, **extra_env}, prompts=prompts, sparsity=sparsity, steps=steps,
+        name, extra_env, prompts, warm = specs[m]
+        settings = {**RUN_768P, "warmups": warm, "env": {**FAST_ENV, **extra_env}}
+        r = run_variant.local(name, "v2_vsa_light", "h3_dit_vsa", **settings, prompts=prompts, sparsity=0.8, steps=9,
                               num_gpus=8, parallel_decode=True, prompt_texts=prompt_texts)
         print("RESULT", json.dumps(r), flush=True)
         out.append(r)
@@ -349,20 +333,18 @@ def memladder(prompt_texts: dict, pid: str, configs: dict | None = None) -> list
     ``configs`` maps a name to (offload overrides, experimental overrides, extra env). The env can set
     FASTVIDEO_CUDA_MEMORY_CAP_GIB to emulate a smaller card.
     """
-    seq = {"h3_sequential_load": True}
-    lw = {"text_encoder": True, "vae": True, "dit_layerwise": True}
     configs = configs or {
         "A_resident": ({}, {}, {}),
-        "B_seq_encoder_vae_offload": ({"text_encoder": True, "vae": True}, seq, {}),
-        "C_plus_dit_layerwise": (lw, seq, {}),
+        "B_seq_encoder_vae_offload": ({"text_encoder": True, "vae": True}, SEQ_LOAD, {}),
+        "C_plus_dit_layerwise": (OFFLOAD_ALL, SEQ_LOAD, {}),
     }
     out = []
     for name, (offload, extra, env_extra) in configs.items():
         try:
-            r = run_variant.local(f"mem_{name}", "v2_vsa_light", "h3_dit_vsa", attention="VIDEO_SPARSE_ATTN_H3",
-                                  decode="h3-vae", vae_compile=False, height=768, width=1344, num_frames=243,
-                                  warmups=1, env={**FAST_ENV, **env_extra}, prompts=(pid,), sparsity=0.8, steps=9,
-                                  num_gpus=1, prompt_texts=prompt_texts, offload=offload, experimental_extra=extra)
+            settings = {**RUN_768P, "vae_compile": False, "env": {**FAST_ENV, **env_extra}}
+            r = run_variant.local(f"mem_{name}", "v2_vsa_light", "h3_dit_vsa", **settings, prompts=(pid,), sparsity=0.8,
+                                  steps=9, num_gpus=1, prompt_texts=prompt_texts, offload=offload,
+                                  experimental_extra=extra)
         except Exception as e:  # keep the ladder going; record the failure
             r = {"name": f"mem_{name}", "error": repr(e)[:3000]}
         print("RESULT", json.dumps(r), flush=True)
@@ -385,32 +367,31 @@ def compare_videos(a: str, b: str) -> dict:
     return {"frames": [len(fa), len(fb)], "psnr_mean": float(psnr.mean()), "psnr_min": float(psnr.min())}
 
 
-FAST_ENV = {"FASTVIDEO_H3_VSA_FP4": "1", "FASTVIDEO_MINIMAX_H3_FUSIONS": "all", "FASTVIDEO_NVFP4_MM_BACKEND": "cutlass",
-            "FASTVIDEO_H3_VAE_TILE_BATCH": "28"}
+def _uniserve_rows():
+    with open(WORKTREE.parent / "UniServe-sm120fp4/uniserve_eval/workloads/fast_h3/latency.jsonl") as f:
+        return [json.loads(line) for line in f]
 
 
 @app.local_entrypoint()
 def main(step: str = "all", ladder: str = "base"):
+    v2_vsa = ("v2_vsa_light", "h3_dit_vsa")
+    mixed = ("kitesurf", "chef", "kitesurf", "chef")
     if step == "prep_personal":
         print("KERNEL", build_kernel.remote())
         print("CONVERT", json.dumps(convert.remote(minimal=True), indent=1)[:6000])
         return
     if step == "sp2check":
-        common = dict(attention="VIDEO_SPARSE_ATTN_H3", decode="h3-vae", vae_compile=False, height=480, width=832,
-                      num_frames=124, warmups=0, env=FAST_ENV, prompts=("kitesurf",), sparsity=0.8, steps=9)
-        one = run_variant.spawn("sp1_480p", "v2_vsa_light", "h3_dit_vsa", **common)
-        two = run_variant2.spawn("sp2_480p", "v2_vsa_light", "h3_dit_vsa", num_gpus=2, **common)
+        one = run_variant.spawn("sp1_480p", *v2_vsa, env=FAST_ENV, **CLIP_480P)
+        two = run_variant2.spawn("sp2_480p", *v2_vsa, env=FAST_ENV, num_gpus=2, **CLIP_480P)
         r1, r2 = one.get(), two.get()
         print("RESULT", json.dumps(r1))
         print("RESULT", json.dumps(r2))
         print("COMPARE", json.dumps(compare_videos.remote(r1["runs"][0]["video"], r2["runs"][0]["video"])))
         return
-    if step == "sp8":
-        r = run_variant8.remote(
-            "sp8_v2_8step", "v2_vsa_light", "h3_dit_vsa", attention="VIDEO_SPARSE_ATTN_H3", decode="h3-vae",
-            vae_compile=True, height=768, width=1344, num_frames=243, warmups=1, env=FAST_ENV,
-            prompts=("kitesurf", "chef", "kitesurf", "chef"), sparsity=0.8, steps=9, num_gpus=8, parallel_decode=True,
-            pre_runs=((480, 832, 124, "kitesurf"), ))
+    if step in ("sp4", "sp8"):
+        fn, num_gpus = (run_variant8, 8) if step == "sp8" else (run_variant4, 4)
+        r = fn.remote(f"{step}_v2_8step", *v2_vsa, **RUN_768P, prompts=mixed, sparsity=0.8, steps=9, num_gpus=num_gpus,
+                      parallel_decode=True, pre_runs=((480, 832, 124, "kitesurf"), ))
         print("RESULT", json.dumps(r))
         if r.get("pre_runs"):
             print("COMPARE", json.dumps(compare_videos.remote("/vol/outputs/sp1_480p/00_kitesurf.mp4",
@@ -418,73 +399,47 @@ def main(step: str = "all", ladder: str = "base"):
         return
     if step == "simfp8":
         # SP=1 with and without the SP exchange's FP8 rounding, same settings as sp1_480p.
-        common = dict(attention="VIDEO_SPARSE_ATTN_H3", decode="h3-vae", vae_compile=False, height=480, width=832,
-                      num_frames=124, warmups=0, prompts=("kitesurf",), sparsity=0.8, steps=9)
-        plain = run_variant.spawn("sp1_480p_rerun", "v2_vsa_light", "h3_dit_vsa", env=FAST_ENV, **common)
-        sim = run_variant.spawn("sp1_480p_simfp8", "v2_vsa_light", "h3_dit_vsa",
-                                env={**FAST_ENV, "FASTVIDEO_H3_SIM_SP_FP8": "1"}, **common)
+        plain = run_variant.spawn("sp1_480p_rerun", *v2_vsa, env=FAST_ENV, **CLIP_480P)
+        sim = run_variant.spawn("sp1_480p_simfp8", *v2_vsa, env={**FAST_ENV, "FASTVIDEO_H3_SIM_SP_FP8": "1"},
+                                **CLIP_480P)
         r_plain, r_sim = plain.get(), sim.get()
         print("RESULT", json.dumps(r_plain))
         print("RESULT", json.dumps(r_sim))
         return
     if step == "memreport":
-        r = run_variant.remote("memreport", "v2_vsa_light", "h3_dit_vsa", attention="VIDEO_SPARSE_ATTN_H3",
-                               decode="h3-vae", vae_compile=False, height=480, width=832, num_frames=124, warmups=0,
-                               env={**FAST_ENV, "FASTVIDEO_MEMORY_REPORT": "1"}, prompts=("kitesurf",), sparsity=0.8,
-                               steps=9, offload={"text_encoder": True, "vae": True},
+        r = run_variant.remote("memreport", *v2_vsa, env={**FAST_ENV, "FASTVIDEO_MEMORY_REPORT": "1"}, **CLIP_480P,
+                               offload={"text_encoder": True, "vae": True},
                                experimental_extra={"h3_sequential_load": False})
         print("RESULT", json.dumps(r))
         return
     if step == "memladder":
-        rows = [json.loads(line) for line in open(WORKTREE.parent / "UniServe-sm120fp4" / "uniserve_eval" / "workloads"
-                                                  / "fast_h3" / "latency.jsonl")]
         pid = "latency-ceramics-005"
-        text = {r["id"]: r["prompt"] for r in rows if r["id"] == pid}
+        text = {r["id"]: r["prompt"] for r in _uniserve_rows() if r["id"] == pid}
         configs = None
         if ladder == "caps":
-            seq = {"h3_sequential_load": True}
-            lw = {"text_encoder": True, "vae": True, "dit_layerwise": True}
+            cap, buffers = "FASTVIDEO_CUDA_MEMORY_CAP_GIB", {"FASTVIDEO_LAYERWISE_OFFLOAD_BUFFERS": "1"}
             configs = {
-                "D32_C_cap32": (lw, seq, {"FASTVIDEO_CUDA_MEMORY_CAP_GIB": "32"}),
-                "D24_buffers_cap24": (lw, seq, {"FASTVIDEO_CUDA_MEMORY_CAP_GIB": "24",
-                                                "FASTVIDEO_LAYERWISE_OFFLOAD_BUFFERS": "1"}),
-                "D16_buffers_tile8_cap16": (lw, seq, {"FASTVIDEO_CUDA_MEMORY_CAP_GIB": "16",
-                                                      "FASTVIDEO_LAYERWISE_OFFLOAD_BUFFERS": "1",
-                                                      "FASTVIDEO_H3_VAE_TILE_BATCH": "8"}),
+                "D32_C_cap32": (OFFLOAD_ALL, SEQ_LOAD, {cap: "32"}),
+                "D24_buffers_cap24": (OFFLOAD_ALL, SEQ_LOAD, {cap: "24", **buffers}),
+                "D16_buffers_tile8_cap16": (OFFLOAD_ALL, SEQ_LOAD,
+                                            {cap: "16", **buffers, "FASTVIDEO_H3_VAE_TILE_BATCH": "8"}),
             }
         for r in memladder.remote(text, pid, configs):
             print("RESULT", json.dumps(r))
         return
     if step == "bench8_pair":
         # UniServe's 10 s / ~1K-token latency prompts, so the numbers line up with its published protocol.
-        rows = [json.loads(line) for line in open(WORKTREE.parent / "UniServe-sm120fp4" / "uniserve_eval" / "workloads"
-                                                  / "fast_h3" / "latency.jsonl")]
-        ten = {r["id"]: r["prompt"] for r in rows if r["seconds"] == 10 and r["prompt_len"] == 1000}
+        ten = {r["id"]: r["prompt"] for r in _uniserve_rows() if r["seconds"] == 10 and r["prompt_len"] == 1000}
         ids = ("latency-ceramics-005", "latency-harbor-005")
-        texts = {i: ten[i] for i in ids}
-        for r in bench8_pair.remote(texts, (ids[0], ids[1], ids[0], ids[1]), 2):
+        for r in bench8_pair.remote({i: ten[i] for i in ids}, ids * 2, 2):
             timed = sorted(x["wall_s"] for x in r["runs"] if not x["warmup"])
-            print("SUMMARY", r["name"], "timed", timed, "median", timed[len(timed) // 2] if len(timed) % 2
-                  else (timed[len(timed) // 2 - 1] + timed[len(timed) // 2]) / 2)
-        return
-    if step == "sp4":
-        r = run_variant4.remote(
-            "sp4_v2_8step", "v2_vsa_light", "h3_dit_vsa", attention="VIDEO_SPARSE_ATTN_H3", decode="h3-vae",
-            vae_compile=True, height=768, width=1344, num_frames=243, warmups=1, env=FAST_ENV,
-            prompts=("kitesurf", "chef", "kitesurf", "chef"), sparsity=0.8, steps=9, num_gpus=4, parallel_decode=True,
-            pre_runs=((480, 832, 124, "kitesurf"), ))
-        print("RESULT", json.dumps(r))
-        if r.get("pre_runs"):
-            print("COMPARE", json.dumps(compare_videos.remote("/vol/outputs/sp1_480p/00_kitesurf.mp4",
-                                                              r["pre_runs"][0]["video"])))
+            print("SUMMARY", r["name"], "timed", timed, "median", statistics.median(timed))
         return
     if step in ("bench8_v2", "bench8_v4"):
-        v2 = step == "bench8_v2"
-        r = run_variant8.remote(
-            f"sp8_{'v2_8step' if v2 else 'v4_4step'}_768p10s", "v2_vsa_light" if v2 else "v4_vsa_light", "h3_dit_vsa",
-            attention="VIDEO_SPARSE_ATTN_H3", decode="h3-vae", vae_compile=True, height=768, width=1344,
-            num_frames=243, warmups=1, env=FAST_ENV, prompts=("kitesurf", "chef", "kitesurf", "chef"),
-            sparsity=0.8 if v2 else 0.9, steps=9 if v2 else 5, num_gpus=8, parallel_decode=True)
+        name, model, sparsity, steps = (("sp8_v2_8step_768p10s", "v2_vsa_light", 0.8, 9) if step == "bench8_v2" else
+                                        ("sp8_v4_4step_768p10s", "v4_vsa_light", 0.9, 5))
+        r = run_variant8.remote(name, model, "h3_dit_vsa", **RUN_768P, prompts=mixed, sparsity=sparsity, steps=steps,
+                                num_gpus=8, parallel_decode=True)
         print("RESULT", json.dumps(r))
         return
     if step == "build_bench":
@@ -494,16 +449,10 @@ def main(step: str = "all", ladder: str = "base"):
         if step == "prep768":
             print("KERNEL", build_kernel.remote())
             print("CONVERT", json.dumps(convert.remote(), indent=1)[:6000])
-        fast = {"FASTVIDEO_H3_VSA_FP4": "1", "FASTVIDEO_MINIMAX_H3_FUSIONS": "all",
-                "FASTVIDEO_NVFP4_MM_BACKEND": "cutlass", "FASTVIDEO_H3_VAE_TILE_BATCH": "28"}
-        common = dict(attention="VIDEO_SPARSE_ATTN_H3", decode="h3-vae", vae_compile=True, height=768, width=1344,
-                      num_frames=243, warmups=1, env=fast, prompts=("kitesurf", "chef"))
-        calls = {
-            "v4_4step_vsa90_768p10s": run_variant.spawn("v4_4step_vsa90_768p10s", "v4_vsa_light", "h3_dit_vsa",
-                                                        sparsity=0.9, steps=5, **common),
-            "v2_8step_vsa80_768p10s": run_variant.spawn("v2_8step_vsa80_768p10s", "v2_vsa_light", "h3_dit_vsa",
-                                                        sparsity=0.8, steps=9, **common),
-        }
+        calls = {name: run_variant.spawn(name, model, "h3_dit_vsa", sparsity=sparsity, steps=steps, **RUN_768P,
+                                         prompts=("kitesurf", "chef"))
+                 for name, model, sparsity, steps in (("v4_4step_vsa90_768p10s", "v4_vsa_light", 0.9, 5),
+                                                      ("v2_8step_vsa80_768p10s", "v2_vsa_light", 0.8, 9))}
         for name, call in calls.items():
             try:
                 print("RESULT", json.dumps(call.get()))
@@ -560,13 +509,13 @@ def headline_fetch(repo: str) -> str:
 
 def _headline(repo: str, gpus: int, profile: str, extra_env: dict | None, tag: str = "") -> dict:
     _install_kernel()
-    model = f"/vol/models/{repo.split('/')[-1]}"
+    model = repo.split("/")[-1]
     # The run name is a single path component locally and on the volume.
-    run_name = f"pro6000x{gpus}-{repo.split('/')[-1]}{tag}".replace("/", "-")
+    run_name = f"pro6000x{gpus}-{model}{tag}".replace("/", "-")
     env = {**os.environ, **FAST_ENV, **(extra_env or {}), "HEADLINE_OUT": "/vol/outputs/headline",
            "HEADLINE_DEVICE": f"{gpus}x RTX PRO 6000", "PYTHONPATH": "/src/fastvideo"}
-    proc = subprocess.run(["python", "/root/bench_headline.py", run_name, model, str(gpus), profile,
-                           "--prompts", "/root/headline_prompts.json"], env=env, capture_output=True, text=True,
+    proc = subprocess.run(["python", "/root/bench_headline.py", run_name, f"/vol/models/{model}", str(gpus),
+                           profile, "--prompts", "/root/headline_prompts.json"], env=env, capture_output=True, text=True,
                           cwd="/root")
     log_text = proc.stdout + proc.stderr
     run_dir = pathlib.Path("/vol/outputs/headline") / run_name

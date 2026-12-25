@@ -14,6 +14,7 @@ _QAT_FP8_TARGETS = ("ffn.fc_in", "ffn.fc_out", "to_q", "to_k", "to_v", "to_out")
 
 
 class FP8QATTrainQuantizeMethod(QuantizeMethodBase):
+
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -39,6 +40,7 @@ class FP8QATTrainQuantizeMethod(QuantizeMethodBase):
 
 
 class FP8QATTrainConfig(QuantizationConfig):
+
     def __init__(self) -> None:
         super().__init__()
 

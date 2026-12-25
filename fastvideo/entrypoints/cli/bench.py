@@ -1,10 +1,5 @@
 # Adapted from SGLang (https://github.com/sgl-project/sglang)
-"""
-Runs benchmark against a running FastVideo OpenAI-compatible server.
-
-Example usage:
-    fastvideo bench --dataset vbench --num-prompts 20 --port 8000
-"""
+"""``fastvideo bench``: benchmark a running FastVideo OpenAI-compatible server."""
 
 import argparse
 from typing import cast
@@ -17,7 +12,6 @@ logger = init_logger(__name__)
 
 
 class BenchSubcommand(CLISubcommand):
-    """The ``bench`` subcommand — runs serving benchmarks."""
 
     def __init__(self) -> None:
         self.name = "bench"
@@ -32,57 +26,35 @@ class BenchSubcommand(CLISubcommand):
         pass
 
     def subparser_init(self, subparsers: argparse._SubParsersAction) -> FlexibleArgumentParser:
-        bench_parser = subparsers.add_parser(
+        parser = subparsers.add_parser(
             "bench",
             help="Benchmark a running FastVideo server",
             usage="fastvideo bench [--dataset vbench] [--num-prompts N] [--port PORT]",
         )
-
-        bench_parser.add_argument(
-            "--backend",
+        add = parser.add_argument
+        add("--backend", type=str, default=None, help="DEPRECATED: will be ignored.")
+        add("--base-url",
             type=str,
             default=None,
-            help="DEPRECATED: will be ignored.",
-        )
-        bench_parser.add_argument(
-            "--base-url",
+            help="Base URL of the server (e.g., http://localhost:8000). Overrides host/port.")
+        add("--host", type=str, default="localhost")
+        add("--port", type=int, default=8000)
+        add("--model", type=str, default="default")
+        add("--dataset", type=str, default="vbench", choices=["vbench", "random"])
+        add("--task",
             type=str,
             default=None,
-            help="Base URL of the server (e.g., http://localhost:8000). Overrides host/port.",
-        )
-        bench_parser.add_argument("--host", type=str, default="localhost")
-        bench_parser.add_argument("--port", type=int, default=8000)
-        bench_parser.add_argument("--model", type=str, default="default")
-        bench_parser.add_argument(
-            "--dataset",
-            type=str,
-            default="vbench",
-            choices=["vbench", "random"],
-        )
-        bench_parser.add_argument(
-            "--task",
-            type=str,
-            default=None,
-            choices=["text-to-video", "image-to-video", "text-to-image", "image-to-image", "video-to-video"],
-        )
-        bench_parser.add_argument("--dataset-path", type=str, default=None)
-        bench_parser.add_argument("--num-prompts", type=int, default=10)
-        bench_parser.add_argument("--max-concurrency", type=int, default=1)
-        bench_parser.add_argument("--request-rate", type=float, default=float("inf"))
-        bench_parser.add_argument("--width", type=int, default=None)
-        bench_parser.add_argument("--height", type=int, default=None)
-        bench_parser.add_argument("--num-frames", type=int, default=None)
-        bench_parser.add_argument("--fps", type=int, default=None)
-        bench_parser.add_argument("--output-file", type=str, default=None)
-        bench_parser.add_argument("--disable-tqdm", action="store_true")
-        bench_parser.add_argument(
-            "--log-level",
-            type=str,
-            default="INFO",
-            choices=["DEBUG", "INFO", "WARNING", "ERROR"],
-        )
-
-        return cast(FlexibleArgumentParser, bench_parser)
+            choices=["text-to-video", "image-to-video", "text-to-image", "image-to-image", "video-to-video"])
+        add("--dataset-path", type=str, default=None)
+        add("--num-prompts", type=int, default=10)
+        add("--max-concurrency", type=int, default=1)
+        add("--request-rate", type=float, default=float("inf"))
+        for name in ("--width", "--height", "--num-frames", "--fps"):
+            add(name, type=int, default=None)
+        add("--output-file", type=str, default=None)
+        add("--disable-tqdm", action="store_true")
+        add("--log-level", type=str, default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
+        return cast(FlexibleArgumentParser, parser)
 
 
 def cmd_init() -> list[CLISubcommand]:

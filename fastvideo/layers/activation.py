@@ -13,34 +13,16 @@ from fastvideo.layers.custom_op import CustomOp
 
 @CustomOp.register("silu_and_mul")
 class SiluAndMul(CustomOp):
-    """An activation function for SwiGLU.
-
-    The function computes x -> silu(x[:d]) * x[d:] where d = x.shape[-1] // 2.
-
-    Shapes:
-        x: (num_tokens, 2 * d) or (batch_size, seq_len, 2 * d)
-        return: (num_tokens, d) or (batch_size, seq_len, d)
-    """
-
-    def __init__(self) -> None:
-        super().__init__()
+    """SwiGLU: x -> silu(x[:d]) * x[d:] over the last dimension, where d = x.shape[-1] // 2."""
 
     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
-        """PyTorch-native implementation equivalent to forward()."""
         d = x.shape[-1] // 2
         return F.silu(x[..., :d]) * x[..., d:]
 
 
 @CustomOp.register("gelu_and_mul")
 class GeluAndMul(CustomOp):
-    """An activation function for GeGLU.
-
-    The function computes x -> GELU(x[:d]) * x[d:] where d = x.shape[-1] // 2.
-
-    Shapes:
-        x: (batch_size, seq_len, 2 * d) or (num_tokens, 2 * d)
-        return: (batch_size, seq_len, d) or (num_tokens, d)
-    """
+    """GeGLU: x -> GELU(x[:d]) * x[d:] over the last dimension, where d = x.shape[-1] // 2."""
 
     def __init__(self, approximate: str = "none"):
         super().__init__()
@@ -49,7 +31,6 @@ class GeluAndMul(CustomOp):
             raise ValueError(f"Unknown approximate mode: {approximate}")
 
     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
-        """PyTorch-native implementation equivalent to forward()."""
         d = x.shape[-1] // 2
         return F.gelu(x[..., :d], approximate=self.approximate) * x[..., d:]
 
@@ -60,11 +41,7 @@ class GeluAndMul(CustomOp):
 @CustomOp.register("gelu_new")
 class NewGELU(CustomOp):
 
-    def __init__(self):
-        super().__init__()
-
     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
-        """PyTorch-native implementation equivalent to forward()."""
         c = math.sqrt(2.0 / math.pi)
         return 0.5 * x * (1.0 + torch.tanh(c * (x + 0.044715 * torch.pow(x, 3.0))))
 
@@ -72,11 +49,7 @@ class NewGELU(CustomOp):
 @CustomOp.register("quick_gelu")
 class QuickGELU(CustomOp):
     # https://github.com/huggingface/transformers/blob/main/src/transformers/activations.py#L90
-    def __init__(self):
-        super().__init__()
-
     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
-        """PyTorch-native implementation equivalent to forward()."""
         return x * torch.sigmoid(1.702 * x)
 
 
@@ -90,26 +63,24 @@ _ACTIVATION_REGISTRY = {
     "quick_gelu": QuickGELU,
 }
 
-
-def get_act_fn(act_fn_name: str) -> nn.Module:
-    """Get an activation function by name."""
-    act_fn_name = act_fn_name.lower()
-    if act_fn_name not in _ACTIVATION_REGISTRY:
-        raise ValueError(f"Activation function {act_fn_name!r} is not supported.")
-
-    return _ACTIVATION_REGISTRY[act_fn_name]()
-
-
 _ACTIVATION_AND_MUL_REGISTRY = {
     "gelu": GeluAndMul,
     "silu": SiluAndMul,
 }
 
 
+def _build_activation(registry: dict, act_fn_name: str) -> nn.Module:
+    act_fn_name = act_fn_name.lower()
+    if act_fn_name not in registry:
+        raise ValueError(f"Activation function {act_fn_name!r} is not supported.")
+    return registry[act_fn_name]()
+
+
+def get_act_fn(act_fn_name: str) -> nn.Module:
+    """Get an activation function by name."""
+    return _build_activation(_ACTIVATION_REGISTRY, act_fn_name)
+
+
 def get_act_and_mul_fn(act_fn_name: str) -> nn.Module:
     """Get an activation-and-mul (i.e. SiluAndMul) function by name."""
-    act_fn_name = act_fn_name.lower()
-    if act_fn_name not in _ACTIVATION_AND_MUL_REGISTRY:
-        raise ValueError(f"Activation function {act_fn_name!r} is not supported.")
-
-    return _ACTIVATION_AND_MUL_REGISTRY[act_fn_name]()
+    return _build_activation(_ACTIVATION_AND_MUL_REGISTRY, act_fn_name)

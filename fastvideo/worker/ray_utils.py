@@ -20,11 +20,15 @@ try:
     try:
         from ray._private.state import available_resources_per_node
     except ImportError:
+        # Ray 2.9.x doesn't expose `available_resources_per_node`
         from ray._private.state import state as _state
 
         available_resources_per_node = _state._available_resources_per_node
 
     class RayWorkerWrapper(WorkerWrapperBase):
+        """Ray wrapper for fastvideo.worker.Worker, allowing Worker to be
+        lazily initialized after Ray sets CUDA_VISIBLE_DEVICES."""
+
         def __init__(self, *args, **kwargs) -> None:
             super().__init__(*args, **kwargs)
 
@@ -35,12 +39,14 @@ try:
             from fastvideo.platforms import current_platform
 
             ctx = ray.get_runtime_context()
+            node_id = ctx.get_node_id()
             dev_key = current_platform.ray_device_key
             if not dev_key:
                 raise RuntimeError("current platform %s does not support ray.", current_platform.device_name)
-            return ctx.get_node_id(), ctx.get_accelerator_ids()[dev_key]
+            return node_id, ctx.get_accelerator_ids()[dev_key]
 
         def get_cuda_visible_devices(self) -> str | None:
+            """Return the CUDA_VISIBLE_DEVICES this actor inherited from its raylet."""
             return os.environ.get("CUDA_VISIBLE_DEVICES")
 
         def override_env_vars(self, vars: dict[str, str]):
@@ -67,13 +73,11 @@ def _verify_bundles(placement_group: "PlacementGroup", fastvideo_args: FastVideo
 
     driver_node = ray.get_runtime_context().get_node_id()
     if driver_node not in by_node:
-        raise RuntimeError(
-            f"driver node id {driver_node} is not included in a placement group {placement_group.id}. "
-            f"Node id -> bundles {by_node}. "
-            "You don't have enough GPUs available in a current node. Check "
-            "`ray status` and `ray list nodes` to see if you have available "
-            "GPUs in a node `{driver_node_id}` before starting an FastVideo engine."
-        )
+        raise RuntimeError(f"driver node id {driver_node} is not included in a placement group {placement_group.id}. "
+                           f"Node id -> bundles {by_node}. "
+                           "You don't have enough GPUs available in a current node. Check "
+                           "`ray status` and `ray list nodes` to see if you have available "
+                           "GPUs in a node `{driver_node_id}` before starting an FastVideo engine.")
 
     for node_id, node_bundles in by_node.items():
         if len(node_bundles) < fastvideo_args.tp_size:
@@ -115,8 +119,7 @@ def _wait_until_pg_ready(current_placement_group: "PlacementGroup"):
     except ray.exceptions.GetTimeoutError:
         raise ValueError(
             f"Cannot provide a placement group of placement_group_specs={specs!r} within {PG_WAIT_TIMEOUT} seconds. "
-            "See `ray status` and `ray list nodes` to make sure the cluster has enough resources."
-        ) from None
+            "See `ray status` and `ray list nodes` to make sure the cluster has enough resources.") from None
 
 
 def initialize_ray_cluster(fastvideo_args: FastVideoArgs, ray_address: str | None = None):
@@ -126,12 +129,12 @@ def initialize_ray_cluster(fastvideo_args: FastVideoArgs, ray_address: str | Non
     if ray.is_initialized():
         logger.info("Ray is already initialized. Skipping Ray initialization.")
     elif current_platform.is_rocm() or current_platform.is_xpu():
+        # Try to connect existing ray instance and create a new one if not found
         try:
             ray.init("auto")
         except ConnectionError:
             logger.warning(
-                "No existing RAY instance detected. A new instance will be launched with current node resources."
-            )
+                "No existing RAY instance detected. A new instance will be launched with current node resources.")
             ray.init(address=ray_address, num_gpus=fastvideo_args.num_gpus, runtime_env=fastvideo_args.ray_runtime_env)
     else:
         ray.init(address=ray_address, runtime_env=fastvideo_args.ray_runtime_env)
@@ -154,11 +157,12 @@ def initialize_ray_cluster(fastvideo_args: FastVideoArgs, ray_address: str | Non
             raise ValueError(
                 f"The number of required {device_str}s exceeds the total number of available {device_str}s "
                 f"in the placement group. Required number of devices: {fastvideo_args.num_gpus}. "
-                f"Total number of devices: {device_bundles}."
-            )
+                f"Total number of devices: {device_bundles}.")
     else:
         logger.info("No current placement group found. Creating a new placement group.")
         cluster_devs = ray.cluster_resources().get(device_str, 0)
+        # Only warn here: the user may still be creating the placement group
+        # or waiting for the cluster to become ready.
         if fastvideo_args.num_gpus > cluster_devs:
             logger.warning(
                 "The number of required %ss exceeds the total number of available %ss in the placement group.",
@@ -167,6 +171,8 @@ def initialize_ray_cluster(fastvideo_args: FastVideoArgs, ray_address: str | Non
             )
 
         specs: list[dict[str, float]] = [{device_str: 1.0} for _ in range(fastvideo_args.num_gpus)]
+        # FastVideo engine is also a worker to execute model with an accelerator,
+        # so the current node must have at least one device.
         current_ip = get_ip()
         node_id = ray.get_runtime_context().get_node_id()
         node_res = available_resources_per_node()[node_id]
@@ -174,8 +180,8 @@ def initialize_ray_cluster(fastvideo_args: FastVideoArgs, ray_address: str | Non
             raise ValueError(
                 f"Current node has no {device_str} available. current_node_resource={node_res!r}. "
                 f"FastVideo engine cannot start without {device_str}. Make sure you have at least 1 {device_str} "
-                f"available in a node current_node_id={node_id!r} current_ip={current_ip!r}."
-            )
+                f"available in a node current_node_id={node_id!r} current_ip={current_ip!r}.")
+        # This way, at least one bundle is required to be created in the current node.
         specs[0][f"node:{current_ip}"] = 0.001
 
         pg = ray.util.placement_group(specs, strategy="PACK")

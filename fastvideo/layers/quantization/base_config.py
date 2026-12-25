@@ -14,6 +14,7 @@ else:
 
 
 class QuantizeMethodBase(ABC):
+
     @abstractmethod
     def create_weights(self, layer: torch.nn.Module, *weight_args, **extra_weight_attrs):
         raise NotImplementedError
@@ -36,6 +37,7 @@ def method_has_implemented_embedding(method_class: type[QuantizeMethodBase]) -> 
 
 
 class QuantizationConfig(ABC):
+
     def __init__(self) -> None:
         super().__init__()
         self.packed_modules_mapping: dict[str, list[str]] = {}

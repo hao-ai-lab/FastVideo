@@ -1,45 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 """Serialized NVFP4 execution for the MiniMax-H3 Qwen3-VL encoder.
 
-The bf16 conditioner is 48 GB resident and sets the single-GB10 peak once the
-DiT runs in FP8. A checkpoint written by
-``scripts/checkpoint_conversion/convert_minimax_h3_text_encoder_nvfp4.py``
-stores every ``language_model.layers.*`` linear as three tensors and no
-``weight``::
+A checkpoint written by ``scripts/checkpoint_conversion/convert_minimax_h3_text_encoder_nvfp4.py`` stores every
+``language_model.layers.*`` linear as three tensors and no ``weight``::
 
     <prefix>.weight_packed        uint8   [out, in // 2]   two E2M1 values per byte
     <prefix>.weight_scale         uint8   [out, in // 16]  one E4M3 scale per 16 values,
                                                            FlashInfer 128x4 swizzled layout
     <prefix>.weight_global_scale  float32 [1]              (448 * 6) / amax(|W|)
 
-AWQ-smoothed checkpoints may additionally store a bf16
-``<prefix>.pre_quant_scale`` vector. It multiplies the activation before dynamic
-NVFP4 quantization. Checkpoints without that metadata retain the original
-three-tensor contract and do not allocate the vector.
+AWQ-smoothed checkpoints may also store a bf16 ``<prefix>.pre_quant_scale`` vector, which multiplies the activation
+before dynamic NVFP4 quantization.
 
-The bytes are exactly what ``flashinfer.nvfp4_quantize(W, global_scale,
-sfLayout=SfLayout.layout_128x4)`` returns, so loading them reproduces the state
-``nvfp4_config.convert_model_to_nvfp4`` builds at runtime without ever
-materializing the bf16 weight. Activations are quantized per call with a unit
-global scale and multiplied with ``flashinfer.mm_fp4``.
+The bytes are exactly what ``flashinfer.nvfp4_quantize(W, global_scale, sfLayout=SfLayout.layout_128x4)`` returns.
+Activations are quantized per call with a unit global scale and multiplied with ``flashinfer.mm_fp4``.
 
-The checkpoint selects this path through ``config.json``; every field is
-required so a checkpoint from another exporter cannot pass by omission::
+``config.json`` selects this path with the ``quantization_config`` of ``serialized_nvfp4_quantization_config``; every
+field is required so a checkpoint from another exporter cannot pass by omission. Whole projection kinds may stay bf16
+by listing their suffix (for example ``"mlp.down_proj"``) in ``modules_to_not_convert``.
 
-    "quantization_config": {"quant_method": "nvfp4", "activation_scheme": "dynamic",
-                            "fmt": "e2m1", "group_size": 16, "scale_fmt": "e4m3",
-                            "scale_layout": "128x4",
-                            "modules_to_not_convert": ["model.visual", "lm_head"]}
-
-Whole projection kinds may stay bf16 by listing their suffix in
-``modules_to_not_convert`` (for example ``"mlp.down_proj"``); those linears
-keep a plain ``weight`` and the unquantized method. Only the seven language
-projection names are accepted there, so a typo fails at config time.
-
-Single GPU only: packed columns and swizzled scale rows cannot be narrowed per
-tensor-parallel rank without repacking. Missing tensors are reported by the
-loader's strict check before the post-load hook runs; the hook adds only the
-content checks a copied tensor can still fail.
+Single GPU only: packed columns and swizzled scale rows cannot be narrowed per tensor-parallel rank without repacking.
 """
 
 from typing import Any
@@ -67,10 +47,8 @@ logger = init_logger(__name__)
 
 NVFP4_GROUP_SIZE = 16
 NVFP4_SCALE_LAYOUT = "128x4"
-# FlashInfer's 128x4 layout tiles scales in 128 rows by 4 scale columns. Keeping
-# every weight a whole number of tiles means the serialized scale tensor is
-# exactly [out, in // 16] with no padding to describe. Every Qwen3-VL language
-# linear satisfies this (out in {1024, 5120, 8192, 25600}, in in {5120, 8192, 25600}).
+# FlashInfer's 128x4 layout tiles scales in 128 rows by 4 scale columns. Whole tiles keep the
+# serialized scale tensor exactly [out, in // 16], with no padding to describe.
 NVFP4_ROW_TILE = 128
 NVFP4_COLUMN_MULTIPLE = 4 * NVFP4_GROUP_SIZE
 # The linears of one Qwen3-VL language layer, as the checkpoint and the model name them.
@@ -83,17 +61,14 @@ LANGUAGE_PROJECTIONS = (
     "mlp.up_proj",
     "mlp.down_proj",
 )
-# The three tensors a quantized linear stores, as parameter names on the layer
-# and as checkpoint key suffixes. The converter imports these so both sides
-# spell them once.
+# Parameter names on the layer and checkpoint key suffixes; the converter imports these.
 NVFP4_TENSOR_SUFFIXES = ("weight_packed", "weight_scale", "weight_global_scale")
 _REQUIRED_METADATA_KEYS = ("activation_scheme", "fmt", "group_size", "scale_fmt", "scale_layout",
                            "modules_to_not_convert")
 _E2M1_MAX = 6.0
 _E4M3_MAX = 448.0
-# An E4M3 byte of 0xFF is NaN, so a scale tile that is still all 0xFF after
-# loading is one the checkpoint never filled. The loader copies whole tensors
-# or asserts, so the first 128x4 tile speaks for the tensor.
+# An E4M3 byte of 0xFF is NaN, so a scale tile still all 0xFF after loading was never filled. The
+# loader copies whole tensors or asserts, so the first 128x4 tile speaks for the tensor.
 _UNLOADED_SCALE_BYTE = 0xFF
 _SCALE_TILE_BYTES = NVFP4_ROW_TILE * 4
 
@@ -118,9 +93,8 @@ def nvfp4_scale_shape(output_size: int, input_size: int) -> tuple[int, int]:
 def nvfp4_weight_global_scale(weight: torch.Tensor) -> torch.Tensor:
     """The per-tensor scale ``convert_model_to_nvfp4`` uses: E4M3 max times E2M1 max over amax.
 
-    Unlike the runtime converter this refuses NaN or infinite weights instead of
-    mapping them to zero, because a checkpoint written from them would be wrong
-    forever.
+    Unlike the runtime converter this refuses NaN or infinite weights instead of mapping them to zero, because a
+    checkpoint written from them would be wrong forever.
     """
     amax = weight.float().abs().max()
     if not torch.isfinite(amax) or amax <= 0:
@@ -139,8 +113,7 @@ def serialized_nvfp4_quantization_config(
 ) -> dict[str, Any]:
     """The ``config.json`` ``quantization_config`` the converter writes and ``from_config`` accepts.
 
-    ``keep_bf16`` lists projection kinds from ``LANGUAGE_PROJECTIONS`` that stay
-    bf16 in every language layer; they are appended to ``modules_to_not_convert``.
+    ``keep_bf16`` lists projection kinds from ``LANGUAGE_PROJECTIONS`` that stay bf16 in every language layer.
     """
     unknown = sorted(set(keep_bf16) - set(LANGUAGE_PROJECTIONS))
     if unknown:
@@ -164,8 +137,7 @@ def serialized_nvfp4_quantization_config(
 def _quantize_activation_nvfp4(x_2d: torch.Tensor, global_scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize one bf16 activation the way ``NVFP4QuantizeMethod`` does: unit global scale, 128x4 layout.
 
-    The scale tensor is returned as uint8 bytes whatever dtype FlashInfer labels
-    it with, so it always matches the uint8 weight scales the checkpoint stores.
+    Scales are returned as uint8 whatever dtype FlashInfer labels them, to match the checkpoint's uint8 weight scales.
     """
     sf_layout, _, _ = _require_flashinfer()
     x_fp4, x_scale = _nvfp4_quantize(x_2d, global_scale, sfLayout=sf_layout.layout_128x4, do_shuffle=False)
@@ -181,18 +153,8 @@ def _nvfp4_linear(
     weight_scale: torch.Tensor,
     alpha: torch.Tensor,
 ) -> torch.Tensor:
-    """``x @ W.T`` on packed operands. Mirrors ``NVFP4QuantizeMethod.apply``: the weight is
-    handed to ``mm_fp4`` transposed, the output is bf16, the backend is FlashInfer's choice."""
-    return _mm_fp4(
-        x_fp4,
-        weight_packed.t(),
-        x_scale,
-        weight_scale.t(),
-        alpha,
-        torch.bfloat16,
-        None,
-        backend="auto",
-    )
+    """``x @ W.T`` on packed operands with a bf16 output, mirroring ``NVFP4QuantizeMethod.apply``."""
+    return _mm_fp4(x_fp4, weight_packed.t(), x_scale, weight_scale.t(), alpha, torch.bfloat16, None, backend="auto")
 
 
 _E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
@@ -228,11 +190,7 @@ def dequantize_serialized_nvfp4(weight_packed: torch.Tensor, weight_scale: torch
 
 
 class MiniMaxH3SerializedNVFP4Config(QuantizationConfig):
-    """Serialized 16-group NVFP4 contract for the H3 text encoder.
-
-    The group size and scale layout are fixed by the loader's parameter shapes,
-    so the only state is which projection kinds the checkpoint kept in bf16.
-    """
+    """Serialized 16-group NVFP4 contract for the H3 text encoder."""
 
     def __init__(self, bf16_projections: tuple[str, ...] = (), pre_quant_scale: bool = False) -> None:
         super().__init__()
@@ -240,8 +198,7 @@ class MiniMaxH3SerializedNVFP4Config(QuantizationConfig):
         if unknown:
             raise ValueError(f"MiniMax-H3 serialized NVFP4 cannot keep unknown projection kinds {unknown} in bf16; "
                              f"choose from {LANGUAGE_PROJECTIONS}")
-        # Projection kinds the checkpoint kept in bf16 in every language layer,
-        # e.g. ("mlp.down_proj",). Those linears load a plain weight.
+        # Projection kinds kept in bf16 in every language layer; those linears load a plain weight.
         self.bf16_projections = tuple(bf16_projections)
         self.pre_quant_scale = pre_quant_scale
 
@@ -298,9 +255,7 @@ class MiniMaxH3SerializedNVFP4Config(QuantizationConfig):
             elif name in LANGUAGE_PROJECTIONS:
                 bf16_projections.append(name)
             else:
-                # A whole projection kind may stay bf16 across every language
-                # layer; a single layer, a typo, or an HF-style full path is not
-                # a contract this loader supports.
+                # A single layer, a typo, or an HF-style full path is not a contract this loader supports.
                 raise ValueError("MiniMax-H3 serialized NVFP4 keeps bf16 per projection kind only; "
                                  f"modules_to_not_convert entry {name!r} is not one of {LANGUAGE_PROJECTIONS}")
         if not saw_visual:
@@ -340,9 +295,7 @@ class MiniMaxH3SerializedNVFP4Config(QuantizationConfig):
         return any(prefix == name or prefix.endswith("." + name) for name in self.bf16_projections)
 
     def get_quant_method(self, layer: torch.nn.Module, prefix: str):
-        if not isinstance(layer, LinearBase) or ".language_model.layers." not in prefix:
-            return None
-        if self.is_kept_bf16(prefix):
+        if not isinstance(layer, LinearBase) or ".language_model.layers." not in prefix or self.is_kept_bf16(prefix):
             return None
         return MiniMaxH3SerializedNVFP4LinearMethod(pre_quant_scale=self.pre_quant_scale)
 
@@ -385,49 +338,29 @@ class MiniMaxH3SerializedNVFP4LinearMethod(LinearMethodBase):
         layer.output_size_per_partition = output_size_per_partition
         layer.orig_dtype = params_dtype
 
-        # No input_dim/output_dim: these tensors are not shardable, and without
-        # the attributes the weight loaders copy them whole. The copy is a numeric
-        # cast, so a checkpoint that stored scales as float8 bytes would be
+        # No input_dim/output_dim: these tensors are not shardable, and without the attributes the weight loaders
+        # copy them whole. The copy is a numeric cast, so a checkpoint that stored scales as float8 bytes would be
         # silently converted value by value; refuse any dtype but the declared one.
         loader_attrs = {"weight_loader": _strict_dtype_loader(extra_weight_attrs.get("weight_loader"))}
-        packed_name, scale_name, global_scale_name = NVFP4_TENSOR_SUFFIXES
-        weight_packed = Parameter(
-            torch.zeros(nvfp4_packed_weight_shape(output_size_per_partition, input_size_per_partition),
-                        dtype=torch.uint8),
-            requires_grad=False,
-        )
-        set_weight_attrs(weight_packed, loader_attrs)
-        layer.register_parameter(packed_name, weight_packed)
-
-        weight_scale = Parameter(
-            torch.full(nvfp4_scale_shape(output_size_per_partition, input_size_per_partition),
-                       _UNLOADED_SCALE_BYTE,
-                       dtype=torch.uint8),
-            requires_grad=False,
-        )
-        set_weight_attrs(weight_scale, loader_attrs)
-        layer.register_parameter(scale_name, weight_scale)
-
-        weight_global_scale = Parameter(torch.zeros(1, dtype=torch.float32), requires_grad=False)
-        set_weight_attrs(weight_global_scale, loader_attrs)
-        layer.register_parameter(global_scale_name, weight_global_scale)
+        packed_shape = nvfp4_packed_weight_shape(output_size_per_partition, input_size_per_partition)
+        scale_shape = nvfp4_scale_shape(output_size_per_partition, input_size_per_partition)
+        tensors = dict(
+            zip(NVFP4_TENSOR_SUFFIXES, (
+                torch.zeros(packed_shape, dtype=torch.uint8),
+                torch.full(scale_shape, _UNLOADED_SCALE_BYTE, dtype=torch.uint8),
+                torch.zeros(1, dtype=torch.float32),
+            ), strict=True))
         if self.pre_quant_scale:
-            pre_scale = Parameter(torch.ones(input_size_per_partition, dtype=torch.bfloat16), requires_grad=False)
-            set_weight_attrs(pre_scale, loader_attrs)
-            layer.register_parameter("pre_quant_scale", pre_scale)
-        # No bf16 weight ever exists on this layer; ``None`` keeps ``layer.weight``
-        # readable for code that inspects it, matching the purged NVFP4 path.
+            tensors["pre_quant_scale"] = torch.ones(input_size_per_partition, dtype=torch.bfloat16)
+        for name, tensor in tensors.items():
+            parameter = Parameter(tensor, requires_grad=False)
+            set_weight_attrs(parameter, loader_attrs)
+            layer.register_parameter(name, parameter)
+        # ``None`` keeps ``layer.weight`` readable for code that inspects it, matching the purged NVFP4 path.
         layer.register_parameter("weight", None)
 
     def process_weights_after_loading(self, layer: nn.Module) -> None:
-        """Reject a layer the checkpoint did not fill and derive the GEMM multiplier.
-
-        Shapes and dtypes are fixed by ``create_weights`` and enforced by the
-        weight loader's copy, and the loader reports missing tensors by name
-        before this runs; what remains is content a copied tensor can still get
-        wrong: a non-positive global scale, or a scale tile left at its 0xFF
-        initializer by a direct caller that bypassed the loader.
-        """
+        """Reject content the loader's shape, dtype and missing-key checks cannot, and derive the GEMM multiplier."""
         weight_scale = layer.weight_scale
         global_scale = float(layer.weight_global_scale.item())
         if not (global_scale > 0) or global_scale == float("inf"):
@@ -438,9 +371,8 @@ class MiniMaxH3SerializedNVFP4LinearMethod(LinearMethodBase):
         # ``mm_fp4`` folds both global scales into one multiplier. Activations use a
         # unit global scale, so the multiplier is the inverse weight global scale.
         device = weight_scale.device
-        # Serialized weights are immutable between post-load hooks. Keeping the
-        # validated scalar on the host avoids a CUDA synchronization per linear
-        # on the BF16 fallback used by consumer GPUs.
+        # Weights are immutable between post-load hooks. Keeping the validated scalar on the host
+        # avoids a CUDA synchronization per linear on the BF16 fallback used by consumer GPUs.
         layer._nvfp4_dequant_global_scale = global_scale
         layer._nvfp4_fused_dequant = envs.FASTVIDEO_H3_ENCODER_FUSED_DEQUANT.get()
         layer.register_buffer("_nvfp4_alpha", torch.tensor(1.0 / global_scale, dtype=torch.float32, device=device),

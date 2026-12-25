@@ -19,29 +19,21 @@ To bridge this at inference time, we:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from fastvideo.logger import init_logger
+from fastvideo.models.vaes.cosmos25wanvae import _TensorLatentDist
 
 logger = init_logger(__name__)
 
-
-@dataclass
-class _TensorLatentDist:
-    """Minimal distribution-like wrapper used by pipeline stages."""
-
-    mean: torch.Tensor
-
-    def mode(self) -> torch.Tensor:
-        return self.mean
-
-    def sample(self, generator: Any | None = None) -> torch.Tensor:
-        _ = generator
-        return self.mean
+_BF16_FP16_MISMATCH_ERRORS = (
+    "Input type (CUDABFloat16Type) and weight type (torch.cuda.HalfTensor)",
+    "Input type (torch.cuda.HalfTensor) and weight type (CUDABFloat16Type)",
+)
 
 
 class _JITGen3CTokenizerInner(nn.Module):
@@ -64,20 +56,10 @@ class _JITGen3CTokenizerInner(nn.Module):
         self.encoder = torch.jit.load(encoder_path, map_location=device).eval().to(device=device, dtype=dtype)
         self.decoder = torch.jit.load(decoder_path, map_location=device).eval().to(device=device, dtype=dtype)
 
-        latent_mean, latent_std = torch.load(mean_std_path, map_location="cpu")
-        latent_mean = latent_mean.view(latent_channels, -1)[:, :latent_chunk_duration]
-        latent_std = latent_std.view(latent_channels, -1)[:, :latent_chunk_duration]
-
-        self.register_buffer(
-            "_latent_mean",
-            latent_mean.to(torch.float32).view(1, latent_channels, latent_chunk_duration, 1, 1),
-            persistent=False,
-        )
-        self.register_buffer(
-            "_latent_std",
-            latent_std.to(torch.float32).view(1, latent_channels, latent_chunk_duration, 1, 1),
-            persistent=False,
-        )
+        latent_stats = torch.load(mean_std_path, map_location="cpu")
+        for name, stat in zip(("_latent_mean", "_latent_std"), latent_stats, strict=True):
+            stat = stat.view(latent_channels, -1)[:, :latent_chunk_duration].to(torch.float32)
+            self.register_buffer(name, stat.view(1, latent_channels, latent_chunk_duration, 1, 1), persistent=False)
 
     def _match_stats(self, like: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         mean = self._latent_mean.to(device=like.device, dtype=like.dtype)
@@ -88,16 +70,14 @@ class _JITGen3CTokenizerInner(nn.Module):
         if t < mean.shape[2]:
             return mean[:, :, :t], std[:, :, :t]
         # fallback for non-default lengths
-        mean = torch.nn.functional.interpolate(mean, size=(t, 1, 1), mode="trilinear", align_corners=False)
-        std = torch.nn.functional.interpolate(std, size=(t, 1, 1), mode="trilinear", align_corners=False)
+        mean = F.interpolate(mean, size=(t, 1, 1), mode="trilinear", align_corners=False)
+        std = F.interpolate(std, size=(t, 1, 1), mode="trilinear", align_corners=False)
         return mean, std
 
     @staticmethod
     def _module_dtype_device(module: torch.nn.Module) -> tuple[torch.dtype, torch.device]:
-        for param in module.parameters():
-            return param.dtype, param.device
-        for buf in module.buffers():
-            return buf.dtype, buf.device
+        for tensor in (*module.parameters(), *module.buffers()):
+            return tensor.dtype, tensor.device
         raise RuntimeError("Tokenizer JIT module has no parameters/buffers to infer dtype/device.")
 
     def _coerce_modules_to_bf16(self) -> None:
@@ -109,41 +89,28 @@ class _JITGen3CTokenizerInner(nn.Module):
         self._forced_bf16 = True
         logger.warning("GEN3C tokenizer JIT hit fp16/bf16 mismatch; coercing tokenizer encoder/decoder to bf16.")
 
+    def _run_jit(self, module: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
+        dtype, device = self._module_dtype_device(module)
+        x = x.to(device=device, dtype=dtype)
+        with torch.autocast(device_type=device.type, enabled=False):
+            out = module(x)
+        return out[0] if isinstance(out, tuple) else out
+
     def encode(self, x: torch.Tensor) -> _TensorLatentDist:
-        enc_dtype, enc_device = self._module_dtype_device(self.encoder)
-        x_in = x.to(device=enc_device, dtype=enc_dtype)
         try:
-            with torch.autocast(device_type=enc_device.type, enabled=False):
-                z = self.encoder(x_in)
+            z = self._run_jit(self.encoder, x)
         except RuntimeError as e:
-            err = str(e)
-            mismatch_tokens = (
-                "Input type (CUDABFloat16Type) and weight type (torch.cuda.HalfTensor)",
-                "Input type (torch.cuda.HalfTensor) and weight type (CUDABFloat16Type)",
-            )
-            if any(token in err for token in mismatch_tokens):
-                self._coerce_modules_to_bf16()
-                enc_dtype, enc_device = self._module_dtype_device(self.encoder)
-                x_in = x.to(device=enc_device, dtype=enc_dtype)
-                with torch.autocast(device_type=enc_device.type, enabled=False):
-                    z = self.encoder(x_in)
-            else:
+            if not any(token in str(e) for token in _BF16_FP16_MISMATCH_ERRORS):
                 raise
-        if isinstance(z, tuple):
-            z = z[0]
+            self._coerce_modules_to_bf16()
+            z = self._run_jit(self.encoder, x)
         z = z.to(dtype=x.dtype, device=x.device)
         mean, std = self._match_stats(z)
         return _TensorLatentDist((z - mean) / std)
 
     def decode(self, z: torch.Tensor) -> torch.Tensor:
         mean, std = self._match_stats(z)
-        dec_dtype, dec_device = self._module_dtype_device(self.decoder)
-        z_in = (z * std + mean).to(device=dec_device, dtype=dec_dtype)
-        with torch.autocast(device_type=dec_device.type, enabled=False):
-            x = self.decoder(z_in)
-        if isinstance(x, tuple):
-            x = x[0]
-        return x.to(dtype=z.dtype, device=z.device)
+        return self._run_jit(self.decoder, z * std + mean).to(dtype=z.dtype, device=z.device)
 
 
 class AutoencoderKLGen3CTokenizer(nn.Module):
@@ -181,9 +148,7 @@ class AutoencoderKLGen3CTokenizer(nn.Module):
             dist = encoder_output.latent_dist
             if hasattr(dist, "mode"):
                 return dist.mode()
-            if hasattr(dist, "mean"):
-                return dist.mean
-            return dist.sample()
+            return dist.mean if hasattr(dist, "mean") else dist.sample()
         if hasattr(encoder_output, "mode"):
             return encoder_output.mode()
         if hasattr(encoder_output, "latents"):
@@ -205,8 +170,7 @@ class AutoencoderKLGen3CTokenizer(nn.Module):
         # Generic fallback: keep boundary latents and sample uniformly.
         t_inner = z_inner.shape[2]
         t_target = 1 + (t_inner - 1) * self._inner_temporal_compression // self._target_temporal_compression
-        idx = torch.linspace(0, t_inner - 1, t_target, device=z_inner.device)
-        idx = idx.round().long()
+        idx = torch.linspace(0, t_inner - 1, t_target, device=z_inner.device).round().long()
         return z_inner.index_select(2, idx).contiguous()
 
     def _target_to_inner_time(self, z_target: torch.Tensor) -> torch.Tensor:
@@ -216,31 +180,26 @@ class AutoencoderKLGen3CTokenizer(nn.Module):
         # Common GEN3C case: inner=4x, target=8x => insert midpoint frames.
         if self._target_temporal_compression == 2 * self._inner_temporal_compression:
             b, c, t, h, w = z_target.shape
-            t_inner = 2 * t - 1
-            out = torch.empty(b, c, t_inner, h, w, device=z_target.device, dtype=z_target.dtype)
+            out = torch.empty(b, c, 2 * t - 1, h, w, device=z_target.device, dtype=z_target.dtype)
             out[:, :, 0::2, :, :] = z_target
             out[:, :, 1::2, :, :] = 0.5 * (z_target[:, :, :-1, :, :] + z_target[:, :, 1:, :, :])
             return out.contiguous()
 
-        # Generic fallback: linear index interpolation in time.
+        # Generic fallback: linear index interpolation in time. `frac` is fp32, so half precision latents come out as
+        # fp32 here, also when both compressions are equal (JIT tokenizer).
         t_target = z_target.shape[2]
         t_inner = 1 + (t_target - 1) * self._target_temporal_compression // self._inner_temporal_compression
         idx = torch.linspace(0, t_target - 1, t_inner, device=z_target.device)
         idx0 = idx.floor().long()
         idx1 = idx.ceil().long().clamp_max(t_target - 1)
         frac = (idx - idx0).view(1, 1, -1, 1, 1)
-        z0 = z_target.index_select(2, idx0)
-        z1 = z_target.index_select(2, idx1)
-        return (z0 * (1.0 - frac) + z1 * frac).contiguous()
+        return (z_target.index_select(2, idx0) * (1.0 - frac) + z_target.index_select(2, idx1) * frac).contiguous()
 
     def encode(self, x: torch.Tensor) -> _TensorLatentDist:
-        z_inner = self._extract_latents(self.inner.encode(x))
-        z_target = self._inner_to_target_time(z_inner)
-        return _TensorLatentDist(z_target)
+        return _TensorLatentDist(self._inner_to_target_time(self._extract_latents(self.inner.encode(x))))
 
     def decode(self, z: torch.Tensor) -> torch.Tensor:
-        z_inner = self._target_to_inner_time(z)
-        out = self.inner.decode(z_inner)
+        out = self.inner.decode(self._target_to_inner_time(z))
         return out.sample if hasattr(out, "sample") else out
 
     def enable_tiling(self) -> None:
@@ -252,16 +211,10 @@ class AutoencoderKLGen3CTokenizer(nn.Module):
             self.inner.disable_tiling()
 
     def get_latent_num_frames(self, num_pixel_frames: int) -> int:
-        num_pixel_frames = int(num_pixel_frames)
-        if num_pixel_frames <= 1:
-            return 1
-        return 1 + (num_pixel_frames - 1) // self._target_temporal_compression
+        return 1 + (max(int(num_pixel_frames), 1) - 1) // self._target_temporal_compression
 
     def get_pixel_num_frames(self, num_latent_frames: int) -> int:
-        num_latent_frames = int(num_latent_frames)
-        if num_latent_frames <= 1:
-            return 1
-        return (num_latent_frames - 1) * self._target_temporal_compression + 1
+        return (max(int(num_latent_frames), 1) - 1) * self._target_temporal_compression + 1
 
     @property
     def spatial_compression_factor(self) -> int:
@@ -304,17 +257,9 @@ class AutoencoderKLGen3CTokenizer(nn.Module):
                     break
         missing, unexpected = inner.load_state_dict(loaded, strict=False)
         if missing:
-            logger.warning(
-                "GEN3C tokenizer VAE missing keys (%d). Example: %s",
-                len(missing),
-                missing[:5],
-            )
+            logger.warning("GEN3C tokenizer VAE missing keys (%d). Example: %s", len(missing), missing[:5])
         if unexpected:
-            logger.warning(
-                "GEN3C tokenizer VAE unexpected keys (%d). Example: %s",
-                len(unexpected),
-                unexpected[:5],
-            )
+            logger.warning("GEN3C tokenizer VAE unexpected keys (%d). Example: %s", len(unexpected), unexpected[:5])
         return cls(
             inner,
             target_temporal_compression=target_temporal_compression,
@@ -333,13 +278,10 @@ class AutoencoderKLGen3CTokenizer(nn.Module):
         target_temporal_compression: int = 8,
         pixel_chunk_duration: int = 121,
     ) -> "AutoencoderKLGen3CTokenizer":
-        encoder_path = f"{tokenizer_dir}/encoder.jit"
-        decoder_path = f"{tokenizer_dir}/decoder.jit"
-        mean_std_path = f"{tokenizer_dir}/mean_std.pt"
         inner = _JITGen3CTokenizerInner(
-            encoder_path=encoder_path,
-            decoder_path=decoder_path,
-            mean_std_path=mean_std_path,
+            encoder_path=f"{tokenizer_dir}/encoder.jit",
+            decoder_path=f"{tokenizer_dir}/decoder.jit",
+            mean_std_path=f"{tokenizer_dir}/mean_std.pt",
             dtype=dtype,
             device=device,
             latent_channels=16,

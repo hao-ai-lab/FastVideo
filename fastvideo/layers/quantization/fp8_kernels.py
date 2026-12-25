@@ -20,7 +20,7 @@ def rowwise_scaled_mm_is_slow() -> bool:
 def _rowwise_fp8_kernel(src_ptr, dst_ptr, scale_ptr, width, src_stride, dst_stride, TILE_K: tl.constexpr):
     r = tl.program_id(0).to(tl.int64)
     src_row = src_ptr + r * src_stride
-    peak = tl.zeros((TILE_K,), dtype=tl.float32)
+    peak = tl.zeros((TILE_K, ), dtype=tl.float32)
     for col0 in range(0, width, TILE_K):
         c = col0 + tl.arange(0, TILE_K)
         vals = tl.load(src_row + c, mask=c < width, other=0.0).to(tl.float32)
@@ -42,7 +42,7 @@ def quantize_rowwise_fp8(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
     q = torch.empty((rows, cols), device=src.device, dtype=torch.float8_e4m3fn)
     s = torch.empty((rows, 1), device=src.device, dtype=torch.float32)
     if rows > 0:
-        _rowwise_fp8_kernel[(rows,)](src, q, s, cols, src.stride(0), q.stride(0), TILE_K=1024, num_warps=4)
+        _rowwise_fp8_kernel[(rows, )](src, q, s, cols, src.stride(0), q.stride(0), TILE_K=1024, num_warps=4)
     return q, s
 
 
@@ -68,7 +68,11 @@ def scaled_mm_token_channel(
     res = torch._scaled_mm(x_fp8, w_fp8_t, scale_a=unit, scale_b=unit, out_dtype=torch.bfloat16)
     mat = res[0] if isinstance(res, tuple) else res
     rows, cols = mat.shape
-    _epilogue_scale_kernel[(triton.cdiv(rows, 64), triton.cdiv(cols, 128))](
-        mat, x_scale.reshape(-1), w_scale.reshape(-1), rows, cols, TILE_M=64, TILE_N=128
-    )
+    _epilogue_scale_kernel[(triton.cdiv(rows, 64), triton.cdiv(cols, 128))](mat,
+                                                                            x_scale.reshape(-1),
+                                                                            w_scale.reshape(-1),
+                                                                            rows,
+                                                                            cols,
+                                                                            TILE_M=64,
+                                                                            TILE_N=128)
     return mat

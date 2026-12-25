@@ -15,11 +15,11 @@ def main() -> None:
     gen = VideoGenerator.from_pretrained(
         "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
         num_gpus=1,
-        use_fsdp_inference=False,
+        use_fsdp_inference=False,  # set to True if GPU is out of memory
         dit_cpu_offload=False,
         vae_cpu_offload=False,
         text_encoder_cpu_offload=True,
-        pin_cpu_memory=True,
+        pin_cpu_memory=True,  # set to false if low CPU RAM or hit obscure "CUDA error: Invalid argument"
     )
     for text in PROMPTS:
         gen.generate_video(text, output_path=OUTPUT_PATH, save_video=True)

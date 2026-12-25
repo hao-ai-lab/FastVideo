@@ -70,8 +70,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def _safe_name(value: str) -> str:
-    value = re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("._")
-    return value or "sample"
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("._") or "sample"
 
 
 def _feature_shapes(transformer: torch.nn.Module) -> dict[str, int]:
@@ -102,19 +101,12 @@ class _IgnoredComponent:
 
 
 def _build_pipeline(args: argparse.Namespace, world_size: int) -> MMAudioPipeline:
-    # Cached features make the three conditioning encoders unnecessary. The
-    # stages still exist, but consume direct tensors and never dereference
-    # these sentinels.
     ignored_component = _IgnoredComponent()
     return MMAudioPipeline.from_pretrained(
         str(args.model_path),
         inference_mode=True,
-        loaded_modules={
-            "text_encoder": ignored_component,
-            "tokenizer": ignored_component,
-            "image_encoder": ignored_component,
-            "image_encoder_2": ignored_component,
-        },
+        loaded_modules=dict.fromkeys(("text_encoder", "tokenizer", "image_encoder", "image_encoder_2"),
+                                     ignored_component),
         workload_type="v2a",
         num_gpus=world_size,
         tp_size=1,
@@ -130,23 +122,15 @@ def _build_pipeline(args: argparse.Namespace, world_size: int) -> MMAudioPipelin
     )
 
 
-def _forward_batch(
-    sample: dict[str, Any],
-    *,
-    duration_seconds: float,
-    num_inference_steps: int,
-    guidance_scale: float,
-    seed: int,
-    negative_prompt: str,
-) -> ForwardBatch:
+def _forward_batch(sample: dict[str, Any], args: argparse.Namespace, seed: int) -> ForwardBatch:
     return ForwardBatch(
         data_type="video",
         prompt="",
-        negative_prompt=negative_prompt,
+        negative_prompt=args.negative_prompt,
         audio_start_in_s=0.0,
-        audio_end_in_s=duration_seconds,
-        num_inference_steps=num_inference_steps,
-        guidance_scale=guidance_scale,
+        audio_end_in_s=args.duration_seconds,
+        num_inference_steps=args.num_inference_steps,
+        guidance_scale=args.guidance_scale,
         seed=seed,
         num_videos_per_prompt=1,
         height=8,
@@ -154,11 +138,8 @@ def _forward_batch(
         num_frames=1,
         save_video=False,
         return_frames=False,
-        extra={
-            "mmaudio_clip_features": sample["clip_features"].unsqueeze(0),
-            "mmaudio_sync_features": sample["sync_features"].unsqueeze(0),
-            "mmaudio_text_features": sample["text_features"].unsqueeze(0),
-        },
+        extra={f"mmaudio_{name}": sample[name].unsqueeze(0)
+               for name in ("clip_features", "sync_features", "text_features")},
     )
 
 
@@ -166,38 +147,28 @@ def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
     with temporary.open("w", encoding="utf-8") as handle:
-        for row in rows:
-            handle.write(json.dumps(row, sort_keys=True) + "\n")
+        handle.writelines(json.dumps(row, sort_keys=True) + "\n" for row in rows)
     temporary.replace(path)
 
 
-def _merge_rank_outputs(output_dir: Path, world_size: int) -> None:
+def _read_rank_rows(output_dir: Path, kind: str, world_size: int) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    failures: list[dict[str, Any]] = []
     for rank in range(world_size):
-        manifest = output_dir / f"manifest_rank_{rank:05d}.jsonl"
-        failure_path = output_dir / f"failures_rank_{rank:05d}.jsonl"
-        if manifest.is_file():
-            rows.extend(json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines() if line.strip())
-        if failure_path.is_file():
-            failures.extend(
-                json.loads(line) for line in failure_path.read_text(encoding="utf-8").splitlines() if line.strip())
-    rows.sort(key=lambda row: int(row["index"]))
-    failures.sort(key=lambda row: int(row["index"]))
-    ids = [str(row["id"]) for row in rows]
-    if len(ids) != len(set(ids)):
+        path = output_dir / f"{kind}_rank_{rank:05d}.jsonl"
+        if path.is_file():
+            rows.extend(json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip())
+    return sorted(rows, key=lambda row: int(row["index"]))
+
+
+def _merge_rank_outputs(output_dir: Path, world_size: int) -> None:
+    rows = _read_rank_rows(output_dir, "manifest", world_size)
+    failures = _read_rank_rows(output_dir, "failures", world_size)
+    if len(rows) != len({str(row["id"]) for row in rows}):
         raise RuntimeError("Duplicate sample ids found while merging inference manifests")
     _write_jsonl(output_dir / "eval_manifest.jsonl", rows)
     _write_jsonl(output_dir / "failures.jsonl", failures)
-    summary = {
-        "num_succeeded": len(rows),
-        "num_failed": len(failures),
-        "world_size": world_size,
-    }
-    (output_dir / "summary.json").write_text(
-        json.dumps(summary, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    summary = {"num_succeeded": len(rows), "num_failed": len(failures), "world_size": world_size}
+    (output_dir / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 @torch.inference_mode()
@@ -214,10 +185,9 @@ def main() -> None:
     audio_dir = output_dir / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
     pipeline = _build_pipeline(args, world_size)
-    transformer = pipeline.get_module("transformer")
     dataset = build_mmaudio_feature_dataset(
         args.feature_root,
-        feature_shapes=_feature_shapes(transformer),
+        feature_shapes=_feature_shapes(pipeline.get_module("transformer")),
         include_metadata=True,
     )
     dataset_size = len(dataset)
@@ -235,13 +205,7 @@ def main() -> None:
 
     manifest_rows: list[dict[str, Any]] = []
     failure_rows: list[dict[str, Any]] = []
-    progress = tqdm(
-        loader,
-        total=len(sampler),
-        desc=f"MMAudio inference rank {rank}",
-        position=local_rank,
-    )
-    for index, sample in progress:
+    for index, sample in tqdm(loader, total=len(sampler), desc=f"MMAudio inference rank {rank}", position=local_rank):
         index = int(index)
         sample_id = _safe_name(str(sample.get("sample_id", index)))
         source_path = str(sample.get("source_path", ""))
@@ -252,15 +216,7 @@ def main() -> None:
             if not source_path or not Path(source_path).is_file():
                 raise FileNotFoundError(f"source video is missing for sample {sample_id}: {source_path}")
             if args.overwrite or not output_path.is_file():
-                batch = _forward_batch(
-                    sample,
-                    duration_seconds=args.duration_seconds,
-                    num_inference_steps=args.num_inference_steps,
-                    guidance_scale=args.guidance_scale,
-                    seed=sample_seed,
-                    negative_prompt=args.negative_prompt,
-                )
-                result = pipeline.forward(batch, pipeline.fastvideo_args)
+                result = pipeline.forward(_forward_batch(sample, args, sample_seed), pipeline.fastvideo_args)
                 audio = result.extra.get("audio")
                 sample_rate = result.extra.get("audio_sample_rate")
                 if not isinstance(audio, np.ndarray) or not isinstance(sample_rate, int):

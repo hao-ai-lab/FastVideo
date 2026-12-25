@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+
 from dataclasses import dataclass, field
 
 import torch
@@ -27,6 +28,7 @@ class AutoencoderKLArchConfig(VAEArchConfig):
     shift_factor: float | None = None
     use_post_quant_conv: bool = True
     use_quant_conv: bool = True
+
     temporal_compression_ratio: int = 1
     spatial_compression_ratio: int = 8
 

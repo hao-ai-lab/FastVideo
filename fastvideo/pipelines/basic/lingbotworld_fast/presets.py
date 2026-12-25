@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+"""LingBot-World-Fast pipeline preset."""
+
 from fastvideo.api.presets import InferencePreset, PresetStageSpec
 
 _DENOISE_STAGE = PresetStageSpec(
@@ -13,7 +15,7 @@ LINGBOTWORLD_FAST_I2V = InferencePreset(
     model_family="lingbotworld_fast",
     description="LingBot-World-Fast 14B causal I2V",
     workload_type="i2v",
-    stage_schemas=(_DENOISE_STAGE,),
+    stage_schemas=(_DENOISE_STAGE, ),
     defaults={
         "guidance_scale": 1.0,
         "num_inference_steps": 4,
@@ -26,4 +28,4 @@ LINGBOTWORLD_FAST_I2V = InferencePreset(
     },
 )
 
-ALL_PRESETS = (LINGBOTWORLD_FAST_I2V,)
+ALL_PRESETS = (LINGBOTWORLD_FAST_I2V, )

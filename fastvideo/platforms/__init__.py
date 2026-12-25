@@ -71,7 +71,7 @@ def _rocm_device_node_accessible() -> bool:
     rw = os.R_OK | os.W_OK
     if not os.access("/dev/kfd", rw):
         return False
-    return any(os.access(path, rw) for path in sorted(glob.glob("/dev/dri/renderD*")))
+    return any(os.access(path, rw) for path in sorted(glob.glob("/dev/dri/renderD*")))  # codespell:ignore renderd
 
 
 def rocm_platform_plugin() -> str | None:

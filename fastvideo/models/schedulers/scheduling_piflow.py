@@ -18,16 +18,26 @@ from __future__ import annotations
 
 import torch
 from diffusers.configuration_utils import register_to_config
+
 from fastvideo.models.schedulers.scheduling_flow_match_euler_discrete import (
     FlowMatchEulerDiscreteScheduler,
     FlowMatchEulerDiscreteSchedulerOutput,
 )
 
 
+def _pad_trailing_dims(t: torch.Tensor, target_ndim: int) -> torch.Tensor:
+    return t.reshape(*t.shape, *([1] * (target_ndim - t.ndim))) if t.ndim < target_ndim else t
+
+
+def shift_timesteps(t: torch.Tensor, shift: float) -> torch.Tensor:
+    """Map raw flow-matching time to the shifted DiT time."""
+    return shift * t / (1 + (shift - 1) * t)
+
+
 class DXPolicy:
     """Network-free DX policy over one flow-matching segment."""
 
-    def __init__(  # noqa: PLR0913
+    def __init__(
         self,
         denoising_output: torch.Tensor,
         x_t_src: torch.Tensor,
@@ -44,52 +54,41 @@ class DXPolicy:
             raise ValueError(f"Unknown mode: {mode}")
         self.mode = mode
 
-        sigma_t_src = sigma_t_src.reshape(*sigma_t_src.size(), *((self.ndim - sigma_t_src.dim()) * [1]))
-        self.raw_t_src = self._unwarp_t(sigma_t_src)
-        segment = segment_size
-        if isinstance(segment, torch.Tensor) and segment.dim() < self.raw_t_src.dim():
-            segment = segment.reshape(*segment.size(), *((self.raw_t_src.dim() - segment.dim()) * [1]))
-        self.raw_t_dst = (self.raw_t_src - segment).clamp(min=0)
+        sig_src = _pad_trailing_dims(sigma_t_src, self.ndim)
+        self.raw_t_src = self._unwarp_t(sig_src)
+        if isinstance(segment_size, torch.Tensor):
+            segment_size = _pad_trailing_dims(segment_size, self.raw_t_src.ndim)
+        self.raw_t_dst = (self.raw_t_src - segment_size).clamp(min=0)
         self.segment_size = (self.raw_t_src - self.raw_t_dst).clamp(min=eps)
-        self.denoising_output_x_0 = x_t_src.unsqueeze(1) - sigma_t_src.unsqueeze(1) * denoising_output
+        self.denoising_output_x_0 = x_t_src.unsqueeze(1) - sig_src.unsqueeze(1) * denoising_output
 
     @staticmethod
     def _interpolate(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
         n = x.size(1)
-        if n < 2:  # noqa: PLR2004
+        if n < 2:
             return x.squeeze(1)
         t = t.clamp(min=0, max=1) * (n - 1)
         t0 = t.floor().to(torch.long).clamp(min=0, max=n - 2)
         t1 = t0 + 1
-        indices = torch.stack([t0, t1], dim=1)
-        values = torch.gather(x, dim=1, index=indices.expand(-1, -1, *x.shape[2:]))
+        values = torch.gather(x, dim=1, index=torch.stack([t0, t1], dim=1).expand(-1, -1, *x.shape[2:]))
         return (t1 - t) * values[:, 0] + (t - t0) * values[:, 1]
 
     def _unwarp_t(self, sigma_t: torch.Tensor) -> torch.Tensor:
         return sigma_t / (self.shift + (1 - self.shift) * sigma_t)
 
     def pi(self, x_t: torch.Tensor, sigma_t: torch.Tensor) -> torch.Tensor:
-        sigma_t = sigma_t.reshape(*sigma_t.size(), *((self.ndim - sigma_t.dim()) * [1]))
-        raw_t = self._unwarp_t(sigma_t)
+        sig = _pad_trailing_dims(sigma_t, self.ndim)
+        raw_t = self._unwarp_t(sig)
         if self.mode == "grid":
-            x_0 = self._interpolate(
-                self.denoising_output_x_0,
-                (raw_t - self.raw_t_dst) / self.segment_size,
-            )
+            x0 = self._interpolate(self.denoising_output_x_0, (raw_t - self.raw_t_dst) / self.segment_size)
         else:
-            p_order = self.denoising_output_x_0.size(1)
-            diff_t = self.raw_t_src - raw_t
-            basis = torch.stack([diff_t**i for i in range(p_order)], dim=1)
-            x_0 = torch.sum(basis * self.denoising_output_x_0, dim=1)
-        return (x_t - x_0) / sigma_t.clamp(min=self.eps)
+            dt = self.raw_t_src - raw_t
+            powers = torch.stack([dt**k for k in range(self.denoising_output_x_0.size(1))], dim=1)
+            x0 = (powers * self.denoising_output_x_0).sum(dim=1)
+        return (x_t - x0) / sig.clamp(min=self.eps)
 
 
-def shift_timesteps(t: torch.Tensor, shift: float) -> torch.Tensor:
-    """Map raw flow-matching time to the shifted DiT time."""
-    return shift * t / (1 + (shift - 1) * t)
-
-
-def policy_rollout_fm(  # noqa: PLR0913
+def policy_rollout_fm(
     x_t_start: torch.Tensor,
     sigma_t_start: torch.Tensor,
     raw_t_start: torch.Tensor,
@@ -98,55 +97,33 @@ def policy_rollout_fm(  # noqa: PLR0913
     policy: DXPolicy,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Integrate ``policy.pi`` from ``raw_t_start`` to ``raw_t_end``."""
-    num_batches = x_t_start.size(0)
-    ndim = x_t_start.dim()
-    shape = (num_batches, *((ndim - 1) * [1]))
-    raw_t_start = raw_t_start.reshape(shape)
-    raw_t_end = raw_t_end.reshape(shape)
-    sigma_t = sigma_t_start.reshape(shape)
+    bcast = (x_t_start.size(0), *([1] * (x_t_start.dim() - 1)))
+    raw_t = raw_t_start.reshape(bcast)
+    raw_end = raw_t_end.reshape(bcast)
+    sig = sigma_t_start.reshape(bcast)
 
-    delta_raw_t = raw_t_start - raw_t_end
-    num_substeps = (delta_raw_t * total_substeps).round().to(torch.long).clamp(min=1)
-    substep_size = delta_raw_t / num_substeps
-    max_num_substeps = num_substeps.max()
-
-    raw_t = raw_t_start
-    x_t = x_t_start
-    for substep_id in range(max_num_substeps.item()):
-        velocity = policy.pi(x_t, sigma_t)
-        raw_t_minus = (raw_t - substep_size).clamp(min=0)
-        sigma_t_minus = shift_timesteps(raw_t_minus, policy.shift)
-        x_t_minus = x_t + velocity * (sigma_t_minus - sigma_t)
-
-        active_mask = num_substeps > substep_id
-        x_t = torch.where(active_mask, x_t_minus, x_t)
-        sigma_t = torch.where(active_mask, sigma_t_minus, sigma_t)
-        raw_t = torch.where(active_mask, raw_t_minus, raw_t)
-
-    return x_t, sigma_t, sigma_t.flatten() * 1_000
+    span = raw_t - raw_end
+    counts = (span * total_substeps).round().to(torch.long).clamp(min=1)
+    dt = span / counts
+    x_cur = x_t_start
+    for step_i in range(int(counts.max().item())):
+        vel = policy.pi(x_cur, sig)
+        raw_next = (raw_t - dt).clamp(min=0)
+        sig_next = shift_timesteps(raw_next, policy.shift)
+        x_next = x_cur + vel * (sig_next - sig)
+        active = counts > step_i
+        x_cur = torch.where(active, x_next, x_cur)
+        sig = torch.where(active, sig_next, sig)
+        raw_t = torch.where(active, raw_next, raw_t)
+    return x_cur, sig, sig.flatten() * 1_000
 
 
 class PiflowScheduler(FlowMatchEulerDiscreteScheduler):
-    """Few-step PiFlow scheduler for widened-output diffusion transformers.
+    """Few-step scheduler for distilled Kandinsky 6 checkpoints, video/audio and super-resolution alike.
 
-    PiFlow evaluates the denoising model at a small number of grid points and
-    integrates a network-free policy between those evaluations. The scheduler
-    is intended for distilled Kandinsky 6 checkpoints, including the main
-    video/audio model and the video super-resolution model. Their model output
-    contains ``n_grid`` predictions per sample channel.
-
-    Args:
-        num_train_timesteps (`int`, *optional*, defaults to 1000): Number of
-            training diffusion steps.
-        shift (`float`, *optional*, defaults to 5.0): Flow-matching timestep shift.
-        n_grid (`int`, *optional*, defaults to 10): Number of predictions in the
-            widened model output.
-        nfe (`int`, *optional*): Number of model evaluations used at inference.
-        eps (`float`, *optional*, defaults to 1e-6): Minimum timestep and policy denominator.
-        final_step_size_scale (`float`, *optional*, defaults to 0.5): Relative
-            size of the final raw-timestep segment.
-        num_policy_substeps (`int`, *optional*, defaults to 128): Maximum policy
-            integration substeps per raw-timestep unit.
+    It evaluates the model at a few grid points and integrates a network-free policy between them, so the model
+    output holds ``n_grid`` predictions per sample channel. ``final_step_size_scale`` is the relative size of the last
+    raw-timestep segment and ``num_policy_substeps`` the most integration substeps per raw-timestep unit.
     """
 
     is_piflow = True
@@ -170,10 +147,7 @@ class PiflowScheduler(FlowMatchEulerDiscreteScheduler):
             raise ValueError("PiflowScheduler requires 0 < final_step_size_scale <= 1")
         if num_policy_substeps < 1:
             raise ValueError("PiflowScheduler requires num_policy_substeps >= 1")
-        super().__init__(
-            num_train_timesteps=num_train_timesteps,
-            shift=shift,
-        )
+        super().__init__(num_train_timesteps=num_train_timesteps, shift=shift)
         self.n_grid = int(n_grid)
         self.eps = float(eps)
         self.final_step_size_scale = float(final_step_size_scale)
@@ -188,27 +162,17 @@ class PiflowScheduler(FlowMatchEulerDiscreteScheduler):
         mu: float | None = None,
         timesteps: list[float] | None = None,
     ) -> None:
-        """Set the distilled PiFlow timestep schedule.
-
-        Args:
-            num_inference_steps (`int`): Number of model evaluations.
-            device (`str` or `torch.device`, *optional*): Device for the schedule.
-            sigmas (`list[float]`, *optional*): Unsupported custom sigma schedule.
-            mu (`float`, *optional*): Unsupported dynamic-shift parameter.
-            timesteps (`list[float]`, *optional*): Unsupported custom timestep schedule.
-        """
         if sigmas is not None or mu is not None or timesteps is not None:
             raise ValueError("PiflowScheduler only supports its configured distilled timestep schedule")
         if num_inference_steps is None or num_inference_steps < 1:
             raise ValueError(f"num_inference_steps must be positive, got {num_inference_steps}")
-        one_minus_final = 1.0 - self.final_step_size_scale
-        segment = 1.0 / (num_inference_steps - one_minus_final)
-        raw = 1.0 - torch.arange(num_inference_steps, dtype=torch.float32, device=device) * segment
-        sigmas = shift_timesteps(raw, float(self.config.shift))
+        seg = 1.0 / (num_inference_steps - (1.0 - self.final_step_size_scale))
+        raw = 1.0 - torch.arange(num_inference_steps, dtype=torch.float32, device=device) * seg
+        shifted = shift_timesteps(raw, float(self.config.shift))
         self.num_inference_steps = int(num_inference_steps)
         self._piflow_raw_timesteps = raw
-        self.timesteps = sigmas * self.config.num_train_timesteps
-        self.sigmas = torch.cat([sigmas, sigmas.new_zeros(1)])
+        self.timesteps = shifted * self.config.num_train_timesteps
+        self.sigmas = torch.cat((shifted, shifted.new_zeros(1)))
         self._step_index = None
         self._begin_index = None
 
@@ -222,42 +186,24 @@ class PiflowScheduler(FlowMatchEulerDiscreteScheduler):
             raise ValueError(
                 f"Piflow model output channels {model_output.shape[-1]} are not divisible by n_grid={self.n_grid}"
             )
-        output_dim = model_output.shape[-1] // self.n_grid
-        if output_dim != sample.shape[-1]:
+        ch = model_output.shape[-1] // self.n_grid
+        if ch != sample.shape[-1]:
             raise ValueError(
                 "Piflow model output channels do not match the sample: "
                 f"expected {sample.shape[-1] * self.n_grid}, got {model_output.shape[-1]}"
             )
-        return model_output.reshape(*model_output.shape[:-1], self.n_grid, output_dim).movedim(-2, 1)
+        return model_output.reshape(*model_output.shape[:-1], self.n_grid, ch).movedim(-2, 1)
 
     def _policy_step(self, model_output: torch.Tensor, sample: torch.Tensor, step_index: int) -> torch.Tensor:
         model_output = self._to_grid(model_output, sample)
-        raw_src = self._piflow_raw_timesteps[step_index].to(device=sample.device)
-        raw_dst = (
-            self._piflow_raw_timesteps[step_index + 1]
-            if step_index + 1 < self._piflow_raw_timesteps.numel()
-            else self._piflow_raw_timesteps.new_full((), self.eps)
-        ).to(device=sample.device)
-        sigma_src = self.sigmas[step_index].to(device=sample.device)
-        token_shape = (sample.shape[0], *((sample.ndim - 1) * [1]))
-        sigma = sigma_src.expand(sample.shape[0]).reshape(token_shape)
-        segment = (raw_src - raw_dst).expand(sample.shape[0])
-        policy = DXPolicy(
-            model_output,
-            sample,
-            sigma,
-            segment,
-            shift=float(self.config.shift),
-            mode="grid",
-            eps=self.eps,
-        )
+        dev, bsz, raw = sample.device, sample.shape[0], self._piflow_raw_timesteps
+        raw_src = raw[step_index].to(device=dev)
+        raw_dst = (raw[step_index + 1] if step_index + 1 < raw.numel() else raw.new_full((), self.eps)).to(device=dev)
+        sigma = self.sigmas[step_index].to(device=dev).expand(bsz).reshape(bsz, *([1] * (sample.ndim - 1)))
+        shift = float(self.config.shift)
+        policy = DXPolicy(model_output, sample, sigma, (raw_src - raw_dst).expand(bsz), shift=shift, eps=self.eps)
         updated, _, _ = policy_rollout_fm(
-            sample,
-            sigma,
-            raw_src.expand(sample.shape[0]),
-            raw_dst.expand(sample.shape[0]),
-            self.num_policy_substeps,
-            policy,
+            sample, sigma, raw_src.expand(bsz), raw_dst.expand(bsz), self.num_policy_substeps, policy
         )
         return updated.to(dtype=sample.dtype)
 
@@ -266,17 +212,11 @@ class PiflowScheduler(FlowMatchEulerDiscreteScheduler):
             if self.begin_index is not None:
                 self._step_index = self.begin_index
             else:
-                schedule_timesteps = self.timesteps
-                timestep = torch.as_tensor(
-                    timestep,
-                    device=schedule_timesteps.device,
-                    dtype=schedule_timesteps.dtype,
-                )
-                indices = torch.nonzero(schedule_timesteps == timestep).flatten()
-                if not indices.numel():
-                    raise ValueError(f"timestep {timestep.item()} is not in the Piflow schedule")
-                position = 1 if indices.numel() > 1 else 0
-                self._step_index = int(indices[position].item())
+                t_val = torch.as_tensor(timestep, device=self.timesteps.device, dtype=self.timesteps.dtype)
+                hits = torch.nonzero(self.timesteps == t_val).flatten()
+                if hits.numel() == 0:
+                    raise ValueError(f"timestep {t_val.item()} is not in the Piflow schedule")
+                self._step_index = int(hits[1 if hits.numel() > 1 else 0].item())
         if self.step_index is None or self.step_index >= self.num_inference_steps:
             raise RuntimeError("PiflowScheduler.step called after the schedule was exhausted")
         return int(self.step_index)
@@ -288,20 +228,7 @@ class PiflowScheduler(FlowMatchEulerDiscreteScheduler):
         sample: torch.FloatTensor,
         return_dict: bool = True,
     ) -> FlowMatchEulerDiscreteSchedulerOutput | tuple:
-        """Advance one step by integrating the PiFlow policy.
-
-        Args:
-            model_output (`torch.FloatTensor`): Widened model output containing
-                ``n_grid`` predictions per sample channel.
-            timestep (`float` or `torch.FloatTensor`): Current scheduler timestep.
-            sample (`torch.FloatTensor`): Current noisy sample.
-            return_dict (`bool`, *optional*, defaults to True): Whether to return
-                a [`FlowMatchEulerDiscreteSchedulerOutput`].
-
-        Returns:
-            [`FlowMatchEulerDiscreteSchedulerOutput`] or `tuple`: Updated sample.
-        """
-        if isinstance(timestep, int) or isinstance(timestep, (torch.IntTensor, torch.LongTensor)):
+        if isinstance(timestep, (int, torch.IntTensor, torch.LongTensor)):
             raise ValueError(
                 "Passing integer indices as timesteps to PiflowScheduler.step() is not supported; "
                 "pass a value from scheduler.timesteps instead"
@@ -311,9 +238,7 @@ class PiflowScheduler(FlowMatchEulerDiscreteScheduler):
         # precision across outer steps, matching the native sampler.
         updated = self._policy_step(model_output, sample.to(torch.float32), step_index)
         self._step_index += 1
-        if return_dict:
-            return FlowMatchEulerDiscreteSchedulerOutput(prev_sample=updated)
-        return (updated,)
+        return FlowMatchEulerDiscreteSchedulerOutput(prev_sample=updated) if return_dict else (updated,)
 
 
 EntryClass = PiflowScheduler

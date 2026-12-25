@@ -7,10 +7,7 @@ from dataclasses import dataclass
 
 import fastvideo.envs as envs
 from fastvideo.attention.utils.cudnn_sdpa import cudnn_sdpa_bshd, cudnn_sdpa_supported
-from fastvideo.attention.utils.flash_attn_default import (
-    fa_version,
-    flash_attn_func_compilable,
-)
+from fastvideo.attention.utils.flash_attn_default import fa_version, flash_attn_func_compilable
 
 if fa_version == "4":
     # The FA4 varlen wrapper is already a compile-safe custom op. Keep the
@@ -63,12 +60,7 @@ _FA4_PACKED_VARLEN_CONFIG_LOGGED = False
 
 
 def _log_fa4_packed_varlen_config() -> None:
-    """Emit one configuration receipt per worker process.
-
-    This intentionally does not claim that a particular forward used the
-    kernel: masks, gradients, batch size, unequal Q/K lengths, and NVFP4 are
-    runtime guards evaluated later in ``_forward_impl``.
-    """
+    """Emit one configuration receipt per worker process; ``_forward_impl`` still applies its runtime guards."""
     global _FA4_PACKED_VARLEN_CONFIG_LOGGED
     if not _FA4_PACKED_VARLEN_CONFIG_LOGGED:
         logger.info("MiniMax-H3 dense attention: FA4 packed-varlen route configured (runtime guards apply)",
@@ -77,10 +69,8 @@ def _log_fa4_packed_varlen_config() -> None:
 
 
 def _import_fa4_quant_ops() -> tuple:
-    """The slow path: resolves flashinfer's FP4 quantization entry points
-    (imports + JIT-module lookup, which probes the CUDA toolchain via a
-    subprocess on first use). Kept as its own function so tests can pin
-    that it runs at most once per process."""
+    """The slow path (the JIT-module lookup probes the CUDA toolchain via a subprocess on first use). Its own function
+    so tests can pin that it runs at most once per process."""
     from flashinfer.quantization import SfLayout, nvfp4_quantize
     return (nvfp4_quantize, SfLayout)
 
@@ -106,13 +96,10 @@ def _nvfp4_quantize_for_fa4_impl(tensor_4d: torch.Tensor) -> tuple[torch.Tensor,
         sf_tensor:  torch.uint8, shape (32, 4, rest_m, 4, rest_k, nheads, batch) with stride[3]=1
     """
     nvfp4_quantize, SfLayout = _resolve_fa4_quant_ops()
-
     batch, seqlen, nheads, headdim = tensor_4d.shape
-    sf_vec_size = 16
 
     # Pad seqlen to multiple of 128 (required by nvfp4_quantize layout_128x4)
-    tile_m = 128
-    seqlen_padded = (seqlen + tile_m - 1) // tile_m * tile_m
+    seqlen_padded = (seqlen + 127) // 128 * 128
     if seqlen_padded != seqlen:
         # F.pad fills the whole padded tensor before copying; only the tail rows need zeros.
         padded = tensor_4d.new_empty((batch, seqlen_padded, nheads, headdim))
@@ -126,24 +113,15 @@ def _nvfp4_quantize_for_fa4_impl(tensor_4d: torch.Tensor) -> tuple[torch.Tensor,
     one = torch.ones(1, device=t2d.device, dtype=torch.float32)
     fp4_data, sf_data = nvfp4_quantize(t2d, one, sfLayout=SfLayout.layout_128x4, do_shuffle=False)
 
-    # FP4 data: (batch*seqlen, nheads*headdim/2) → (batch, seqlen, nheads, headdim/2)
-    fp4_tensor = (fp4_data.reshape(batch, seqlen_padded, nheads,
-                                   headdim // 2).view(torch.int8).view(torch.float4_e2m1fn_x2))
+    fp4_tensor = fp4_data.reshape(batch, seqlen_padded, nheads,
+                                  headdim // 2).view(torch.int8).view(torch.float4_e2m1fn_x2)
 
     # SF layout conversion: nvfp4_quantize layout_128x4 → FA4 MMA layout
     # layout_128x4 buffer: [mTile, kTile, 32, 4, 4]
     # FA4 expects: (32, 4, rest_m, 4, rest_k, nheads, batch) with stride[3]=1
-    atom_m0, atom_m1, atom_k = 32, 4, 4
-    rest_m = seqlen_padded // tile_m
-    sf_k_per_head = headdim // sf_vec_size  # 8 for headdim=128
-    rest_k = sf_k_per_head // atom_k  # 2
-
-    total_m_tiles = batch * rest_m
-    total_k_tiles = (nheads * sf_k_per_head) // atom_k
-
-    sf_swizzled = sf_data.reshape(total_m_tiles, total_k_tiles, atom_m0, atom_m1, atom_k)
-    sf_decomposed = sf_swizzled.reshape(batch, rest_m, nheads, rest_k, atom_m0, atom_m1, atom_k)
-    sf_canonical = sf_decomposed.permute(0, 2, 1, 3, 4, 5, 6).contiguous()
+    # One scale factor covers 16 channels.
+    sf_canonical = sf_data.reshape(batch, seqlen_padded // 128, nheads, headdim // 16 // 4, 32, 4,
+                                   4).permute(0, 2, 1, 3, 4, 5, 6).contiguous()
     sf_mma = sf_canonical.permute(4, 5, 2, 6, 3, 1, 0)
 
     return fp4_tensor, sf_mma
@@ -156,11 +134,7 @@ def _nvfp4_quantize_for_fa4_impl(tensor_4d: torch.Tensor) -> tuple[torch.Tensor,
 # is invisible at trace time. Registering the whole quantize step as a
 # custom op makes it one opaque graph node, unlocking
 # torch.compile(fullgraph=True) for the NVFP4 attention path.
-@torch.library.custom_op(
-    "fastvideo::nvfp4_quantize_fa4",
-    mutates_args=(),
-    device_types="cuda",
-)
+@torch.library.custom_op("fastvideo::nvfp4_quantize_fa4", mutates_args=(), device_types="cuda")
 def _nvfp4_quantize_fa4_op(tensor_4d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return _nvfp4_quantize_for_fa4_impl(tensor_4d)
 
@@ -170,19 +144,17 @@ def _nvfp4_quantize_fa4_fake(tensor_4d: torch.Tensor) -> tuple[torch.Tensor, tor
     batch, seqlen, nheads, headdim = tensor_4d.shape
     seqlen_padded = (seqlen + 127) // 128 * 128
     fp4 = tensor_4d.new_empty((batch, seqlen_padded, nheads, headdim // 2), dtype=torch.float4_e2m1fn_x2)
-    rest_m = seqlen_padded // 128
-    rest_k = (headdim // 16) // 4
     # Must reproduce the impl's output STRIDES, not just its shape: the real
     # sf is a permuted view of a contiguous (batch, nheads, rest_m, rest_k,
     # 32, 4, 4) buffer, and torch.compile bakes the fake's strides into the
     # generated code (a contiguous fake here asserts at runtime).
-    sf = tensor_4d.new_empty((batch, nheads, rest_m, rest_k, 32, 4, 4), dtype=torch.uint8).permute(4, 5, 2, 6, 3, 1, 0)
+    sf = tensor_4d.new_empty((batch, nheads, seqlen_padded // 128, headdim // 16 // 4, 32, 4, 4),
+                             dtype=torch.uint8).permute(4, 5, 2, 6, 3, 1, 0)
     return fp4, sf
 
 
 def _nvfp4_quantize_for_fa4(tensor_4d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize (batch, seqlen, nheads, headdim) BF16 to FP4 via the custom
-    op boundary; see _nvfp4_quantize_for_fa4_impl for the layout contract."""
+    """Custom-op boundary; see _nvfp4_quantize_for_fa4_impl for the layout contract."""
     return torch.ops.fastvideo.nvfp4_quantize_fa4(tensor_4d)
 
 
@@ -234,17 +206,13 @@ def _key_padding_mask_from_attn_mask(attn_mask: torch.Tensor, key_len: int) -> t
         raise ValueError(f"Unsupported attn_mask shape for FLASH_ATTN: {attn_mask.shape}")
 
     # Integer masks follow tokenizer convention; floating masks are additive.
-    if attn_mask.dtype == torch.bool:
-        key_padding_mask = attn_mask
-    elif attn_mask.dtype.is_floating_point:
-        key_padding_mask = attn_mask >= 0
-    else:
-        key_padding_mask = attn_mask != 0
+    if attn_mask.dtype != torch.bool:
+        attn_mask = attn_mask >= 0 if attn_mask.dtype.is_floating_point else attn_mask != 0
 
-    if key_padding_mask.shape[-1] != key_len:
+    if attn_mask.shape[-1] != key_len:
         raise ValueError("Invalid key padding mask length for FLASH_ATTN: "
-                         f"expected {key_len}, got {key_padding_mask.shape[-1]}")
-    return key_padding_mask
+                         f"expected {key_len}, got {attn_mask.shape[-1]}")
+    return attn_mask
 
 
 @dataclass
@@ -292,8 +260,7 @@ class FlashAttentionImpl(AttentionImpl):
         # An explicit ``nvfp4_fa4`` impl arg wins over the process-wide
         # FASTVIDEO_NVFP4_FA4 env opt-in, so precision-sensitive layers (e.g.
         # the FP32-pinned H3 VAE attention) can force-disable FP4 Q/K
-        # quantization while the DiT keeps it. When the arg is absent the env
-        # keeps its previous semantics.
+        # quantization while the DiT keeps it.
         nvfp4_fa4 = extra_impl_args.get("nvfp4_fa4")
         if nvfp4_fa4 is None:
             nvfp4_fa4 = envs.FASTVIDEO_NVFP4_FA4.get()
@@ -306,12 +273,9 @@ class FlashAttentionImpl(AttentionImpl):
         self.nvfp4_smooth_k, self.nvfp4_hadamard = parse_qk_transform(qk_transform)
         self.nvfp4_fused_qk_quant = ((self.nvfp4_smooth_k or self.nvfp4_hadamard)
                                      and envs.FASTVIDEO_NVFP4_FA4_FUSED_QK_QUANT.get() and fused_qk_quant_available())
-        # PV-mode knob for the FA4-FP4 path. Resolved + validated
-        # unconditionally (shared helper) so a typo fails at construction, not
-        # at the first forward on a Blackwell box, and so the ATTN_QAT_INFER
-        # receipt records this impl's mode too. The default leaves behavior
-        # identical to before the knob; kwargs win over the
-        # FASTVIDEO_FA4_PV_MODE env bridge (same pattern as nvfp4_fa4 above).
+        # Resolved unconditionally so a typo fails at construction, not at the
+        # first forward on a Blackwell box, and so the ATTN_QAT_INFER receipt
+        # records this impl's mode too.
         self.fa4_pv_mode = _resolve_fa4_pv_mode(extra_impl_args)
         # Explicit impl argument (set by the H3 model) so other models cannot inherit the cuDNN route.
         self.cudnn_sdpa = bool(extra_impl_args.get("cudnn_sdpa", False))
@@ -345,13 +309,34 @@ class FlashAttentionImpl(AttentionImpl):
             if not torch.compiler.is_compiling():
                 logger.warning_once(f"FLASH_ATTN received {orig_dtype} inputs; casting to "
                                     f"bfloat16 for the kernel and restoring on output.")
-            query = query.to(torch.bfloat16)
-            key = key.to(torch.bfloat16)
-            value = value.to(torch.bfloat16)
+            query, key, value = query.to(torch.bfloat16), key.to(torch.bfloat16), value.to(torch.bfloat16)
         output = self._forward_impl(query, key, value, attn_metadata)
-        if output.dtype != orig_dtype:
-            output = output.to(orig_dtype)
-        return output
+        return output if output.dtype == orig_dtype else output.to(orig_dtype)
+
+    def _fa4_varlen(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_kv: torch.Tensor,
+        max_seqlen_q: int,
+        max_seqlen_kv: int,
+    ) -> torch.Tensor:
+        """FA4 packed-varlen kernel on physical batch size 1."""
+        assert flash_attn_varlen_func_compilable is not None
+        return flash_attn_varlen_func_compilable(
+            query.squeeze(0),
+            key.squeeze(0),
+            value.squeeze(0),
+            cu_seqlens_q,
+            cu_seqlens_kv,
+            max_seqlen_q,
+            max_seqlen_kv,
+            dropout_p=0.0,
+            softmax_scale=self.softmax_scale,
+            causal=self.causal,
+        ).unsqueeze(0)
 
     def _forward_impl(
         self,
@@ -362,210 +347,147 @@ class FlashAttentionImpl(AttentionImpl):
     ):
         packed_sequence = getattr(attn_metadata, "packed_sequence", None) if attn_metadata is not None else None
         if packed_sequence is not None:
-            if not isinstance(packed_sequence, PackedSequenceMetadata):
-                raise TypeError("packed_sequence must be PackedSequenceMetadata")
-            if getattr(attn_metadata, "attn_mask", None) is not None:
-                raise ValueError("Packed FlashAttention uses cumulative document lengths and cannot also take "
-                                 "an attention mask")
-            if self.nvfp4_fa4:
-                raise NotImplementedError("NVFP4 FA4 does not yet support packed variable-length attention")
-            if query.shape[0] != 1 or key.shape[0] != 1 or value.shape[0] != 1:
-                raise ValueError("Packed FlashAttention expects flattened Q/K/V with physical batch size 1")
-            if packed_sequence.cu_seqlens_q.device != query.device:
-                raise ValueError("Packed FlashAttention cumulative lengths must be on the Q/K/V device")
-            if fa_version == "4" and packed_sequence.sequence_capacity is not None:
-                # Do not inspect host document lengths, max lengths, or pad_tokens
-                # on this branch: even a validation guard on those ints would
-                # specialize every regional graph to the real (unpadded) shape.
-                capacity = packed_sequence.sequence_capacity
-                if query.shape[1] != capacity:
-                    raise ValueError("Packed FlashAttention query length does not match sequence_capacity")
-                if key.shape[1] != capacity or value.shape[1] != capacity:
-                    raise ValueError("Packed FlashAttention key/value lengths do not match sequence_capacity")
-                query_padding = (torch.arange(capacity, device=query.device) >= packed_sequence.cu_seqlens_q[-1])
-                query_padding = query_padding.view(1, capacity, 1, 1)
-                if torch.is_grad_enabled() and (query.requires_grad or key.requires_grad or value.requires_grad):
-                    key_padding = (torch.arange(capacity, device=key.device) >= packed_sequence.cu_seqlens_kv[-1])
-                    key_padding = key_padding.view(1, capacity, 1, 1)
-                    # FA4 need not write trailing dQ/dK/dV storage. masked_fill's
-                    # backward discards even NaNs in those rows; multiplying by
-                    # a validity mask would let NaN * 0 escape. No Q/K/V copies
-                    # are needed for the no-grad dense teacher.
-                    query = query.masked_fill(query_padding, 0)
-                    key = key.masked_fill(key_padding, 0)
-                    value = value.masked_fill(key_padding, 0)
-                assert flash_attn_varlen_func_compilable is not None
-                output = flash_attn_varlen_func_compilable(
-                    query.squeeze(0),
-                    key.squeeze(0),
-                    value.squeeze(0),
-                    packed_sequence.cu_seqlens_q,
-                    packed_sequence.cu_seqlens_kv,
-                    capacity,
-                    capacity,
-                    dropout_p=0.0,
-                    softmax_scale=self.softmax_scale,
-                    causal=self.causal,
-                ).unsqueeze(0)
-                # The kernel visits only documents named by cu_seqlens; its
-                # unused output storage is uninitialized, not necessarily zero.
-                return output.masked_fill(query_padding, 0)
+            return self._forward_packed(query, key, value, packed_sequence, attn_metadata)
+        if attn_metadata is not None and getattr(attn_metadata, "attn_mask", None) is not None:
+            return self._forward_masked(query, key, value, attn_metadata)
+        if self.nvfp4_fa4:
+            return self._forward_nvfp4(query, key, value)
+        if self.cudnn_sdpa and cudnn_sdpa_supported(query, key, value):
+            # The ATen cuDNN op silently misreads contiguous BSHD; the helper passes BHSD strided views.
+            return cudnn_sdpa_bshd(query, key, value, scale=self.softmax_scale, causal=self.causal)
+        if (self.fa4_packed_varlen and fa_version == "4" and not torch.is_grad_enabled() and query.shape[0] == 1
+                and query.shape[1] == key.shape[1] == value.shape[1]):
+            # FA4's packed-varlen entry point is materially faster for H3's
+            # long, single-document self-attention.
+            seqlen = query.shape[1]
+            cu_seqlens = torch.arange(2, dtype=torch.int32, device=query.device) * seqlen
+            return self._fa4_varlen(query, key, value, cu_seqlens, cu_seqlens, seqlen, seqlen)
+        # The compilable wrapper is a registered op for FA2/FA3, so dynamo sees no graph break.
+        return flash_attn_func_compilable(query, key, value, softmax_scale=self.softmax_scale, causal=self.causal)
 
-            if query.shape[1] != packed_sequence.total_query_tokens + packed_sequence.pad_tokens:
-                raise ValueError("Packed FlashAttention query length does not match its document lengths plus padding: "
-                                 f"{query.shape[1]} != {packed_sequence.total_query_tokens} "
-                                 f"+ {packed_sequence.pad_tokens}")
-            if (key.shape[1] != packed_sequence.total_key_value_tokens + packed_sequence.pad_tokens
-                    or value.shape[1] != key.shape[1]):
-                raise ValueError("Packed FlashAttention key/value lengths do not match their document lengths")
-            # The non-opt-in FA4 path and FA2/FA3 fallbacks retain exact-length
-            # kernel inputs. Slice out padding, then restore zero query rows.
-            if fa_version == "4":
-                assert flash_attn_varlen_func_compilable is not None
-                output = flash_attn_varlen_func_compilable(
-                    query[:, :packed_sequence.total_query_tokens].squeeze(0),
-                    key[:, :packed_sequence.total_key_value_tokens].squeeze(0),
-                    value[:, :packed_sequence.total_key_value_tokens].squeeze(0),
-                    packed_sequence.cu_seqlens_q,
-                    packed_sequence.cu_seqlens_kv,
-                    packed_sequence.max_seqlen_q,
-                    packed_sequence.max_seqlen_kv,
-                    dropout_p=0.0,
-                    softmax_scale=self.softmax_scale,
-                    causal=self.causal,
-                ).unsqueeze(0)
-                if packed_sequence.pad_tokens:
-                    return F.pad(output, (0, 0, 0, 0, 0, packed_sequence.pad_tokens))
-                return output
+    def _forward_packed(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        packed: PackedSequenceMetadata,
+        attn_metadata: FlashAttnMetadata,
+    ) -> torch.Tensor:
+        if not isinstance(packed, PackedSequenceMetadata):
+            raise TypeError("packed_sequence must be PackedSequenceMetadata")
+        if getattr(attn_metadata, "attn_mask", None) is not None:
+            raise ValueError("Packed FlashAttention uses cumulative document lengths and cannot also take "
+                             "an attention mask")
+        if self.nvfp4_fa4:
+            raise NotImplementedError("NVFP4 FA4 does not yet support packed variable-length attention")
+        if query.shape[0] != 1 or key.shape[0] != 1 or value.shape[0] != 1:
+            raise ValueError("Packed FlashAttention expects flattened Q/K/V with physical batch size 1")
+        if packed.cu_seqlens_q.device != query.device:
+            raise ValueError("Packed FlashAttention cumulative lengths must be on the Q/K/V device")
+        if fa_version == "4" and packed.sequence_capacity is not None:
+            # Do not inspect host document lengths, max lengths, or pad_tokens
+            # on this branch: even a validation guard on those ints would
+            # specialize every regional graph to the real (unpadded) shape.
+            capacity = packed.sequence_capacity
+            if query.shape[1] != capacity:
+                raise ValueError("Packed FlashAttention query length does not match sequence_capacity")
+            if key.shape[1] != capacity or value.shape[1] != capacity:
+                raise ValueError("Packed FlashAttention key/value lengths do not match sequence_capacity")
+            query_padding = (torch.arange(capacity, device=query.device)
+                             >= packed.cu_seqlens_q[-1]).view(1, capacity, 1, 1)
+            if torch.is_grad_enabled() and (query.requires_grad or key.requires_grad or value.requires_grad):
+                key_padding = (torch.arange(capacity, device=key.device)
+                               >= packed.cu_seqlens_kv[-1]).view(1, capacity, 1, 1)
+                # FA4 need not write trailing dQ/dK/dV storage. masked_fill's
+                # backward discards even NaNs in those rows; multiplying by
+                # a validity mask would let NaN * 0 escape. No Q/K/V copies
+                # are needed for the no-grad dense teacher.
+                query = query.masked_fill(query_padding, 0)
+                key = key.masked_fill(key_padding, 0)
+                value = value.masked_fill(key_padding, 0)
+            output = self._fa4_varlen(query, key, value, packed.cu_seqlens_q, packed.cu_seqlens_kv, capacity, capacity)
+            # The kernel visits only documents named by cu_seqlens; its
+            # unused output storage is uninitialized, not necessarily zero.
+            return output.masked_fill(query_padding, 0)
 
-            # Correct fallback for FA2/FA3 installations. Host lengths avoid a
-            # device synchronization; Dynamo can statically unroll a stable
-            # pack signature. The optimized H3 training path uses FA4 above.
+        query_tokens, key_value_tokens = packed.total_query_tokens, packed.total_key_value_tokens
+        if query.shape[1] != query_tokens + packed.pad_tokens:
+            raise ValueError("Packed FlashAttention query length does not match its document lengths plus padding: "
+                             f"{query.shape[1]} != {query_tokens} + {packed.pad_tokens}")
+        if key.shape[1] != key_value_tokens + packed.pad_tokens or value.shape[1] != key.shape[1]:
+            raise ValueError("Packed FlashAttention key/value lengths do not match their document lengths")
+        # The non-opt-in FA4 path and FA2/FA3 fallbacks retain exact-length
+        # kernel inputs. Slice out padding, then restore zero query rows.
+        if fa_version == "4":
+            output = self._fa4_varlen(query[:, :query_tokens], key[:, :key_value_tokens], value[:, :key_value_tokens],
+                                      packed.cu_seqlens_q, packed.cu_seqlens_kv, packed.max_seqlen_q,
+                                      packed.max_seqlen_kv)
+        else:
+            # Host lengths avoid a device synchronization; Dynamo can statically
+            # unroll a stable pack signature.
             outputs = []
-            query_start = 0
-            key_start = 0
-            for query_length, key_length in zip(packed_sequence.query_lengths,
-                                                packed_sequence.key_value_lengths,
-                                                strict=True):
+            query_start = key_start = 0
+            for query_length, key_length in zip(packed.query_lengths, packed.key_value_lengths, strict=True):
                 outputs.append(
-                    flash_attn_func_compilable(
-                        query[:, query_start:query_start + query_length],
-                        key[:, key_start:key_start + key_length],
-                        value[:, key_start:key_start + key_length],
-                        softmax_scale=self.softmax_scale,
-                        causal=self.causal,
-                    ))
+                    flash_attn_func_compilable(query[:, query_start:query_start + query_length],
+                                               key[:, key_start:key_start + key_length],
+                                               value[:, key_start:key_start + key_length],
+                                               softmax_scale=self.softmax_scale,
+                                               causal=self.causal))
                 query_start += query_length
                 key_start += key_length
             output = torch.cat(outputs, dim=1)
-            return F.pad(output, (0, 0, 0, 0, 0, packed_sequence.pad_tokens)) if packed_sequence.pad_tokens else output
+        return F.pad(output, (0, 0, 0, 0, 0, packed.pad_tokens)) if packed.pad_tokens else output
 
-        if (attn_metadata is not None and hasattr(attn_metadata, "attn_mask") and attn_metadata.attn_mask is not None):
-            # Route through the *_compilable wrappers so dynamo sees one
-            # traceable node for each masked entry point (the unpad/pad
-            # bookkeeping runs eager inside the custom op). On FA2 these
-            # wrappers go through ops with full register_autograd, so
-            # training also backprops through the op (no graph break on
-            # the training path); on FA3/FA4 they carve out to the
-            # autograd.Function for grad-enabled calls — see
-            # fastvideo/attention/utils/flash_attn_no_pad.py.
-            from fastvideo.attention.utils.flash_attn_no_pad import (
-                flash_attn_no_pad_compilable as flash_attn_no_pad,
-                flash_attn_varlen_qk_no_pad_compilable as flash_attn_varlen_qk_no_pad,
-            )
+    def _forward_masked(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
+                        attn_metadata: FlashAttnMetadata) -> torch.Tensor:
+        # Route through the *_compilable wrappers so dynamo sees one
+        # traceable node for each masked entry point (the unpad/pad
+        # bookkeeping runs eager inside the custom op). On FA2 these
+        # wrappers go through ops with full register_autograd, so
+        # training also backprops through the op (no graph break on
+        # the training path); on FA3/FA4 they carve out to the
+        # autograd.Function for grad-enabled calls — see
+        # fastvideo/attention/utils/flash_attn_no_pad.py.
+        from fastvideo.attention.utils.flash_attn_no_pad import (
+            flash_attn_no_pad_compilable as flash_attn_no_pad,
+            flash_attn_varlen_qk_no_pad_compilable as flash_attn_varlen_qk_no_pad,
+        )
 
-            attn_mask = attn_metadata.attn_mask
-            if getattr(attn_metadata, "is_causal", False):
-                return flash_attn_func_compilable(
-                    query,
-                    key,
-                    value,
-                    softmax_scale=self.softmax_scale,
-                    causal=True,
-                )
+        attn_mask = attn_metadata.attn_mask
+        assert attn_mask is not None
+        if getattr(attn_metadata, "is_causal", False):
+            return flash_attn_func_compilable(query, key, value, softmax_scale=self.softmax_scale, causal=True)
 
-            # flash_attn_no_pad packs q/k/v as one tensor and assumes equal q/k
-            # sequence lengths. Cross-attention can violate this.
-            if query.shape[1] != key.shape[1]:
-                query_padding_mask = torch.ones(
-                    (query.shape[0], query.shape[1]),
-                    dtype=torch.bool,
-                    device=query.device,
-                )
-                key_padding_mask = _key_padding_mask_from_attn_mask(attn_mask, key.shape[1]).to(device=key.device)
-
-                return flash_attn_varlen_qk_no_pad(
-                    query,
-                    key,
-                    value,
-                    query_padding_mask=query_padding_mask,
-                    key_padding_mask=key_padding_mask,
-                    causal=self.causal,
-                    dropout_p=0.0,
-                    softmax_scale=self.softmax_scale,
-                )
-
-            qkv = torch.stack([query, key, value], dim=2)
-            key_padding_mask = _key_padding_mask_from_attn_mask(attn_mask, attn_mask.shape[-1]).to(device=query.device)
-            if key_padding_mask.shape[-1] > qkv.shape[1]:
-                raise ValueError("Invalid key padding mask length for FLASH_ATTN: "
-                                 f"expected at most {qkv.shape[1]}, got {key_padding_mask.shape[-1]}")
-            attn_mask_padded = F.pad(key_padding_mask, (qkv.shape[1] - key_padding_mask.shape[-1], 0), value=True)
-            output = flash_attn_no_pad(qkv,
-                                       attn_mask_padded,
-                                       causal=self.causal,
-                                       dropout_p=0,
-                                       softmax_scale=self.softmax_scale)
-        elif self.nvfp4_fa4:
-            output = self._forward_nvfp4(query, key, value)
-
-        elif self.cudnn_sdpa and cudnn_sdpa_supported(query, key, value):
-            # The ATen cuDNN op silently misreads contiguous BSHD; the helper passes BHSD strided views.
-            output = cudnn_sdpa_bshd(query, key, value, scale=self.softmax_scale, causal=self.causal)
-
-        elif (self.fa4_packed_varlen and fa_version == "4" and not torch.is_grad_enabled() and query.shape[0] == 1
-              and query.shape[1] == key.shape[1] == value.shape[1]):
-            # FA4's packed-varlen entry point is materially faster for H3's
-            # long, single-document self-attention. Flatten only the batch
-            # dimension and describe that one sequence with CUDA int32
-            # cumulative lengths; the existing custom-op wrapper keeps this
-            # route traceable under torch.compile(fullgraph=True).
-            assert flash_attn_varlen_func_compilable is not None
-            sequence_length = query.shape[1]
-            cu_seqlens = torch.arange(2, dtype=torch.int32, device=query.device) * sequence_length
-            output = flash_attn_varlen_func_compilable(
-                query.squeeze(0),
-                key.squeeze(0),
-                value.squeeze(0),
-                cu_seqlens,
-                cu_seqlens,
-                sequence_length,
-                sequence_length,
-                dropout_p=0.0,
-                softmax_scale=self.softmax_scale,
-                causal=self.causal,
-            ).unsqueeze(0)
-
-        else:
-            # Route through the compilable wrapper so dynamo sees a
-            # registered op (no graph break) for FA2/FA3; identical
-            # kernel + numerics, op runs eager internally.
-            output = flash_attn_func_compilable(
-                query,  # type: ignore[no-untyped-call]
+        # flash_attn_no_pad packs q/k/v as one tensor and assumes equal q/k
+        # sequence lengths. Cross-attention can violate this.
+        if query.shape[1] != key.shape[1]:
+            return flash_attn_varlen_qk_no_pad(
+                query,
                 key,
                 value,
-                softmax_scale=self.softmax_scale,
+                query_padding_mask=torch.ones(query.shape[:2], dtype=torch.bool, device=query.device),
+                key_padding_mask=_key_padding_mask_from_attn_mask(attn_mask, key.shape[1]).to(device=key.device),
                 causal=self.causal,
+                dropout_p=0.0,
+                softmax_scale=self.softmax_scale,
             )
-        return output
+
+        qkv = torch.stack([query, key, value], dim=2)
+        key_padding_mask = _key_padding_mask_from_attn_mask(attn_mask, attn_mask.shape[-1]).to(device=query.device)
+        missing = qkv.shape[1] - key_padding_mask.shape[-1]
+        if missing < 0:
+            raise ValueError("Invalid key padding mask length for FLASH_ATTN: "
+                             f"expected at most {qkv.shape[1]}, got {key_padding_mask.shape[-1]}")
+        return flash_attn_no_pad(qkv,
+                                 F.pad(key_padding_mask, (missing, 0), value=True),
+                                 causal=self.causal,
+                                 dropout_p=0,
+                                 softmax_scale=self.softmax_scale)
 
     def _forward_nvfp4(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
-        """FP4 flash attention with quantized Q and K; V in BF16 (default) or
-        fp8 e4m3 per the fa4_pv_mode knob."""
-        orig_seqlen_q = query.shape[1]
-        orig_seqlen_k = key.shape[1]
-
-        # Quantize Q/K to FP4 (internally pads to multiple of 128 for SF layout)
+        """FP4 flash attention with quantized Q and K; V in BF16 (default) or fp8 e4m3 per the fa4_pv_mode knob."""
+        orig_seqlen_q, orig_seqlen_k = query.shape[1], key.shape[1]
         if self.nvfp4_fused_qk_quant and fused_qk_quant_supported(query, key, hadamard=self.nvfp4_hadamard):
             q_fp4, q_sf, k_fp4, k_sf = nvfp4_fused_qk_quantize_fa4(query,
                                                                    key,
@@ -583,18 +505,13 @@ class FlashAttentionImpl(AttentionImpl):
         # Pass original seqlen to FA4 — the kernel handles non-multiple-of-128
         # via boundary masking. FP4/SF data is padded to 128-multiple but FA4
         # only attends to orig_seqlen positions, avoiding softmax bias on padding.
-        q_fp4 = q_fp4[:, :orig_seqlen_q]
-        k_fp4 = k_fp4[:, :orig_seqlen_k]
-
         output = flash_attn_fp4_func(
-            q_fp4,
-            k_fp4,
+            q_fp4[:, :orig_seqlen_q],
+            k_fp4[:, :orig_seqlen_k],
             value,
             q_sf,
             k_sf,
             softmax_scale=self.softmax_scale,
             causal=self.causal,
         )
-        if isinstance(output, tuple):
-            output = output[0]
-        return output
+        return output[0] if isinstance(output, tuple) else output

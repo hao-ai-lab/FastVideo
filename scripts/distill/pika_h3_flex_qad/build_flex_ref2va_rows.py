@@ -50,15 +50,13 @@ FPS = 24
 # Source-video id embedded in every row id; sibling clips of one video share it.
 _ASSET = re.compile(r"(asset-[0-9a-f]{32})")
 _PATCH = (1, 2, 2)
+Row = dict[str, Any]
+SourceRows = dict[tuple[str, str], Row]  # keyed by (id, resolution)
 
 
-def load_source_rows(manifest: Path) -> dict[tuple[str, str], dict[str, Any]]:
-    """Encoded source entries keyed by (id, resolution)."""
-    entries = {}
-    for line in manifest.read_text().splitlines():
-        entry = json.loads(line)
-        entries[(entry["id"], entry["resolution"])] = entry
-    return entries
+def load_source_rows(manifest: Path) -> SourceRows:
+    entries = map(json.loads, manifest.read_text().splitlines())
+    return {(entry["id"], entry["resolution"]): entry for entry in entries}
 
 
 def asset_of(entry_id: str) -> str:
@@ -105,39 +103,37 @@ def _subject(prompt: str, added: str, *, before: bool = False) -> str:
     return f"{head}{sep}{body}{gap}{tail}"
 
 
-def spec(case: str, base: dict[str, Any], refs: list[dict[str, Any]], prompt_edits: list[tuple[str, bool]],
-         **extra: Any) -> dict[str, Any]:
+def spec(case: str, base: Row, refs: list[Row], prompt_edits: list[tuple[str, bool]], **extra: Any) -> Row:
     """Row spec: ``base``'s target and prompt, ``refs`` (stored-latent sources), prompt definitions to add."""
     source = base["id"].split(":", 1)[-1]
     return {
         "id": base["id"] if case == "retier" else f"{case}:{source}",
         "case": base["case"] if case == "retier" else case,
-        "source_case": base["case"],
-        "resolution": base["resolution"],
-        "base_parquet": base["parquet"],
-        "references": refs,
-        "prompt_edits": prompt_edits,
-        **extra,
+        "source_case": base["case"], "resolution": base["resolution"], "base_parquet": base["parquet"],
+        "references": refs, "prompt_edits": prompt_edits, **extra,
     }
 
 
-def own_refs(entry: dict[str, Any], count: int, *, audio: bool = True) -> list[dict[str, Any]]:
+def own_refs(entry: Row, count: int, *, audio: bool = True) -> list[Row]:
     """``count`` stored references of ``entry`` (their embedded audio kept unless ``audio`` is False)."""
     return [{"kind": "stored", "parquet": entry["parquet"], "index": i, "audio": audio} for i in range(count)]
 
 
-def plan_rows(src_rows: dict[tuple[str, str], dict[str, Any]], retier_ids: set[tuple[str, str]], extra: dict[str, int],
-              seed: int, exclude_sources: set[str], ref_count: Any) -> list[dict[str, Any]]:
+def _source_pool(src_rows: SourceRows, cases: tuple[str, ...], res: str, exclude_sources: set[str]) -> list[Row]:
+    return sorted((e for (i, r), e in src_rows.items()
+                   if r == res and e["case"] in cases and i.split(":", 1)[-1] not in exclude_sources),
+                  key=lambda e: e["id"])
+
+
+def plan_rows(src_rows: SourceRows, retier_ids: set[tuple[str, str]], extra: dict[str, int],
+              seed: int, exclude_sources: set[str], ref_count: Any) -> list[Row]:
     """Every spec: the 480p retier rows plus ``extra[resolution]`` rows per new case (held-out sources excluded).
 
     ``ref_count(parquet)`` is the number of references of a stored row.
     """
-    specs = []
-    for key in sorted(retier_ids):
-        if key in src_rows and key[1] == "480p":
-            entry = src_rows[key]
-            specs.append(spec("retier", entry, own_refs(entry, ref_count(entry["parquet"])), []))
-    by_asset: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    retiered = (src_rows[key] for key in sorted(retier_ids) if key in src_rows and key[1] == "480p")
+    specs = [spec("retier", entry, own_refs(entry, ref_count(entry["parquet"])), []) for entry in retiered]
+    by_asset: dict[tuple[str, str, str], list[Row]] = defaultdict(list)
     for (entry_id, res), entry in src_rows.items():
         if entry_id.split(":", 1)[-1] in exclude_sources:
             continue
@@ -147,9 +143,7 @@ def plan_rows(src_rows: dict[tuple[str, str], dict[str, Any]], retier_ids: set[t
                "many_images": ("storyboard", ), "multi_video": CONTINUE_CASES}
     for case in NEW_CASES:
         for res, count in sorted(extra.items()):
-            pool = sorted((e for (i, r), e in src_rows.items()
-                           if r == res and e["case"] in sources[case] and i.split(":", 1)[-1] not in exclude_sources),
-                          key=lambda e: e["id"])
+            pool = _source_pool(src_rows, sources[case], res, exclude_sources)
             rng = random.Random(f"{seed}:{case}:{res}")
             rng.shuffle(pool)
             made = 0
@@ -163,8 +157,8 @@ def plan_rows(src_rows: dict[tuple[str, str], dict[str, Any]], retier_ids: set[t
     return specs
 
 
-def new_case_spec(case: str, entry: dict[str, Any], rng: random.Random,
-                  by_asset: dict[tuple[str, str, str], list[dict[str, Any]]], ref_count: Any) -> dict[str, Any] | None:
+def new_case_spec(case: str, entry: Row, rng: random.Random,
+                  by_asset: dict[tuple[str, str, str], list[Row]], ref_count: Any) -> Row | None:
     count = ref_count(entry["parquet"])
     asset, res = asset_of(entry["id"]), entry["resolution"]
     if case == "audio_reference":
@@ -226,26 +220,20 @@ def fl2va_prompt(caption: str, case: str) -> str:
     return "\n\n".join(paragraphs)
 
 
-def plan_fl2va_rows(src_rows: dict[tuple[str, str], dict[str, Any]], counts: dict[str, int], split: dict[str, float],
-                    seed: int, exclude_sources: set[str]) -> list[dict[str, Any]]:
+def plan_fl2va_rows(src_rows: SourceRows, counts: dict[str, int], split: dict[str, float],
+                    seed: int, exclude_sources: set[str]) -> list[Row]:
     """``counts[task]`` rows per FL2VA task, split over resolutions by ``split``; held-out sources excluded."""
     specs = []
     for case, total in sorted(counts.items()):
         source_case, indices = FL2VA_SOURCES[case]
         for res, share in sorted(split.items()):
-            pool = sorted((e for (i, r), e in src_rows.items()
-                           if r == res and e["case"] == source_case and i.split(":", 1)[-1] not in exclude_sources),
-                          key=lambda e: e["id"])
+            pool = _source_pool(src_rows, (source_case, ), res, exclude_sources)
             random.Random(f"{seed}:{case}:{res}").shuffle(pool)
             for entry in pool[:round(total * share)]:
                 source = entry["id"].split(":", 1)[-1]
                 specs.append({
-                    "mode": "fl2va",
-                    "id": f"{case}:{source}",
-                    "case": case,
-                    "source_case": source_case,
-                    "resolution": res,
-                    "base_parquet": entry["parquet"],
+                    "mode": "fl2va", "id": f"{case}:{source}", "case": case, "source_case": source_case,
+                    "resolution": res, "base_parquet": entry["parquet"],
                     "keyframes": [{"parquet": entry["parquet"], "index": i} for i in indices],
                 })
     return specs
@@ -265,12 +253,12 @@ def reference_count(parquet: str) -> int:
 
 
 @functools.lru_cache(maxsize=16)
-def stored_row(parquet: str) -> dict[str, Any]:
+def stored_row(parquet: str) -> Row:
     import pyarrow.parquet as pq
     return pq.ParquetFile(parquet).read(columns=list(_COLUMNS)).to_pylist()[0]
 
 
-def _array(row: dict[str, Any], name: str) -> Any:
+def _array(row: Row, name: str) -> Any:
     import numpy as np
     import torch
 
@@ -278,7 +266,7 @@ def _array(row: dict[str, Any], name: str) -> Any:
     return torch.from_numpy(np.frombuffer(row[f"{name}_bytes"], dtype=np.float32).reshape(shape).copy())
 
 
-def reference_latents(row: dict[str, Any], index: int) -> tuple[str, Any, Any]:
+def reference_latents(row: Row, index: int) -> tuple[str, Any, Any]:
     """(media type, normalized visual latents ``[1, 24, T, H, W]`` or None, audio latents ``[2, 32, T]`` or None)."""
     from fastvideo.pipelines.basic.minimax_h3.packing import unpack_audio_tokens, unpatchify_video_tokens
 
@@ -338,7 +326,7 @@ def decode_audio(latents: Any, audio_vae: Any) -> Any:
     return waveform.reshape(2, -1).float().cpu()
 
 
-def build_references(row_spec: dict[str, Any], vae: Any, audio_vae: Any) -> list[Any]:
+def build_references(row_spec: Row, vae: Any, audio_vae: Any) -> list[Any]:
     """``MiniMaxH3Reference`` list in declared order, every medium decoded from stored latents."""
     from PIL import Image
 
@@ -349,35 +337,27 @@ def build_references(row_spec: dict[str, Any], vae: Any, audio_vae: Any) -> list
     for ref in row_spec["references"]:
         row = stored_row(ref["parquet"])
         if ref["kind"] == "target_audio":
-            audio = _array(row, "audio_latent")
-            refs.append(MiniMaxH3Reference(source=decode_audio(audio, audio_vae), media_type="audio", sample_rate=rate))
+            media, visual, audio = "audio", None, _array(row, "audio_latent")
         elif ref["kind"] == "target_frame":
-            first = _array(row, "vae_latent")[None, :, :1]
-            refs.append(MiniMaxH3Reference(source=Image.fromarray(decode_visual(first, vae)[0])))
+            media, visual, audio = "image", _array(row, "vae_latent")[None, :, :1], None
         else:
             media, visual, audio = reference_latents(row, int(ref["index"]))
-            if media == "image":
-                refs.append(MiniMaxH3Reference(source=Image.fromarray(decode_visual(visual, vae)[0])))
-            elif media == "video":
-                frames = decode_visual(visual, vae)
-                soundtrack = decode_audio(audio, audio_vae) if audio is not None and ref["audio"] else None
-                refs.append(
-                    MiniMaxH3Reference(source=frames,
-                                       media_type="video",
-                                       fps=float(FPS),
-                                       soundtrack=soundtrack,
-                                       sample_rate=rate if soundtrack is not None else None))
-            else:
-                refs.append(MiniMaxH3Reference(source=decode_audio(audio, audio_vae), media_type="audio",
-                                               sample_rate=rate))
+        if media == "image":
+            refs.append(MiniMaxH3Reference(source=Image.fromarray(decode_visual(visual, vae)[0])))
+        elif media == "video":
+            frames = decode_visual(visual, vae)
+            soundtrack = decode_audio(audio, audio_vae) if audio is not None and ref["audio"] else None
+            refs.append(MiniMaxH3Reference(source=frames, media_type="video", fps=float(FPS), soundtrack=soundtrack,
+                                           sample_rate=rate if soundtrack is not None else None))
+        else:
+            refs.append(MiniMaxH3Reference(source=decode_audio(audio, audio_vae), media_type="audio", sample_rate=rate))
     return refs
 
 
 def check_limits(references: list[Any]) -> None:
-    from fastvideo.pipelines.basic.minimax_h3.reference import (MINIMAX_H3_MAX_REFERENCE_AUDIOS,
-                                                                MINIMAX_H3_MAX_REFERENCE_IMAGES,
-                                                                MINIMAX_H3_MAX_REFERENCE_VIDEOS,
-                                                                MINIMAX_H3_MAX_REFERENCES)
+    from fastvideo.pipelines.basic.minimax_h3.reference import (
+        MINIMAX_H3_MAX_REFERENCE_AUDIOS, MINIMAX_H3_MAX_REFERENCE_IMAGES, MINIMAX_H3_MAX_REFERENCE_VIDEOS,
+        MINIMAX_H3_MAX_REFERENCES)
     counts: dict[str, int] = defaultdict(int)
     for ref in references:
         counts[ref.media_type] += 1
@@ -389,7 +369,7 @@ def check_limits(references: list[Any]) -> None:
         raise ValueError(f"combined reference video is {video_seconds:.2f} s (> {MAX_VIDEO_SECONDS} s)")
 
 
-_COMPONENTS: dict[str, Any] = {}
+_COMPONENTS: Row = {}
 
 
 @functools.cache
@@ -406,7 +386,7 @@ def _encoders(model_path: str) -> tuple[Any, Any, Any]:
     fastvideo_args, _ = encoding._build_fastvideo_args(Path(model_path))
     loader = encoding._load_component
 
-    def cached(name: str, path: Path, index: dict[str, Any], args: Any) -> Any:
+    def cached(name: str, path: Path, index: Row, args: Any) -> Any:
         if name not in _COMPONENTS:
             _COMPONENTS[name] = loader(name, path, index, args)
         return _COMPONENTS[name]
@@ -415,7 +395,24 @@ def _encoders(model_path: str) -> tuple[Any, Any, Any]:
     return encoding, verify_model_config_and_directory(model_path), fastvideo_args
 
 
-def encode_spec(row_spec: dict[str, Any], model_path: str) -> dict[str, Any]:
+def _packed_record(record: Row, row_id: str, prompt: str, metadata: list[Row], tensors: Row) -> Row:
+    for name, tensor in tensors.items():
+        # Every packed tensor is stored as float32 (the readers decode tags as float32 and round).
+        array = tensor.detach().float().cpu().contiguous()
+        record[f"{name}_bytes"] = array.numpy().tobytes()
+        record[f"{name}_shape"] = list(array.shape)
+        record[f"{name}_dtype"] = "float32"
+    for field, key in (("reference_media_types", "media_type"), ("reference_has_audio", "has_audio"),
+                       ("reference_num_latent_frames", "num_latent_frames"),
+                       ("reference_latent_heights", "latent_height"), ("reference_latent_widths", "latent_width"),
+                       ("reference_num_audio_latents", "num_audio_latents")):
+        record[field] = [ref[key] for ref in metadata]
+    record["id"] = row_id
+    record["caption"] = prompt
+    return record
+
+
+def encode_spec(row_spec: Row, model_path: str) -> Row:
     """The base source row with this spec's references and prompt, conditioning re-encoded at Flex's tier sizing."""
     import pyarrow.parquet as pq
 
@@ -429,11 +426,8 @@ def encode_spec(row_spec: dict[str, Any], model_path: str) -> dict[str, Any]:
     record = pq.ParquetFile(row_spec["base_parquet"]).read().to_pylist()[0]
     tier = PIKA_TIERS[tier_for_canvas(int(record["height"]), int(record["width"]))]
     prepared = [
-        prepare_reference(ref,
-                          int(record["num_frames"]),
-                          encoding.AUDIO_SAMPLE_RATE,
-                          reference_short_edge=tier.reference_short_edge,
-                          reference_canvas_short_edge=tier.short_edge,
+        prepare_reference(ref, int(record["num_frames"]), encoding.AUDIO_SAMPLE_RATE,
+                          reference_short_edge=tier.reference_short_edge, reference_canvas_short_edge=tier.short_edge,
                           reference_canvas_max_pixels=tier.max_pixels)
         for ref in build_references(row_spec, vae, audio_vae)
     ]
@@ -442,35 +436,20 @@ def encode_spec(row_spec: dict[str, Any], model_path: str) -> dict[str, Any]:
     visual = encoding.encode_ref_visual_anchor(prepared, path, model_index, fastvideo_args, _PATCH, augment=False)
     audio = encoding.encode_ref_audio_anchor(prepared, path, model_index, fastvideo_args)
     text, tags = encoding.encode_ref2va_conditioning(prompt, prepared, path, model_index, fastvideo_args)
-    metadata = encoding._canonical_prepared_references(prepared)
-    for name, tensor in (("text_embedding", text), ("text_token_tags", tags), ("reference_video_latent_rows", visual),
-                         ("reference_audio_latent_rows", audio)):
-        # Every packed tensor is stored as float32 (the readers decode tags as float32 and round).
-        array = tensor.detach().float().cpu().contiguous()
-        record[f"{name}_bytes"] = array.numpy().tobytes()
-        record[f"{name}_shape"] = list(array.shape)
-        record[f"{name}_dtype"] = "float32"
-    for field, key in (("reference_media_types", "media_type"), ("reference_has_audio", "has_audio"),
-                       ("reference_num_latent_frames", "num_latent_frames"),
-                       ("reference_latent_heights", "latent_height"), ("reference_latent_widths", "latent_width"),
-                       ("reference_num_audio_latents", "num_audio_latents")):
-        record[field] = [ref[key] for ref in metadata]
-    record["id"] = row_spec["id"]
-    record["caption"] = prompt
-    return record
+    return _packed_record(record, row_spec["id"], prompt, encoding._canonical_prepared_references(prepared),
+                          {"text_embedding": text, "text_token_tags": tags, "reference_video_latent_rows": visual,
+                           "reference_audio_latent_rows": audio})
 
 
 def encode_fl2va_conditioning(encoding: Any, prompt: str, keyframes: list[Any], model_path: Path,
-                              model_index: dict[str, Any], fastvideo_args: Any) -> tuple[Any, Any]:
+                              model_index: Row, fastvideo_args: Any) -> tuple[Any, Any]:
     """Qwen3-VL presentation of an FL2VA request: ``<Picture k>:`` keyframe vision tokens, then the prompt."""
     import torch
 
-    stage = encoding.MiniMaxH3ConditioningStage(
-        conditioner=encoding._load_component("text_encoder", model_path, model_index, fastvideo_args),
-        tokenizer=encoding._load_component("tokenizer", model_path, model_index, fastvideo_args),
-        processor=encoding._load_component("processor", model_path, model_index, fastvideo_args),
-        ref2va=False,
-    )
+    conditioner, tokenizer, processor = (encoding._load_component(name, model_path, model_index, fastvideo_args)
+                                         for name in ("text_encoder", "tokenizer", "processor"))
+    stage = encoding.MiniMaxH3ConditioningStage(conditioner=conditioner, tokenizer=tokenizer, processor=processor,
+                                                ref2va=False)
     batch = encoding.ForwardBatch(data_type="video", prompt=prompt)
     batch.extra[encoding.MINIMAX_H3_KEYFRAMES_KEY] = list(keyframes)
     batch = stage.forward(batch, fastvideo_args)
@@ -481,7 +460,7 @@ def encode_fl2va_conditioning(encoding: Any, prompt: str, keyframes: list[Any], 
     return text, tags
 
 
-def encode_fl2va_spec(row_spec: dict[str, Any], model_path: str) -> dict[str, Any]:
+def encode_fl2va_spec(row_spec: Row, model_path: str) -> Row:
     """The base source row's target with this task's keyframes (decoded, canvas-cropped, re-encoded) and prompt."""
     import pyarrow.parquet as pq
     import torch
@@ -508,48 +487,38 @@ def encode_fl2va_spec(row_spec: dict[str, Any], model_path: str) -> dict[str, An
     visual = encoding.encode_ref_visual_anchor(prepared, path, model_index, fastvideo_args, _PATCH, augment=False)
     prompt = fl2va_prompt(record["caption"], row_spec["case"])
     text, tags = encode_fl2va_conditioning(encoding, prompt, images, path, model_index, fastvideo_args)
-    metadata = encoding._canonical_prepared_references(prepared)
-    for name, tensor in (("text_embedding", text), ("text_token_tags", tags), ("reference_video_latent_rows", visual),
-                         ("reference_audio_latent_rows", torch.empty(0, 32))):
-        array = tensor.detach().float().cpu().contiguous()
-        record[f"{name}_bytes"] = array.numpy().tobytes()
-        record[f"{name}_shape"] = list(array.shape)
-        record[f"{name}_dtype"] = "float32"
-    for field, key in (("reference_media_types", "media_type"), ("reference_has_audio", "has_audio"),
-                       ("reference_num_latent_frames", "num_latent_frames"),
-                       ("reference_latent_heights", "latent_height"), ("reference_latent_widths", "latent_width"),
-                       ("reference_num_audio_latents", "num_audio_latents")):
-        record[field] = [ref[key] for ref in metadata]
-    record["id"] = row_spec["id"]
-    record["caption"] = prompt
-    return record
+    return _packed_record(record, row_spec["id"], prompt, encoding._canonical_prepared_references(prepared),
+                          {"text_embedding": text, "text_token_tags": tags, "reference_video_latent_rows": visual,
+                           "reference_audio_latent_rows": torch.empty(0, 32)})
+
+
+def _pairs(items: list[str], kind: Any) -> Row:
+    """``["480p=80", ...]`` -> ``{"480p": kind("80"), ...}``."""
+    return {item.split("=")[0]: kind(item.split("=")[1]) for item in items}
 
 
 def run_plan(args: argparse.Namespace, overrides: list[str]) -> None:
     from fastvideo.train.models.minimax_h3.omniref_data import load_eval_rows
 
+    def held_out() -> set[str]:
+        return {row.source for row in load_eval_rows(args.eval_manifest, SOURCE_CASES, ("480p", "768p"), 99, 0)}
+
     src_rows = load_source_rows(Path(args.source_manifest))
     if args.mode == "fl2va":
-        exclude = ({row.source
-                    for row in load_eval_rows(args.eval_manifest, SOURCE_CASES, ("480p", "768p"), 99, 0)}
-                   if args.eval_manifest else set())
-        counts = {item.split("=")[0]: int(item.split("=")[1]) for item in args.fl2va_counts}
-        split = {item.split("=")[0]: float(item.split("=")[1]) for item in args.resolution_split}
-        specs = plan_fl2va_rows(src_rows, counts, split, args.seed, exclude)
-        _write_plan(Path(args.output_dir), specs)
-        return
-    retier: set[tuple[str, str]] = set()
-    for config in args.plan_config:
-        retier |= qad_plan_ids(config, overrides)
-        for frames in args.plan_max_frames:
-            retier |= qad_plan_ids(config, [*overrides, "--models.student.data.max_frames", str(frames)])
-    extra = {item.split("=")[0]: int(item.split("=")[1]) for item in args.extra_per_group}
-    exclude = {row.source for row in load_eval_rows(args.eval_manifest, SOURCE_CASES, ("480p", "768p"), 99, 0)}
-    specs = plan_rows(src_rows, retier, extra, args.seed, exclude, reference_count)
+        exclude = held_out() if args.eval_manifest else set()
+        specs = plan_fl2va_rows(src_rows, _pairs(args.fl2va_counts, int), _pairs(args.resolution_split, float),
+                                args.seed, exclude)
+    else:
+        retier: set[tuple[str, str]] = set()
+        for config in args.plan_config:
+            retier |= qad_plan_ids(config, overrides)
+            for frames in args.plan_max_frames:
+                retier |= qad_plan_ids(config, [*overrides, "--models.student.data.max_frames", str(frames)])
+        specs = plan_rows(src_rows, retier, _pairs(args.extra_per_group, int), args.seed, held_out(), reference_count)
     _write_plan(Path(args.output_dir), specs)
 
 
-def _write_plan(out: Path, specs: list[dict[str, Any]]) -> None:
+def _write_plan(out: Path, specs: list[Row]) -> None:
     out.mkdir(parents=True, exist_ok=True)
     (out / "plan.json").write_text(json.dumps(specs))
     summary: dict[str, int] = defaultdict(int)
@@ -573,13 +542,11 @@ def run_encode(args: argparse.Namespace) -> None:
     if args.retry_skipped:
         if not skipped.exists():
             return
-        retry = {(e["id"], e["resolution"]) for e in map(json.loads, skipped.read_text().splitlines())}
+        retry = set(load_source_rows(skipped))
         specs = [s for s in specs if (s["id"], s["resolution"]) in retry]
         skipped.rename(skipped.with_suffix(".retried"))
     manifest = out / f"MANIFEST-shard{args.shard:02d}.jsonl"
-    done = set()
-    if manifest.exists():
-        done = {(e["id"], e["resolution"]) for e in map(json.loads, manifest.read_text().splitlines())}
+    done = set(load_source_rows(manifest)) if manifest.exists() else set()
     for index, row_spec in enumerate(specs):
         if (row_spec["id"], row_spec["resolution"]) in done:
             continue
@@ -614,9 +581,8 @@ def run_encode(args: argparse.Namespace) -> None:
 def run_finalize(args: argparse.Namespace) -> None:
     """Merge the shard manifests; with ``--eval-manifest``, also write the held-out manifest with retiered rows."""
     out = Path(args.output_dir)
-    lines = []
-    for path in sorted(out.glob("MANIFEST-shard*.jsonl")):
-        lines += [line for line in path.read_text().splitlines() if line.strip()]
+    lines = [line for path in sorted(out.glob("MANIFEST-shard*.jsonl")) for line in path.read_text().splitlines()
+             if line.strip()]
     (out / "MANIFEST.jsonl").write_text("\n".join(lines) + "\n")
     skipped = sum(len(p.read_text().splitlines()) for p in out.glob("skipped-shard*.jsonl"))
     print(f"MANIFEST.jsonl: {len(lines)} rows ({skipped} skipped)")

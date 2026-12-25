@@ -14,6 +14,7 @@ logger = init_logger(__name__)
 
 
 class EncodingStage(PipelineStage):
+
     def __init__(self, vae: ParallelTiledVAE) -> None:
         self.vae: ParallelTiledVAE = vae
 

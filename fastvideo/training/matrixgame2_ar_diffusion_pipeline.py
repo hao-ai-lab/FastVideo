@@ -1,70 +1,57 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from copy import deepcopy
-from typing import Any, cast
+from typing import cast
 
 import torch
 import torch.nn.functional as F
 
-from fastvideo.api.sampling_param import SamplingParam
-from fastvideo.dataset.dataloader.schema import pyarrow_schema_matrixgame2
 from fastvideo.distributed import get_local_torch_device
 from fastvideo.fastvideo_args import FastVideoArgs, TrainingArgs
 from fastvideo.forward_context import set_forward_context
 from fastvideo.logger import init_logger
-from fastvideo.models.schedulers.scheduling_self_forcing_flow_match import (
-    SelfForcingFlowMatchScheduler, )
-from fastvideo.pipelines.basic.matrixgame2.matrixgame2_causal_dmd_pipeline import (
-    MatrixGame2CausalDMDPipeline, )
-from fastvideo.pipelines.pipeline_batch_info import ForwardBatch, TrainingBatch
-from fastvideo.training.training_pipeline import TrainingPipeline
-from fastvideo.training.training_utils import (
-    clip_grad_norm_while_handling_failing_dtensor_cases, )
-from fastvideo.utils import shallow_asdict
+from fastvideo.models.schedulers.scheduling_self_forcing_flow_match import SelfForcingFlowMatchScheduler
+from fastvideo.pipelines.basic.matrixgame2.matrixgame2_causal_dmd_pipeline import MatrixGame2CausalDMDPipeline
+from fastvideo.pipelines.pipeline_batch_info import TrainingBatch
+from fastvideo.training.matrixgame2_training_pipeline import MatrixGame2TrainingPipeline, first_frame_mask
+from fastvideo.training.training_utils import clip_grad_norm_while_handling_failing_dtensor_cases
 
 logger = init_logger(__name__)
 
 
-class MatrixGame2ARDiffusionPipeline(TrainingPipeline):
+def _make_scheduler(shift: float, training: bool) -> SelfForcingFlowMatchScheduler:
+    scheduler = SelfForcingFlowMatchScheduler(shift=shift, sigma_min=0.0, extra_one_step=True)
+    scheduler.set_timesteps(num_inference_steps=1000, training=training)
+    return scheduler
+
+
+class MatrixGame2ARDiffusionPipeline(MatrixGame2TrainingPipeline):
 
     _required_config_modules = ["scheduler", "transformer", "vae"]
 
     def initialize_pipeline(self, fastvideo_args: FastVideoArgs):
-        scheduler = SelfForcingFlowMatchScheduler(
-            shift=fastvideo_args.pipeline_config.flow_shift,
-            sigma_min=0.0,
-            extra_one_step=True,
-        )
-        scheduler.set_timesteps(num_inference_steps=1000, training=True)
-        self.modules["scheduler"] = scheduler
+        self.modules["scheduler"] = _make_scheduler(fastvideo_args.pipeline_config.flow_shift, training=True)
 
     def _log_training_info(self) -> None:
+        # TrainingPipeline.train() replaces noise_scheduler just before this call.
         self.noise_scheduler = self.modules["scheduler"]
         super()._log_training_info()
-
-    def set_schemas(self):
-        self.train_dataset_schema = pyarrow_schema_matrixgame2
 
     def _get_temporal_compression_ratio(self) -> int:
         assert self.training_args is not None
         return int(self.training_args.pipeline_config.vae_config.arch_config.temporal_compression_ratio)
 
     def _resolve_num_frame_per_block(self, training_args: TrainingArgs) -> int:
-        transformer_num_frame_per_block = getattr(self.transformer, "num_frame_per_block", None)
-        requested_num_frame_per_block = getattr(training_args, "num_frame_per_block", None)
+        from_transformer = getattr(self.transformer, "num_frame_per_block", None)
+        from_args = getattr(training_args, "num_frame_per_block", None)
 
-        if (transformer_num_frame_per_block is not None and requested_num_frame_per_block is not None
-                and transformer_num_frame_per_block != requested_num_frame_per_block):
-            raise ValueError("num_frame_per_block mismatch between loaded transformer and "
-                             "training args: "
-                             f"transformer={transformer_num_frame_per_block}, "
-                             f"training_args={requested_num_frame_per_block}")
+        if from_transformer is not None and from_args is not None and from_transformer != from_args:
+            raise ValueError("num_frame_per_block mismatch between loaded transformer and training args: "
+                             f"transformer={from_transformer}, training_args={from_args}")
 
-        if transformer_num_frame_per_block is not None:
-            return int(transformer_num_frame_per_block)
-        if requested_num_frame_per_block is not None:
-            return int(requested_num_frame_per_block)
-        return 3
+        if from_transformer is not None:
+            return int(from_transformer)
+        return int(from_args) if from_args is not None else 3
 
     def initialize_training_pipeline(self, training_args: TrainingArgs):
         super().initialize_training_pipeline(training_args)
@@ -76,48 +63,32 @@ class MatrixGame2ARDiffusionPipeline(TrainingPipeline):
 
         logger.info(
             "Matrix-Game 2.0 AR diffusion pipeline initialized with "
-            "num_frame_per_block=%d, diffusion_forcing_shift=%.1f",
-            self.num_frame_per_block,
-            training_args.pipeline_config.flow_shift,
-        )
+            "num_frame_per_block=%d, diffusion_forcing_shift=%.1f", self.num_frame_per_block,
+            training_args.pipeline_config.flow_shift)
 
     def initialize_validation_pipeline(self, training_args: TrainingArgs):
         logger.info("Initializing Matrix-Game 2.0 AR validation pipeline...")
         args_copy = deepcopy(training_args)
         args_copy.inference_mode = True
 
-        validation_scheduler = SelfForcingFlowMatchScheduler(
-            shift=args_copy.pipeline_config.flow_shift,
-            sigma_min=0.0,
-            extra_one_step=True,
-        )
-        validation_scheduler.set_timesteps(num_inference_steps=1000, training=False)
-
         num_val_steps = int(training_args.validation_sampling_steps.split(",")[0])
-        step_size = 1000 // num_val_steps
-        args_copy.pipeline_config.dmd_denoising_steps = list(range(1000, 0, -step_size))
-        args_copy.pipeline_config.warp_denoising_step = True
-        training_args.pipeline_config.dmd_denoising_steps = (args_copy.pipeline_config.dmd_denoising_steps)
-        training_args.pipeline_config.warp_denoising_step = True
+        dmd_denoising_steps = list(range(1000, 0, -(1000 // num_val_steps)))
+        for pipeline_config in (args_copy.pipeline_config, training_args.pipeline_config):
+            pipeline_config.dmd_denoising_steps = dmd_denoising_steps
+            pipeline_config.warp_denoising_step = True
 
-        logger.info(
-            "Validation: %d-step Matrix-Game 2.0 causal denoising, "
-            "dmd_denoising_steps has %d entries",
-            num_val_steps,
-            len(args_copy.pipeline_config.dmd_denoising_steps),
-        )
+        logger.info("Validation: %d-step Matrix-Game 2.0 causal denoising, dmd_denoising_steps has %d entries",
+                    num_val_steps, len(dmd_denoising_steps))
 
         loaded_modules = {
             "transformer": self.get_module("transformer"),
             "vae": self.get_module("vae"),
-            "scheduler": validation_scheduler,
+            "scheduler": _make_scheduler(args_copy.pipeline_config.flow_shift, training=False),
         }
-        image_encoder = self.get_module("image_encoder")
-        image_processor = self.get_module("image_processor")
-        if image_encoder is not None:
-            loaded_modules["image_encoder"] = image_encoder
-        if image_processor is not None:
-            loaded_modules["image_processor"] = image_processor
+        for name in ("image_encoder", "image_processor"):
+            module = self.get_module(name)
+            if module is not None:
+                loaded_modules[name] = module
 
         self.validation_pipeline = MatrixGame2CausalDMDPipeline.from_pretrained(
             training_args.model_path,
@@ -131,79 +102,33 @@ class MatrixGame2ARDiffusionPipeline(TrainingPipeline):
             dit_cpu_offload=True,
         )
 
-    def _get_timestep(
-        self,
-        batch_size: int,
-        num_frame: int,
-        num_frame_per_block: int,
-    ) -> torch.Tensor:
+    def _get_timestep(self, batch_size: int, num_frame: int, num_frame_per_block: int) -> torch.Tensor:
         """Sample one schedule index per chunk and broadcast to frames.
 
         Returns the shifted timestep, shape [B, num_frame].
         """
         device = get_local_torch_device()
-        num_schedule_steps = len(self.noise_scheduler.timesteps)
         chunk_size = int(num_frame_per_block)
         if chunk_size <= 0:
             raise ValueError(f"num_frame_per_block must be > 0, got {chunk_size}")
         num_chunks = (num_frame + chunk_size - 1) // chunk_size
-        chunk_indices = torch.randint(
-            0,
-            num_schedule_steps,
-            (batch_size, num_chunks),
-            device=device,
-            dtype=torch.long,
-        )
+        chunk_indices = torch.randint(0,
+                                      len(self.noise_scheduler.timesteps), (batch_size, num_chunks),
+                                      device=device,
+                                      dtype=torch.long)
         indices = chunk_indices.repeat_interleave(chunk_size, dim=1)[:, :num_frame]
-        schedule_t = self.noise_scheduler.timesteps.to(device)
-        return schedule_t[indices]
+        return self.noise_scheduler.timesteps.to(device)[indices]
 
     def _get_next_batch(self, training_batch: TrainingBatch) -> TrainingBatch:
-        batch = next(self.train_loader_iter, None)  # type: ignore
-        if batch is None:
-            self.current_epoch += 1
-            logger.info("Starting epoch %s", self.current_epoch)
-            self.train_loader_iter = iter(self.train_dataloader)
-            batch = next(self.train_loader_iter)
+        training_batch = super()._get_next_batch(training_batch)
 
-        latents = batch["vae_latent"]
-        latents = latents[:, :, :self.training_args.num_latent_t]
-        clip_features = batch["clip_feature"]
-        image_latents = batch["first_frame_latent"]
-        image_latents = image_latents[:, :, :self.training_args.num_latent_t]
-        pil_image = batch["pil_image"]
-        infos = batch["info_list"]
-
-        training_batch.latents = latents.to(get_local_torch_device(), dtype=torch.bfloat16)
-        training_batch.encoder_hidden_states = None
-        training_batch.encoder_attention_mask = None
-        training_batch.preprocessed_image = pil_image.to(get_local_torch_device())
-        training_batch.image_embeds = clip_features.to(get_local_torch_device())
-        training_batch.image_latents = image_latents.to(get_local_torch_device())
-        training_batch.infos = infos
-
-        if "mouse_cond" in batch and batch["mouse_cond"].numel() > 0:
-            training_batch.mouse_cond = batch["mouse_cond"].to(get_local_torch_device(), dtype=torch.bfloat16)
-        else:
-            training_batch.mouse_cond = None
-
-        if "keyboard_cond" in batch and batch["keyboard_cond"].numel() > 0:
-            training_batch.keyboard_cond = batch["keyboard_cond"].to(get_local_torch_device(), dtype=torch.bfloat16)
-        else:
-            training_batch.keyboard_cond = None
-
-        temporal_compression_ratio = self._get_temporal_compression_ratio()
-        expected_num_frames = (self.training_args.num_latent_t - 1) * temporal_compression_ratio + 1
-        if training_batch.keyboard_cond is not None:
-            assert training_batch.keyboard_cond.shape[1] >= expected_num_frames, (
-                f"keyboard_cond has {training_batch.keyboard_cond.shape[1]} "
-                f"frames but need at least {expected_num_frames}")
-            training_batch.keyboard_cond = training_batch.keyboard_cond[:, :expected_num_frames]
-        if training_batch.mouse_cond is not None:
-            assert training_batch.mouse_cond.shape[1] >= expected_num_frames, (
-                f"mouse_cond has {training_batch.mouse_cond.shape[1]} frames "
-                f"but need at least {expected_num_frames}")
-            training_batch.mouse_cond = training_batch.mouse_cond[:, :expected_num_frames]
+        expected_num_frames = (self.training_args.num_latent_t - 1) * self._get_temporal_compression_ratio() + 1
+        for key in ("keyboard_cond", "mouse_cond"):
+            cond = getattr(training_batch, key)
+            if cond is not None:
+                assert cond.shape[1] >= expected_num_frames, (
+                    f"{key} has {cond.shape[1]} frames but need at least {expected_num_frames}")
+                setattr(training_batch, key, cond[:, :expected_num_frames])
 
         return training_batch
 
@@ -212,71 +137,29 @@ class MatrixGame2ARDiffusionPipeline(TrainingPipeline):
         assert self.training_args is not None
         latents = training_batch.latents
         assert latents is not None
-        batch_size = latents.shape[0]
-        num_latent_t = latents.shape[2]
-
+        batch_size, _, num_latent_t = latents.shape[:3]
         latents_btchw = latents.permute(0, 2, 1, 3, 4)
 
-        timesteps = self._get_timestep(
-            batch_size=batch_size,
-            num_frame=num_latent_t,
-            num_frame_per_block=self.num_frame_per_block,
-        )
-
-        noise_generator = getattr(self, "noise_gen_cuda", None)
-        noise = torch.randn(
-            latents_btchw.shape,
-            generator=noise_generator,
-            device=latents_btchw.device,
-            dtype=latents_btchw.dtype,
-        )
-        if (self.training_args.sp_size > 1 and self.sp_group is not None and hasattr(self.sp_group, "broadcast")):
+        timesteps = self._get_timestep(batch_size=batch_size,
+                                       num_frame=num_latent_t,
+                                       num_frame_per_block=self.num_frame_per_block)
+        noise = torch.randn(latents_btchw.shape,
+                            generator=getattr(self, "noise_gen_cuda", None),
+                            device=latents_btchw.device,
+                            dtype=latents_btchw.dtype)
+        if self.training_args.sp_size > 1 and self.sp_group is not None and hasattr(self.sp_group, "broadcast"):
             self.sp_group.broadcast(timesteps, src=0)
             self.sp_group.broadcast(noise, src=0)
 
-        noisy_latents = self.noise_scheduler.add_noise(
-            latents_btchw.flatten(0, 1),
-            noise.flatten(0, 1),
-            timesteps.flatten(0, 1),
-        ).unflatten(0, (batch_size, num_latent_t))
-
-        noisy_model_input = noisy_latents.permute(0, 2, 1, 3, 4)
+        flat_inputs = (latents_btchw.flatten(0, 1), noise.flatten(0, 1), timesteps.flatten(0, 1))
+        noisy_latents = self.noise_scheduler.add_noise(*flat_inputs).unflatten(0, (batch_size, num_latent_t))
+        training_target = self.noise_scheduler.training_target(*flat_inputs).unflatten(0, (batch_size, num_latent_t))
 
         assert isinstance(training_batch.image_latents, torch.Tensor)
         image_latents = training_batch.image_latents.to(get_local_torch_device(), dtype=torch.bfloat16)
+        mask = first_frame_mask(image_latents, num_latent_t, self._get_temporal_compression_ratio())
 
-        temporal_compression_ratio = self._get_temporal_compression_ratio()
-        num_frames = (num_latent_t - 1) * temporal_compression_ratio + 1
-        _, _, _, latent_height, latent_width = image_latents.shape
-        mask_lat_size = torch.ones(batch_size, 1, num_frames, latent_height, latent_width)
-        mask_lat_size[:, :, 1:] = 0
-
-        first_frame_mask = mask_lat_size[:, :, :1]
-        first_frame_mask = torch.repeat_interleave(
-            first_frame_mask,
-            dim=2,
-            repeats=temporal_compression_ratio,
-        )
-        mask_lat_size = torch.cat([first_frame_mask, mask_lat_size[:, :, 1:]], dim=2)
-        mask_lat_size = mask_lat_size.view(
-            batch_size,
-            -1,
-            temporal_compression_ratio,
-            latent_height,
-            latent_width,
-        )
-        mask_lat_size = mask_lat_size.transpose(1, 2)
-        mask_lat_size = mask_lat_size.to(image_latents.device, dtype=torch.bfloat16)
-
-        noisy_model_input = torch.cat([noisy_model_input, mask_lat_size, image_latents], dim=1)
-
-        training_target = self.noise_scheduler.training_target(
-            latents_btchw.flatten(0, 1),
-            noise.flatten(0, 1),
-            timesteps.flatten(0, 1),
-        ).unflatten(0, (batch_size, num_latent_t))
-
-        training_batch.noisy_model_input = noisy_model_input
+        training_batch.noisy_model_input = torch.cat([noisy_latents.permute(0, 2, 1, 3, 4), mask, image_latents], dim=1)
         training_batch.timesteps = timesteps
         training_batch.noise = noise.permute(0, 2, 1, 3, 4)
         training_batch.raw_latent_shape = latents.shape
@@ -288,7 +171,6 @@ class MatrixGame2ARDiffusionPipeline(TrainingPipeline):
         image_embeds = training_batch.image_embeds
         assert isinstance(image_embeds, torch.Tensor)
         assert torch.isnan(image_embeds).sum() == 0
-        image_embeds = image_embeds.to(get_local_torch_device(), dtype=torch.bfloat16)
 
         timesteps = training_batch.timesteps
         assert isinstance(timesteps, torch.Tensor)
@@ -298,7 +180,7 @@ class MatrixGame2ARDiffusionPipeline(TrainingPipeline):
             "hidden_states": training_batch.noisy_model_input,
             "encoder_hidden_states": None,
             "timestep": timesteps.to(get_local_torch_device()),
-            "encoder_hidden_states_image": image_embeds,
+            "encoder_hidden_states_image": image_embeds.to(get_local_torch_device(), dtype=torch.bfloat16),
             "mouse_cond": training_batch.mouse_cond,
             "keyboard_cond": training_batch.keyboard_cond,
             "num_frame_per_block": self.num_frame_per_block,
@@ -307,37 +189,23 @@ class MatrixGame2ARDiffusionPipeline(TrainingPipeline):
         return training_batch
 
     def _transformer_forward_and_compute_loss(self, training_batch: TrainingBatch) -> TrainingBatch:
-        """
-        Run transformer forward pass and compute diffusion-forcing loss.
-        """
-        input_kwargs = training_batch.input_kwargs
-
-        with set_forward_context(
-                current_timestep=training_batch.timesteps,
-                attn_metadata=None,
-                forward_batch=None,
-        ):
+        """Run transformer forward pass and compute diffusion-forcing loss."""
+        timesteps = training_batch.timesteps
+        with set_forward_context(current_timestep=timesteps, attn_metadata=None, forward_batch=None):
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                model_pred = self.transformer(**input_kwargs)
+                model_pred = self.transformer(**training_batch.input_kwargs)
             model_pred_btchw = model_pred.permute(0, 2, 1, 3, 4)
 
             training_target = training_batch._ar_training_target.to(model_pred_btchw.device,
                                                                     dtype=model_pred_btchw.dtype)
-
-            per_frame_loss = F.mse_loss(
-                model_pred_btchw.float(),
-                training_target.float(),
-                reduction="none",
-            ).mean(dim=(2, 3, 4))
-            timesteps = training_batch.timesteps
+            per_frame_loss = F.mse_loss(model_pred_btchw.float(), training_target.float(),
+                                        reduction="none").mean(dim=(2, 3, 4))
             weight = self.noise_scheduler.training_weight(timesteps.flatten(0, 1)).to(per_frame_loss.dtype).reshape(
                 per_frame_loss.shape)
-            loss = (per_frame_loss * weight).mean()
-            loss = loss / self.training_args.gradient_accumulation_steps
+            loss = (per_frame_loss * weight).mean() / self.training_args.gradient_accumulation_steps
             loss.backward()
 
-        avg_loss = loss.detach().clone()
-        training_batch.total_loss += avg_loss.item()
+        training_batch.total_loss += loss.detach().item()
 
         return training_batch
 
@@ -356,75 +224,21 @@ class MatrixGame2ARDiffusionPipeline(TrainingPipeline):
 
         grad_norm = clip_grad_norm_while_handling_failing_dtensor_cases(
             [p for p in self.transformer.parameters() if p.requires_grad],
-            args.max_grad_norm if args.max_grad_norm is not None else 0.0,
-        )
+            args.max_grad_norm if args.max_grad_norm is not None else 0.0)
 
         self.optimizer.step()
         self.lr_scheduler.step()
 
-        if grad_norm is None:
-            grad_value = 0.0
-        else:
-            try:
-                if isinstance(grad_norm, torch.Tensor):
-                    grad_value = float(grad_norm.detach().float().item())
-                else:
-                    grad_value = float(grad_norm)
-            except Exception:
-                grad_value = 0.0
-        training_batch.grad_norm = grad_value
+        try:
+            if isinstance(grad_norm, torch.Tensor):
+                grad_norm = grad_norm.detach().float().item()
+            # grad_norm is None when clipping was skipped
+            training_batch.grad_norm = 0.0 if grad_norm is None else float(grad_norm)
+        except Exception:
+            training_batch.grad_norm = 0.0
         assert training_batch.latents is not None
         training_batch.raw_latent_shape = training_batch.latents.shape
         return training_batch
-
-    def _prepare_validation_batch(
-        self,
-        sampling_param: SamplingParam,
-        training_args: TrainingArgs,
-        validation_batch: dict[str, Any],
-        num_inference_steps: int,
-    ) -> ForwardBatch:
-        sampling_param.prompt = validation_batch["prompt"]
-        sampling_param.height = training_args.num_height
-        sampling_param.width = training_args.num_width
-        sampling_param.image_path = validation_batch.get("image_path") or validation_batch.get("video_path")
-        sampling_param.num_inference_steps = num_inference_steps
-        sampling_param.data_type = "video"
-        assert self.seed is not None
-        sampling_param.seed = self.seed
-
-        latents_size = [
-            (sampling_param.num_frames - 1) // 4 + 1,
-            sampling_param.height // 8,
-            sampling_param.width // 8,
-        ]
-        n_tokens = latents_size[0] * latents_size[1] * latents_size[2]
-        temporal_compression_factor = (training_args.pipeline_config.vae_config.arch_config.temporal_compression_ratio)
-        num_frames = (training_args.num_latent_t - 1) * temporal_compression_factor + 1
-        sampling_param.num_frames = num_frames
-        batch = ForwardBatch(
-            **shallow_asdict(sampling_param),
-            generator=torch.Generator(device="cpu").manual_seed(self.seed),
-            n_tokens=n_tokens,
-            eta=0.0,
-            VSA_sparsity=training_args.VSA_sparsity,
-        )
-        if "image" in validation_batch and validation_batch["image"] is not None:
-            batch.pil_image = validation_batch["image"]
-
-        if ("keyboard_cond" in validation_batch and validation_batch["keyboard_cond"] is not None):
-            keyboard_cond = validation_batch["keyboard_cond"]
-            keyboard_cond = torch.tensor(keyboard_cond, dtype=torch.bfloat16)
-            keyboard_cond = keyboard_cond.unsqueeze(0)
-            batch.keyboard_cond = keyboard_cond
-
-        if ("mouse_cond" in validation_batch and validation_batch["mouse_cond"] is not None):
-            mouse_cond = validation_batch["mouse_cond"]
-            mouse_cond = torch.tensor(mouse_cond, dtype=torch.bfloat16)
-            mouse_cond = mouse_cond.unsqueeze(0)
-            batch.mouse_cond = mouse_cond
-
-        return batch
 
 
 if __name__ == "__main__":

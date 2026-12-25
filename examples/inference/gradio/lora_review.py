@@ -27,145 +27,157 @@ from pathlib import Path
 
 import gradio as gr
 
-BASELINE_ARM = "base"
+FLOOR_ARM = "base"
 
 
-def _group_arms(arms: list[str]) -> tuple[list[tuple[str, str, str]], list[str]]:
-    ordered = sorted(arms)
-    paired: list[tuple[str, str, str]] = []
-    consumed: set[str] = {BASELINE_ARM}
-    for name in ordered:
-        if not name.endswith("-true"):
+def discover_pairs(arms: list[str]) -> tuple[list[tuple[str, str, str]], list[str]]:
+    """Split the arms present into checkpoint/adapter pairs and everything else.
+
+    Pairs are found by name -- ``<x>-true`` next to ``<x>-lora-<rank>`` -- rather than
+    listed, so adding an arm to the render directory is enough to get it on the page.
+    Arms that pair with nothing (a third-party adapter with no checkpoint to compare
+    against) still get shown, on their own row, instead of being silently dropped.
+    """
+    pairs, used = [], set()
+    for arm in sorted(arms):
+        if not arm.endswith("-true"):
             continue
-        stem = name.removesuffix("-true")
-        adapter = next((cand for cand in ordered if cand.startswith(f"{stem}-lora")), None)
-        if adapter is None:
+        stem = arm[:-len("-true")]
+        partner = next((a for a in arms if a.startswith(f"{stem}-lora")), None)
+        if partner is None:
             continue
-        paired.append((stem, name, adapter))
-        consumed.update((name, adapter))
-    unpaired = [a for a in ordered if a not in consumed]
-    return paired, unpaired
+        pairs.append((stem, arm, partner))
+        used.update({arm, partner})
+    standalone = [a for a in sorted(arms) if a not in used and a != FLOOR_ARM]
+    return pairs, standalone
 
 
-def _video_meta(mp4: Path) -> str:
-    size_mib = mp4.stat().st_size / float(1 << 20)
-    cmd = [
-        "ffprobe", "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=width,height,nb_read_packets,duration",
-        "-count_packets", "-of", "json", str(mp4),
-    ]
+def probe(path: Path) -> str:
+    """`WxH · Nf · Ds · MiB`, so a truncated or mis-sized render is visible as text."""
     try:
-        raw = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
-        stream = json.loads(raw)["streams"][0]
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+             "stream=width,height,nb_read_packets,duration", "-count_packets", "-of", "json",
+             str(path)],
+            capture_output=True, text=True, check=True).stdout
+        stream = json.loads(out)["streams"][0]
         frames = stream.get("nb_read_packets", "?")
-        secs = float(stream.get("duration") or 0.0)
-        return f"{stream['width']}x{stream['height']} · {frames}f · {secs:.1f}s · {size_mib:.1f} MiB"
-    except (subprocess.CalledProcessError, KeyError, IndexError, json.JSONDecodeError, ValueError):
-        return f"{size_mib:.1f} MiB"
+        duration = float(stream.get("duration", 0) or 0)
+        return (f"{stream['width']}x{stream['height']} · {frames}f · {duration:.1f}s · "
+                f"{path.stat().st_size / 2**20:.1f} MiB")
+    except (subprocess.CalledProcessError, KeyError, IndexError, json.JSONDecodeError):
+        return f"{path.stat().st_size / 2**20:.1f} MiB"
 
 
-class ReviewIndex:
-    def __init__(self, root: Path, prompts_path: Path | None) -> None:
-        self.root = root
-        self.arms = sorted(p.name for p in root.iterdir() if p.is_dir())
+class Runs:
+    """Which prompts rendered, and where each arm's clip for them lives."""
+
+    def __init__(self, runs_dir: Path, prompts_file: Path | None) -> None:
+        self.root = runs_dir
+        self.arms = sorted(d.name for d in runs_dir.iterdir() if d.is_dir())
         self.prompts: dict[str, str] = {}
-        if prompts_path and prompts_path.exists():
-            for idx, raw in enumerate(prompts_path.read_text(encoding="utf-8").splitlines()):
-                if raw.strip():
-                    self.prompts[f"{idx:03d}"] = json.loads(raw).get("prompt", "")
+        if prompts_file and prompts_file.exists():
+            with prompts_file.open() as handle:
+                for index, line in enumerate(handle):
+                    line = line.strip()
+                    if line:
+                        self.prompts[f"{index:03d}"] = json.loads(line).get("prompt", "")
 
         self.clips: dict[str, dict[str, Path]] = {}
         for arm in self.arms:
-            for clip in sorted((root / arm).glob("*.mp4")):
-                case_idx = clip.stem.split("_", 1)[0]
-                self.clips.setdefault(case_idx, {})[arm] = clip
+            for mp4 in sorted((runs_dir / arm).glob("*.mp4")):
+                self.clips.setdefault(mp4.stem.split("_")[0], {})[arm] = mp4
         if not self.clips:
-            raise SystemExit(f"no clips under {root}")
+            raise SystemExit(f"no clips under {runs_dir}")
 
-        self.labels: dict[str, str] = {}
-        for idx in self.clips:
-            snippet = " ".join(self.prompts.get(idx, "").split())[:90]
-            self.labels[idx] = f"[{idx}] {snippet}..." if snippet else f"[{idx}]"
-        self.label_to_idx = {lbl: idx for idx, lbl in self.labels.items()}
+    def label(self, index: str) -> str:
+        head = " ".join(self.prompts.get(index, "").split())[:90]
+        return f"[{index}] {head}..." if head else f"[{index}]"
+
+    def by_label(self, label: str) -> str:
+        return next(i for i in self.clips if self.label(i) == label)
 
 
-def _build_app(index: ReviewIndex, video_h: int) -> gr.Blocks:
+def build(runs: Runs, height: int) -> gr.Blocks:
+
     @lru_cache(maxsize=512)
-    def _meta(path_str: str) -> str:
-        return _video_meta(Path(path_str))
+    def cached_probe(path: str) -> str:
+        return probe(Path(path))
 
-    def _slot_update(case_idx: str, arm: str, title: str):
-        clip = index.clips.get(case_idx, {}).get(arm)
-        if clip is None:
-            return gr.update(value=None, label=f"{title} — not rendered")
-        return gr.update(value=str(clip), label=f"{title} — {_meta(str(clip))}")
+    def player_update(index: str, arm: str, prefix: str):
+        mp4 = runs.clips.get(index, {}).get(arm)
+        if mp4 is None:
+            return gr.update(value=None, label=f"{prefix} — not rendered")
+        return gr.update(value=str(mp4), label=f"{prefix} — {cached_probe(str(mp4))}")
 
-    vid_opts = {"height": video_h, "loop": True, "autoplay": False, "interactive": False}
-    choices = list(index.labels.values())
-
-    with gr.Blocks(title="FastH3 adapter review") as app:
+    with gr.Blocks(title="FastH3 adapter review") as demo:
         gr.Markdown(
             "# FastH3 adapter review\n"
             "Each row is one checkpoint: **left** is the real checkpoint, **right** is base "
             "MiniMax-H3 with that checkpoint's rank-64 adapter merged in. Same prompt, same "
-            "seed, same sampler. Differences between the two are the adapter's approximation error.\n\n"
+            "seed, same sampler. Differences between the two are the adapter's approximation "
+            "error.\n\n"
             "The top player is undistilled base MiniMax-H3 at four steps — the floor. Every "
             "row below it should look clearly better than that; an adapter that landed looks "
-            "like its own left-hand player, not like the floor."
-        )
-        picker = gr.Dropdown(choices=choices, value=choices[0], label="Prompt")
-        prompt_view = gr.Textbox(label="Prompt", lines=4, max_lines=6, interactive=False, show_copy_button=True)
+            "like its own left-hand player, not like the floor.")
+
+        prompt_dd = gr.Dropdown(choices=[runs.label(i) for i in runs.clips],
+                                value=runs.label(next(iter(runs.clips))),
+                                label="Prompt")
+        prompt_box = gr.Textbox(label="Prompt", lines=4, max_lines=6, interactive=False, show_copy_button=True)
 
         with gr.Row():
-            floor_vid = gr.Video(label="base MiniMax-H3, 4 steps (floor)", **vid_opts)
+            floor = gr.Video(label="base MiniMax-H3, 4 steps (floor)", height=height, loop=True,
+                             autoplay=False, interactive=False)
 
-        paired, unpaired = _group_arms(index.arms)
-        slots: list[tuple[gr.Video, str, str]] = []
-        for stem, ref_arm, lora_arm in paired:
-            gr.Markdown(f"### {stem}")
+        pairs, standalone = discover_pairs(runs.arms)
+        players: list[tuple[gr.Video, str, str]] = []
+        for row_label, true_arm, lora_arm in pairs:
+            gr.Markdown(f"### {row_label}")
             with gr.Row():
-                v_ref = gr.Video(label=f"{stem} — checkpoint", **vid_opts)
-                v_lora = gr.Video(label=f"{stem} — base + adapter", **vid_opts)
-            slots.extend(((v_ref, ref_arm, "checkpoint"), (v_lora, lora_arm, "base + adapter")))
+                left = gr.Video(label=f"{row_label} — checkpoint", height=height, loop=True,
+                                autoplay=False, interactive=False)
+                right = gr.Video(label=f"{row_label} — base + adapter", height=height, loop=True,
+                                 autoplay=False, interactive=False)
+            players.append((left, true_arm, "checkpoint"))
+            players.append((right, lora_arm, "base + adapter"))
 
-        if unpaired:
+        if standalone:
             gr.Markdown("### Other adapters (no matching checkpoint to compare against)")
             with gr.Row():
-                for arm in unpaired:
-                    slots.append((gr.Video(label=arm, **vid_opts), arm, arm))
+                for arm in standalone:
+                    players.append((gr.Video(label=arm, height=height, loop=True, autoplay=False,
+                                             interactive=False), arm, arm))
 
-        def _refresh(selected: str):
-            cid = index.label_to_idx[selected]
+        def show(label: str):
+            index = runs.by_label(label)
             return [
-                _slot_update(cid, BASELINE_ARM, "base, 4 steps"),
-                gr.update(value=index.prompts.get(cid, "")),
-                *[_slot_update(cid, arm, prefix) for _, arm, prefix in slots],
+                player_update(index, FLOOR_ARM, "base, 4 steps"),
+                gr.update(value=runs.prompts.get(index, "")),
+                *[player_update(index, arm, prefix) for _, arm, prefix in players],
             ]
 
-        targets = [floor_vid, prompt_view, *[widget for widget, _, _ in slots]]
-        gr.on(triggers=[picker.change, app.load], fn=_refresh, inputs=picker, outputs=targets)
+        outputs = [floor, prompt_box, *[p for p, _, _ in players]]
+        gr.on(triggers=[prompt_dd.change, demo.load], fn=show, inputs=prompt_dd, outputs=outputs)
 
-    return app
+    return demo
 
 
 def main() -> None:
-    cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    cli.add_argument("--runs", default="/mnt/lustre/vlm-s4duan/arena_arms/lora_review")
-    cli.add_argument("--prompts-file", default="/mnt/lustre/vlm-s4duan/FastVideo/prompts.jsonl")
-    cli.add_argument("--host", default="0.0.0.0")
-    cli.add_argument("--port", type=int, default=7865)
-    cli.add_argument("--share", action="store_true")
-    cli.add_argument("--video-height", type=int, default=420)
-    opts = cli.parse_args()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--runs", default="/mnt/lustre/vlm-s4duan/arena_arms/lora_review")
+    parser.add_argument("--prompts-file", default="/mnt/lustre/vlm-s4duan/FastVideo/prompts.jsonl")
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=7865)
+    parser.add_argument("--share", action="store_true")
+    parser.add_argument("--video-height", type=int, default=420)
+    args = parser.parse_args()
 
-    idx = ReviewIndex(Path(opts.runs).resolve(), Path(opts.prompts_file))
-    print(f"arms: {idx.arms}\nprompts with output: {sorted(idx.clips)}")
-    _build_app(idx, opts.video_height).launch(
-        server_name=opts.host,
-        server_port=opts.port,
-        share=opts.share,
-        allowed_paths=[str(idx.root)],
-    )
+    runs = Runs(Path(args.runs).resolve(), Path(args.prompts_file))
+    print(f"arms: {runs.arms}")
+    print(f"prompts with output: {sorted(runs.clips)}")
+    build(runs, args.video_height).launch(server_name=args.host, server_port=args.port,
+                                          share=args.share, allowed_paths=[str(runs.root)])
 
 
 if __name__ == "__main__":

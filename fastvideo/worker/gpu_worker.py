@@ -57,6 +57,7 @@ def _log_pipeline_memory(pipeline: Any) -> None:
 
 
 class Worker:
+
     def __init__(self, fastvideo_args: FastVideoArgs, local_rank: int, rank: int, distributed_init_method: str):
         self.fastvideo_args = fastvideo_args
         self.local_rank = local_rank
@@ -92,19 +93,15 @@ class Worker:
         dev_idx = self.device.index if self.device.index is not None else 0
         self.fastvideo_args.finalize_device_offload_policy(dev_idx)
 
-        dist_timeout = (
-            timedelta(seconds=self.fastvideo_args.dist_timeout)
-            if self.fastvideo_args.dist_timeout is not None
-            else None
-        )
+        dist_timeout = (timedelta(
+            seconds=self.fastvideo_args.dist_timeout) if self.fastvideo_args.dist_timeout is not None else None)
         sp_size = self.fastvideo_args.sp_size
         group_kwargs: dict[str, Any] = {}
         if getattr(self.fastvideo_args, "h3_encoder_split", False):
             from fastvideo.pipelines.basic.minimax_h3.encoder_split import h3_prepare_split_worker_parallelism
 
-            sp_size, sp_ranks, dp_ranks = h3_prepare_split_worker_parallelism(
-                self.fastvideo_args, self.rank, int(os.environ["WORLD_SIZE"])
-            )
+            sp_size, sp_ranks, dp_ranks = h3_prepare_split_worker_parallelism(self.fastvideo_args, self.rank,
+                                                                              int(os.environ["WORLD_SIZE"]))
             group_kwargs = {"sp_group_ranks": sp_ranks, "dp_group_ranks": dp_ranks}
 
         maybe_init_distributed_environment_and_model_parallel(
@@ -130,15 +127,9 @@ class Worker:
             forward_batch.return_continuation_state = False
 
         output_batch = self.pipeline.forward(forward_batch, self.fastvideo_args)
-        needs_output = (
-            forward_batch.return_frames
-            or forward_batch.return_samples
-            or (
-                forward_batch.save_video
-                and fastvideo_args.output_type != "latent"
-                and not output_batch.extra.get("audio_only")
-            )
-        )
+        needs_output = (forward_batch.return_frames or forward_batch.return_samples
+                        or (forward_batch.save_video and fastvideo_args.output_type != "latent"
+                            and not output_batch.extra.get("audio_only")))
         if output_batch.output is not None and not needs_output:
             output_batch.output = torch.empty(0, device="cpu")
 

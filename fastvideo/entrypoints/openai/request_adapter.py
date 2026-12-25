@@ -6,10 +6,19 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlparse
 
-from fastvideo.entrypoints.openai.lora import LoraRequestError, LoraRuntime, LoraSelection
+from fastvideo.entrypoints.openai.lora import (
+    _NAME_KEYS,
+    _PATH_KEYS,
+    _SCALE_KEYS,
+    LoraRequestError,
+    LoraRuntime,
+    LoraSelection,
+    _first,
+)
 from fastvideo.entrypoints.openai.media_policy import (
     MediaPolicy,
     MediaPolicyError,
@@ -69,6 +78,18 @@ _DATA_URL_SUFFIXES = {
     "audio/x-wav": ".wav",
     "audio/x-flac": ".flac",
 }
+# Sampling fields copied unchanged when the request sets them.
+DIRECT_FIELDS = ("seed", "num_inference_steps", "guidance_scale", "guidance_scale_2", "true_cfg_scale",
+                 "negative_prompt", "enable_teacache", "max_sequence_length", "boundary_ratio", "audio_start_in_s",
+                 "audio_end_in_s")
+
+
+def explicit_video_field(request: VideoGenerationRequest, name: str) -> Any:
+    """A field the caller set, at the top level or else in ``video_params``; ``None`` when neither has a value."""
+    if name in request.model_fields_set and getattr(request, name) is not None:
+        return getattr(request, name)
+    nested = request.video_params if "video_params" in request.model_fields_set else None
+    return getattr(nested, name) if nested is not None and name in nested.model_fields_set else None
 
 
 def _as_list(value: Any | list[Any] | None) -> list[Any]:
@@ -86,12 +107,9 @@ def _image_sources(request: VideoGenerationRequest) -> list[str]:
     legacy_sources = [source for source in (request.input_reference, request.reference_url) if source]
     if len(legacy_sources) > 1:
         raise RequestAdaptationError("Provide only one of input_reference or reference_url.")
-    legacy = legacy_sources[0] if legacy_sources else None
-    if legacy is not None:
-        if sources:
-            raise RequestAdaptationError("Provide only one of input_reference/reference_url or image_reference.")
-        sources.append(legacy)
-    return sources
+    if legacy_sources and sources:
+        raise RequestAdaptationError("Provide only one of input_reference/reference_url or image_reference.")
+    return sources + legacy_sources
 
 
 def discard_materialized_media(paths: list[str]) -> None:
@@ -99,18 +117,19 @@ def discard_materialized_media(paths: list[str]) -> None:
         discard(path)
 
 
-async def _download_media(source: str,
-                          target: str,
-                          *,
-                          max_bytes: int | None = None,
-                          policy: MediaPolicy | None = None) -> None:
+def _is_http(source: str) -> bool:
+    # Only the scheme is lower-cased: copying a whole data: URL would double its memory.
+    return source[:8].lower().startswith(("http://", "https://"))
+
+
+async def _fetch(source: str, target: str, label: str, max_bytes: int, policy: MediaPolicy) -> str:
     try:
-        await fetch_media(source,
-                          target,
-                          max_bytes=get_media_reference_max_bytes() if max_bytes is None else max_bytes,
-                          policy=get_media_policy() if policy is None else policy)
+        await fetch_media(source, target, max_bytes=max_bytes, policy=policy)
     except MediaPolicyError as error:
         raise RequestAdaptationError(str(error)) from error
+    except Exception as error:
+        raise RequestAdaptationError(f"Unable to fetch {label}: {error}") from error
+    return target
 
 
 def _local_media(source: str, policy: MediaPolicy) -> str:
@@ -120,127 +139,74 @@ def _local_media(source: str, policy: MediaPolicy) -> str:
         raise RequestAdaptationError(str(error)) from error
 
 
-async def _decode_data_media(source: str, target_base: str, kind: str, *, max_bytes: int | None) -> str:
+def _data_media_type(source: str) -> str:
     try:
-        media_type = data_url_media_type(source)
-        if media_type.partition("/")[0] != kind:
-            raise MediaPolicyError(f"{kind.capitalize()} references need a data:{kind}/... URL, got media type "
-                                   f"{media_type or 'none'!r}.")
-        subtype_suffix = f".{media_type.partition('/')[2]}"
-        suffix = _DATA_URL_SUFFIXES.get(media_type, subtype_suffix)
-        target = f"{target_base}{suffix if suffix in _MEDIA_SUFFIXES[kind] else _DEFAULT_SUFFIXES[kind]}"
-        decoding = asyncio.ensure_future(
-            asyncio.to_thread(decode_data_url,
-                              source,
-                              target,
-                              max_bytes=get_media_reference_max_bytes() if max_bytes is None else max_bytes))
-        try:
-            await asyncio.shield(decoding)
-        except asyncio.CancelledError:
-            # The decoding thread cannot be interrupted; remove its file once it has finished writing.
-            def remove(done: asyncio.Future) -> None:
-                if not done.cancelled():
-                    done.exception()  # mark it retrieved; the request is already gone
-                discard(target)
+        return data_url_media_type(source)
+    except MediaPolicyError as error:
+        raise RequestAdaptationError(str(error)) from error
 
-            decoding.add_done_callback(remove)
-            raise
+
+async def _decode_data_url(source: str, target: str, max_bytes: int) -> str:
+    decoding = asyncio.ensure_future(asyncio.to_thread(decode_data_url, source, target, max_bytes=max_bytes))
+    try:
+        await asyncio.shield(decoding)
+    except asyncio.CancelledError:
+        # The decoding thread cannot be interrupted; remove its file once it has finished writing.
+        def remove(done: asyncio.Future) -> None:
+            if not done.cancelled():
+                done.exception()  # mark it retrieved; the request is already gone
+            discard(target)
+
+        decoding.add_done_callback(remove)
+        raise
     except MediaPolicyError as error:
         raise RequestAdaptationError(str(error)) from error
     return target
 
 
-async def _materialize_media(source: str,
-                             target_base: str,
-                             kind: str,
-                             *,
-                             max_bytes: int | None = None,
-                             policy: MediaPolicy | None = None) -> tuple[str, bool]:
+async def _materialize_media(source: str, target_base: str, kind: str, *, max_bytes: int,
+                             policy: MediaPolicy) -> tuple[str, bool]:
     """Return a local file for a video or audio reference and whether this request created it."""
-    policy = get_media_policy() if policy is None else policy
     source = source.strip()
     if not source:
         raise RequestAdaptationError(f"{kind.capitalize()} references must not be empty.")
-    # Only the scheme is lower-cased: copying a whole data: URL would double its memory.
-    if source[:8].lower().startswith(("http://", "https://")):
+    if _is_http(source):
         suffix = os.path.splitext(urlparse(source).path)[1].lower()
-        if suffix not in _MEDIA_SUFFIXES[kind]:
-            suffix = _DEFAULT_SUFFIXES[kind]
-        target = f"{target_base}{suffix}"
-        try:
-            await _download_media(source, target, max_bytes=max_bytes, policy=policy)
-        except RequestAdaptationError:
-            raise
-        except Exception as error:
-            raise RequestAdaptationError(f"Unable to fetch {kind} reference: {error}") from error
-        return target, True
-    if source[:5].lower() == "data:":
-        return await _decode_data_media(source, target_base, kind, max_bytes=max_bytes), True
-    return _local_media(source, policy), False
+    elif source[:5].lower() == "data:":
+        media_type = _data_media_type(source)
+        family, _, subtype = media_type.partition("/")
+        if family != kind:
+            raise RequestAdaptationError(f"{kind.capitalize()} references need a data:{kind}/... URL, got media type "
+                                         f"{media_type or 'none'!r}.")
+        suffix = _DATA_URL_SUFFIXES.get(media_type, f".{subtype}")
+    else:
+        return _local_media(source, policy), False
+    target = f"{target_base}{suffix if suffix in _MEDIA_SUFFIXES[kind] else _DEFAULT_SUFFIXES[kind]}"
+    if _is_http(source):
+        return await _fetch(source, target, f"{kind} reference", max_bytes, policy), True
+    return await _decode_data_url(source, target, max_bytes), True
 
 
-async def _materialize_draft_bundle(source: str,
-                                    target_base: str,
-                                    *,
-                                    max_bytes: int | None = None,
-                                    policy: MediaPolicy | None = None) -> tuple[str, bool]:
+async def _materialize_draft_bundle(source: str, target_base: str, *, max_bytes: int,
+                                    policy: MediaPolicy) -> tuple[str, bool]:
     """Return a local MiniMax-H3 draft bundle file and whether this request created it.
 
-    Accepts an http(s) URL (same media policy as other references), a ``data:application/x-fastvideo-h3-draft``
-    base64 URL, or a local ``.pt`` path under ``server.media_roots``. The file is read later with
-    ``torch.load(weights_only=True)``.
+    The file is read later with ``torch.load(weights_only=True)``.
     """
-    policy = get_media_policy() if policy is None else policy
     source = source.strip()
     if not source:
         raise RequestAdaptationError("draft_bundle must not be empty.")
     target = f"{target_base}{BUNDLE_SUFFIX}"
-    if source[:8].lower().startswith(("http://", "https://")):
-        try:
-            await _download_media(source, target, max_bytes=max_bytes, policy=policy)
-        except RequestAdaptationError:
-            raise
-        except Exception as error:
-            raise RequestAdaptationError(f"Unable to fetch draft_bundle: {error}") from error
-        return target, True
+    if _is_http(source):
+        return await _fetch(source, target, "draft_bundle", max_bytes, policy), True
     if source[:5].lower() == "data:":
-        try:
-            media_type = data_url_media_type(source)
-        except MediaPolicyError as error:
-            raise RequestAdaptationError(str(error)) from error
-        if media_type != BUNDLE_MEDIA_TYPE:
+        if _data_media_type(source) != BUNDLE_MEDIA_TYPE:
             raise RequestAdaptationError(f"draft_bundle data URLs must be data:{BUNDLE_MEDIA_TYPE};base64,...")
-        limit = get_media_reference_max_bytes() if max_bytes is None else max_bytes
-        decoding = asyncio.ensure_future(asyncio.to_thread(decode_data_url, source, target, max_bytes=limit))
-        try:
-            await asyncio.shield(decoding)
-        except asyncio.CancelledError:
-            # The decoding thread cannot be interrupted; remove its file once it has finished writing.
-            def remove(done: asyncio.Future) -> None:
-                if not done.cancelled():
-                    done.exception()  # mark it retrieved; the request is already gone
-                discard(target)
-
-            decoding.add_done_callback(remove)
-            raise
-        except MediaPolicyError as error:
-            raise RequestAdaptationError(str(error)) from error
-        return target, True
+        return await _decode_data_url(source, target, max_bytes), True
     local = _local_media(source, policy)
     if not local.endswith(".pt"):
         raise RequestAdaptationError("A local draft_bundle must be a .pt file.")
     return local, False
-
-
-async def _materialize_image_url(source: str, target_base: str, *, max_bytes: int | None, policy: MediaPolicy) -> str:
-    target = f"{target_base}{image_suffix(source)}"
-    try:
-        await _download_media(source, target, max_bytes=max_bytes, policy=policy)
-    except RequestAdaptationError:
-        raise
-    except Exception as error:
-        raise RequestAdaptationError(f"Unable to fetch image reference: {error}") from error
-    return target
 
 
 async def prepare_reference_media(
@@ -253,18 +219,16 @@ async def prepare_reference_media(
 ) -> list[str]:
     """Materialize media references and return the files created for this request."""
     policy = get_media_policy() if policy is None else policy
+    max_bytes = get_media_reference_max_bytes() if max_bytes is None else max_bytes
     _image_sources(request)
     _video_sources(request)
     uploads_dir = os.path.join(os.path.abspath(output_dir), "uploads")
     created: list[str] = []
 
-    def track(path: str) -> str:
-        if path not in created:
+    def track(path: str, created_here: bool = True) -> str:
+        if created_here and path not in created:
             created.append(path)
         return path
-
-    def is_remote(source: str) -> bool:
-        return source.lower().startswith(("http://", "https://", "data:image"))
 
     async def materialize(source: str, index: int) -> str:
         source = source.strip()
@@ -278,8 +242,9 @@ async def prepare_reference_media(
                 raise RequestAdaptationError(f"Unable to decode image reference: {error}") from error
         elif source[:5].lower() == "data:":
             raise RequestAdaptationError("Image references need a data:image/... URL.")
-        elif is_remote(source):
-            local_path = track(await _materialize_image_url(source, target, max_bytes=max_bytes, policy=policy))
+        elif _is_http(source):
+            local_path = track(await _fetch(source, f"{target}{image_suffix(source)}", "image reference", max_bytes,
+                                            policy))
         else:
             local_path = _local_media(source, policy)
         try:
@@ -289,12 +254,8 @@ async def prepare_reference_media(
         return local_path
 
     async def materialize_clip(source: str, name: str, kind: str) -> str:
-        local_path, created_here = await _materialize_media(source,
-                                                            os.path.join(uploads_dir, f"{request_id}_{name}"),
-                                                            kind,
-                                                            max_bytes=max_bytes,
-                                                            policy=policy)
-        return track(local_path) if created_here else local_path
+        target = os.path.join(uploads_dir, f"{request_id}_{name}")
+        return track(*await _materialize_media(source, target, kind, max_bytes=max_bytes, policy=policy))
 
     try:
         index = 0
@@ -302,33 +263,27 @@ async def prepare_reference_media(
             if isinstance(reference, UrlImageReference):
                 reference.image_url = await materialize(reference.image_url, index)
                 index += 1
-        if request.input_reference:
-            request.input_reference = await materialize(request.input_reference, index)
-            index += 1
-        elif request.input_reference == "":
-            request.input_reference = None
-        if request.reference_url:
-            request.reference_url = await materialize(request.reference_url, index)
-        elif request.reference_url == "":
-            request.reference_url = None
+        for name in ("input_reference", "reference_url"):
+            source = getattr(request, name)
+            if source:
+                setattr(request, name, await materialize(source, index))
+                index += 1
+            elif source == "":
+                setattr(request, name, None)
 
         for index, reference in enumerate(_as_list(request.video_reference)):
             if isinstance(reference, UrlVideoReference):
                 reference.video_url = await materialize_clip(reference.video_url, f"video_{index}", "video")
-        if request.video_path:
-            request.video_path = await materialize_clip(request.video_path, "video_path", "video")
-        if request.video_url:
-            request.video_url = await materialize_clip(request.video_url, "video_url", "video")
-        if request.continuation_video:
-            request.continuation_video = await materialize_clip(request.continuation_video, "continuation", "video")
+        clips = {"video_path": "video_path", "video_url": "video_url", "continuation_video": "continuation"}
+        for name, label in clips.items():
+            if getattr(request, name):
+                setattr(request, name, await materialize_clip(getattr(request, name), label, "video"))
         for index, reference in enumerate(_as_list(request.audio_reference)):
             reference.audio_url = await materialize_clip(reference.audio_url, f"audio_{index}", "audio")
         if request.draft_bundle is not None:
-            local, created_here = await _materialize_draft_bundle(request.draft_bundle,
-                                                                  os.path.join(uploads_dir, f"{request_id}_draft"),
-                                                                  max_bytes=max_bytes,
-                                                                  policy=policy)
-            request.draft_bundle = track(local) if created_here else local
+            target = os.path.join(uploads_dir, f"{request_id}_draft")
+            request.draft_bundle = track(
+                *await _materialize_draft_bundle(request.draft_bundle, target, max_bytes=max_bytes, policy=policy))
     except BaseException:
         # Includes cancellation, so a disconnected client leaves no downloaded inputs behind.
         discard_materialized_media(created)
@@ -343,15 +298,11 @@ def _video_sources(request: VideoGenerationRequest) -> list[str]:
             raise RequestAdaptationError("file_id video references are not supported; provide video_url instead")
         sources.append(reference.video_url)
     direct = request.video_path or request.video_url
-    if direct is not None:
-        if sources:
-            raise RequestAdaptationError("Provide only one of video_reference or video_path/video_url.")
-        sources.append(direct)
-    return sources
-
-
-def _audio_sources(request: VideoGenerationRequest) -> list[str]:
-    return [reference.audio_url for reference in _as_list(request.audio_reference)]
+    if direct is None:
+        return sources
+    if sources:
+        raise RequestAdaptationError("Provide only one of video_reference or video_path/video_url.")
+    return [direct]
 
 
 def _parse_aspect_ratio(value: str) -> tuple[float, float]:
@@ -378,43 +329,29 @@ def _h3_canvas_for_aspect(model_family: str, aspect_width: float, aspect_height:
         if model_family == "pika_h3_flex":
             from fastvideo.pipelines.basic.pika_h3_flex.buckets import canvas_for_aspect, resolve_canvas
 
-            height, width = canvas_for_aspect((aspect_width, aspect_height), tier)
-            height, width, _, _ = resolve_canvas(height, width)
-            return height, width
+            return resolve_canvas(*canvas_for_aspect((aspect_width, aspect_height), tier))[:2]
         tier_edge, tier_pixels = MINIMAX_H3_RESOLUTION_TIERS[tier]
         return resolve_canvas_size(aspect_width, aspect_height, short_edge=tier_edge, max_pixels=tier_pixels)
     except ValueError as error:
         raise RequestAdaptationError(str(error)) from error
 
 
-def _apply_aspect_ratio(
-    kwargs: dict[str, Any],
-    request: VideoGenerationRequest,
-    *,
-    model_family: str | None,
-) -> None:
+def _apply_aspect_ratio(kwargs: dict[str, Any], request: VideoGenerationRequest, model_family: str | None) -> None:
     if request.aspect_ratio is None:
         return
     aspect_width, aspect_height = _parse_aspect_ratio(request.aspect_ratio)
     if model_family in H3_TASK_FAMILIES:
         height, width = _h3_canvas_for_aspect(model_family, aspect_width, aspect_height, request.short_edge)
-    elif request.short_edge is not None:
-        if aspect_width >= aspect_height:
-            height = request.short_edge
-            width = round(request.short_edge * aspect_width / aspect_height)
-        else:
-            width = request.short_edge
-            height = round(request.short_edge * aspect_height / aspect_width)
-    else:
+    elif request.short_edge is None:
         return
+    elif aspect_width >= aspect_height:
+        height, width = request.short_edge, round(request.short_edge * aspect_width / aspect_height)
+    else:
+        height, width = round(request.short_edge * aspect_height / aspect_width), request.short_edge
     kwargs["width"], kwargs["height"] = width, height
 
 
-def validate_served_model_name(
-    model: str | None,
-    args: FastVideoArgs,
-    served_model_name: str,
-) -> None:
+def validate_served_model_name(model: str | None, args: FastVideoArgs, served_model_name: str) -> None:
     """Reject a request model id that is not the one this server loaded."""
     if model is None:
         return
@@ -454,10 +391,7 @@ def validate_model_and_lora(
             "This server has no startup LoRA. Configure generator.pipeline.components.lora_path before using "
             "the request lora selector.")
 
-    body = request.lora
-    name = next((body[key] for key in ("name", "lora_name", "adapter") if body.get(key) is not None), None)
-    path = next((body[key] for key in ("path", "lora_path", "local_path") if body.get(key) is not None), None)
-    scale = next((body[key] for key in ("scale", "lora_scale") if body.get(key) is not None), None)
+    name, path, scale = (_first(request.lora, keys) for keys in (_NAME_KEYS, _PATH_KEYS, _SCALE_KEYS))
     if name is None and path is None:
         raise RequestAdaptationError("lora must provide a name or path")
     if name is not None and str(name) != args.lora_nickname:
@@ -510,21 +444,15 @@ def _check_task(task: str, model_family: str | None, ref2va: bool, *, images: li
     return normalized
 
 
-def _apply_reference_inputs(
-    kwargs: dict[str, Any],
-    request: VideoGenerationRequest,
-    args: FastVideoArgs,
-    *,
-    model_family: str | None,
-) -> None:
+def _apply_reference_inputs(kwargs: dict[str, Any], request: VideoGenerationRequest, args: FastVideoArgs,
+                            model_family: str | None) -> None:
     images = _image_sources(request)
     videos = _video_sources(request)
-    audios = _audio_sources(request)
+    audios = [reference.audio_url for reference in _as_list(request.audio_reference)]
     ref2va = is_ref2va_server(args, model_family)
+    task = None
     if request.task is not None:
         task = _check_task(request.task, model_family, ref2va, images=images, media=bool(images or videos or audios))
-    else:
-        task = None
 
     if request.draft_bundle is not None and model_family != OPEN_H3_REGENERATE_2K_FAMILY:
         raise RequestAdaptationError("draft_bundle is only accepted by Open-H3-Regenerate-2K servers.")
@@ -533,9 +461,10 @@ def _apply_reference_inputs(
         from fastvideo.pipelines.basic.minimax_h3 import MiniMaxH3Reference
         from fastvideo.pipelines.basic.minimax_h3.reference import validate_references
 
-        references = [MiniMaxH3Reference(source=source, media_type="image") for source in images]
-        references.extend(MiniMaxH3Reference(source=source, media_type="video") for source in videos)
-        references.extend(MiniMaxH3Reference(source=source, media_type="audio") for source in audios)
+        references = [
+            MiniMaxH3Reference(source=source, media_type=media_type)
+            for media_type, sources in (("image", images), ("video", videos), ("audio", audios)) for source in sources
+        ]
         if request.continuation_video:
             if model_family == "pika_h3_flex":
                 raise RequestAdaptationError("Pika H3 Flex Ref2VA does not accept a continuation_video.")
@@ -586,27 +515,63 @@ def _apply_reference_inputs(
         raise RequestAdaptationError("The loaded pipeline does not accept audio reference inputs.")
 
 
-def _validate_pika_geometry(kwargs: dict[str, Any], width: int | None, height: int | None, *,
-                            frames_explicit: bool) -> None:
-    """Reject at admission what Pika H3 Flex would reject in its pipeline, and report the bucket it renders."""
-    from fastvideo.pipelines.basic.pika_h3_flex.buckets import resolve_canvas, resolve_frames
-
-    if kwargs["fps"] != 24:
-        raise RequestAdaptationError(f"Pika H3 Flex requires fps=24, got {kwargs['fps']}.")
-    requested_num_frames = kwargs.get("num_frames")
+def _align_num_frames(kwargs: dict[str, Any], name: str, resolve: Callable[[Any], int], explicit: bool) -> None:
+    requested = kwargs.get("num_frames")
     try:
-        if width is not None or height is not None:
-            snapped_height, snapped_width, _, _ = resolve_canvas(height, width)
-            kwargs["width"], kwargs["height"] = snapped_width, snapped_height
-        aligned_num_frames = None if requested_num_frames is None else resolve_frames(requested_num_frames)
+        aligned = resolve(requested)
     except (TypeError, ValueError) as error:
         raise RequestAdaptationError(str(error)) from error
-    if aligned_num_frames is None:
-        return
-    if frames_explicit and aligned_num_frames != requested_num_frames:
-        raise RequestAdaptationError("Pika H3 Flex num_frames must be on the causal-VAE grid (17 * n + 5); "
-                                     f"got {requested_num_frames}, next valid value is {aligned_num_frames}.")
-    kwargs["num_frames"] = aligned_num_frames
+    if explicit and aligned != requested:
+        raise RequestAdaptationError(f"{name} num_frames must be on the causal-VAE grid (17 * n + 5); "
+                                     f"got {requested}, next valid value is {aligned}.")
+    kwargs["num_frames"] = aligned
+
+
+def _validate_geometry(kwargs: dict[str, Any], model_family: str | None, frames_explicit: bool) -> None:
+    """Reject at admission what the pipeline would reject, and report the canvas and frame count it renders."""
+    width, height = kwargs.get("width"), kwargs.get("height")
+    for name, value in (("width", width), ("height", height)):
+        if value is not None and (not isinstance(value, int) or value <= 0):
+            raise RequestAdaptationError(f"{name} must be a positive integer, got {value!r}")
+
+    if model_family == OPEN_H3_REGENERATE_2K_FAMILY:
+        if (width, height) not in ((None, None), OPEN_H3_REGENERATE_2K_SIZE):
+            raise RequestAdaptationError("Open-H3-Regenerate-2K always renders 2560x1440; omit size/width/height "
+                                         f"or pass 2560x1440, got {width}x{height}.")
+        if kwargs.get("num_frames", OPEN_H3_REGENERATE_2K_NUM_FRAMES) != OPEN_H3_REGENERATE_2K_NUM_FRAMES:
+            raise RequestAdaptationError("Open-H3-Regenerate-2K regenerates the draft's first 121 frames (24 fps); "
+                                         "omit seconds and num_frames.")
+        if kwargs["fps"] != 24:
+            raise RequestAdaptationError(f"Open-H3-Regenerate-2K requires fps=24, got {kwargs['fps']}.")
+
+    if model_family == "minimax_h3":
+        from fastvideo.pipelines.basic.minimax_h3.packing import MINIMAX_H3_CANVAS_MULTIPLE, MINIMAX_H3_MAX_PIXELS
+        from fastvideo.pipelines.basic.minimax_h3.stages.minimax_h3_input_preparation import resolve_target_num_frames
+
+        if kwargs["fps"] != 24:
+            raise RequestAdaptationError(f"MiniMax-H3 requires fps=24, got {kwargs['fps']}.")
+        if width is None or height is None:
+            raise RequestAdaptationError("MiniMax-H3 requires both width and height.")
+        if width % MINIMAX_H3_CANVAS_MULTIPLE or height % MINIMAX_H3_CANVAS_MULTIPLE:
+            raise RequestAdaptationError("MiniMax-H3 width and height must be positive multiples of "
+                                         f"{MINIMAX_H3_CANVAS_MULTIPLE}, got {width}x{height}.")
+        if width * height > MINIMAX_H3_MAX_PIXELS:
+            raise RequestAdaptationError(
+                f"MiniMax-H3 canvas exceeds the {MINIMAX_H3_MAX_PIXELS}-pixel limit: {width}x{height}.")
+        _align_num_frames(kwargs, "MiniMax-H3", resolve_target_num_frames, frames_explicit)
+
+    if model_family == "pika_h3_flex":
+        from fastvideo.pipelines.basic.pika_h3_flex.buckets import resolve_canvas, resolve_frames
+
+        if kwargs["fps"] != 24:
+            raise RequestAdaptationError(f"Pika H3 Flex requires fps=24, got {kwargs['fps']}.")
+        if width is not None or height is not None:
+            try:
+                kwargs["height"], kwargs["width"], _, _ = resolve_canvas(height, width)
+            except (TypeError, ValueError) as error:
+                raise RequestAdaptationError(str(error)) from error
+        if kwargs.get("num_frames") is not None:
+            _align_num_frames(kwargs, "Pika H3 Flex", resolve_frames, frames_explicit)
 
 
 def build_generation_request(
@@ -629,57 +594,31 @@ def build_generation_request(
         kwargs.update(explicit_request_updates(default_request))
 
     body_set = request.model_fields_set
-    nested_set = request.video_params.model_fields_set if request.video_params is not None else set()
     if "size" in body_set and request.size is not None:
         width, height = request.size.split("x", 1)
         kwargs["width"], kwargs["height"] = int(width), int(height)
     else:
-        if "width" in body_set and request.width is not None:
-            kwargs["width"] = request.width
-        elif "video_params" in body_set and "width" in nested_set and request.video_params.width is not None:
-            kwargs["width"] = request.video_params.width
-        if "height" in body_set and request.height is not None:
-            kwargs["height"] = request.height
-        elif "video_params" in body_set and "height" in nested_set and request.video_params.height is not None:
-            kwargs["height"] = request.video_params.height
+        for name in ("width", "height"):
+            if (value := explicit_video_field(request, name)) is not None:
+                kwargs[name] = value
 
-    fps_explicit = ("fps" in body_set
-                    and request.fps is not None) or ("video_params" in body_set and "fps" in nested_set
-                                                     and request.video_params.fps is not None)
-    if fps_explicit:
-        fps = request.fps if "fps" in body_set else request.video_params.fps
-        if fps is not None:
-            kwargs["fps"] = fps
+    # An explicit null at the top level hides the video_params value.
+    fps = request.fps if "fps" in body_set else explicit_video_field(request, "fps")
+    if fps is not None:
+        kwargs["fps"] = fps
     kwargs.setdefault("fps", 24)
 
-    frames_explicit = ("num_frames" in body_set
-                       and request.num_frames is not None) or ("video_params" in body_set and "num_frames" in nested_set
-                                                               and request.video_params.num_frames is not None)
+    frames_explicit = explicit_video_field(request, "num_frames") is not None
     if frames_explicit:
-        num_frames = request.num_frames if "num_frames" in body_set else request.video_params.num_frames
+        num_frames = request.num_frames if "num_frames" in body_set else explicit_video_field(request, "num_frames")
         if num_frames is not None:
             kwargs["num_frames"] = num_frames
     elif not is_audio and "seconds" in body_set and request.seconds is not None:
         kwargs["num_frames"] = int(request.seconds) * int(kwargs["fps"])
 
-    direct_fields = (
-        "seed",
-        "num_inference_steps",
-        "guidance_scale",
-        "guidance_scale_2",
-        "true_cfg_scale",
-        "negative_prompt",
-        "enable_teacache",
-        "max_sequence_length",
-        "boundary_ratio",
-        "audio_start_in_s",
-        "audio_end_in_s",
-    )
-    for name in direct_fields:
-        if name in body_set:
-            value = getattr(request, name)
-            if value is not None:
-                kwargs[name] = value
+    for name in DIRECT_FIELDS:
+        if name in body_set and getattr(request, name) is not None:
+            kwargs[name] = getattr(request, name)
     if is_audio and "seconds" in body_set and request.seconds is not None and "audio_end_in_s" not in body_set:
         start = float(kwargs.get("audio_start_in_s") or 0.0)
         kwargs["audio_start_in_s"] = start
@@ -702,24 +641,19 @@ def build_generation_request(
         raise RequestAdaptationError("FastVideo serving currently supports exactly one video output per request.")
     if "short_edge" in body_set and request.short_edge is not None and request.aspect_ratio is None:
         raise RequestAdaptationError("short_edge requires aspect_ratio.")
-    _apply_aspect_ratio(kwargs, request, model_family=model_family)
-    _apply_reference_inputs(kwargs, request, args, model_family=model_family)
+    _apply_aspect_ratio(kwargs, request, model_family)
+    _apply_reference_inputs(kwargs, request, args, model_family)
     if model_family == "mmaudio" and not workload_value.endswith("t2a") and not kwargs.get("video_path"):
         raise RequestAdaptationError("MMAudio video-to-audio generation requires video_reference or video_path.")
 
-    extension_fields = ("flow_shift", "sound_duration", "start_time_seconds")
-    for name in extension_fields:
+    for name in ("flow_shift", "sound_duration", "start_time_seconds"):
         if name in body_set and getattr(request, name) is not None:
             kwargs[name] = getattr(request, name)
     if "generate_sound" in body_set and request.generate_sound and model_family != "minimax_h3":
         kwargs["generate_sound"] = True
     if "enable_frame_interpolation" in body_set and request.enable_frame_interpolation:
         kwargs["enable_frame_interpolation"] = True
-        for name in (
-                "frame_interpolation_exp",
-                "frame_interpolation_scale",
-                "frame_interpolation_model_path",
-        ):
+        for name in ("frame_interpolation_exp", "frame_interpolation_scale", "frame_interpolation_model_path"):
             kwargs[name] = getattr(request, name)
     if request.extra_params:
         unknown_extra_params = sorted(set(request.extra_params) - set(REQUEST_BATCH_EXTRA_PASSTHROUGH_FIELDS))
@@ -730,53 +664,7 @@ def build_generation_request(
             raise RequestAdaptationError("extra_params may not set server-owned fields: " + ", ".join(server_owned))
         kwargs.update(request.extra_params)
 
-    width = kwargs.get("width")
-    height = kwargs.get("height")
-    if width is not None and (not isinstance(width, int) or width <= 0):
-        raise RequestAdaptationError(f"width must be a positive integer, got {width!r}")
-    if height is not None and (not isinstance(height, int) or height <= 0):
-        raise RequestAdaptationError(f"height must be a positive integer, got {height!r}")
-
-    if model_family == OPEN_H3_REGENERATE_2K_FAMILY:
-        if (width, height) not in ((None, None), OPEN_H3_REGENERATE_2K_SIZE):
-            raise RequestAdaptationError("Open-H3-Regenerate-2K always renders 2560x1440; omit size/width/height "
-                                         f"or pass 2560x1440, got {width}x{height}.")
-        if kwargs.get("num_frames", OPEN_H3_REGENERATE_2K_NUM_FRAMES) != OPEN_H3_REGENERATE_2K_NUM_FRAMES:
-            raise RequestAdaptationError("Open-H3-Regenerate-2K regenerates the draft's first 121 frames (24 fps); "
-                                         "omit seconds and num_frames.")
-        if kwargs["fps"] != 24:
-            raise RequestAdaptationError(f"Open-H3-Regenerate-2K requires fps=24, got {kwargs['fps']}.")
-
-    if model_family == "minimax_h3":
-        from fastvideo.pipelines.basic.minimax_h3.packing import (
-            MINIMAX_H3_CANVAS_MULTIPLE,
-            MINIMAX_H3_MAX_PIXELS,
-        )
-        from fastvideo.pipelines.basic.minimax_h3.stages.minimax_h3_input_preparation import (
-            resolve_target_num_frames, )
-
-        if kwargs["fps"] != 24:
-            raise RequestAdaptationError(f"MiniMax-H3 requires fps=24, got {kwargs['fps']}.")
-        if width is None or height is None:
-            raise RequestAdaptationError("MiniMax-H3 requires both width and height.")
-        if width % MINIMAX_H3_CANVAS_MULTIPLE or height % MINIMAX_H3_CANVAS_MULTIPLE:
-            raise RequestAdaptationError("MiniMax-H3 width and height must be positive multiples of "
-                                         f"{MINIMAX_H3_CANVAS_MULTIPLE}, got {width}x{height}.")
-        if width * height > MINIMAX_H3_MAX_PIXELS:
-            raise RequestAdaptationError(
-                f"MiniMax-H3 canvas exceeds the {MINIMAX_H3_MAX_PIXELS}-pixel limit: {width}x{height}.")
-        try:
-            requested_num_frames = kwargs.get("num_frames")
-            aligned_num_frames = resolve_target_num_frames(requested_num_frames)
-        except (TypeError, ValueError) as error:
-            raise RequestAdaptationError(str(error)) from error
-        if frames_explicit and aligned_num_frames != requested_num_frames:
-            raise RequestAdaptationError("MiniMax-H3 num_frames must be on the causal-VAE grid (17 * n + 5); "
-                                         f"got {requested_num_frames}, next valid value is {aligned_num_frames}.")
-        kwargs["num_frames"] = aligned_num_frames
-
-    if model_family == "pika_h3_flex":
-        _validate_pika_geometry(kwargs, width, height, frames_explicit=frames_explicit)
+    _validate_geometry(kwargs, model_family, frames_explicit)
 
     media_dir = "audio" if is_audio else "videos"
     extension = ".wav" if is_audio else ".mp4"
@@ -786,11 +674,7 @@ def build_generation_request(
         if model_family != "minimax_h3":
             raise RequestAdaptationError("return_draft_bundle is only supported by MiniMax-H3 servers.")
         kwargs[BUNDLE_PATH_EXTRA_KEY] = os.path.join(os.path.dirname(output_path), f"{request_id}{BUNDLE_SUFFIX}")
-    kwargs.update({
-        "output_path": output_path,
-        "save_video": True,
-        "return_frames": False,
-    })
+    kwargs.update({"output_path": output_path, "save_video": True, "return_frames": False})
     generation_request = legacy_generate_call_to_request(request.prompt, None, legacy_kwargs=kwargs)
     try:
         # Resolve once at admission time so unsupported model-specific fields

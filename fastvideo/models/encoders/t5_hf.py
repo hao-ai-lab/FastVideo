@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
 from typing import Any
@@ -10,6 +11,7 @@ from fastvideo.models.encoders.base import TextEncoder
 
 
 class T5EncoderModel(TextEncoder):
+
     supports_hf_from_pretrained: bool = True
 
     def __init__(self, config: T5Config, hf_model: Any | None = None) -> None:
@@ -25,16 +27,20 @@ class T5EncoderModel(TextEncoder):
         dtype: torch.dtype,
         device: torch.device,
     ) -> "T5EncoderModel":
-        from transformers import T5EncoderModel as HfT5Encoder
+        from transformers import T5EncoderModel as HFT5EncoderModel
 
-        opts = {"local_files_only": True, "low_cpu_mem_usage": True}
+        kwargs = {
+            "local_files_only": True,
+            "low_cpu_mem_usage": True,
+        }
         try:
-            loaded = HfT5Encoder.from_pretrained(model_path, dtype=dtype, **opts)
+            hf = HFT5EncoderModel.from_pretrained(model_path, dtype=dtype, **kwargs)
         except TypeError:
-            loaded = HfT5Encoder.from_pretrained(model_path, torch_dtype=dtype, **opts)
-        loaded = loaded.to(device=device, dtype=dtype)
-        loaded.eval()
-        return cls(config=config, hf_model=loaded).eval()
+            # Backward-compatible fallback for older Transformers versions.
+            hf = HFT5EncoderModel.from_pretrained(model_path, torch_dtype=dtype, **kwargs)
+
+        hf = hf.eval().to(device=device, dtype=dtype)
+        return cls(config=config, hf_model=hf).eval()
 
     def forward(
         self,
@@ -46,14 +52,18 @@ class T5EncoderModel(TextEncoder):
         **kwargs,
     ) -> BaseEncoderOutput:
         if self.hf_model is None:
-            raise RuntimeError("T5EncoderModel(HF) is not initialized. Use `from_pretrained_local(...)` to construct a loaded instance.")
-        collect_hidden = bool(output_hidden_states)
-        res = self.hf_model(
-            input_ids=input_ids, attention_mask=attention_mask, inputs_embeds=inputs_embeds,
-            output_hidden_states=collect_hidden, return_dict=True,
+            raise RuntimeError("T5EncoderModel(HF) is not initialized. Use "
+                               "`from_pretrained_local(...)` to construct a loaded instance.")
+
+        out = self.hf_model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            inputs_embeds=inputs_embeds,
+            output_hidden_states=bool(output_hidden_states) if output_hidden_states is not None else False,
+            return_dict=True,
         )
         return BaseEncoderOutput(
-            last_hidden_state=res.last_hidden_state,
-            hidden_states=res.hidden_states if collect_hidden else None,
+            last_hidden_state=out.last_hidden_state,
+            hidden_states=out.hidden_states if output_hidden_states else None,
             attention_mask=attention_mask,
         )

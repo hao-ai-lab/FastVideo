@@ -58,47 +58,31 @@ STR_BACKEND_ENV_VAR: str = "FASTVIDEO_ATTENTION_BACKEND"
 
 
 def find_nccl_library() -> str:
-    """
-    We either use the library file specified by the `FASTVIDEO_NCCL_SO_PATH`
-    environment variable, or we find the library file brought by PyTorch.
-    After importing `torch`, `libnccl.so.2` or `librccl.so.1` can be
-    found by `ctypes` automatically.
-    """
+    """Return FASTVIDEO_NCCL_SO_PATH, or the library that `ctypes` can find once `torch` is imported."""
     so_file = envs.FASTVIDEO_NCCL_SO_PATH.get()
-
-    # manually load the nccl library
     if so_file:
         logger.info("Found nccl from environment variable FASTVIDEO_NCCL_SO_PATH=%s", so_file)
+        return str(so_file)
+    if torch.version.cuda is not None:
+        so_file = "libnccl.so.2"
+    elif torch.version.hip is not None:
+        so_file = "librccl.so.1"
     else:
-        if torch.version.cuda is not None:
-            so_file = "libnccl.so.2"
-        elif torch.version.hip is not None:
-            so_file = "librccl.so.1"
-        else:
-            raise ValueError("NCCL only supports CUDA and ROCm backends.")
-        logger.info("Found nccl from library %s", so_file)
-    return str(so_file)
+        raise ValueError("NCCL only supports CUDA and ROCm backends.")
+    logger.info("Found nccl from library %s", so_file)
+    return so_file
 
 
 def find_hccl_library() -> str:
-    """
-    We either use the library file specified by the `FASTVIDEO_HCCL_SO_PATH`
-    environment variable, or we find the library file brought by PyTorch.
-    After importing `torch`, `libhccl.so` can be
-    found by `ctypes` automatically.
-    """
+    """Return FASTVIDEO_HCCL_SO_PATH, or the library that `ctypes` can find once `torch` is imported."""
     so_file = envs.FASTVIDEO_HCCL_SO_PATH.get()
-
-    # manually load the nccl library
     if so_file:
         logger.info("Found hccl from environment variable FASTVIDEO_HCCL_SO_PATH=%s", so_file)
-    else:
-        if torch.version.cann is not None:  # codespell:ignore cann
-            so_file = "libhccl.so"
-        else:
-            raise ValueError("HCCL only supports Ascend NPU backends.")
-        logger.info("Found hccl from library %s", so_file)
-    return so_file
+        return so_file
+    if torch.version.cann is None:  # codespell:ignore cann
+        raise ValueError("HCCL only supports Ascend NPU backends.")
+    logger.info("Found hccl from library %s", "libhccl.so")
+    return "libhccl.so"
 
 
 prev_set_stream = torch.cuda.set_stream
@@ -117,29 +101,20 @@ torch.cuda.set_stream = _patched_set_stream
 
 
 def current_stream() -> torch.cuda.Stream | None:
-    """
-    replace `torch.cuda.current_stream()` with `fastvideo.utils.current_stream()`.
-    it turns out that `torch.cuda.current_stream()` is quite expensive,
-    as it will construct a new stream object at each call.
-    here we patch `torch.cuda.set_stream` to keep track of the current stream
-    directly, so that we can avoid calling `torch.cuda.current_stream()`.
+    """Cheap replacement for `torch.cuda.current_stream()`, which constructs a new stream object at each call.
 
-    the underlying hypothesis is that we do not call `torch._C._cuda_setStream`
-    from C/C++ code.
+    The patched `torch.cuda.set_stream` above tracks the current stream, assuming that no C/C++ code calls
+    `torch._C._cuda_setStream`.
     """
     from fastvideo.platforms import current_platform
 
-    # For non-CUDA platforms, return None
     if not current_platform.is_cuda_alike():
         return None
 
     global _current_stream
     if _current_stream is None:
-        # when this function is called before any stream is set,
-        # we return the default stream.
-        # On ROCm using the default 0 stream in combination with RCCL
-        # is hurting performance. Therefore creating a dedicated stream
-        # per process
+        # No stream was set yet, so return the default one. On ROCm the default 0 stream hurts performance in
+        # combination with RCCL, so create a dedicated stream per process.
         _current_stream = torch.cuda.Stream() if current_platform.is_rocm() else torch.cuda.current_stream()
     return _current_stream
 
@@ -157,17 +132,15 @@ class StoreBoolean(argparse.Action):
 
     def __call__(self, parser, namespace, values, option_string=None):
         if values is None:
-            setattr(namespace, self.dest, True)
+            value = True
         elif isinstance(values, str):
-            if values.lower() == "true":
-                setattr(namespace, self.dest, True)
-            elif values.lower() == "false":
-                setattr(namespace, self.dest, False)
-            else:
+            if values.lower() not in ("true", "false"):
                 raise ValueError(f"Invalid boolean value: {values}. "
                                  "Expected 'true' or 'false'.")
+            value = values.lower() == "true"
         else:
-            setattr(namespace, self.dest, bool(values))
+            value = bool(values)
+        setattr(namespace, self.dest, value)
 
 
 class SortedHelpFormatter(argparse.HelpFormatter):
@@ -184,9 +157,7 @@ class FlexibleArgumentParser(argparse.ArgumentParser):
     _DEFER_CONFIG_SUBCOMMANDS = frozenset({"generate", "serve"})
 
     def __init__(self, *args, **kwargs) -> None:
-        # Set the default 'formatter_class' to SortedHelpFormatter
-        if 'formatter_class' not in kwargs:
-            kwargs['formatter_class'] = SortedHelpFormatter
+        kwargs.setdefault('formatter_class', SortedHelpFormatter)
         super().__init__(*args, **kwargs)
 
     def parse_args(  # type: ignore[override]
@@ -204,54 +175,29 @@ class FlexibleArgumentParser(argparse.ArgumentParser):
         if '--config' in args and not self._should_defer_config_loading(args):
             args = self._pull_args_from_config(args)
 
-        # Convert underscores to dashes and vice versa in argument names
+        # Convert underscores to dashes in argument names; dotted names keep theirs.
         processed_args = []
         for arg in args:
             if arg.startswith('--'):
-                if '=' in arg:
-                    key, value = arg.split('=', 1)
-                    normalized_key = key[len('--'):]
-                    if '.' not in normalized_key:
-                        normalized_key = normalized_key.replace('_', '-')
-                    key = '--' + normalized_key
-                    processed_args.append(f'{key}={value}')
-                else:
-                    normalized_key = arg[len('--'):]
-                    if '.' not in normalized_key:
-                        normalized_key = normalized_key.replace('_', '-')
-                    processed_args.append('--' + normalized_key)
-            elif arg.startswith('-O') and arg != '-O' and len(arg) == 2:
-                # allow -O flag to be used without space, e.g. -O3
-                processed_args.append('-O')
-                processed_args.append(arg[2:])
-            else:
-                processed_args.append(arg)
+                key, sep, value = arg.partition('=')
+                if '.' not in key:
+                    key = '--' + key[2:].replace('_', '-')
+                arg = key + sep + value
+            processed_args.append(arg)
 
         namespace, unknown = super().parse_known_args(processed_args, namespace)
 
         # Track which arguments were explicitly provided
         namespace._provided = set()
-
         i = 0
         while i < len(args):
             arg = args[i]
+            i += 1
             if arg.startswith('--'):
-                # Handle --key=value format
-                if '=' in arg:
-                    key = arg.split('=')[0][2:].replace('-', '_')
-                    namespace._provided.add(key)
+                namespace._provided.add(arg.split('=')[0][2:].replace('-', '_'))
+                # Skip the value of the --key value format if there is one
+                if '=' not in arg and i < len(args) and not args[i].startswith('-'):
                     i += 1
-                # Handle --key value format
-                else:
-                    key = arg[2:].replace('-', '_')
-                    namespace._provided.add(key)
-                    # Skip the value if there is one
-                    if i + 1 < len(args) and not args[i + 1].startswith('-'):
-                        i += 2
-                    else:
-                        i += 1
-            else:
-                i += 1
 
         return namespace, unknown  # type: ignore[no-any-return]
 
@@ -264,38 +210,10 @@ class FlexibleArgumentParser(argparse.ArgumentParser):
         return self.prog.split()[-1] in self._DEFER_CONFIG_SUBCOMMANDS
 
     def _pull_args_from_config(self, args: list[str]) -> list[str]:
-        """Method to pull arguments specified in the config file
-        into the command-line args variable.
+        """Replace `--config FILE` with the arguments from that file.
 
-        The arguments in config file will be inserted between
-        the argument list.
-
-        example:
-        ```yaml
-            port: 12323
-            tensor-parallel-size: 4
-        ```
-        ```python
-        $: vllm {serve,chat,complete} "facebook/opt-12B" \
-            --config config.yaml -tp 2
-        $: args = [
-            "serve,chat,complete",
-            "facebook/opt-12B",
-            '--config', 'config.yaml',
-            '-tp', '2'
-        ]
-        $: args = [
-            "serve,chat,complete",
-            "facebook/opt-12B",
-            '--port', '12323',
-            '--tp-size', '4',
-            '-tp', '2'
-            ]
-        ```
-
-        Please note how the config args are inserted after the sub command.
-        this way the order of priorities is maintained when these are args
-        parsed by super().
+        They are inserted right after the subcommand (and after the model tag for `serve`), before the
+        rest of the CLI args, which enforces the precedence cli > config > defaults.
         """
         assert args.count('--config') <= 1, "More than one config file specified!"
 
@@ -304,53 +222,26 @@ class FlexibleArgumentParser(argparse.ArgumentParser):
             raise ValueError("No config file specified! \
                              Please check your command-line arguments.")
 
-        file_path = args[index + 1]
-
-        config_args = self._load_config_file(file_path)
-
-        # 0th index is for {serve,chat,complete}
-        # followed by model_tag (only for serve)
-        # followed by config args
-        # followed by rest of cli args.
-        # maintaining this order will enforce the precedence
-        # of cli > config > defaults
+        config_args = self._load_config_file(args[index + 1])
+        head = 1
         if args[0] == "serve":
             if index == 1:
                 raise ValueError("No model_tag specified! Please check your command-line"
                                  " arguments.")
-            args = [args[0]] + [args[1]] + config_args + args[2:index] + args[index + 2:]
-        else:
-            args = [args[0]] + config_args + args[1:index] + args[index + 2:]
-
-        return args
+            head = 2
+        return args[:head] + config_args + args[head:index] + args[index + 2:]
 
     def _load_config_file(self, file_path: str) -> list[str]:
-        """Loads a yaml file and returns the key value pairs as a
-        flattened list with argparse like pattern
-        ```yaml
-            port: 12323
-            tensor-parallel-size: 4
-            vae_config:
-                load_encoder: false
-                load_decoder: true
-        ```
-        returns:
-            processed_args: list[str] = [
-                '--port': '12323',
-                '--tp-size': '4',
-                '--vae-config.load-encoder': 'false',
-                '--vae-config.load-decoder': 'true'
-            ]
-        """
+        """Load a yaml file as a flat list of argparse-style arguments.
 
+        `{port: 12323, vae_config: {load_encoder: false}}` becomes
+        `['--port', '12323', '--vae_config.load_encoder', 'false']`.
+        """
         extension: str = file_path.split('.')[-1]
         if extension not in ('yaml', 'yml', 'json'):
             raise ValueError("Config file must be of a yaml/yml/json type.\
                               %s supplied", extension)
 
-        processed_args: list[str] = []
-
-        config: dict[str, Any] = {}
         try:
             with open(file_path) as config_file:
                 config = yaml.safe_load(config_file)
@@ -360,25 +251,22 @@ class FlexibleArgumentParser(argparse.ArgumentParser):
             raise ex
 
         store_boolean_arguments = [action.dest for action in self._actions if isinstance(action, StoreBoolean)]
+        processed_args: list[str] = []
 
         def process_dict(prefix: str, d: dict[str, Any]):
             for key, value in d.items():
                 full_key = f"{prefix}.{key}" if prefix else key
 
+                if isinstance(value, dict):
+                    process_dict(full_key, value)
+                    continue
+                processed_args.append('--' + full_key)
                 if isinstance(value, bool) and full_key not in store_boolean_arguments:
-                    if value:
-                        processed_args.append('--' + full_key)
-                    else:
-                        processed_args.append('--' + full_key)
+                    if not value:
                         processed_args.append('false')
                 elif isinstance(value, list):
-                    processed_args.append('--' + full_key)
-                    for item in value:
-                        processed_args.append(str(item))
-                elif isinstance(value, dict):
-                    process_dict(full_key, value)
+                    processed_args.extend(str(item) for item in value)
                 else:
-                    processed_args.append('--' + full_key)
                     processed_args.append(str(value))
 
         process_dict("", config)
@@ -390,22 +278,16 @@ def get_lock(model_name_or_path: str):
     lock_dir = tempfile.gettempdir()
     os.makedirs(os.path.dirname(lock_dir), exist_ok=True)
     model_name = model_name_or_path.replace("/", "-")
-    hash_name = hashlib.sha256(model_name.encode()).hexdigest()
     # add hash to avoid conflict with old users' lock files
-    lock_file_name = hash_name + model_name + ".lock"
+    lock_file_name = hashlib.sha256(model_name.encode()).hexdigest() + model_name + ".lock"
     # mode 0o666 is required for the filelock to be shared across users
-    lock = filelock.FileLock(os.path.join(lock_dir, lock_file_name), mode=0o666)
-    return lock
+    return filelock.FileLock(os.path.join(lock_dir, lock_file_name), mode=0o666)
 
 
 def warn_for_unimplemented_methods(cls: type[T]) -> type[T]:
     """
-    A replacement for `abc.ABC`.
-    When we use `abc.ABC`, subclasses will fail to instantiate
-    if they do not implement all abstract methods.
-    Here, we only require `raise NotImplementedError` in the
-    base class, and log a warning if the method is not implemented
-    in the subclass.
+    A replacement for `abc.ABC` that logs a warning, instead of failing to instantiate, when a subclass does not
+    implement a method whose base version contains `raise NotImplementedError`.
     """
 
     original_init = cls.__init__
@@ -428,8 +310,7 @@ def warn_for_unimplemented_methods(cls: type[T]) -> type[T]:
             if "NotImplementedError" in src:
                 unimplemented_methods.append(attr_name)
         if unimplemented_methods:
-            method_names = ','.join(unimplemented_methods)
-            msg = (f"Methods {method_names} not implemented in {self}")
+            msg = f"Methods {','.join(unimplemented_methods)} not implemented in {self}"
             logger.warning(msg)
 
     @wraps(original_init)
@@ -442,15 +323,7 @@ def warn_for_unimplemented_methods(cls: type[T]) -> type[T]:
 
 
 def align_to(value: int, alignment: int) -> int:
-    """align height, width according to alignment
-
-    Args:
-        value (int): height or width
-        alignment (int): target alignment factor
-
-    Returns:
-        int: the aligned value
-    """
+    """Round a height or width up to a multiple of `alignment`."""
     return int(math.ceil(value / alignment) * alignment)
 
 
@@ -459,35 +332,17 @@ def resolve_obj_by_qualname(qualname: str) -> Any:
     Resolve an object by its fully qualified name.
     """
     module_name, obj_name = qualname.rsplit(".", 1)
-    module = importlib.import_module(module_name)
-    return getattr(module, obj_name)
+    return getattr(importlib.import_module(module_name), obj_name)
 
 
 # From vllm: https://github.com/vllm-project/vllm/blob/v0.7.3/vllm/utils.py
 def import_pynvml():
     """
-    Historical comments:
+    Return our vendored copy of `nvidia-ml-py`'s `pynvml`, which reads GPU status without initializing CUDA.
 
-    libnvml.so is the library behind nvidia-smi, and
-    pynvml is a Python wrapper around it. We use it to get GPU
-    status without initializing CUDA context in the current process.
-    Historically, there are two packages that provide pynvml:
-    - `nvidia-ml-py` (https://pypi.org/project/nvidia-ml-py/): The official
-        wrapper. It is a dependency of FastVideo, and is installed when users
-        install FastVideo. It provides a Python module named `pynvml`.
-    - `pynvml` (https://pypi.org/project/pynvml/): An unofficial wrapper.
-        Prior to version 12.0, it also provides a Python module `pynvml`,
-        and therefore conflicts with the official one which is a standalone Python file.
-        This causes errors when both of them are installed.
-        Starting from version 12.0, it migrates to a new module
-        named `pynvml_utils` to avoid the conflict.
-    It is so confusing that many packages in the community use the
-    unofficial one by mistake, and we have to handle this case.
-    For example, `nvcr.io/nvidia/pytorch:24.12-py3` uses the unofficial
-    one, and it will cause errors, see the issue
-    https://github.com/vllm-project/vllm/issues/12847 for example.
-    After all the troubles, we decide to copy the official `pynvml`
-    module to our codebase, and use it directly.
+    The unofficial `pynvml` package before version 12.0 provides a module of the same name, so having both
+    installed (as in `nvcr.io/nvidia/pytorch:24.12-py3`) causes errors; see
+    https://github.com/vllm-project/vllm/issues/12847.
     """
     import fastvideo.third_party.pynvml as pynvml
     return pynvml
@@ -496,7 +351,7 @@ def import_pynvml():
 def _split_hf_repo_subfolder(model_name_or_path: str) -> tuple[str, str | None]:
     """Split an ``org/repo/subfolder`` reference into its Hub coordinates."""
     parts = model_name_or_path.split("/")
-    if (len(parts) < 3 or model_name_or_path.startswith("/") or model_name_or_path.startswith(".") or "" in parts):
+    if len(parts) < 3 or model_name_or_path.startswith(("/", ".")) or "" in parts:
         return model_name_or_path, None
 
     sub_parts = parts[2:]
@@ -515,54 +370,35 @@ def maybe_download_model(
     allow_patterns: list[str] | None = None,
 ) -> str:
     """
-    Check if the model path is a Hugging Face Hub model ID and download it if needed.
-
-    Supports an "umbrella" repo layout where a single HF repo holds multiple
-    pipeline variants under sibling subfolders. If the input is shaped as
-    ``org/repo/subfolder`` (i.e. a non-existent local path with 3+ slash-
-    separated components and at least one segment that does not look like a
-    posix-absolute path), treat the first two components as the HF repo id
-    and the remainder as a subfolder; only the subfolder's blobs are
-    downloaded, and the returned local path points inside that subfolder.
+    Return a local path for a model, downloading it from the Hugging Face Hub if needed.
 
     Args:
-        model_name_or_path: Local path, Hugging Face Hub model ID, or
-            ``org/repo/subfolder`` umbrella-repo reference.
+        model_name_or_path: Local path, Hub model ID, or an ``org/repo/subfolder`` reference to an "umbrella"
+            repo that holds several pipeline variants. For the last form only the subfolder's blobs are
+            downloaded and the returned path points inside that subfolder.
         local_dir: Local directory to save the model
         download: Whether to download the model from Hugging Face Hub
         revision: Optional immutable Hub revision.
         allow_patterns: Optional Hub glob patterns limiting downloaded files.
             Local paths are returned unchanged. For umbrella references, the
             patterns are interpreted relative to the selected subfolder.
-
-    Returns:
-        Local path to the model (or to the subfolder inside the snapshot).
     """
-
-    # If the path exists locally, return it
     if os.path.exists(model_name_or_path):
         logger.info("Model already exists locally at %s", model_name_or_path)
         return model_name_or_path
 
-    # Detect the umbrella-repo "org/repo/subfolder[/nested]" form. HF Hub
-    # repo ids are exactly two components ("org/name"); anything more is
-    # always a subfolder reference. Local absolute paths are excluded by
-    # the os.path.exists check above and by the leading-slash test below.
+    # HF Hub repo ids are exactly two components ("org/name"); anything more is always a subfolder reference.
     repo_id, subfolder = _split_hf_repo_subfolder(model_name_or_path)
-
-    # Otherwise, assume it's a HF Hub model ID and try to download it
     try:
         if subfolder is not None:
             logger.info("Downloading umbrella-repo subfolder %s/%s from HF Hub...", repo_id, subfolder)
             subfolder_allow_patterns = ([f"{subfolder}/{pattern}" for pattern in allow_patterns]
                                         if allow_patterns is not None else [f"{subfolder}/**"])
             with get_lock(model_name_or_path):
-                snapshot_root = snapshot_download(
-                    repo_id=repo_id,
-                    allow_patterns=subfolder_allow_patterns,
-                    local_dir=local_dir,
-                    revision=revision,
-                )
+                snapshot_root = snapshot_download(repo_id=repo_id,
+                                                  allow_patterns=subfolder_allow_patterns,
+                                                  local_dir=local_dir,
+                                                  revision=revision)
             # Defense-in-depth: ensure the resolved subfolder path stays
             # inside the snapshot root and that snapshot_download actually
             # populated it (allow_patterns can match nothing silently).
@@ -591,29 +427,14 @@ def maybe_download_model(
 
 
 def maybe_download_lora(model_name_or_path: str, local_dir: str | None = None, download: bool = True) -> str:
-    """
-    Check if the model path is a Hugging Face Hub model ID and download it if needed.
-    Args:
-        model_name_or_path: Local path or Hugging Face Hub model ID
-        local_dir: Local directory to save the model
-        download: Whether to download the model from Hugging Face Hub
-        
-    Returns:
-        Local path to the model
-    """
-
-    # If it's already a file path, return it directly
+    """Return the local path of a LoRA weight file, downloading its repo from the Hugging Face Hub if needed."""
     if os.path.isfile(model_name_or_path):
         return model_name_or_path
 
     local_path = maybe_download_model(model_name_or_path, local_dir, download)
     weight_name = _best_guess_weight_name(model_name_or_path, file_extension=".safetensors")
-
-    # If weight_name is None, assume local_path is already the full path
-    if weight_name is None:
-        return local_path
-
-    return os.path.join(local_path, weight_name)
+    # Without a weight name, assume local_path is already the full path
+    return local_path if weight_name is None else os.path.join(local_path, weight_name)
 
 
 def verify_model_config_and_directory(
@@ -621,18 +442,11 @@ def verify_model_config_and_directory(
     required_component_dirs: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """
-    Verify that the model directory contains a valid Diffusers configuration.
-    
-    Args:
-        model_path: Path to the model directory
-        required_component_dirs: Component directories required by the selected
-            pipeline. ``None`` preserves full-snapshot validation; an empty
-            collection validates only the manifest.
-        
-    Returns:
-        The loaded model configuration as a dictionary
-    """
+    Verify a model directory's Diffusers manifest and return it as a dictionary.
 
+    ``required_component_dirs`` lists the component directories that the selected pipeline requires. ``None``
+    preserves full-snapshot validation; an empty collection validates only the manifest.
+    """
     # Some Diffusers checkpoints publish a modular manifest instead of model_index.json.
     config_filename = next(
         (name for name in ("model_index.json", "modular_model_index.json")
@@ -642,11 +456,8 @@ def verify_model_config_and_directory(
     if config_filename is None:
         raise ValueError(f"Model directory {model_path} does not contain model_index.json or "
                          "modular_model_index.json. Only Hugging Face Diffusers format is supported.")
-    config_path = os.path.join(model_path, config_filename)
 
-    # Load the config first so directory checks below can be conditional on
-    # what the manifest actually declares.
-    with open(config_path) as f:
+    with open(os.path.join(model_path, config_filename)) as f:
         config = json.load(f)
 
     if required_component_dirs is not None:
@@ -659,37 +470,27 @@ def verify_model_config_and_directory(
         # present and every active manifest component exists locally.
         # Explicitly marked offline preprocessor trees contain only frozen
         # encoders and avoid duplicating a DiT that will never be loaded.
-        transformer_dir = os.path.join(model_path, "transformer")
         preprocessor_only = config.get("_fastvideo_preprocessor_only") is True
-        if not preprocessor_only and not os.path.exists(transformer_dir):
+        if not preprocessor_only and not os.path.exists(os.path.join(model_path, "transformer")):
             raise ValueError(f"Model directory {model_path} does not contain a transformer/ directory.")
 
-    # Diffusers convention: component entries start with [library, class].
-    # Modular manifests may append loading metadata, which FastVideo does not
-    # need because published component subfolders match their manifest keys.
-    # Non-list entries, and list entries whose first element isn't a string,
-    # are scalar/tuple pipeline metadata (e.g. boundary_ratio, or a
-    # tuple-valued field registered via register_to_config, which serializes
-    # to a JSON list just like a component entry); a None first element marks a disabled
-    # component (matches composed_pipeline_base.py). Pipelines that
-    # lazy-load shared components from upstream HF repos simply omit the
-    # key, so we only enforce "declared, active, but missing on disk".
-    # Tokenizers are skipped because they often share a directory with
-    # their text encoder (e.g. LTX2's gemma tokenizer lives under
-    # text_encoder/gemma/); the pipeline subclass resolves that fallback
-    # at load time.
-    if required_component_dirs is None:
+        # Diffusers convention: component entries start with [library, class]; modular manifests may append
+        # loading metadata, which FastVideo does not need. Any other value, including a list whose first
+        # element isn't a string, is scalar/tuple pipeline metadata (e.g. boundary_ratio), and a None first
+        # element marks a disabled component (matches composed_pipeline_base.py). Pipelines that lazy-load
+        # shared components from upstream HF repos omit the key, so only enforce "declared, active, but
+        # missing on disk". Tokenizers are skipped because they often share a directory with their text
+        # encoder (e.g. LTX2's gemma tokenizer lives under text_encoder/gemma/); the pipeline subclass
+        # resolves that fallback at load time.
         for key, value in config.items():
             if key.startswith("_") or key == "transformer" or key.startswith("tokenizer"):
                 continue
-            if (not isinstance(value, list) or len(value) < 1 or value[0] is None or not isinstance(value[0], str)):
+            if not isinstance(value, list) or not value or not isinstance(value[0], str):
                 continue
-            subdir = os.path.join(model_path, key)
-            if not os.path.exists(subdir):
+            if not os.path.exists(os.path.join(model_path, key)):
                 raise ValueError(f"Model directory {model_path} declares `{key}` in "
                                  f"{config_filename} but is missing the {key}/ subfolder.")
 
-    # Verify diffusers version exists
     if "_diffusers_version" not in config:
         raise ValueError(f"{config_filename} does not contain _diffusers_version")
 
@@ -699,14 +500,9 @@ def verify_model_config_and_directory(
 
 def maybe_download_model_index(model_name_or_path: str, revision: str | None = None) -> dict[str, Any]:
     """
-    Download and extract a Diffusers model manifest for a Hugging Face model.
-    
-    Args:
-        model_name_or_path: Path or HF Hub model ID
-        revision: Optional immutable Hub revision.
-        
-    Returns:
-        The parsed model_index.json or modular_model_index.json dictionary
+    Return the parsed model_index.json or modular_model_index.json of a local path or HF Hub model ID.
+
+    ``revision`` is an optional immutable Hub revision.
     """
     from huggingface_hub import hf_hub_download
 
@@ -722,32 +518,24 @@ def maybe_download_model_index(model_name_or_path: str, revision: str | None = N
         repo_id, subfolder = _split_hf_repo_subfolder(model_name_or_path)
         from huggingface_hub.utils import EntryNotFoundError
 
+        prefix = f"{subfolder}/" if subfolder else ""
         config_filename = "model_index.json"
         try:
-            filename = f"{subfolder}/{config_filename}" if subfolder else config_filename
-            model_index_path = hf_hub_download(repo_id=repo_id, filename=filename, revision=revision)
+            model_index_path = hf_hub_download(repo_id=repo_id, filename=prefix + config_filename, revision=revision)
         except EntryNotFoundError:
             config_filename = "modular_model_index.json"
-            filename = f"{subfolder}/{config_filename}" if subfolder else config_filename
-            model_index_path = hf_hub_download(repo_id=repo_id, filename=filename, revision=revision)
+            model_index_path = hf_hub_download(repo_id=repo_id, filename=prefix + config_filename, revision=revision)
 
-        # Load the selected manifest.
         with open(model_index_path) as f:
             config: dict[str, Any] = json.load(f)
 
-        # Verify it has the required fields
-        if "_class_name" not in config:
-            raise ValueError(f"{config_filename} for {model_name_or_path} does not contain _class_name field")
+        for field in ("_class_name", "_diffusers_version"):
+            if field not in config:
+                raise ValueError(f"{config_filename} for {model_name_or_path} does not contain {field} field")
 
-        if "_diffusers_version" not in config:
-            raise ValueError(f"{config_filename} for {model_name_or_path} does not contain _diffusers_version field")
-
-        # Add the pipeline name for downstream use
         config["pipeline_name"] = config["_class_name"]
-
         logger.info("Downloaded %s for %s, pipeline: %s", config_filename, model_name_or_path, config["_class_name"])
         return config
-
     except Exception as e:
         raise ValueError(f"Failed to download or parse a Diffusers manifest for {model_name_or_path}: {e}") from e
 
@@ -815,11 +603,7 @@ def update_environment_variables(envs: dict[str, str]):
 
 def run_method(obj: Any, method: str | bytes | Callable, args: tuple[Any], kwargs: dict[str, Any]) -> Any:
     """
-    Run a method of an object with the given arguments and keyword arguments.
-    If the method is string, it will be converted to a method using getattr.
-    If the method is serialized bytes and will be deserialized using
-    cloudpickle.
-    If the method is a callable, it will be called directly.
+    Call `method` on `obj`: a method name, a callable, or a callable serialized with cloudpickle.
     """
     if isinstance(method, bytes):
         func = partial(cloudpickle.loads(method), obj)
@@ -842,24 +626,17 @@ def shallow_asdict(obj) -> dict[str, Any]:
 
 # TODO: validate that this is fine
 def kill_itself_when_parent_died() -> None:
-    # if sys.platform == "linux":
-    # sigkill this process when parent worker manager dies
+    """Ask the kernel to SIGKILL this process when the parent worker manager dies."""
     PR_SET_PDEATHSIG = 1
     import platform
     if platform.system() == "Linux":
-        libc = ctypes.CDLL("libc.so.6")
-        libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
-    # elif platform.system() == "Darwin":
-    #     libc = ctypes.CDLL("libc.dylib")
-    #     logger.warning("kill_itself_when_parent_died is only supported in linux.")
+        ctypes.CDLL("libc.so.6").prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
     else:
         logger.warning("kill_itself_when_parent_died is only supported in linux.")
 
 
 def get_exception_traceback() -> str:
-    etype, value, tb = sys.exc_info()
-    err_str = "".join(traceback.format_exception(etype, value, tb))
-    return err_str
+    return "".join(traceback.format_exception(*sys.exc_info()))
 
 
 class TypeBasedDispatcher:
@@ -909,33 +686,20 @@ def set_mixed_precision_policy(
     output_dtype: torch.dtype | None = None,
     mp_policy: MixedPrecisionPolicy | None = None,
 ):
-    """Set mixed precision policy globally.
-    
-    Args:
-        param_dtype: Parameter dtype used for training
-        reduce_dtype: Reduction dtype used for gradients
-        output_dtype: Optional output dtype
-    """
-    state = MixedPrecisionState(
+    """Set the parameter, gradient-reduction and output dtypes of the current thread's mixed precision policy."""
+    _mixed_precision_state.state = MixedPrecisionState(
         param_dtype=param_dtype,
         reduce_dtype=reduce_dtype,
         output_dtype=output_dtype,
         mp_policy=mp_policy,
     )
-    _mixed_precision_state.state = state
 
 
 def get_compute_dtype() -> torch.dtype:
-    """Get the current compute dtype from mixed precision policy.
-    
-    Returns:
-        torch.dtype: The compute dtype to use, defaults to get_default_dtype() if no policy set
-    """
+    """Return the mixed precision policy's param dtype, or get_default_dtype() if no policy is set."""
     if not hasattr(_mixed_precision_state, 'state'):
         return torch.get_default_dtype()
-    else:
-        state = get_mixed_precision_state()
-        return state.param_dtype
+    return get_mixed_precision_state().param_dtype
 
 
 def dict_to_3d_list(
@@ -945,46 +709,31 @@ def dict_to_3d_list(
     h_max: int | None = None,
 ) -> list[list[list[torch.Tensor | None]]]:
     """
-    Convert a dictionary of mask indices to a 3D list of tensors.
-    Args:
-        mask_strategy: keys are "t_l_h", values are torch.Tensor masks.
-        t_max, l_max, h_max: if provided (all three), force the output shape to (t_max, l_max, h_max).
-                            If all three are None, infer shape from the data.
+    Convert a dictionary of mask tensors with "t_l_h" keys to a 3D list.
+
+    The output shape is (t_max, l_max, h_max) if all three are given and is inferred from the data if all are None.
+    Entries outside that shape are silently ignored.
     """
-    # Case 1: no data, but fixed shape requested
     if mask_strategy is None:
         assert t_max is not None and l_max is not None and h_max is not None, (
             "If mask_strategy is None, you must provide t_max, l_max, and h_max")
         return [[[None for _ in range(h_max)] for _ in range(l_max)] for _ in range(t_max)]
 
-    # Parse all keys into integer tuples
     indices = [tuple(map(int, key.split("_"))) for key in mask_strategy]
-
-    # Decide on dimensions
     if t_max is None and l_max is None and h_max is None:
-        # fully dynamic: infer from data
-        max_timesteps_idx = max(t for t, _, _ in indices) + 1
-        max_layer_idx = max(l for _, l, _ in indices) + 1  # noqa: E741
-        max_head_idx = max(h for _, _, h in indices) + 1
+        t_max = max(t for t, _, _ in indices) + 1
+        l_max = max(l for _, l, _ in indices) + 1  # noqa: E741
+        h_max = max(h for _, _, h in indices) + 1
     else:
-        # require all three to be provided
         assert t_max is not None and l_max is not None and h_max is not None, (
             "Either supply none of (t_max, l_max, h_max) to infer dimensions, "
             "or supply all three to fix the shape.")
-        max_timesteps_idx = t_max
-        max_layer_idx = l_max
-        max_head_idx = h_max
 
-    # Preallocate
-    result = [[[None for _ in range(max_head_idx)] for _ in range(max_layer_idx)] for _ in range(max_timesteps_idx)]
-
-    # Fill in, skipping any out-of-bounds entries
-    for key, value in mask_strategy.items():
-        t, l, h = map(int, key.split("_"))  # noqa: E741
-        if 0 <= t < max_timesteps_idx and 0 <= l < max_layer_idx and 0 <= h < max_head_idx:
+    result: list[list[list[torch.Tensor | None]]] = [[[None for _ in range(h_max)] for _ in range(l_max)]
+                                                     for _ in range(t_max)]
+    for (t, l, h), value in zip(indices, mask_strategy.values(), strict=True):  # noqa: E741
+        if 0 <= t < t_max and 0 <= l < l_max and 0 <= h < h_max:
             result[t][l][h] = value
-        # else: silently ignore any key that doesn't fit
-
     return result
 
 
@@ -1013,32 +762,25 @@ def is_vmoba_available() -> bool:
 def masks_like(tensor, zero=False, generator=None, p=0.2) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     assert isinstance(tensor, list)
     out1 = [torch.ones(u.shape, dtype=u.dtype, device=u.device) for u in tensor]
-
     out2 = [torch.ones(u.shape, dtype=u.dtype, device=u.device) for u in tensor]
 
     if zero:
-        if generator is not None:
-            for u, v in zip(out1, out2, strict=False):
-                random_num = torch.rand(1, generator=generator, device=generator.device).item()
-                if random_num < p:
-                    u[:, 0] = torch.normal(mean=-3.5, std=0.5, size=(1, ), device=u.device,
-                                           generator=generator).expand_as(u[:, 0]).exp()
-                    v[:, 0] = torch.zeros_like(v[:, 0])
-                else:
-                    u[:, 0] = u[:, 0]
-                    v[:, 0] = v[:, 0]
-
-        else:
-            for u, v in zip(out1, out2, strict=False):
-                u[:, 0] = torch.zeros_like(u[:, 0])
-                v[:, 0] = torch.zeros_like(v[:, 0])
+        for u, v in zip(out1, out2, strict=False):
+            first_u, first_v = u[:, 0], v[:, 0]
+            if generator is None:
+                first_u.zero_()
+                first_v.zero_()
+            elif torch.rand(1, generator=generator, device=generator.device).item() < p:
+                first_u.copy_(
+                    torch.normal(mean=-3.5, std=0.5, size=(1, ), device=u.device,
+                                 generator=generator).expand_as(first_u).exp())
+                first_v.zero_()
 
     return out1, out2
 
 
 # adapted from: https://github.com/Wan-Video/Wan2.2/blob/main/wan/utils/utils.py
 def best_output_size(w, h, dw, dh, expected_area):
-    # float output size
     ratio = w / h
     ow = (expected_area * ratio)**0.5
     oh = expected_area / ow
@@ -1055,21 +797,16 @@ def best_output_size(w, h, dw, dh, expected_area):
     assert oh2 % dh == 0 and ow2 % dw == 0 and ow2 * oh2 <= expected_area
     ratio2 = ow2 / oh2
 
-    # compare ratios
     if max(ratio / ratio1, ratio1 / ratio) < max(ratio / ratio2, ratio2 / ratio):
         return ow1, oh1
-    else:
-        return ow2, oh2
+    return ow2, oh2
 
 
 def pixels_to_uint8(pixels: torch.Tensor) -> torch.Tensor:
-    """Return decoded pixels as uint8 bytes.
+    """Return decoded pixels, normalized floats in [0, 1] or already quantized uint8, as uint8 bytes.
 
-    Decode stages hand back either normalized float pixels in [0, 1] or uint8
-    that a worker already quantized before the executor boundary (the
-    MiniMax-H3 video decode stage does). uint8 passes through untouched;
-    scaling it by 255 again would wrap modulo 256. Float pixels are clamped so
-    VAE output slightly outside [0, 1] saturates instead of wrapping.
+    uint8 (which e.g. the MiniMax-H3 video decode stage returns) passes through untouched because scaling it by
+    255 again would wrap modulo 256. Float pixels are clamped so VAE output slightly outside [0, 1] saturates.
     """
     if pixels.dtype == torch.uint8:
         return pixels
@@ -1077,12 +814,10 @@ def pixels_to_uint8(pixels: torch.Tensor) -> torch.Tensor:
 
 
 def save_decoded_latents_as_video(decoded_latents: list[torch.Tensor], output_path: str, fps: int):
-    # Process outputs
     videos = rearrange(decoded_latents, "b c t h w -> t b c h w")
     frames = []
     for x in videos:
-        x = make_grid(x, nrow=6)
-        x = x.transpose(0, 1).transpose(1, 2).squeeze(-1)
+        x = make_grid(x, nrow=6).permute(1, 2, 0).squeeze(-1)
         frames.append((x * 255).numpy().astype(np.uint8))
 
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
@@ -1101,44 +836,34 @@ def log_torch_cuda_memory(tag: str | None = None,
                           log_file_path: str | os.PathLike[str] | None = "memory_trace.txt") -> None:
     """Log CUDA memory statistics via logger and append to a trace file."""
 
-    log_fn = log_fn or logger.info
     prefix = f"[{tag}] " if tag else ""
-
     if not torch.cuda.is_available():
         message = f"{prefix}CUDA not available on this host."
-        log_fn(message)
-        _append_to_memory_trace(message, log_file_path)
-        return
+    else:
+        try:
+            device_index = torch.cuda.current_device()
+            device_name = torch.cuda.get_device_name(device_index)
+            allocated = torch.cuda.memory_allocated(device_index)
+            reserved = torch.cuda.memory_reserved(device_index)
+            max_allocated = torch.cuda.max_memory_allocated(device_index)
+            max_reserved = torch.cuda.max_memory_reserved(device_index)
+            free_mem, total_mem = torch.cuda.mem_get_info(device_index)
+        except Exception as exc:  # noqa: BLE001
+            message = f"{prefix}Unable to query CUDA memory stats: {exc}"
+        else:
+            stats = [
+                f"device={device_name} (index={device_index})",
+                f"allocated={_format_bytes(allocated)}",
+                f"reserved={_format_bytes(reserved)}",
+                f"max_allocated={_format_bytes(max_allocated)}",
+                f"max_reserved={_format_bytes(max_reserved)}",
+                f"used={_format_bytes(total_mem - free_mem)}",
+                f"free={_format_bytes(free_mem)}",
+                f"total={_format_bytes(total_mem)}",
+            ]
+            message = f"{prefix}CUDA memory stats: {' | '.join(stats)}"
 
-    try:
-        device_index = torch.cuda.current_device()
-        device_name = torch.cuda.get_device_name(device_index)
-        allocated = torch.cuda.memory_allocated(device_index)
-        reserved = torch.cuda.memory_reserved(device_index)
-        max_allocated = torch.cuda.max_memory_allocated(device_index)
-        max_reserved = torch.cuda.max_memory_reserved(device_index)
-        free_mem, total_mem = torch.cuda.mem_get_info(device_index)
-    except Exception as exc:  # noqa: BLE001
-        message = f"{prefix}Unable to query CUDA memory stats: {exc}"
-        log_fn(message)
-        _append_to_memory_trace(message, log_file_path)
-        return
-
-    used_mem = total_mem - free_mem
-
-    stats = [
-        f"device={device_name} (index={device_index})",
-        f"allocated={_format_bytes(allocated)}",
-        f"reserved={_format_bytes(reserved)}",
-        f"max_allocated={_format_bytes(max_allocated)}",
-        f"max_reserved={_format_bytes(max_reserved)}",
-        f"used={_format_bytes(used_mem)}",
-        f"free={_format_bytes(free_mem)}",
-        f"total={_format_bytes(total_mem)}",
-    ]
-
-    message = f"{prefix}CUDA memory stats: {' | '.join(stats)}"
-    log_fn(message)
+    (log_fn or logger.info)(message)
     _append_to_memory_trace(message, log_file_path)
 
 
@@ -1162,9 +887,7 @@ def get_ip() -> str:
     if host_ip:
         return host_ip
 
-    # IP is not set, try to get it from the network interface
-
-    # try ipv4
+    # IP is not set, try to get it from the network interface: first ipv4, then ipv6
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect(("8.8.8.8", 80))  # Doesn't need to be reachable
@@ -1172,7 +895,6 @@ def get_ip() -> str:
     except Exception:
         pass
 
-    # try ipv6
     try:
         s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
         # Google's public DNS server, see
@@ -1204,15 +926,11 @@ def get_loopback_ip() -> str:
     if loopback_ip:
         return loopback_ip
 
-    # FASTVIDEO_LOOPBACK_IP is not set, try to get it based on network interface
-
-    if test_loopback_bind("127.0.0.1", socket.AF_INET):
-        return "127.0.0.1"
-    elif test_loopback_bind("::1", socket.AF_INET6):
-        return "::1"
-    else:
-        raise RuntimeError("Neither 127.0.0.1 nor ::1 are bound to a local interface. "
-                           "Set the FASTVIDEO_LOOPBACK_IP environment variable explicitly.")
+    for address, family in (("127.0.0.1", socket.AF_INET), ("::1", socket.AF_INET6)):
+        if test_loopback_bind(address, family):
+            return address
+    raise RuntimeError("Neither 127.0.0.1 nor ::1 are bound to a local interface. "
+                       "Set the FASTVIDEO_LOOPBACK_IP environment variable explicitly.")
 
 
 def is_valid_ipv6_address(address: str) -> bool:
@@ -1228,10 +946,7 @@ def get_distributed_init_method(ip: str, port: int) -> str:
 
 
 def get_tcp_uri(ip: str, port: int) -> str:
-    if is_valid_ipv6_address(ip):
-        return f"tcp://[{ip}]:{port}"
-    else:
-        return f"tcp://{ip}:{port}"
+    return f"tcp://[{ip}]:{port}" if is_valid_ipv6_address(ip) else f"tcp://{ip}:{port}"
 
 
 def get_open_port(port: int | None = None) -> int:
@@ -1258,16 +973,12 @@ def get_open_port(port: int | None = None) -> int:
 
 def cuda_is_initialized() -> bool:
     """Check if CUDA is initialized."""
-    if not torch.cuda._is_compiled():
-        return False
-    return torch.cuda.is_initialized()
+    return torch.cuda._is_compiled() and torch.cuda.is_initialized()
 
 
 def xpu_is_initialized() -> bool:
     """Check if XPU is initialized."""
-    if not torch.xpu._is_compiled():
-        return False
-    return torch.xpu.is_initialized()
+    return torch.xpu._is_compiled() and torch.xpu.is_initialized()
 
 
 def force_spawn() -> None:
@@ -1277,15 +988,9 @@ def force_spawn() -> None:
 
 
 def get_mp_context() -> BaseContext:
-    """Get a multiprocessing context with a particular method (spawn or fork).
-    By default we follow the value of the FASTVIDEO_WORKER_MULTIPROC_METHOD to
-    determine the multiprocessing method (default is fork). However, under
-    certain conditions, we may enforce spawn and override the value of
-    FASTVIDEO_WORKER_MULTIPROC_METHOD.
-    """
+    """Get the multiprocessing context that FASTVIDEO_WORKER_MULTIPROC_METHOD selects, with fork replaced by spawn."""
     force_spawn()
-    mp_method = envs.FASTVIDEO_WORKER_MULTIPROC_METHOD.get()
-    return multiprocessing.get_context(mp_method)
+    return multiprocessing.get_context(envs.FASTVIDEO_WORKER_MULTIPROC_METHOD.get())
 
 
 # ANSI color codes
@@ -1322,13 +1027,8 @@ def _add_prefix(file: TextIO, worker_name: str, pid: int) -> None:
 
 def decorate_logs(process_name: str | None = None) -> None:
     """
-    Adds a process-specific prefix to each line of output written to stdout and
-    stderr.
-
-    Args:
-        process_name: Optional; the name of the process to use in the prefix.
-            If not provided, the current process name from the multiprocessing
-            context is used.
+    Prefix each line written to stdout and stderr with the pid and `process_name`, which defaults to the current
+    multiprocessing process name.
     """
     if process_name is None:
         process_name = get_mp_context().current_process().name
@@ -1395,11 +1095,8 @@ def allocate_cpu_tensor_with_pin_fallback(
 ) -> torch.Tensor:
     """Allocate a CPU tensor, retrying pageable memory if pinning fails.
 
-    ``is_pin_memory_available`` intentionally uses a small capability probe.
-    Large decoded-video buffers can still exhaust the CUDA host allocator after
-    that probe succeeds, especially on unified-memory systems. Treat pinning as
-    a performance preference: preserve the requested shape and dtype by
-    retrying the allocation without pinning.
+    ``is_pin_memory_available`` only runs a small capability probe. Large decoded-video buffers can still exhaust
+    the CUDA host allocator after it succeeds, especially on unified-memory systems, so pinning is a preference.
     """
     kwargs: dict[str, object] = {"device": "cpu"}
     if dtype is not None:

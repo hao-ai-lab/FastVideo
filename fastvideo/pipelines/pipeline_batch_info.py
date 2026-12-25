@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 
 class PipelineLoggingInfo:
+
     def __init__(self):
         self.stages: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
@@ -41,6 +42,9 @@ class PipelineLoggingInfo:
 
 @dataclass
 class ForwardBatch:
+    # TODO(will): double check that args are separate from fastvideo_args
+    # properly. Also maybe think about providing an abstraction for pipeline
+    # specific arguments.
     data_type: str
 
     generator: torch.Generator | list[torch.Generator] | None = None
@@ -61,14 +65,23 @@ class ForwardBatch:
     video_path: str | None = None
     video_latent: torch.Tensor | None = None
 
+    # Wan-Animate inputs: paths to the *preprocessed* driving artifacts (the
+    # official wan/modules/animate/preprocess outputs), and the tensors the
+    # animate stages derive from them. background/mask are replace-mode only.
     pose_video_path: str | None = None
     face_video_path: str | None = None
     background_video_path: str | None = None
     mask_video_path: str | None = None
+    # None -> "animation"; normalised in AnimateConditioningLatentsStage. (The
+    # batch is built from SamplingParam with Nones included, so a non-None
+    # default here would never survive.)
     animate_mode: str | None = None
     pose_latents: torch.Tensor | None = None
     face_pixel_values: torch.Tensor | None = None
 
+    # Audio-driven inputs (Wan S2V). `audio_embeds` holds the stacked wav2vec2
+    # hidden states [B, num_layers, C_a, T] produced by the audio encoding stage
+    # and consumed by the DiT's audio injector.
     audio_path: str | None = None
     audio_embeds: torch.Tensor | None = None
 
@@ -85,6 +98,8 @@ class ForwardBatch:
     max_sequence_length: int | None = None
     prompt_template: dict[str, Any] | None = None
     do_classifier_free_guidance: bool = False
+    # When True, ``guidance_scale`` is passed into models that use embedded guidance (e.g. FLUX)
+    # and must not imply classic dual-forward CFG. Use ``true_cfg_scale > 1`` for true CFG.
     use_embedded_guidance: bool = False
     true_cfg_scale: float = 1.0
 
@@ -100,18 +115,19 @@ class ForwardBatch:
     raw_latent_shape: tuple[int, ...] | None = None
     noise_pred: torch.Tensor | None = None
     image_latent: torch.Tensor | None = None
+    # Normalized clean first frame for Wan TI2V and causal-DMD conditioning.
     first_frame_latent: torch.Tensor | None = None
     helios_latent_chunks: list[torch.Tensor] | None = None
 
-    mouse_cond: torch.Tensor | None = None
-    keyboard_cond: torch.Tensor | None = None
-    grid_sizes: torch.Tensor | None = None
+    mouse_cond: torch.Tensor | None = None  # Shape: (B, T, 2)
+    keyboard_cond: torch.Tensor | None = None  # Shape: (B, T, K)
+    grid_sizes: torch.Tensor | None = None  # Shape: (3,) [F,H,W]
     num_iterations: int | None = None
     use_base_model: bool = False
 
-    pose: str | None = None
-    c2ws_plucker_emb: torch.Tensor | None = None
-    action_path: str | None = None
+    pose: str | None = None  # Camera trajectory: pose string (e.g., 'w-31') or JSON file path
+    c2ws_plucker_emb: torch.Tensor | None = None  # Plucker embedding: [B, C, F_lat, H_lat, W_lat]
+    action_path: str | None = None  # Directory containing poses.npy and intrinsics.npy
 
     trajectory_type: str | None = None
     movement_distance: float | None = None
@@ -161,6 +177,8 @@ class ForwardBatch:
     ltx2_stg_scale_audio: float = 0.0
     ltx2_stg_blocks_video: list[int] = field(default_factory=list)
     ltx2_stg_blocks_audio: list[int] = field(default_factory=list)
+    # Enabled only by LTX-2.5 distilled presets. The refine stage supplies an
+    # explicit sigma override and therefore remains deterministic.
     ltx2_use_ancestral_sampler: bool = False
 
     ltx2_images: list[tuple[str, int, float]] | None = None
@@ -169,9 +187,15 @@ class ForwardBatch:
     ltx2_conditioning_latent_stage2: torch.Tensor | None = None
     ltx2_video_conditions: list[tuple[list[str], int, float]] | None = None
 
+    # Stable Audio (T2A): clip start/end in seconds. Parallels the
+    # `SamplingParam` fields of the same name; the
+    # `StableAudioConditioningStage` / `DecodingStage` read them.
     audio_start_in_s: float | None = None
     audio_end_in_s: float | None = None
 
+    # Stable Audio A2A variation + inpainting payloads (parallel to
+    # `SamplingParam`). `Any` because we accept torch tensors or numpy
+    # arrays the user supplies; the latent-prep stage normalises shapes.
     init_audio: Any = None
     init_audio_strength: float | None = None
     init_noise_level: float | None = None
@@ -203,6 +227,8 @@ class ForwardBatch:
     logging_info: PipelineLoggingInfo = field(default_factory=PipelineLoggingInfo)
 
     def __post_init__(self):
+        # LTX-2 text CFG scales; FLUX uses ``use_embedded_guidance`` so ``guidance_scale > 1`` alone
+        # does not enable classifier-free guidance.
         ltx2_cfg = self.ltx2_cfg_scale_video != 1.0 or self.ltx2_cfg_scale_audio != 1.0
         if self.use_embedded_guidance:
             self.do_classifier_free_guidance = (self.true_cfg_scale > 1.0) or ltx2_cfg
@@ -231,6 +257,8 @@ class TrainingBatch:
     audio_latents: torch.Tensor | None = None
     audio_noisy_model_input: torch.Tensor | None = None
     audio_timesteps: torch.Tensor | None = None
+    # Audio follows an independent noise schedule, so multimodal supervised
+    # fine-tuning needs its own sigma to reconstruct the clean-audio target.
     audio_sigmas: torch.Tensor | None = None
     audio_noise: torch.Tensor | None = None
     audio_encoder_hidden_states: torch.Tensor | None = None
@@ -252,6 +280,8 @@ class TrainingBatch:
     noise: torch.Tensor | None = None
     training_target: torch.Tensor | None = None
 
+    # MiniMax H3 reuses the packed row boundaries from batch preparation to
+    # split the transformer's joint sequence back into video and audio outputs.
     minimax_h3_layout: Any | None = None
     attn_metadata_vsa: AttentionMetadata | None = None
     attn_metadata: AttentionMetadata | None = None
@@ -274,18 +304,33 @@ class TrainingBatch:
     latent_vis_dict: dict[str, Any] = field(default_factory=dict)
     fake_score_latent_vis_dict: dict[str, Any] = field(default_factory=dict)
 
+    # Ref2VA keeps immutable reference rows separate from DMD2's target-only
+    # latent tensor. Every student/teacher/critic forward prepends these rows,
+    # while losses and rollout state continue to cover only generated media.
     minimax_h3_condition_video_rows: torch.Tensor | None = None
     minimax_h3_condition_audio_rows: torch.Tensor | None = None
+    # DMD2 flattens video and audio into one tensor. This immutable, batch-local
+    # layout records the exact native shapes needed to split it again; keeping
+    # it on the batch avoids mutable geometry state on compiled role models.
     minimax_h3_dmd_layout: Any | None = None
+    # Cross-sample H3 packing retains ragged per-document latents until the
+    # DMD adapter flattens them as doc.video | doc.audio | doc.video | ... .
     minimax_h3_document_video_latents: tuple[torch.Tensor, ...] | None = None
     minimax_h3_document_audio_latents: tuple[torch.Tensor, ...] | None = None
+    # The text refiner and joint DiT have different document boundaries.
     minimax_h3_text_attn_metadata: AttentionMetadata | None = None
 
     sequence_packing_num_documents: int = 1
     sequence_packing_num_tokens: int = 0
+    # Fixed transformer capacity, independent of scalar latent loss columns.
+    # Zero/None retains legacy logging when token padding is disabled.
     sequence_padded_num_tokens: int = 0
     sequence_padding_ratio: float | None = None
+    # Precomputed by the pack scheduler to preserve document-normalized loss
+    # across variable-size packs and gradient-accumulation windows.
     sequence_packing_loss_scale: float = 1.0
+    # Global effective-document fraction routed through data forcing in the
+    # current packed accumulation window. None preserves legacy 0/1 metrics.
     sequence_packing_data_forced_ratio: float | None = None
 
 

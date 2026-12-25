@@ -8,21 +8,13 @@ from fastvideo.distributed.async_collectives import PeerSlices
 
 
 def _valid_qkv_buffers(payload: torch.Tensor, scale: torch.Tensor) -> bool:
-    return (
-        payload.ndim == 6
-        and payload.shape[1:3] == (2, 3)
-        and payload.shape[-1] == 128
-        and payload.is_cuda
-        and payload.is_contiguous()
-        and payload.dtype == torch.float8_e4m3fn
-        and scale.shape == payload.shape[:-1]
-        and scale.device == payload.device
-        and scale.dtype == torch.float32
-        and scale.is_contiguous()
-    )
+    return (payload.ndim == 6 and payload.shape[1:3] == (2, 3) and payload.shape[-1] == 128 and payload.is_cuda
+            and payload.is_contiguous() and payload.dtype == torch.float8_e4m3fn and scale.shape == payload.shape[:-1]
+            and scale.device == payload.device and scale.dtype == torch.float32 and scale.is_contiguous())
 
 
 class Completion:
+
     def __init__(self, device: torch.device) -> None:
         self.device = device
         self.works: list[dist.Work] = []
@@ -92,14 +84,12 @@ class ProjectionExchange:
             rx_payload = self.remote[idx, projection]
             tx_scale = self.scale[idx, peer_idx, projection]
             rx_scale = self.received_scale[idx, peer_idx, projection]
-            ops.extend(
-                (
-                    dist.P2POp(dist.irecv, rx_payload, self.peer, self.group),
-                    dist.P2POp(dist.isend, tx_payload, self.peer, self.group),
-                    dist.P2POp(dist.irecv, rx_scale, self.peer, self.group),
-                    dist.P2POp(dist.isend, tx_scale, self.peer, self.group),
-                )
-            )
+            ops.extend((
+                dist.P2POp(dist.irecv, rx_payload, self.peer, self.group),
+                dist.P2POp(dist.isend, tx_payload, self.peer, self.group),
+                dist.P2POp(dist.irecv, rx_scale, self.peer, self.group),
+                dist.P2POp(dist.isend, tx_scale, self.peer, self.group),
+            ))
         self.completion.works.extend(dist.batch_isend_irecv(ops))
 
     def packets(self) -> list[tuple[PendingInput, PendingScale]]:
@@ -107,13 +97,10 @@ class ProjectionExchange:
             raise RuntimeError("All three projection sends must start before consumption")
         self.received_scale[:, self.rank].copy_(self.scale[:, self.rank])
         self.completion.ready.record()
-        return [
-            (
-                PendingInput(self.payload[i], self.remote[i], self.rank, self.completion),
-                PendingScale(self.scale[i], self.received_scale[i], self.completion),
-            )
-            for i in range(self.payload.shape[0])
-        ]
+        return [(
+            PendingInput(self.payload[i], self.remote[i], self.rank, self.completion),
+            PendingScale(self.scale[i], self.received_scale[i], self.completion),
+        ) for i in range(self.payload.shape[0])]
 
 
 def completed_projection_packets(
@@ -126,10 +113,7 @@ def completed_projection_packets(
     done = Completion(payload.device)
     done.ready.record()
     peer_idx = 1 - rank
-    return [
-        (
-            PendingInput(payload[i], payload[i, peer_idx].view(torch.uint8), rank, done),
-            PendingScale(scale[i], scale[i], done),
-        )
-        for i in range(payload.shape[0])
-    ]
+    return [(
+        PendingInput(payload[i], payload[i, peer_idx].view(torch.uint8), rank, done),
+        PendingScale(scale[i], scale[i], done),
+    ) for i in range(payload.shape[0])]

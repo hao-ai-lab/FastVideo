@@ -97,8 +97,7 @@ def _copy_mps_tensors_to_cpu(value: Any) -> Any:
 
 def _raise_for_rpc_errors(method: str | Callable, responses: list[Any]) -> None:
     failures = [
-        f"worker {rank}: {resp.get('error', 'unknown error')}"
-        for rank, resp in enumerate(responses)
+        f"worker {rank}: {resp.get('error', 'unknown error')}" for rank, resp in enumerate(responses)
         if isinstance(resp, dict) and resp.get(_RPC_ERROR_KEY)
     ]
     if failures:
@@ -106,6 +105,7 @@ def _raise_for_rpc_errors(method: str | Callable, responses: list[Any]) -> None:
 
 
 class _WorkerSignalExit(SystemExit):
+
     def __init__(self, signum: int) -> None:
         super().__init__()
         self.signum = signum
@@ -139,17 +139,14 @@ class StreamingResult:
 
 
 def _prepare_worker_output_for_parent(result: Any, fastvideo_args: FastVideoArgs | None) -> Any:
-    if (
-        fastvideo_args is not None
-        and getattr(fastvideo_args, "output_type", None) == "latent"
-        and isinstance(result, torch.Tensor)
-        and result.is_cuda
-    ):
+    if (fastvideo_args is not None and getattr(fastvideo_args, "output_type", None) == "latent"
+            and isinstance(result, torch.Tensor) and result.is_cuda):
         return result.detach().cpu()
     return result
 
 
 class MultiprocExecutor(Executor):
+
     def _init_executor(self) -> None:
         self.world_size = self.fastvideo_args.num_gpus
         self.shutting_down = False
@@ -181,8 +178,7 @@ class MultiprocExecutor(Executor):
                         streaming_input_queue=self._streaming_input_queue,
                         streaming_output_queue=self._streaming_output_queue,
                         log_queue=self._log_queue,
-                    )
-                )
+                    ))
             self.workers = WorkerMultiprocProc.wait_for_ready(unready)
             started = True
         finally:
@@ -194,7 +190,10 @@ class MultiprocExecutor(Executor):
     def execute_forward(self, forward_batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
         responses = self.collective_rpc(
             "execute_forward",
-            kwargs={"forward_batch": forward_batch, "fastvideo_args": fastvideo_args},
+            kwargs={
+                "forward_batch": forward_batch,
+                "fastvideo_args": fastvideo_args
+            },
         )
         head = responses[0]
         logging_info = head["logging_info"] if envs.FASTVIDEO_STAGE_LOGGING.get() else None
@@ -210,19 +209,28 @@ class MultiprocExecutor(Executor):
     def execute_streaming_reset(self, forward_batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> dict[str, Any]:
         return self.collective_rpc(
             "execute_streaming_reset",
-            kwargs={"forward_batch": forward_batch, "fastvideo_args": fastvideo_args},
+            kwargs={
+                "forward_batch": forward_batch,
+                "fastvideo_args": fastvideo_args
+            },
         )[0]
 
     def execute_streaming_step(self, keyboard_action: Any, mouse_action: Any) -> ForwardBatch:
         return self.collective_rpc(
             "execute_streaming_step",
-            kwargs={"keyboard_action": keyboard_action, "mouse_action": mouse_action},
+            kwargs={
+                "keyboard_action": keyboard_action,
+                "mouse_action": mouse_action
+            },
         )[0]
 
     async def execute_streaming_step_async(self, keyboard_action: Any, mouse_action: Any) -> ForwardBatch:
         responses = await self.collective_rpc_async(
             "execute_streaming_step",
-            kwargs={"keyboard_action": keyboard_action, "mouse_action": mouse_action},
+            kwargs={
+                "keyboard_action": keyboard_action,
+                "mouse_action": mouse_action
+            },
         )
         return responses[0]
 
@@ -233,10 +241,8 @@ class MultiprocExecutor(Executor):
         if self._streaming_enabled:
             return
         if self._streaming_input_queue is None or self._streaming_output_queue is None:
-            raise RuntimeError(
-                "Streaming IPC queues are not initialized. Set "
-                "FastVideoArgs.enable_streaming_ipc_queues=True before starting workers."
-            )
+            raise RuntimeError("Streaming IPC queues are not initialized. Set "
+                               "FastVideoArgs.enable_streaming_ipc_queues=True before starting workers.")
         self.collective_rpc("start_streaming_queue_loop")
         self._streaming_enabled = True
 
@@ -254,8 +260,7 @@ class MultiprocExecutor(Executor):
             self.enable_streaming()
         assert self._streaming_input_queue is not None
         self._streaming_input_queue.put(
-            StreamingTask(task_type=StreamingTaskType.RESET, batch=forward_batch, fastvideo_args=fastvideo_args)
-        )
+            StreamingTask(task_type=StreamingTaskType.RESET, batch=forward_batch, fastvideo_args=fastvideo_args))
 
     def submit_step(self, keyboard_action: torch.Tensor | None, mouse_action: torch.Tensor | None) -> None:
         if not self._streaming_enabled:
@@ -266,8 +271,7 @@ class MultiprocExecutor(Executor):
                 task_type=StreamingTaskType.STEP,
                 keyboard_action=keyboard_action,
                 mouse_action=mouse_action,
-            )
-        )
+            ))
 
     def submit_clear(self) -> None:
         if self._streaming_enabled and self._streaming_input_queue is not None:
@@ -330,11 +334,11 @@ class MultiprocExecutor(Executor):
         self.collective_rpc("clear_log_queue")
 
     def collective_rpc(
-        self,
-        method: str | Callable,
-        timeout: float | None = None,
-        args: tuple = (),
-        kwargs: dict | None = None,
+            self,
+            method: str | Callable,
+            timeout: float | None = None,
+            args: tuple = (),
+            kwargs: dict | None = None,
     ) -> list[Any]:
         del timeout
         payload = {"method": method, "args": args, "kwargs": kwargs or {}}
@@ -354,11 +358,11 @@ class MultiprocExecutor(Executor):
             raise
 
     async def collective_rpc_async(
-        self,
-        method: str | Callable,
-        timeout: float | None = None,
-        args: tuple = (),
-        kwargs: dict | None = None,
+            self,
+            method: str | Callable,
+            timeout: float | None = None,
+            args: tuple = (),
+            kwargs: dict | None = None,
     ) -> list[Any]:
         del timeout
         payload = {"method": method, "args": args, "kwargs": kwargs or {}}
@@ -419,6 +423,7 @@ class MultiprocExecutor(Executor):
 
     @staticmethod
     def _ensure_worker_termination(worker_procs: list[BaseProcess]):
+
         def _wait_dead(procs: list[BaseProcess], timeout: float) -> bool:
             if not time:
                 return all(not p.is_alive() for p in procs)
@@ -600,14 +605,12 @@ class WorkerMultiprocProc:
             if ready_pipe is not None:
                 logger.exception("WorkerMultiprocProc failed to start.")
                 with contextlib.suppress(Exception):
-                    ready_pipe.send(
-                        {
-                            "status": "ERROR",
-                            "error": str(exc),
-                            "traceback": get_exception_traceback(),
-                            "rank": rank,
-                        }
-                    )
+                    ready_pipe.send({
+                        "status": "ERROR",
+                        "error": str(exc),
+                        "traceback": get_exception_traceback(),
+                        "rank": rank,
+                    })
             else:
                 logger.exception("WorkerMultiprocProc failed.")
 
@@ -623,11 +626,9 @@ class WorkerMultiprocProc:
 
     @staticmethod
     def wait_for_ready(unready_proc_handles: list[UnreadyWorkerProcHandle]) -> list[WorkerProcHandle]:
-        crash_err = Exception(
-            "WorkerMultiprocProc initialization failed due to "
-            "an exception in a background process. "
-            "See stack trace for root cause."
-        )
+        crash_err = Exception("WorkerMultiprocProc initialization failed due to "
+                              "an exception in a background process. "
+                              "See stack trace for root cause.")
         pending = {h.ready_pipe: h for h in unready_proc_handles}
         ready_handles: list[WorkerProcHandle | None] = [None] * len(unready_proc_handles)
         errors: list[str] = []
@@ -724,9 +725,8 @@ class WorkerMultiprocProc:
                         log_info = out_batch.logging_info if envs.FASTVIDEO_STAGE_LOGGING.get() else None
                         out_tensor = _prepare_worker_output_for_parent(out_batch.output, kwargs["fastvideo_args"])
                         extra = out_batch.extra or {}
-                        extra["peak_memory_mb"] = (
-                            torch.cuda.max_memory_allocated() / (1024 * 1024) if torch.cuda.is_available() else 0.0
-                        )
+                        extra["peak_memory_mb"] = (torch.cuda.max_memory_allocated() /
+                                                   (1024 * 1024) if torch.cuda.is_available() else 0.0)
                         payload = {
                             "output_batch": out_tensor,
                             "logging_info": log_info,
@@ -752,13 +752,11 @@ class WorkerMultiprocProc:
             except Exception as exc:
                 logger.exception("Worker %d failed RPC without exiting", self.rank)
                 try:
-                    self.pipe.send(
-                        {
-                            _RPC_ERROR_KEY: True,
-                            "error": f"{type(exc).__name__}: {exc}",
-                            "traceback": get_exception_traceback(),
-                        }
-                    )
+                    self.pipe.send({
+                        _RPC_ERROR_KEY: True,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "traceback": get_exception_traceback(),
+                    })
                 except Exception:
                     logger.exception("Worker %d could not return its RPC error", self.rank)
                     break
@@ -784,8 +782,7 @@ class WorkerMultiprocProc:
                     try:
                         out = self.worker.execute_streaming_step(task.keyboard_action, task.mouse_action)
                         self.streaming_output_queue.put(
-                            StreamingResult(task_type=StreamingTaskType.STEP, output_batch=out)
-                        )
+                            StreamingResult(task_type=StreamingTaskType.STEP, output_batch=out))
                     except Exception as exc:
                         logger.error("Worker %d step error: %s", self.rank, exc)
                         self.streaming_output_queue.put(StreamingResult(task_type=StreamingTaskType.STEP, error=exc))

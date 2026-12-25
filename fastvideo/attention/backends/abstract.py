@@ -4,10 +4,8 @@
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, fields
-from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar
-
-if TYPE_CHECKING:
-    pass
+from itertools import accumulate
+from typing import Any, Generic, Protocol, TypeVar
 
 import torch
 
@@ -15,11 +13,7 @@ _LAYER_IDX_RE = re.compile(r"blocks\.(\d+)")
 
 
 def layer_idx_from_prefix(prefix: str, default: int | None = None) -> int:
-    """Parse the transformer-block index out of a layer prefix.
-
-    Shared by backends that key per-layer behavior off the block number
-    (vmoba, VSA-H3). Raises when unparsable unless ``default`` is given.
-    """
+    """Transformer-block index of a layer prefix; raises when unparsable unless ``default`` is given."""
     match = _LAYER_IDX_RE.search(prefix)
     if match:
         return int(match.group(1))
@@ -29,10 +23,7 @@ def layer_idx_from_prefix(prefix: str, default: int | None = None) -> int:
 
 
 class AttentionBackend(ABC):
-    """Abstract class for attention backends."""
-    # For some attention backends, we allocate an output tensor before
-    # calling the custom op. When piecewise cudagraph is enabled, this
-    # makes sure the output tensor is allocated inside the cudagraph.
+    # Allocate the output tensor before calling the custom op, so that piecewise cudagraph owns it.
     accept_output_buffer: bool = False
 
     @staticmethod
@@ -50,15 +41,6 @@ class AttentionBackend(ABC):
     def get_metadata_cls() -> type["AttentionMetadata"]:
         raise NotImplementedError
 
-    # @staticmethod
-    # @abstractmethod
-    # def get_state_cls() -> Type["AttentionState"]:
-    #     raise NotImplementedError
-
-    # @classmethod
-    # def make_metadata(cls, *args, **kwargs) -> "AttentionMetadata":
-    #     return cls.get_metadata_cls()(*args, **kwargs)
-
     @staticmethod
     @abstractmethod
     def get_builder_cls() -> type["AttentionMetadataBuilder"]:
@@ -67,8 +49,6 @@ class AttentionBackend(ABC):
 
 @dataclass
 class AttentionMetadata:
-    """Attention metadata for prefill and decode batched together."""
-    # Current step of diffusion process
     current_timestep: int
     VSA_sparsity: float = field(default=0.0, kw_only=True)
 
@@ -76,12 +56,8 @@ class AttentionMetadata:
         raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
 
     def asdict_zerocopy(self, skip_fields: set[str] | None = None) -> dict[str, Any]:
-        """Similar to dataclasses.asdict, but avoids deepcopying."""
-        if skip_fields is None:
-            skip_fields = set()
-        # Note that if we add dataclasses as fields, they will need
-        # similar handling.
-        return {field.name: getattr(self, field.name) for field in fields(self) if field.name not in skip_fields}
+        """``dataclasses.asdict`` without deepcopies; dataclass-valued fields are not converted."""
+        return {f.name: getattr(self, f.name) for f in fields(self) if f.name not in (skip_fields or ())}
 
 
 @dataclass(frozen=True)
@@ -153,15 +129,11 @@ class PackedSequenceMetadata:
         sequence_capacity: int | None = None,
     ) -> "PackedSequenceMetadata":
         query_lengths = tuple(int(length) for length in query_lengths)
-        if key_value_lengths is None:
-            key_value_lengths = query_lengths
-        key_value_lengths = tuple(int(length) for length in key_value_lengths)
+        key_value_lengths = (query_lengths if key_value_lengths is None else tuple(
+            int(length) for length in key_value_lengths))
 
         def cumulative(lengths: tuple[int, ...]) -> torch.Tensor:
-            values = [0]
-            for length in lengths:
-                values.append(values[-1] + length)
-            return torch.tensor(values, dtype=torch.int32, device=device)
+            return torch.tensor([0, *accumulate(lengths)], dtype=torch.int32, device=device)
 
         return cls(
             pad_tokens=pad_tokens,
@@ -189,8 +161,6 @@ class PackedSequenceMetadata:
 
 @dataclass
 class PackedAttentionMetadata(AttentionMetadata):
-    """Backend-neutral metadata for dense attention over packed documents."""
-
     packed_sequence: PackedSequenceMetadata
     attn_mask: torch.Tensor | None = None
 
@@ -199,24 +169,17 @@ T = TypeVar("T", bound=AttentionMetadata)
 
 
 class AttentionMetadataBuilder(ABC, Generic[T]):
-    """Abstract class for attention metadata builders."""
 
     @abstractmethod
     def __init__(self) -> None:
-        """Create the builder, remember some configuration and parameters."""
         raise NotImplementedError
 
     @abstractmethod
     def prepare(self) -> None:
-        """Prepare for one batch."""
         raise NotImplementedError
 
     @abstractmethod
-    def build(
-        self,
-        **kwargs: Any,
-    ) -> AttentionMetadata:
-        """Build attention metadata with on-device tensors."""
+    def build(self, **kwargs: Any) -> AttentionMetadata:
         raise NotImplementedError
 
 
@@ -254,44 +217,11 @@ class AttentionImpl(ABC, Generic[T]):
         raise NotImplementedError
 
     def preprocess_qkv(self, qkv: torch.Tensor, attn_metadata: T) -> torch.Tensor:
-        """Preprocess QKV tensor before performing attention operation.
-
-        Default implementation returns the tensor unchanged.
-        Subclasses can override this to implement custom preprocessing
-        like reshaping, tiling, scaling, or other transformations.
-
-        Called AFTER all_to_all for distributed attention
-        
-        Args:
-            qkv: The query-key-value tensor
-            attn_metadata: Metadata for the attention operation
-            
-        Returns:
-            Processed QKV tensor
-        """
+        """Backend hook on the QKV tensor (e.g. tiling); called AFTER all_to_all for distributed attention."""
         return qkv
 
-    def postprocess_output(
-        self,
-        output: torch.Tensor,
-        attn_metadata: T,
-    ) -> torch.Tensor:
-        """Postprocess the output tensor after the attention operation.
-
-        Default implementation returns the tensor unchanged.
-        Subclasses can override this to implement custom postprocessing
-        like untiling, scaling, or other transformations.
-
-        Called BEFORE all_to_all for distributed attention
-
-        Args:
-            output: The output tensor from the attention operation
-            attn_metadata: Metadata for the attention operation
-
-        Returns:
-            Postprocessed output tensor
-        """
-
+    def postprocess_output(self, output: torch.Tensor, attn_metadata: T) -> torch.Tensor:
+        """Backend hook on the output (e.g. untiling); called BEFORE all_to_all for distributed attention."""
         return output
 
     @abstractmethod

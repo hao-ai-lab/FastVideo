@@ -25,17 +25,20 @@ logger = init_logger(__name__)
 _DEFAULT_ROPE_FPS = 24.0
 
 
+def _precomputed_root(data_path: str) -> Path:
+    data_root = Path(data_path).expanduser().resolve()
+    precomputed = data_root / ".precomputed"
+    return precomputed if precomputed.exists() else data_root
+
+
+def _has_pt_files(directory: Path) -> bool:
+    return directory.exists() and any(directory.rglob("*.pt"))
+
+
 class LTX2TrainingPipeline(TrainingPipeline):
     """Training pipeline for LTX-2 text-to-video (optional audio)."""
 
-    _required_config_modules = [
-        "transformer",
-        "text_encoder",
-        "tokenizer",
-        "vae",
-        "audio_vae",
-        "vocoder",
-    ]
+    _required_config_modules = ["transformer", "text_encoder", "tokenizer", "vae", "audio_vae", "vocoder"]
 
     text_encoder: torch.nn.Module
     with_audio: bool = False
@@ -45,8 +48,7 @@ class LTX2TrainingPipeline(TrainingPipeline):
 
     def initialize_pipeline(self, fastvideo_args: FastVideoArgs):
         # TODO (David): Change to port LTX2 scheduler into self.modules["scheduler"]
-        if "scheduler" in self.modules:
-            del self.modules["scheduler"]
+        self.modules.pop("scheduler", None)
 
     def initialize_training_pipeline(self, training_args: TrainingArgs):
         logger.info("Initializing LTX-2 training pipeline...")
@@ -76,14 +78,10 @@ class LTX2TrainingPipeline(TrainingPipeline):
                 self.transformer.model, checkpointing_type=training_args.enable_gradient_checkpointing_type)
 
         self.set_trainable()
-        params_to_optimize = list(filter(lambda p: p.requires_grad, self.transformer.parameters()))
-        betas_str = training_args.betas
-        betas = tuple(float(x.strip()) for x in betas_str.split(","))
-
         self.optimizer = torch.optim.AdamW(
-            params_to_optimize,
+            [p for p in self.transformer.parameters() if p.requires_grad],
             lr=training_args.learning_rate,
-            betas=betas,
+            betas=tuple(float(x.strip()) for x in training_args.betas.split(",")),
             weight_decay=training_args.weight_decay,
             eps=1e-8,
         )
@@ -123,7 +121,6 @@ class LTX2TrainingPipeline(TrainingPipeline):
             self._use_parquet_data = False
             logger.info("Using precomputed .pt data")
         else:
-            text_padding_length = (training_args.pipeline_config.text_encoder_configs[0].arch_config.text_len)
             self.with_audio = False
             # cfg_rate stays 0 here: this pipeline performs no CFG drop
             # (LTX2Model.prepare_batch's drop lives in the modular trainer,
@@ -137,7 +134,7 @@ class LTX2TrainingPipeline(TrainingPipeline):
                 parquet_schema=pyarrow_schema_text_only,
                 cfg_rate=0.0,
                 drop_last=True,
-                text_padding_length=text_padding_length,
+                text_padding_length=training_args.pipeline_config.text_encoder_configs[0].arch_config.text_len,
                 seed=self.seed,
             ))
             self._use_parquet_data = True
@@ -154,36 +151,25 @@ class LTX2TrainingPipeline(TrainingPipeline):
         if self.global_rank != 0:
             trackers = []
 
-        tracker_log_dir = training_args.output_dir or os.getcwd()
-        if trackers:
-            tracker_log_dir = os.path.join(tracker_log_dir, "tracker")
-
-        tracker_config = training_args.__dict__ if trackers else None
-        tracker_run_name = training_args.wandb_run_name or None
-        project = training_args.tracker_project_name or "fastvideo"
         self.tracker = initialize_trackers(
             trackers,
-            experiment_name=project,
-            config=tracker_config,
-            log_dir=tracker_log_dir,
-            run_name=tracker_run_name,
+            experiment_name=training_args.tracker_project_name or "fastvideo",
+            config=training_args.__dict__,
+            log_dir=os.path.join(training_args.output_dir or os.getcwd(), "tracker"),
+            run_name=training_args.wandb_run_name or None,
         ) if trackers else DummyTracker()
 
     def initialize_validation_pipeline(self, training_args: TrainingArgs):
         logger.info("Initializing LTX-2 validation pipeline...")
         args_copy = deepcopy(training_args)
         args_copy.inference_mode = True
-        validation_pipeline = LTX2Pipeline.from_pretrained(
+        self.validation_pipeline = LTX2Pipeline.from_pretrained(
             training_args.model_path,
             args=args_copy,
             inference_mode=True,
             loaded_modules={
-                "transformer": self.get_module("transformer"),
-                "text_encoder": self.get_module("text_encoder"),
-                "tokenizer": self.get_module("tokenizer"),
-                "vae": self.get_module("vae"),
-                "audio_vae": self.get_module("audio_vae"),
-                "vocoder": self.get_module("vocoder"),
+                name: self.get_module(name)
+                for name in ("transformer", "text_encoder", "tokenizer", "vae", "audio_vae", "vocoder")
             },
             tp_size=training_args.tp_size,
             sp_size=training_args.sp_size,
@@ -191,25 +177,15 @@ class LTX2TrainingPipeline(TrainingPipeline):
             pin_cpu_memory=training_args.pin_cpu_memory,
             dit_cpu_offload=training_args.dit_cpu_offload,
         )
-        self.validation_pipeline = validation_pipeline
 
     def _has_precomputed_pt_data(self, data_path: str) -> bool:
         """Check whether precomputed .pt data exists for LTX2."""
-        data_root = Path(data_path).expanduser().resolve()
-        if (data_root / ".precomputed").exists():
-            data_root = data_root / ".precomputed"
-        latents_dir = data_root / "latents"
-        conditions_dir = data_root / "conditions"
-        return (latents_dir.exists() and conditions_dir.exists() and any(latents_dir.rglob("*.pt"))
-                and any(conditions_dir.rglob("*.pt")))
+        data_root = _precomputed_root(data_path)
+        return _has_pt_files(data_root / "latents") and _has_pt_files(data_root / "conditions")
 
     def _get_ltx2_data_sources(self, data_path: str) -> dict[str, str]:
-        data_root = Path(data_path).expanduser().resolve()
-        if (data_root / ".precomputed").exists():
-            data_root = data_root / ".precomputed"
         sources = {"latents": "latents", "conditions": "conditions"}
-        audio_dir = data_root / "audio_latents"
-        if audio_dir.exists() and any(audio_dir.rglob("*.pt")):
+        if _has_pt_files(_precomputed_root(data_path) / "audio_latents"):
             sources["audio_latents"] = "audio_latents"
         return sources
 
@@ -223,37 +199,23 @@ class LTX2TrainingPipeline(TrainingPipeline):
                 batch = next(self.train_loader_iter)
 
             if self._use_parquet_data:
-                training_batch = self._get_next_batch_parquet(batch, training_batch)
-            else:
-                training_batch = self._get_next_batch_pt(batch, training_batch)
+                return self._get_next_batch_parquet(batch, training_batch)
+            return self._get_next_batch_pt(batch, training_batch)
 
-        return training_batch
-
-    def _get_next_batch_parquet(
-        self,
-        batch: dict,
-        training_batch: TrainingBatch,
-    ) -> TrainingBatch:
+    def _get_next_batch_parquet(self, batch: dict, training_batch: TrainingBatch) -> TrainingBatch:
         """Extract training data from a parquet-format batch."""
         device = get_local_torch_device()
-        prompt_embeds = batch["text_embedding"].to(device)
-        prompt_attention_mask = batch["text_attention_mask"].to(device, dtype=torch.int64)
-
-        video_embeds, audio_embeds, attention_mask = (self.text_encoder.run_connectors(
-            prompt_embeds, prompt_attention_mask))
+        video_embeds, _, attention_mask = self.text_encoder.run_connectors(
+            batch["text_embedding"].to(device), batch["text_attention_mask"].to(device, dtype=torch.int64))
 
         # Parquet text-only data has no latents; create zeros.
-        batch_size = video_embeds.shape[0]
-        vae_cfg = (self.training_args.pipeline_config.vae_config.arch_config)
-        num_channels = vae_cfg.z_dim
+        vae_cfg = self.training_args.pipeline_config.vae_config.arch_config
         scr = vae_cfg.spatial_compression_ratio
-        latent_h = self.training_args.num_height // scr
-        latent_w = self.training_args.num_width // scr
-        latents = torch.zeros(batch_size,
-                              num_channels,
+        latents = torch.zeros(video_embeds.shape[0],
+                              vae_cfg.z_dim,
                               self.training_args.num_latent_t,
-                              latent_h,
-                              latent_w,
+                              self.training_args.num_height // scr,
+                              self.training_args.num_width // scr,
                               device=device,
                               dtype=torch.bfloat16)
 
@@ -265,43 +227,31 @@ class LTX2TrainingPipeline(TrainingPipeline):
         self._rope_fps = _DEFAULT_ROPE_FPS
         return training_batch
 
-    def _get_next_batch_pt(
-        self,
-        batch: dict,
-        training_batch: TrainingBatch,
-    ) -> TrainingBatch:
+    def _get_next_batch_pt(self, batch: dict, training_batch: TrainingBatch) -> TrainingBatch:
         """Extract training data from a precomputed .pt batch."""
-        latents = batch["latents"]["latents"].to(get_local_torch_device(), dtype=torch.bfloat16)
+        device = get_local_torch_device()
+        latents = batch["latents"]["latents"].to(device, dtype=torch.bfloat16)
         latents = latents[:, :, :self.training_args.num_latent_t]
         conditions = batch["conditions"]
-        if ("video_prompt_embeds" in conditions and "audio_prompt_embeds" in conditions
-                and "prompt_attention_mask" in conditions):
-            video_embeds = conditions["video_prompt_embeds"].to(get_local_torch_device())
-            audio_embeds = conditions["audio_prompt_embeds"].to(get_local_torch_device())
-            attention_mask = conditions["prompt_attention_mask"].to(get_local_torch_device(), dtype=torch.int64)
+        attention_mask = conditions["prompt_attention_mask"].to(device, dtype=torch.int64)
+        if "video_prompt_embeds" in conditions and "audio_prompt_embeds" in conditions:
+            video_embeds = conditions["video_prompt_embeds"].to(device)
+            audio_embeds = conditions["audio_prompt_embeds"].to(device)
         else:
-            prompt_embeds = conditions["prompt_embeds"].to(get_local_torch_device())
-            prompt_attention_mask = conditions["prompt_attention_mask"].to(get_local_torch_device(), dtype=torch.int64)
+            video_embeds, audio_embeds, attention_mask = self.text_encoder.run_connectors(
+                conditions["prompt_embeds"].to(device), attention_mask)
 
-            video_embeds, audio_embeds, attention_mask = (self.text_encoder.run_connectors(
-                prompt_embeds, prompt_attention_mask))
-
-        training_batch.latents = latents.to(get_local_torch_device(), dtype=torch.bfloat16)
-        training_batch.encoder_hidden_states = video_embeds.to(get_local_torch_device(), dtype=torch.bfloat16)
-        training_batch.encoder_attention_mask = attention_mask.to(get_local_torch_device(), dtype=torch.bfloat16)
+        training_batch.latents = latents
+        training_batch.encoder_hidden_states = video_embeds.to(device, dtype=torch.bfloat16)
+        training_batch.encoder_attention_mask = attention_mask.to(device, dtype=torch.bfloat16)
 
         if self.with_audio and "audio_latents" in batch:
-            audio_latents = batch["audio_latents"]["latents"].to(get_local_torch_device(), dtype=torch.bfloat16)
-            training_batch.audio_latents = audio_latents
-            training_batch.audio_encoder_hidden_states = (audio_embeds.to(get_local_torch_device(),
-                                                                          dtype=torch.bfloat16))
-            training_batch.audio_encoder_attention_mask = (attention_mask.to(get_local_torch_device()))
+            training_batch.audio_latents = batch["audio_latents"]["latents"].to(device, dtype=torch.bfloat16)
+            training_batch.audio_encoder_hidden_states = audio_embeds.to(device, dtype=torch.bfloat16)
+            training_batch.audio_encoder_attention_mask = attention_mask.to(device)
 
         idxs = batch.get("idx")
-        if idxs is not None and torch.is_tensor(idxs):
-            training_batch.infos = [{"idx": int(i)} for i in idxs.tolist()]
-        else:
-            training_batch.infos = []
+        training_batch.infos = [{"idx": int(i)} for i in idxs.tolist()] if torch.is_tensor(idxs) else []
         training_batch.raw_latent_shape = latents.shape
         self._rope_fps = self._batch_fps(batch["latents"].get("fps"))
         return training_batch
@@ -328,11 +278,7 @@ class LTX2TrainingPipeline(TrainingPipeline):
         max_shift = 2.05
         slope = (max_shift - min_shift) / (max_tokens - min_tokens)
         shift = slope * seq_length + (min_shift - slope * min_tokens)
-        normal_samples = torch.randn(
-            (batch_size, ),
-            generator=self.noise_random_generator,
-            device="cpu",
-        ) + shift
+        normal_samples = torch.randn((batch_size, ), generator=self.noise_random_generator, device="cpu") + shift
         return torch.sigmoid(normal_samples).to(device=device, dtype=dtype)
 
     def _prepare_dit_inputs(self, training_batch: TrainingBatch) -> TrainingBatch:
@@ -353,24 +299,15 @@ class LTX2TrainingPipeline(TrainingPipeline):
 
         conditioning_mask = None
         first_frame_p = self.training_args.ltx2_first_frame_conditioning_p
-        if (first_frame_p > 0 and torch.rand(
-                1,
-                generator=self.noise_random_generator,
-        ).item() < first_frame_p):
-            conditioning_mask = torch.zeros(
-                (batch_size, 1, latents.shape[2], latents.shape[3], latents.shape[4]),
-                dtype=torch.bool,
-                device=latents.device,
-            )
+        if first_frame_p > 0 and torch.rand(1, generator=self.noise_random_generator).item() < first_frame_p:
+            conditioning_mask = torch.zeros((batch_size, 1, *latents.shape[2:]),
+                                            dtype=torch.bool,
+                                            device=latents.device)
             conditioning_mask[:, :, 0:1] = True
             noisy_model_input = torch.where(conditioning_mask, latents, noisy_model_input)
 
         if conditioning_mask is None:
-            mask_patch = torch.zeros(
-                (batch_size, token_count),
-                dtype=torch.bool,
-                device=latents.device,
-            )
+            mask_patch = torch.zeros((batch_size, token_count), dtype=torch.bool, device=latents.device)
         elif hasattr(self.transformer, "patchifier"):
             mask_patch = self.transformer.patchifier.patchify(conditioning_mask.float()).sum(dim=-1) > 0
         else:
@@ -387,23 +324,19 @@ class LTX2TrainingPipeline(TrainingPipeline):
         training_batch.sigmas = sigmas
         training_batch.noise = noise
         training_batch.conditioning_mask = conditioning_mask
-        if hasattr(training_batch, "audio_latents") and training_batch.audio_latents is not None:
-            audio_latents = training_batch.audio_latents
+        audio_latents = training_batch.audio_latents
+        if audio_latents is not None:
             audio_noise = torch.randn(audio_latents.shape,
                                       generator=self.noise_gen_cuda,
                                       device=audio_latents.device,
                                       dtype=audio_latents.dtype)
-            audio_sigmas_expanded = sigmas.view(-1, 1, 1, 1)
-            audio_noisy = (1.0 - audio_sigmas_expanded) * audio_latents + (audio_sigmas_expanded * audio_noise)
+            audio_sigmas = sigmas.view(-1, 1, 1, 1)
             audio_timesteps = sigmas.view(-1, 1).expand(batch_size, audio_latents.shape[2])
-            training_batch.audio_noisy_model_input = audio_noisy
+            training_batch.audio_noisy_model_input = (1.0 - audio_sigmas) * audio_latents + audio_sigmas * audio_noise
             training_batch.audio_timesteps = audio_timesteps.to(dtype=audio_latents.dtype)
             training_batch.audio_noise = audio_noise
 
         return training_batch
-
-    def _build_attention_metadata(self, training_batch: TrainingBatch) -> TrainingBatch:
-        return super()._build_attention_metadata(training_batch)
 
     def _build_input_kwargs(self, training_batch: TrainingBatch) -> TrainingBatch:
         assert training_batch.noisy_model_input is not None
@@ -434,13 +367,11 @@ class LTX2TrainingPipeline(TrainingPipeline):
         loss = (pred.float() - target.float())**2
         if conditioning_mask is None:
             return loss.mean()
-        loss_mask = (~conditioning_mask).float()
-        loss_mask = loss_mask.expand(-1, pred.shape[1], -1, -1, -1)
+        loss_mask = (~conditioning_mask).float().expand(-1, pred.shape[1], -1, -1, -1)
         denom = loss_mask.mean()
         if denom.item() == 0.0:
             return loss.sum() * 0.0
-        loss = loss * loss_mask
-        return loss.mean() / denom
+        return (loss * loss_mask).mean() / denom
 
     def _transformer_forward_and_compute_loss(self, training_batch: TrainingBatch) -> TrainingBatch:
         input_kwargs = training_batch.input_kwargs
@@ -459,11 +390,7 @@ class LTX2TrainingPipeline(TrainingPipeline):
             with torch.autocast("cuda", dtype=training_batch.latents.dtype), torch.autograd.set_detect_anomaly(True):
                 outputs = self.transformer(**input_kwargs)
 
-            if isinstance(outputs, tuple):
-                video_denoised, audio_denoised = outputs
-            else:
-                video_denoised = outputs
-                audio_denoised = None
+            video_denoised, audio_denoised = outputs if isinstance(outputs, tuple) else (outputs, None)
 
             sigmas_expanded = training_batch.sigmas.view(-1, 1, 1, 1, 1)
             video_pred_velocity = (training_batch.noisy_model_input - video_denoised) / sigmas_expanded
@@ -487,24 +414,20 @@ class LTX2TrainingPipeline(TrainingPipeline):
             logger.info("finished backward")
 
         with self.tracker.timed("timing/reduce_loss"):
-            world_group = get_world_group()
-            avg_loss = world_group.all_reduce(avg_loss, op=dist.ReduceOp.AVG)
+            avg_loss = get_world_group().all_reduce(avg_loss, op=dist.ReduceOp.AVG)
         training_batch.total_loss += avg_loss.item()
         return training_batch
 
     def _clip_grad_norm(self, training_batch: TrainingBatch) -> TrainingBatch:
         max_grad_norm = self.training_args.max_grad_norm
+        training_batch.grad_norm = 0.0
         if max_grad_norm is not None:
             with self.tracker.timed("timing/clip_grad_norm"):
-                grad_norm = clip_grad_norm_while_handling_failing_dtensor_cases(
-                    [p for p in self.transformer.parameters()],
-                    max_grad_norm,
-                    foreach=None,
-                )
-                grad_norm = grad_norm.item() if grad_norm is not None else 0.0
-        else:
-            grad_norm = 0.0
-        training_batch.grad_norm = grad_norm
+                grad_norm = clip_grad_norm_while_handling_failing_dtensor_cases(list(self.transformer.parameters()),
+                                                                                max_grad_norm,
+                                                                                foreach=None)
+                if grad_norm is not None:
+                    training_batch.grad_norm = grad_norm.item()
         return training_batch
 
 

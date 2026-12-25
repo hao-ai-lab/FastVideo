@@ -19,15 +19,14 @@ def build_from_config(cfg: RunConfig) -> tuple[TrainingConfig, TrainingMethod, A
         instance = instantiate(spec, training_config=cfg.training)
         if not isinstance(instance, ModelBase):
             raise TypeError(
-                f"models.{role}._target_ must resolve to a ModelBase subclass, got {type(instance).__name__}"
-            )
+                f"models.{role}._target_ must resolve to a ModelBase subclass, got {type(instance).__name__}")
         role_models[role] = instance
 
-    method_target = str(cfg.method["_target_"])
-    method_cls = resolve_target(method_target)
+    method_cls = resolve_target(str(cfg.method["_target_"]))
+    # The student model provides the dataloader.
+    student = role_models.get("student")
     method = method_cls(cfg=cfg, role_models=role_models)
 
-    student = role_models.get("student")
     dataloader = getattr(student, "dataloader", None) if student is not None else None
     start_step = int(getattr(student, "start_step", 0)) if student is not None else 0
     return cfg.training, method, dataloader, start_step

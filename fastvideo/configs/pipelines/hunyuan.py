@@ -18,8 +18,7 @@ PROMPT_TEMPLATE_ENCODE_VIDEO = (
     "3. Actions, events, behaviors temporal relationships, physical movement changes of the objects."
     "4. background environment, light, style and atmosphere."
     "5. camera angles, movements, and transitions used in the video:<|eot_id|>"
-    "<|start_header_id|>user<|end_header_id|>\n\n{}<|eot_id|>"
-)
+    "<|start_header_id|>user<|end_header_id|>\n\n{}<|eot_id|>")
 
 
 class PromptTemplate(TypedDict):
@@ -40,6 +39,7 @@ def llama_preprocess_text(prompt: str) -> str:
 def llama_postprocess_text(outputs: BaseEncoderOutput) -> torch.Tensor:
     assert outputs.hidden_states is not None
     crop = prompt_template_video.get("crop_start", -1)
+    # Skip the last two hidden layers.
     return outputs.hidden_states[-3][:, crop:]
 
 
@@ -59,12 +59,10 @@ class HunyuanConfig(PipelineConfig):
     flow_shift: int = 7
 
     text_encoder_configs: tuple[EncoderConfig, ...] = field(default_factory=lambda: (LlamaConfig(), CLIPTextConfig()))
-    preprocess_text_funcs: tuple[Callable[[str], str], ...] = field(
-        default_factory=lambda: (llama_preprocess_text, clip_preprocess_text)
-    )
-    postprocess_text_funcs: tuple[Callable[[BaseEncoderOutput], torch.Tensor], ...] = field(
-        default_factory=lambda: (llama_postprocess_text, clip_postprocess_text)
-    )
+    preprocess_text_funcs: tuple[Callable[[str], str],
+                                 ...] = field(default_factory=lambda: (llama_preprocess_text, clip_preprocess_text))
+    postprocess_text_funcs: tuple[Callable[[BaseEncoderOutput], torch.Tensor],
+                                  ...] = field(default_factory=lambda: (llama_postprocess_text, clip_postprocess_text))
 
     dit_precision: str = "bf16"
     vae_precision: str = "fp16"
@@ -74,6 +72,7 @@ class HunyuanConfig(PipelineConfig):
         self.vae_config.load_encoder = False
         self.vae_config.load_decoder = True
         if self.text_encoder_configs:
+            # Hunyuan postprocess consumes intermediate LLaMA hidden states.
             self.text_encoder_configs[0].arch_config.output_hidden_states = True
 
 

@@ -38,14 +38,12 @@ def _sanitize_wandb_config(value: Any) -> Any:
         return value
     if isinstance(value, Enum):
         return value.value
-    if isinstance(value, pathlib.Path):
+    if isinstance(value, pathlib.Path | torch.dtype):
         return str(value)
     if isinstance(value, dict):
         return {str(k): _sanitize_wandb_config(v) for k, v in value.items()}
     if isinstance(value, list | tuple | set):
         return [_sanitize_wandb_config(v) for v in value]
-    if isinstance(value, torch.dtype):
-        return str(value)
     if isinstance(value, torch.Tensor):
         tensor = value.detach().cpu()
         if tensor.dtype == torch.bfloat16:
@@ -54,11 +52,7 @@ def _sanitize_wandb_config(value: Any) -> Any:
             return tensor.item()
         if tensor.numel() <= 256:
             return tensor.tolist()
-        return {
-            "_type": "tensor_summary",
-            "shape": list(tensor.shape),
-            "dtype": str(tensor.dtype),
-        }
+        return {"_type": "tensor_summary", "shape": list(tensor.shape), "dtype": str(tensor.dtype)}
     if callable(value):
         return getattr(value, "__name__", repr(value))
     return repr(value)
@@ -100,11 +94,8 @@ def _prepare_video_array(data: Any) -> np.ndarray:
     # Match wandb.Video's batch tiling so the same input has a familiar layout
     # in either tracker.
     if batch_size & (batch_size - 1):
-        padded_batch_size = 1 << batch_size.bit_length()
-        padding = np.zeros(
-            (padded_batch_size - batch_size, num_frames, channels, height, width),
-            dtype=video.dtype,
-        )
+        num_padding = (1 << batch_size.bit_length()) - batch_size
+        padding = np.zeros((num_padding, *video.shape[1:]), dtype=video.dtype)
         video = np.concatenate((video, padding), axis=0)
 
     num_rows = 1 << ((batch_size.bit_length() - 1) // 2)
@@ -131,9 +122,9 @@ def _read_video_file(file_path: str) -> tuple[list[np.ndarray], float | None]:
     if not frames:
         raise ValueError(f"Video file contains no frames: {file_path}")
 
-    raw_source_fps = metadata.get("fps")
+    source_fps: float | None
     try:
-        source_fps = float(str(raw_source_fps))
+        source_fps = float(str(metadata.get("fps")))
     except ValueError:
         source_fps = None
     if source_fps is not None and (not math.isfinite(source_fps) or source_fps <= 0):
@@ -169,14 +160,7 @@ def _write_gif(file_path: str, frames: Any, fps: float) -> None:
         raise ValueError("Video data must contain at least one frame")
 
     duration_ms = max(1, round(1000 / fps))
-    images[0].save(
-        file_path,
-        format="GIF",
-        save_all=True,
-        append_images=images[1:],
-        duration=duration_ms,
-        loop=0,
-    )
+    images[0].save(file_path, format="GIF", save_all=True, append_images=images[1:], duration=duration_ms, loop=0)
 
 
 @dataclass(frozen=True)
@@ -192,31 +176,18 @@ def _select_tracker_artifact(value: Any, tracker_index: int) -> Any:
         selected = value.values[tracker_index]
         return _MISSING_ARTIFACT if selected is None else selected
     if isinstance(value, dict):
-        selected_dict = {}
-        for key, item in value.items():
-            selected = _select_tracker_artifact(item, tracker_index)
-            if selected is not _MISSING_ARTIFACT:
-                selected_dict[key] = selected
-        return selected_dict if selected_dict else _MISSING_ARTIFACT
-    if isinstance(value, list):
-        selected_list = [
-            selected for item in value
-            if (selected := _select_tracker_artifact(item, tracker_index)) is not _MISSING_ARTIFACT
-        ]
-        return selected_list if selected_list else _MISSING_ARTIFACT
-    if isinstance(value, tuple):
-        selected_tuple = tuple(selected for item in value
-                               if (selected := _select_tracker_artifact(item, tracker_index)) is not _MISSING_ARTIFACT)
-        return selected_tuple if selected_tuple else _MISSING_ARTIFACT
+        selected_dict = {key: _select_tracker_artifact(item, tracker_index) for key, item in value.items()}
+        return {k: v for k, v in selected_dict.items() if v is not _MISSING_ARTIFACT} or _MISSING_ARTIFACT
+    if isinstance(value, list | tuple):
+        selected_items = [_select_tracker_artifact(item, tracker_index) for item in value]
+        selected_items = [item for item in selected_items if item is not _MISSING_ARTIFACT]
+        return (tuple(selected_items) if isinstance(value, tuple) else selected_items) or _MISSING_ARTIFACT
     return value
 
 
 @dataclass
 class Timer:
-    """Simple timer utility used by the trackers."""
-
     name: str
-
     _start_time: float | None = None
     _end_time: float | None = None
 
@@ -235,80 +206,48 @@ class Timer:
 
 
 class BaseTracker:
-    """Base tracker implementation.
-
-    The default tracker stores timing information but does not emit any logs.
-    """
+    """Tracker that stores timing information but does not emit any logs."""
 
     def __init__(self) -> None:
         self._timed_metrics: dict[str, float] = {}
 
     @contextlib.contextmanager
-    def timed(
-        self,
-        name: str,
-    ) -> Iterator[Timer]:
+    def timed(self, name: str) -> Iterator[Timer]:
         timer = Timer(name)
         timer.start()
         try:
             yield timer
         finally:
             timer.end()
-            elapsed_time = timer.elapsed_time
-            if name in self._timed_metrics:
-                self._timed_metrics[name] += elapsed_time
-            else:
-                self._timed_metrics[name] = elapsed_time
+            self._timed_metrics[name] = self._timed_metrics.get(name, 0.0) + timer.elapsed_time
 
     def log(self, metrics: dict[str, Any], step: int) -> None:  # pragma: no cover - interface
         """Log metrics for the given step."""
-        # Merge timing metrics with provided metrics
-        metrics = {**self._timed_metrics, **metrics}
         self._timed_metrics = {}
 
     def log_artifacts(self, artifacts: dict[str, Any], step: int) -> None:
-        """Log tracker artifacts such as sampled media.
-
-        By default this is treated the same as :meth:`log`.
-        """
-
+        """Log tracker artifacts such as sampled media; by default the same as :meth:`log`."""
         if artifacts:
             self.log(artifacts, step)
 
-    def log_file(
-        self,
-        file_path: str,
-        name: str | None = None,
-    ) -> None:
+    def log_file(self, file_path: str, name: str | None = None) -> None:
         """Attach a file to the tracker run (e.g. config YAML)."""
 
     def finish(self) -> None:  # pragma: no cover - interface
         """Finalize the tracker session."""
 
-    def video(
-        self,
-        data: Any,
-        *,
-        caption: str | None = None,
-        fps: int | None = None,
-        format: str | None = None,
-    ) -> Any | None:
-        """Create a tracker specific video artifact.
-
-        Trackers that do not support video artifacts should return ``None``.
-        """
-
+    def video(self,
+              data: Any,
+              *,
+              caption: str | None = None,
+              fps: int | None = None,
+              format: str | None = None) -> Any | None:
+        """Create a tracker specific video artifact, or ``None`` if the tracker does not support video."""
         return None
 
 
 class DummyTracker(BaseTracker):
     """Tracker implementation used when logging is disabled."""
-
-    def log(self, metrics: dict[str, Any], step: int) -> None:  # pragma: no cover - no-op
-        super().log(metrics, step)
-
-    def finish(self) -> None:  # pragma: no cover - no-op
-        pass
 
 
 class WandbTracker(BaseTracker):
@@ -354,21 +293,13 @@ class WandbTracker(BaseTracker):
         if not artifacts:
             return
 
-        normalized_artifacts = dict(artifacts)
-        if "validation_ref_videos" in normalized_artifacts:
-            normalized_artifacts["reference_video/videos"] = (normalized_artifacts.pop("validation_ref_videos"))
+        artifacts = dict(artifacts)
+        if "validation_ref_videos" in artifacts:
+            artifacts["reference_video/videos"] = artifacts.pop("validation_ref_videos")
+        self.log(artifacts, step)
 
-        self.log(normalized_artifacts, step)
-
-    def log_file(
-        self,
-        file_path: str,
-        name: str | None = None,
-    ) -> None:
-        self._wandb.save(
-            file_path,
-            base_path=os.path.dirname(file_path),
-        )
+    def log_file(self, file_path: str, name: str | None = None) -> None:
+        self._wandb.save(file_path, base_path=os.path.dirname(file_path))
 
     def finish(self) -> None:
         # W&B 0.28 no longer emits the legacy wandb-summary.json file for
@@ -384,23 +315,12 @@ class WandbTracker(BaseTracker):
         finally:
             self._run.finish()
 
-    def video(
-        self,
-        data: Any,
-        *,
-        caption: str | None = None,
-        fps: int | None = None,
-        format: str | None = None,
-    ) -> Any:
-        kwargs: dict[str, Any] = {}
-        if caption is not None:
-            kwargs["caption"] = caption
-        kwargs["fps"] = fps if fps is not None else _DEFAULT_VIDEO_FPS
-        if format is not None:
-            kwargs["format"] = format
-        else:
-            kwargs["format"] = "mp4"
-        return self._wandb.Video(data, **kwargs)
+    def video(self, data: Any, *, caption: str | None = None, fps: int | None = None, format: str | None = None) -> Any:
+        kwargs: dict[str, Any] = {} if caption is None else {"caption": caption}
+        return self._wandb.Video(data,
+                                 fps=_DEFAULT_VIDEO_FPS if fps is None else fps,
+                                 format="mp4" if format is None else format,
+                                 **kwargs)
 
 
 class SequentialTracker(BaseTracker):
@@ -411,10 +331,7 @@ class SequentialTracker(BaseTracker):
         self._trackers: list[BaseTracker] = list(trackers)
 
     @contextlib.contextmanager
-    def timed(
-        self,
-        name: str,
-    ) -> Iterator[Timer]:
+    def timed(self, name: str) -> Iterator[Timer]:
         with super().timed(name) as timer:
             yield timer
         for tracker in self._trackers:
@@ -432,11 +349,7 @@ class SequentialTracker(BaseTracker):
                 tracker.log_artifacts(tracker_artifacts, step)
         self._timed_metrics = {}
 
-    def log_file(
-        self,
-        file_path: str,
-        name: str | None = None,
-    ) -> None:
+    def log_file(self, file_path: str, name: str | None = None) -> None:
         for tracker in self._trackers:
             tracker.log_file(file_path, name=name)
 
@@ -444,14 +357,12 @@ class SequentialTracker(BaseTracker):
         for tracker in self._trackers:
             tracker.finish()
 
-    def video(
-        self,
-        data: Any,
-        *,
-        caption: str | None = None,
-        fps: int | None = None,
-        format: str | None = None,
-    ) -> Any | None:
+    def video(self,
+              data: Any,
+              *,
+              caption: str | None = None,
+              fps: int | None = None,
+              format: str | None = None) -> Any | None:
         videos = tuple(tracker.video(data, caption=caption, fps=fps, format=format) for tracker in self._trackers)
         if all(video is None for video in videos):
             return None
@@ -500,14 +411,7 @@ class SwanlabTracker(BaseTracker):
     def finish(self) -> None:
         self._swanlab.finish()
 
-    def video(
-        self,
-        data: Any,
-        *,
-        caption: str | None = None,
-        fps: int | None = None,
-        format: str | None = None,
-    ) -> Any:
+    def video(self, data: Any, *, caption: str | None = None, fps: int | None = None, format: str | None = None) -> Any:
         """Create a SwanLab GIF artifact from a file or W&B-style array."""
         del format  # SwanLab currently supports GIF artifacts only.
 
@@ -516,10 +420,7 @@ class SwanlabTracker(BaseTracker):
             if pathlib.Path(source_path).suffix.lower() == ".gif":
                 return self._swanlab.Video(source_path, caption=caption)
             frames, source_fps = _read_video_file(source_path)
-            if fps is not None:
-                video_fps = _coerce_video_fps(fps)
-            else:
-                video_fps = source_fps if source_fps is not None else _coerce_video_fps(None)
+            video_fps = source_fps if fps is None and source_fps is not None else _coerce_video_fps(fps)
         else:
             frames = _prepare_video_array(data)
             video_fps = _coerce_video_fps(fps)
@@ -563,34 +464,18 @@ def initialize_trackers(
             f"Unsupported tracker(s) provided: {unsupported}. Supported trackers: {sorted(SUPPORTED_TRACKERS)}")
 
     tracker_instances: list[BaseTracker] = []
-    for tracker_name in tracker_names:
-        if tracker_name == Trackers.NONE.value:
+    for name in tracker_names:
+        if name == Trackers.NONE.value:
             tracker_instances.append(DummyTracker())
-        elif tracker_name == Trackers.WANDB.value:
+        elif name == Trackers.WANDB.value:
             tracker_instances.append(
-                WandbTracker(
-                    experiment_name,
-                    os.path.abspath(log_dir),
-                    config=config,
-                    entity=entity,
-                    run_name=run_name,
-                ))
-        elif tracker_name == Trackers.SWANLAB.value:
+                WandbTracker(experiment_name, os.path.abspath(log_dir), config=config, entity=entity,
+                             run_name=run_name))
+        elif name == Trackers.SWANLAB.value:
             tracker_instances.append(
-                SwanlabTracker(
-                    experiment_name,
-                    os.path.abspath(log_dir),
-                    config=config,
-                    run_name=run_name,
-                ))
+                SwanlabTracker(experiment_name, os.path.abspath(log_dir), config=config, run_name=run_name))
 
-    if not tracker_instances:
-        return DummyTracker()
-
-    if len(tracker_instances) == 1:
-        return tracker_instances[0]
-
-    return SequentialTracker(tracker_instances)
+    return tracker_instances[0] if len(tracker_instances) == 1 else SequentialTracker(tracker_instances)
 
 
 TrackerType = BaseTracker

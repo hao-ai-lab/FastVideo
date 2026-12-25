@@ -61,8 +61,10 @@ class LingBotVideoPipeline(LoRAPipeline, ComposedPipelineBase):
         self.add_stage("denoising_stage", LingBotVideoDenoisingStage(transformer=transformer, scheduler=scheduler))
         self.add_stage("decoding_stage", DecodingStage(vae=vae, pipeline=self))
         if refiner is not None:
-            self.add_stage("refiner_preparation_stage", LingBotVideoRefinerPreparationStage(vae=vae, scheduler=scheduler))
-            self.add_stage("refiner_denoising_stage", LingBotVideoDenoisingStage(transformer=refiner, scheduler=scheduler, refiner=True))
+            self.add_stage("refiner_preparation_stage", LingBotVideoRefinerPreparationStage(vae=vae,
+                                                                                            scheduler=scheduler))
+            self.add_stage("refiner_denoising_stage",
+                           LingBotVideoDenoisingStage(transformer=refiner, scheduler=scheduler, refiner=True))
             self.add_stage("refiner_decoding_stage", DecodingStage(vae=vae, pipeline=self))
 
 

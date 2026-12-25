@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Configuration for MMAudio's Synchformer visual conditioner."""
+
 from dataclasses import dataclass, field
 
-from fastvideo.configs.models.encoders.base import ImageEncoderArchConfig, ImageEncoderConfig
+from fastvideo.configs.models.encoders.base import (
+    ImageEncoderArchConfig,
+    ImageEncoderConfig,
+)
 
 
 @dataclass

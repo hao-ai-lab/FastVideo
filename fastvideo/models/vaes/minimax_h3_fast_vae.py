@@ -1,14 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """NVlabs' fast 24-layer MiniMax-H3 video decoder (StreamRender-H3) behind the released-VAE decode surface.
 
-Opt-in through ``FASTVIDEO_H3_FAST_VAE_DECODER=<fast_h3_vae_noncausal_24l.safetensors>``. The decoder is the plain
-PyTorch one in ``minimax_h3_fast_vae_decoder`` (SDPA over 16x16-token windows), so it runs on any CUDA GPU, including
-GB10 (sm_121) where NVlabs' FlashAttention-4 deployment engine does not. It replaces only the video decoder and is
-lossy against the released 36-layer decoder (33.9 dB on a 2K Open-H3-Regenerate-2K clip), so it is approximate tier.
-
-The adapter exposes the part of ``AutoencoderKLMiniMaxH3`` the decoding stage drives: ``denormalize_latents``,
-``decoded_pixel_shape``, ``decode_autocast_dtype`` and ``decode_to_pixels``. ``denormalize_latents`` only reorders
-``(B, C, T, H, W)`` to ``(B, T, C, H, W)``: the decoder applies ``z * latents_std + latents_mean`` itself.
+Opt-in through ``FASTVIDEO_H3_FAST_VAE_DECODER=<fast_h3_vae_noncausal_24l.safetensors>``. It replaces only the video
+decoder and is lossy against the released 36-layer decoder (33.9 dB on a 2K Open-H3-Regenerate-2K clip), so it is
+approximate tier. Plain PyTorch SDPA, so it also runs on GB10 (sm_121), where NVlabs' FlashAttention-4 engine does not.
 """
 
 from __future__ import annotations
@@ -30,16 +25,13 @@ logger = init_logger(__name__)
 # The released VAE's ImageNet pixel statistics: the decoder outputs ImageNet-normalized pixels.
 PIXEL_MEAN = (0.485, 0.456, 0.406)
 PIXEL_STD = (0.229, 0.224, 0.225)
-# Native temporal geometry: 5 latent frames per block, 4 frames per latent frame, the first 3 frames of every block
-# dropped (17 frames per block); 16x spatial compression.
+# 5 latent frames per block, 4 frames per latent frame, the first 3 frames of every block dropped (17 per block).
 BLOCK = 5
 PATCH_T = 4
 FRAMES_TO_TRIM = 3
 SPATIAL_COMPRESSION = 16
 NUM_LAYERS = 24
-# The released fast checkpoint (fast_h3_vae_noncausal_24l.safetensors) stores exactly NVlabs' KEEP_24 layers,
-# reindexed 0..23. A smaller KEEP[n] subset is a subset of those 24, so it is expressed in checkpoint coordinates and
-# the block weights are re-stacked (see ``FastH3VaeDecoder.__init__``).
+# The released fast checkpoint stores exactly NVlabs' KEEP_24 layers, reindexed 0..23.
 CHECKPOINT_LAYERS = KEEP[NUM_LAYERS]
 LATENT_CHANNELS = 24
 
@@ -60,8 +52,7 @@ class FastH3VaeDecoder(nn.Module):
         if num_layers not in KEEP:
             raise ValueError(f"FASTVIDEO_H3_FAST_VAE_LAYERS must be one of {sorted(KEEP)}, got {num_layers}.")
         keep_layers = KEEP[num_layers]
-        missing = [idx for idx in keep_layers if idx not in CHECKPOINT_LAYERS]
-        if missing:
+        if missing := [idx for idx in keep_layers if idx not in CHECKPOINT_LAYERS]:
             raise ValueError(f"The fast decoder checkpoint does not contain original layers {missing}.")
         model = NonCausalViTDecoder(config["latents_mean"],
                                     config["latents_std"],
@@ -75,20 +66,16 @@ class FastH3VaeDecoder(nn.Module):
                                     latent_channels=config["latent_channels"])
         state = load_file(str(weights_path), device="cpu")
         if num_layers != NUM_LAYERS:
-            # Reindex the checkpoint's KEEP_24 blocks into the selected subset, keeping the new order; drop the
-            # checkpoint blocks the selected subset does not use.
-            positions = [CHECKPOINT_LAYERS.index(idx) for idx in keep_layers]
-            remap = {pos: new for new, pos in enumerate(positions)}
+            # Reindex the checkpoint blocks the selected subset uses and drop the others.
+            remap = {CHECKPOINT_LAYERS.index(idx): new for new, idx in enumerate(keep_layers)}
             remapped = {}
             for key, value in state.items():
                 if key.startswith("blocks."):
                     _, index, rest = key.split(".", 2)
-                    new_index = remap.get(int(index))
-                    if new_index is None:
+                    if int(index) not in remap:
                         continue
-                    remapped[f"blocks.{new_index}.{rest}"] = value
-                else:
-                    remapped[key] = value
+                    key = f"blocks.{remap[int(index)]}.{rest}"
+                remapped[key] = value
             state = remapped
             logger.info("MiniMax-H3 fast decoder: %d of %d checkpoint layers (original indices %s)",
                         num_layers, NUM_LAYERS, keep_layers)
@@ -96,16 +83,12 @@ class FastH3VaeDecoder(nn.Module):
         self.model = model.to(device).eval().requires_grad_(False)
         self.latent_channels = int(config["latent_channels"])
         self.spatial_compression_ratio = SPATIAL_COMPRESSION
-        self.register_buffer("pixel_mean",
-                             torch.tensor(PIXEL_MEAN, dtype=torch.float32, device=device).view(1, 3, 1, 1, 1),
-                             persistent=False)
-        self.register_buffer("pixel_std",
-                             torch.tensor(PIXEL_STD, dtype=torch.float32, device=device).view(1, 3, 1, 1, 1),
-                             persistent=False)
+        for name, values in (("pixel_mean", PIXEL_MEAN), ("pixel_std", PIXEL_STD)):
+            values = torch.tensor(values, dtype=torch.float32, device=device).view(1, 3, 1, 1, 1)
+            self.register_buffer(name, values, persistent=False)
         self._forward = self.model
         if envs.FASTVIDEO_H3_FAST_VAE_FP8.get():
-            # Approximate tier: the block attention/FFN linears run as per-tensor FP8 E4M3. The conv/embedder and
-            # the final proj_out stay in their original precision.
+            # Approximate tier: the block attention/FFN linears run as per-tensor FP8 E4M3.
             from fastvideo.models.vaes.fast_vae_fp8 import convert_linears_to_fp8
             static = envs.FASTVIDEO_H3_FAST_VAE_FP8_STATIC.get()
             replaced = convert_linears_to_fp8(self.model, skip_names=("x_embedder", "proj_out"),
@@ -122,11 +105,8 @@ class FastH3VaeDecoder(nn.Module):
         return latents.transpose(1, 2).contiguous()
 
     def denormalize_latents_for_export(self, latents: torch.Tensor) -> torch.Tensor:
-        """The released VAE's latent-export convention: denormalized, channel-first ``(B, C, T, H, W)``.
-
-        ``denormalize_latents`` prepares this decoder's time-first input instead, so the export path keeps the
-        released convention and an opt-in decoder does not change what ``output_type="latent"`` returns.
-        """
+        """The released VAE's export convention (denormalized ``(B, C, T, H, W)``), so an opt-in decoder does not
+        change what ``output_type="latent"`` returns."""
         mean = self.model.latents_mean.view(1, -1, 1, 1, 1)
         std = self.model.latents_std.view(1, -1, 1, 1, 1)
         return latents * std + mean
@@ -134,13 +114,11 @@ class FastH3VaeDecoder(nn.Module):
     def decoded_pixel_shape(self, latent_shape: torch.Size | tuple[int, ...]) -> tuple[int, int, int, int, int]:
         if len(latent_shape) != 5:
             raise ValueError(f"Fast H3 VAE latents must be five-dimensional, got {tuple(latent_shape)}.")
-        batch_size, latent_num_frames, channels, latent_height, latent_width = map(int, latent_shape)
+        batch_size, latent_frames, channels, latent_height, latent_width = map(int, latent_shape)
         if channels != self.latent_channels:
             raise ValueError(f"Fast H3 VAE latents must have {self.latent_channels} channels, got {channels}.")
-        num_blocks = (latent_num_frames + BLOCK - 1) // BLOCK
-        decoded_num_frames = latent_num_frames * PATCH_T - FRAMES_TO_TRIM * num_blocks
-        return (batch_size, 3, decoded_num_frames, latent_height * SPATIAL_COMPRESSION,
-                latent_width * SPATIAL_COMPRESSION)
+        frames = latent_frames * PATCH_T - FRAMES_TO_TRIM * ((latent_frames + BLOCK - 1) // BLOCK)
+        return (batch_size, 3, frames, latent_height * SPATIAL_COMPRESSION, latent_width * SPATIAL_COMPRESSION)
 
     @torch.no_grad()
     def decode(self, z: torch.Tensor) -> torch.Tensor:
@@ -160,13 +138,11 @@ class FastH3VaeDecoder(nn.Module):
         pixels = self.decode(z)
         if output.dtype == torch.uint8:
             pixels = pixels.mul_(255).clamp_(0, 255).to(torch.uint8)
-        output.copy_(pixels)
-        return output
+        return output.copy_(pixels)
 
 
 _DECODERS: dict[tuple[Any, ...], FastH3VaeDecoder] = {}
-# One live profile plus the previous one. The key covers the construction settings, so without a bound a
-# profile switch would keep a GPU-resident decoder for every combination of FP8, compile and mask settings.
+# One live profile plus the previous one: unbounded, every settings combination would keep a GPU-resident decoder.
 _MAX_DECODERS = 2
 
 

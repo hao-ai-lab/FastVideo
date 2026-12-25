@@ -35,8 +35,7 @@ _forward_context: Optional["ForwardContext"] = None
 
 def get_forward_context() -> "ForwardContext":
     assert _forward_context is not None, (
-        "Forward context is not set. Please use `set_forward_context` to set the forward context."
-    )
+        "Forward context is not set. Please use `set_forward_context` to set the forward context.")
     return _forward_context
 
 
@@ -51,11 +50,8 @@ def _record_batchsize_timing(attn_metadata, start_ts: float) -> None:
     if now - last_logging_time <= batchsize_logging_interval:
         return
     last_logging_time = now
-    summary = [
-        (size, len(samples), round(torch.quantile(torch.tensor(samples), q=0.5).item(), 2))
-        for size, samples in batchsize_forward_time.items()
-        if len(samples) > 1
-    ]
+    summary = [(size, len(samples), round(torch.quantile(torch.tensor(samples), q=0.5).item(), 2))
+               for size, samples in batchsize_forward_time.items() if len(samples) > 1]
     summary.sort(key=lambda item: item[1], reverse=True)
     if summary:
         logger.info("Batchsize forward time stats (batchsize, count, median_time(ms)): %s", summary)

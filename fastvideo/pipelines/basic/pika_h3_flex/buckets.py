@@ -1,17 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pika H3 Flex resolution buckets and frame grid.
 
-Pika H3 Flex keeps MiniMax-H3's canvas rule: sides sit on a 32-pixel lattice,
-a fixed short edge bounds the bucket, and an area cap keeps the token count
-finite.  The open-weight release samples at two of the released tiers, 480p and
-768p; the hosted API's larger tiers are intentionally not exposed here because
-the local checkpoints were not trained for them.
+The open-weight release samples at two of the released tiers, 480p and 768p; the hosted API's larger tiers are
+intentionally not exposed here because the local checkpoints were not trained for them.
 
-A request selects a bucket, not a free-form canvas.  ``height`` and ``width``
-are therefore aspect hints: an exact bucket is honoured, anything else is
-snapped to the nearest aspect family of the tier implied by the requested
-short edge.  Keeping this arithmetic in a torch-free module lets the geometry
-contract be tested on a CPU-only host.
+A request selects a bucket, not a free-form canvas: an exact bucket is honoured, anything else is snapped to the nearest
+aspect family of the tier implied by the requested short edge. This module stays torch-free so the geometry contract can
+be tested on a CPU-only host.
 """
 
 from __future__ import annotations
@@ -26,19 +21,7 @@ PIKA_MIN_ASPECT_RATIO = 0.25
 PIKA_MAX_ASPECT_RATIO = 4.0
 
 # Landscape families first, then square, then the mirrored portraits.
-PIKA_ASPECTS: tuple[str, ...] = (
-    "21:9",
-    "16:9",
-    "3:2",
-    "4:3",
-    "5:4",
-    "1:1",
-    "4:5",
-    "3:4",
-    "2:3",
-    "9:16",
-    "9:21",
-)
+PIKA_ASPECTS: tuple[str, ...] = ("21:9", "16:9", "3:2", "4:3", "5:4", "1:1", "4:5", "3:4", "2:3", "9:16", "9:21")
 
 # 17n + 5 from 2.3 s to 15.1 s at 24 fps.  Open-weight requests are limited to
 # the documented 5-15 s range; the two smaller grid points remain part of the
@@ -52,8 +35,6 @@ PIKA_MAX_ALIGNED_FRAMES = 362
 
 @dataclass(frozen=True)
 class PikaTier:
-    """One released resolution tier."""
-
     name: str
     short_edge: int
     max_pixels: int
@@ -67,30 +48,20 @@ PIKA_TIERS: dict[str, PikaTier] = {
 DEFAULT_TIER = "p768"
 DEFAULT_ASPECT: tuple[int, int] = (16, 9)
 
-_TIER_ALIASES = {
-    "480p": "p480",
-    "p480": "p480",
-    "480": "p480",
-    "768p": "p768",
-    "p768": "p768",
-    "768": "p768",
-}
+_TIER_ALIASES = {"480p": "p480", "p480": "p480", "480": "p480", "768p": "p768", "p768": "p768", "768": "p768"}
 
 
 def resolve_tier(value: str | None) -> str:
-    """Normalize ``480p`` / ``p480`` / ``768p`` / ``p768`` to a released tier name."""
     if value is None:
         return DEFAULT_TIER
-    key = str(value).strip().lower()
-    tier = _TIER_ALIASES.get(key)
+    tier = _TIER_ALIASES.get(str(value).strip().lower())
     if tier is None:
         raise ValueError(f"Pika H3 Flex only samples the released 480p and 768p tiers; got {value!r}.")
     return tier
 
 
 def tier_rule(tier: str | None) -> PikaTier:
-    name = resolve_tier(tier)
-    return PIKA_TIERS[name]
+    return PIKA_TIERS[resolve_tier(tier)]
 
 
 def _parse_aspect(aspect: str | tuple[int, int] | tuple[float, float]) -> tuple[float, float]:
@@ -121,21 +92,14 @@ def canvas_for_aspect(aspect: str | tuple[float, float], tier: str | None = None
     if not PIKA_MIN_ASPECT_RATIO <= ratio <= PIKA_MAX_ASPECT_RATIO:
         raise ValueError(f"Pika H3 Flex supports aspect ratios from 1:4 to 4:1, got {aspect!r}.")
 
-    if ratio >= 1:
-        width, height = rule.short_edge * ratio, float(rule.short_edge)
-    else:
-        width, height = float(rule.short_edge), rule.short_edge / ratio
+    edge = float(rule.short_edge)
+    width, height = (edge * ratio, edge) if ratio >= 1 else (edge, edge / ratio)
     area = width * height
     if area > rule.max_pixels:
         scale = (rule.max_pixels / area)**0.5
         width, height = width * scale, height * scale
     multiple = PIKA_CANVAS_MULTIPLE
-    return (
-        max(multiple,
-            round(height / multiple) * multiple),
-        max(multiple,
-            round(width / multiple) * multiple),
-    )
+    return max(multiple, round(height / multiple) * multiple), max(multiple, round(width / multiple) * multiple)
 
 
 def aspect_families(tier: str | None = None) -> tuple[str, ...]:
@@ -145,7 +109,7 @@ def aspect_families(tier: str | None = None) -> tuple[str, ...]:
 
 def bucket_table(tier: str | None = None) -> tuple[tuple[int, int], ...]:
     """All ``(width, height)`` buckets of one tier, in :data:`PIKA_ASPECTS` order."""
-    return tuple((canvas_for_aspect(aspect, tier)[1], canvas_for_aspect(aspect, tier)[0]) for aspect in PIKA_ASPECTS)
+    return tuple((width, height) for height, width in (canvas_for_aspect(aspect, tier) for aspect in PIKA_ASPECTS))
 
 
 def iter_buckets() -> Iterable[tuple[str, str, int, int]]:
@@ -165,14 +129,12 @@ def exact_bucket(height: int, width: int) -> tuple[str, str] | None:
 
 
 def tier_for_canvas(height: int, width: int) -> str:
-    """The smallest released tier whose short edge covers the canvas."""
+    """The smallest released tier whose short edge covers the canvas, else the largest tier."""
     if height <= 0 or width <= 0:
         raise ValueError(f"A canvas must be positive, got {height}x{width}.")
     short = min(int(height), int(width))
-    for tier in sorted(PIKA_TIERS.values(), key=lambda rule: rule.short_edge):
-        if short <= tier.short_edge:
-            return tier.name
-    return max(PIKA_TIERS.values(), key=lambda rule: rule.short_edge).name
+    tiers = sorted(PIKA_TIERS.values(), key=lambda rule: rule.short_edge)
+    return next((tier.name for tier in tiers if short <= tier.short_edge), tiers[-1].name)
 
 
 def reference_short_edge_for_canvas(height: int, width: int) -> int:
@@ -180,27 +142,15 @@ def reference_short_edge_for_canvas(height: int, width: int) -> int:
     return PIKA_TIERS[tier_for_canvas(height, width)].reference_short_edge
 
 
-def _nearest_aspect(ratio: float, tier: str) -> tuple[int, int, str]:
-    best: tuple[float, str, tuple[int, int]] | None = None
-    for aspect in PIKA_ASPECTS:
-        family_ratio = aspect_ratio(*_parse_aspect(aspect))
-        distance = abs(math.log(ratio / family_ratio))
-        if best is None or distance < best[0]:
-            best = (distance, aspect, canvas_for_aspect(aspect, tier))
-        # PIKA_ASPECTS is ordered by family; equal distances keep the earlier one.
-    assert best is not None
-    height, width = best[2]
-    return height, width, best[1]
-
-
 def nearest_bucket(height: int, width: int, tier: str) -> tuple[int, int, str]:
-    """Snap ``height x width`` to the closest aspect family of ``tier``."""
+    """Snap ``height x width`` to the closest aspect family of ``tier``; equal distances keep the earlier family."""
     if height <= 0 or width <= 0:
         raise ValueError(f"A canvas must be positive, got {height}x{width}.")
     ratio = width / height
     if not PIKA_MIN_ASPECT_RATIO - 1e-9 <= ratio <= PIKA_MAX_ASPECT_RATIO + 1e-9:
         raise ValueError(f"Pika H3 Flex supports aspect ratios from 1:4 to 4:1, got {width}x{height}.")
-    return _nearest_aspect(ratio, tier)
+    aspect = min(PIKA_ASPECTS, key=lambda family: abs(math.log(ratio / aspect_ratio(*_parse_aspect(family)))))
+    return *canvas_for_aspect(aspect, tier), aspect
 
 
 def resolve_canvas(
@@ -221,14 +171,9 @@ def resolve_canvas(
         raise ValueError("Pika H3 Flex `height` and `width` must be passed together, or neither.")
     if height is None:
         tier = resolve_tier(default_tier)
-        aspect_width, aspect_height = _parse_aspect(default_aspect)
-        bucket_height, bucket_width = canvas_for_aspect((aspect_width, aspect_height), tier)
-        aspect = PIKA_ASPECTS[0]
-        for family in PIKA_ASPECTS:
-            if canvas_for_aspect(family, tier) == (bucket_height, bucket_width):
-                aspect = family
-                break
-        return bucket_height, bucket_width, tier, aspect
+        canvas = canvas_for_aspect(_parse_aspect(default_aspect), tier)
+        aspect = next((family for family in PIKA_ASPECTS if canvas_for_aspect(family, tier) == canvas), PIKA_ASPECTS[0])
+        return *canvas, tier, aspect
 
     if not isinstance(height, int) or isinstance(height, bool) or not isinstance(width, int) or isinstance(width, bool):
         raise TypeError("Pika H3 Flex `height` and `width` must be integers.")
@@ -237,8 +182,7 @@ def resolve_canvas(
 
     exact = exact_bucket(height, width)
     if exact is not None:
-        tier, aspect = exact
-        return height, width, tier, aspect
+        return height, width, *exact
 
     tier = "p480" if min(height, width) <= PIKA_TIERS["p480"].short_edge else "p768"
     bucket_height, bucket_width, aspect = nearest_bucket(height, width, tier)
@@ -251,9 +195,7 @@ def resolve_frames(num_frames: int) -> int:
         raise TypeError(f"`num_frames` must be an integer, got {type(num_frames).__name__}.")
     if num_frames < 1:
         raise ValueError(f"`num_frames` must be positive, got {num_frames}.")
-    aligned = num_frames
-    while aligned % 17 != 5:
-        aligned += 1
+    aligned = num_frames + (5 - num_frames) % 17
     if not PIKA_MIN_ALIGNED_FRAMES <= aligned <= PIKA_MAX_ALIGNED_FRAMES:
         raise ValueError(f"Pika H3 Flex generates {PIKA_MIN_DURATION:g}-{PIKA_MAX_DURATION:g} seconds at "
                          f"{PIKA_FPS} fps; aligned num_frames={aligned} is outside the accepted "
@@ -266,29 +208,9 @@ def duration_seconds(num_frames: int) -> float:
 
 
 __all__ = [
-    "DEFAULT_ASPECT",
-    "DEFAULT_TIER",
-    "PIKA_ASPECTS",
-    "PIKA_CANVAS_MULTIPLE",
-    "PIKA_FPS",
-    "PIKA_FRAME_GRID",
-    "PIKA_MAX_ALIGNED_FRAMES",
-    "PIKA_MAX_DURATION",
-    "PIKA_MIN_ALIGNED_FRAMES",
-    "PIKA_MIN_DURATION",
-    "PIKA_TIERS",
-    "PikaTier",
-    "aspect_ratio",
-    "bucket_table",
-    "canvas_for_aspect",
-    "duration_seconds",
-    "exact_bucket",
-    "iter_buckets",
-    "nearest_bucket",
-    "reference_short_edge_for_canvas",
-    "resolve_canvas",
-    "resolve_frames",
-    "resolve_tier",
-    "tier_for_canvas",
-    "tier_rule",
+    "DEFAULT_ASPECT", "DEFAULT_TIER", "PIKA_ASPECTS", "PIKA_CANVAS_MULTIPLE", "PIKA_FPS", "PIKA_FRAME_GRID",
+    "PIKA_MAX_ALIGNED_FRAMES", "PIKA_MAX_DURATION", "PIKA_MIN_ALIGNED_FRAMES", "PIKA_MIN_DURATION", "PIKA_TIERS",
+    "PikaTier", "aspect_ratio", "bucket_table", "canvas_for_aspect", "duration_seconds", "exact_bucket", "iter_buckets",
+    "nearest_bucket", "reference_short_edge_for_canvas", "resolve_canvas", "resolve_frames", "resolve_tier",
+    "tier_for_canvas", "tier_rule"
 ]

@@ -28,13 +28,12 @@ def build_optimizer_and_scheduler(
     if not params:
         raise ValueError("No trainable parameters passed to build_optimizer_and_scheduler")
 
-    wd = float(optimizer_config.weight_decay if weight_decay is None else weight_decay)
     opt_kwargs = {"fused": True} if bool(getattr(optimizer_config, "fused", False)) else {}
     optimizer = torch.optim.AdamW(
         params,
         lr=float(learning_rate),
         betas=betas,
-        weight_decay=wd,
+        weight_decay=float(optimizer_config.weight_decay if weight_decay is None else weight_decay),
         eps=float(optimizer_config.eps),
         **opt_kwargs,
     )
@@ -47,15 +46,14 @@ def build_optimizer_and_scheduler(
         warmup_steps = int(optimizer_config.lr_warmup_steps)
         if warmup_steps <= 0:
             raise ValueError("multistep_with_warmup requires lr_warmup_steps > 0")
-        warmup_sched = torch.optim.lr_scheduler.LambdaLR(
-            optimizer, lr_lambda=lambda step: (step + 1) / (warmup_steps + 1)
-        )
-        decay_sched = torch.optim.lr_scheduler.MultiStepLR(
-            optimizer, milestones=milestones, gamma=float(optimizer_config.lr_gamma)
-        )
-        scheduler: object = torch.optim.lr_scheduler.SequentialLR(
-            optimizer, schedulers=[warmup_sched, decay_sched], milestones=[warmup_steps]
-        )
+        warmup_sched = torch.optim.lr_scheduler.LambdaLR(optimizer,
+                                                         lr_lambda=lambda step: (step + 1) / (warmup_steps + 1))
+        decay_sched = torch.optim.lr_scheduler.MultiStepLR(optimizer,
+                                                           milestones=milestones,
+                                                           gamma=float(optimizer_config.lr_gamma))
+        scheduler: object = torch.optim.lr_scheduler.SequentialLR(optimizer,
+                                                                  schedulers=[warmup_sched, decay_sched],
+                                                                  milestones=[warmup_steps])
     else:
         scheduler = get_scheduler(
             sched_kind,
@@ -74,6 +72,7 @@ def seed_adamw_parameter_state(
     optimizer: torch.optim.Optimizer,
     parameter: torch.nn.Parameter,
 ) -> None:
+    """Create AdamW state using PyTorch's fused/capturable device contract."""
     if optimizer.state.get(parameter):
         return
     group = next(
@@ -94,14 +93,19 @@ def seed_adamw_parameter_state(
 def clip_grad_norm_if_needed(module: torch.nn.Module, max_grad_norm: float) -> float:
     if max_grad_norm <= 0.0:
         return 0.0
-    norm = clip_grad_norm_while_handling_failing_dtensor_cases(
-        list(module.parameters()), max_grad_norm, foreach=None
-    )
+    norm = clip_grad_norm_while_handling_failing_dtensor_cases(list(module.parameters()), max_grad_norm, foreach=None)
     return float(norm.item()) if norm is not None else 0.0
 
 
 @torch.no_grad()
 def measure_grad_norm(module: torch.nn.Module) -> float:
+    """Measure the global L2 gradient norm without changing gradients.
+
+    This uses the same DTensor-aware reduction as gradient clipping, but it
+    deliberately does not apply a clip coefficient. In particular, an
+    overflowing norm must remain diagnostic evidence rather than multiplying
+    otherwise-finite gradients by ``inf / inf``.
+    """
     grads = [p.grad for p in module.parameters() if p.grad is not None]
     if not grads:
         return 0.0
@@ -113,6 +117,12 @@ def measure_grad_norm(module: torch.nn.Module) -> float:
 
 @torch.no_grad()
 def sanitize_non_finite_gradients(module: torch.nn.Module) -> int:
+    """Replace non-finite local gradient values using ``torch.nan_to_num``.
+
+    FSDP2 exposes gradients as DTensors. Mutating their local tensor avoids a
+    collective while applying the same per-rank sanitation as FastGen's
+    gradient callback.
+    """
     total_bad = 0
     for p in module.parameters():
         grad = p.grad

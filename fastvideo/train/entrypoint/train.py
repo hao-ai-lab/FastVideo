@@ -37,15 +37,9 @@ def run_training_from_config(
     dry_run: bool = False,
     overrides: list[str] | None = None,
 ) -> None:
-    """YAML-only training entrypoint (schema v2)."""
-
-    from fastvideo.distributed import (
-        maybe_init_distributed_environment_and_model_parallel, )
+    from fastvideo.distributed import maybe_init_distributed_environment_and_model_parallel
     from fastvideo.train import Trainer
-    from fastvideo.train.utils.checkpoint import (
-        CheckpointConfig,
-        CheckpointManager,
-    )
+    from fastvideo.train.utils.checkpoint import CheckpointConfig, CheckpointManager
     from fastvideo.train.utils.builder import build_from_config
     from fastvideo.train.utils.config import load_run_config
     from fastvideo.train.utils.minimax_h3_compile import minimax_h3_student_compile
@@ -63,10 +57,7 @@ def run_training_from_config(
         str(role.get("_target_", "")).startswith("fastvideo.train.models.minimax_h3.") for role in cfg.models.values())
     # H3 roles select sparse student and dense teacher/critic independently.
     if tc.vsa_sparsity > 0.0 and not is_minimax_h3:
-        os.environ.setdefault(
-            "FASTVIDEO_ATTENTION_BACKEND",
-            "VIDEO_SPARSE_ATTN",
-        )
+        os.environ.setdefault("FASTVIDEO_ATTENTION_BACKEND", "VIDEO_SPARSE_ATTN")
 
     timeout_min = envs.FASTVIDEO_PG_TIMEOUT_MIN.get()
     maybe_init_distributed_environment_and_model_parallel(
@@ -78,22 +69,11 @@ def run_training_from_config(
     _, method, dataloader, start_step = build_from_config(cfg)
 
     if dry_run:
-        logger.info("Dry-run: config parsed and "
-                    "build_from_config succeeded.")
+        logger.info("Dry-run: config parsed and build_from_config succeeded.")
         return
 
-    trainer = Trainer(
-        tc,
-        config=cfg.resolved_config(),
-        callback_configs=cfg.callbacks,
-    )
-
-    # Attach the exact YAML used for this run to the
-    # tracker (e.g., W&B Files).
-    trainer.tracker.log_file(
-        os.path.abspath(os.path.expanduser(config_path)),
-        name="run.yaml",
-    )
+    trainer = Trainer(tc, config=cfg.resolved_config(), callback_configs=cfg.callbacks)
+    trainer.tracker.log_file(os.path.abspath(os.path.expanduser(config_path)), name="run.yaml")
 
     ckpt_config = CheckpointConfig(
         save_steps=int(tc.checkpoint.training_state_checkpointing_steps or 0),
@@ -125,38 +105,19 @@ def run_training_from_config(
         )
 
 
-def main(
-    args: Any,
-    overrides: list[str] | None = None,
-) -> None:
+def main(args: Any, overrides: list[str] | None = None) -> None:
     config_path = str(args.config)
     dry_run = bool(args.dry_run)
-    logger.info(
-        "Starting training from config=%s",
-        config_path,
-    )
-    run_training_from_config(
-        config_path,
-        dry_run=dry_run,
-        overrides=overrides,
-    )
+    logger.info("Starting training from config=%s", config_path)
+    run_training_from_config(config_path, dry_run=dry_run, overrides=overrides)
     logger.info("Training completed")
 
 
 if __name__ == "__main__":
-    argv = sys.argv
-    parser = argparse.ArgumentParser(description="YAML-only training entrypoint.", )
-    parser.add_argument(
-        "--config",
-        type=str,
-        required=True,
-        help=("Path to training YAML config (schema v2)."),
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help=("Parse config and build runtime, "
-              "but do not start training."),
-    )
-    args, unknown = parser.parse_known_args(argv[1:])
-    main(args, overrides=unknown if unknown else None)
+    parser = argparse.ArgumentParser(description="YAML-only training entrypoint.")
+    parser.add_argument("--config", type=str, required=True, help="Path to training YAML config (schema v2).")
+    parser.add_argument("--dry-run",
+                        action="store_true",
+                        help="Parse config and build runtime, but do not start training.")
+    args, unknown = parser.parse_known_args(sys.argv[1:])
+    main(args, overrides=unknown or None)

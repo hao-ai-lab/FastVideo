@@ -6,6 +6,7 @@ from fastvideo.distributed.device_communicators.base_device_communicator import 
 
 
 class NpuCommunicator(DeviceCommunicatorBase):
+
     def __init__(
         self,
         cpu_group: ProcessGroup,
@@ -17,9 +18,8 @@ class NpuCommunicator(DeviceCommunicatorBase):
 
         from fastvideo.distributed.device_communicators.pyhccl import PyHcclCommunicator
 
-        self.pyhccl_comm: PyHcclCommunicator | None = (
-            PyHcclCommunicator(group=self.cpu_group, device=self.device) if self.world_size > 1 else None
-        )
+        self.pyhccl_comm: PyHcclCommunicator | None = (PyHcclCommunicator(group=self.cpu_group, device=self.device)
+                                                       if self.world_size > 1 else None)
 
     def all_reduce(self, input_: torch.Tensor, op: dist.ReduceOp | None = None):
         comm = self.pyhccl_comm

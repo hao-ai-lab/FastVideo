@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from typing import Any, Protocol, TypeVar
 
 from fastvideo.api.schema import GenerationRequest
@@ -27,11 +28,9 @@ class OpenAIServingEngine:
     """Own generator lifecycle and serialize access to its mutable pipeline.
 
     FastVideo pipelines contain request-mutated sampling state and some LoRA
-    implementations merge weights in place. Running two Python threads through
-    one pipeline is therefore unsafe even if the HTTP layer accepts requests
-    concurrently. This engine gives every OpenAI route one model-agnostic async
-    entrypoint while preserving that invariant. A future scheduler can replace
-    the lock without changing the transport contract.
+    implementations merge weights in place, so running two Python threads
+    through one pipeline is unsafe even if the HTTP layer accepts requests
+    concurrently.
     """
 
     def __init__(self,
@@ -69,12 +68,11 @@ class OpenAIServingEngine:
         The executor probe may make a synchronous control-plane call, so callers
         on the event loop must run it in a worker thread.
         """
+        dead = "one or more generation workers are not alive"
         if self._closed or self._unhealthy_reason is not None:
-            return False, self._unhealthy_reason or "one or more generation workers are not alive"
+            return False, self._unhealthy_reason or dead
         executor = getattr(self._generator, "executor", None)
-        if executor is None or executor.healthy:
-            return True, None
-        return False, "one or more generation workers are not alive"
+        return (True, None) if executor is None or executor.healthy else (False, dead)
 
     @property
     def healthy(self) -> bool:
@@ -91,7 +89,6 @@ class OpenAIServingEngine:
         on_start: Callable[[], Awaitable[None]] | None = None,
         lora: LoraSelection | None = None,
     ) -> Any:
-        """Generate one typed request without blocking the event loop."""
 
         def generate_selected():
             if self.model_manager is not None:
@@ -110,6 +107,16 @@ class OpenAIServingEngine:
         """Whether generation or a model lifecycle operation holds the worker."""
         return self._generation_lock.locked()
 
+    @asynccontextmanager
+    async def _exclusive(self) -> AsyncIterator[None]:
+        """Hold the generation lock; refuse once shutdown has begun, also after waiting for the lock."""
+        if self._closed:
+            raise RuntimeError("FastVideo serving engine is shutting down")
+        async with self._generation_lock:
+            if self._closed:
+                raise RuntimeError("FastVideo serving engine is shutting down")
+            yield
+
     async def run_serialized(
         self,
         function: Callable[..., _T],
@@ -123,23 +130,12 @@ class OpenAIServingEngine:
         With a LoRA allow-list, the adapter change runs in the same locked call as ``function``; ``lora=None``
         renders the base model.
         """
-        if self._closed:
-            raise RuntimeError("FastVideo serving engine is shutting down")
-        async with self._generation_lock:
-            if self._closed:
-                raise RuntimeError("FastVideo serving engine is shutting down")
+        async with self._exclusive():
             if on_start is not None:
                 await on_start()
             call = function if self._lora_runtime is None else self._with_lora(function, lora)
-            worker = asyncio.create_task(asyncio.to_thread(call, *args, **kwargs))
             try:
-                return await asyncio.shield(worker)
-            except asyncio.CancelledError:
-                # Python cannot stop a running worker thread. Keep the lock
-                # until the pipeline call really exits so cancellation cannot
-                # expose mutable model state to a second request.
-                await self._wait_after_cancellation(worker)
-                raise
+                return await self._wait_for_worker(asyncio.create_task(asyncio.to_thread(call, *args, **kwargs)))
             except (BrokenPipeError, EOFError) as error:
                 self._unhealthy_reason = str(error)
                 raise
@@ -162,33 +158,32 @@ class OpenAIServingEngine:
 
     async def run_async_serialized(self, function: Callable[[], Awaitable[_T]]) -> _T:
         """Run an async operation under the same pipeline lock."""
-        if self._closed:
-            raise RuntimeError("FastVideo serving engine is shutting down")
-        async with self._generation_lock:
-            if self._closed:
-                raise RuntimeError("FastVideo serving engine is shutting down")
-            worker: asyncio.Future[_T] = asyncio.ensure_future(function())
-            try:
-                return await asyncio.shield(worker)
-            except asyncio.CancelledError:
-                await self._wait_after_cancellation(worker)
-                raise
+        async with self._exclusive():
+            return await self._wait_for_worker(asyncio.ensure_future(function()))
 
     @staticmethod
-    async def _wait_after_cancellation(worker: asyncio.Future[Any]) -> None:
-        """Keep waiting for an uninterruptible worker despite repeated cancellation."""
-        while not worker.done():
-            try:
-                await asyncio.shield(worker)
-            except asyncio.CancelledError:
-                continue
-            except Exception:
-                break
-        if not worker.cancelled():
-            worker.exception()
+    async def _wait_for_worker(worker: asyncio.Future[_T]) -> _T:
+        """Return the worker's result; a cancelled caller still waits for the worker to exit.
+
+        Python cannot stop a running worker thread. Keep the lock until the
+        pipeline call really exits, despite repeated cancellation, so it cannot
+        expose mutable model state to a second request.
+        """
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            while not worker.done():
+                try:
+                    await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not worker.cancelled():
+                worker.exception()
+            raise
 
     async def shutdown(self) -> None:
-        """Stop accepting requests and release the generator after in-flight work."""
         self._closed = True
         async with self._generation_lock:
             await asyncio.to_thread(self._generator.shutdown)

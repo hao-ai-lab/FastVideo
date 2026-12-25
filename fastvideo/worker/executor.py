@@ -28,6 +28,7 @@ def reject_external_launcher(backend: str, *, entrypoint: str) -> None:
 
 
 class Executor(ABC):
+
     def __init__(self, fastvideo_args: FastVideoArgs, *, log_queue=None):
         self.fastvideo_args = fastvideo_args
         self._log_queue = log_queue
@@ -94,7 +95,10 @@ class Executor(ABC):
     def execute_forward(self, forward_batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
         outputs: list[dict[str, Any]] = self.collective_rpc(
             "execute_forward",
-            kwargs={"forward_batch": forward_batch, "fastvideo_args": fastvideo_args},
+            kwargs={
+                "forward_batch": forward_batch,
+                "fastvideo_args": fastvideo_args
+            },
         )
         return cast(ForwardBatch, outputs[0]["output_batch"])
 
@@ -126,11 +130,11 @@ class Executor(ABC):
 
     @abstractmethod
     def collective_rpc(
-        self,
-        method: str | Callable[..., _R],
-        timeout: float | None = None,
-        args: tuple = (),
-        kwargs: dict[str, Any] | None = None,
+            self,
+            method: str | Callable[..., _R],
+            timeout: float | None = None,
+            args: tuple = (),
+            kwargs: dict[str, Any] | None = None,
     ) -> list[_R]:
         raise NotImplementedError
 

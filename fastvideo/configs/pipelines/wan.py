@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Compatibility exports for the family-local Wan pipeline configuration."""
+
 from fastvideo.models.wan.pipeline_config import (
     BaseEncoderOutput,
     CLIPVisionConfig,

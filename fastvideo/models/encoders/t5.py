@@ -31,11 +31,7 @@ from fastvideo.configs.models.encoders import BaseEncoderOutput, T5Config
 from fastvideo.distributed import get_tp_rank, get_tp_world_size
 from fastvideo.layers.activation import get_act_fn
 from fastvideo.layers.layernorm import RMSNorm
-from fastvideo.layers.linear import (
-    MergedColumnParallelLinear,
-    QKVParallelLinear,
-    RowParallelLinear,
-)
+from fastvideo.layers.linear import MergedColumnParallelLinear, QKVParallelLinear, RowParallelLinear
 from fastvideo.layers.quantization import QuantizationConfig
 from fastvideo.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from fastvideo.models.encoders.base import TextEncoder
@@ -43,10 +39,7 @@ from fastvideo.models.loader.weight_utils import default_weight_loader
 
 
 class AttentionType:
-    """
-    Attention type.
-    Use string to be compatible with `torch.compile`.
-    """
+    """Attention type. Use string to be compatible with `torch.compile`."""
 
     # Decoder attention between previous layer Q/K/V
     DECODER = "decoder"
@@ -72,10 +65,7 @@ class T5DenseActDense(nn.Module):
         self.act = get_act_fn(config.dense_act_fn)
 
     def forward(self, hidden_states) -> torch.Tensor:
-        hidden_states, _ = self.wi(hidden_states)
-        hidden_states = self.act(hidden_states)
-        hidden_states, _ = self.wo(hidden_states)
-        return hidden_states
+        return self.wo(self.act(self.wi(hidden_states)[0]))[0]
 
 
 class T5DenseGatedActDense(nn.Module):
@@ -90,47 +80,32 @@ class T5DenseGatedActDense(nn.Module):
         self.act = get_act_fn(config.dense_act_fn)
 
     def forward(self, hidden_states) -> torch.Tensor:
-        hidden_gelu = self.act(self.wi_0(hidden_states)[0])
-        hidden_linear, _ = self.wi_1(hidden_states)
-        hidden_states = hidden_gelu * hidden_linear
-        hidden_states, _ = self.wo(hidden_states)
-        return hidden_states
+        return self.wo(self.act(self.wi_0(hidden_states)[0]) * self.wi_1(hidden_states)[0])[0]
 
 
 class T5LayerFF(nn.Module):
 
     def __init__(self, config: T5Config, quant_config: QuantizationConfig | None = None):
         super().__init__()
-        if config.is_gated_act:
-            self.DenseReluDense = T5DenseGatedActDense(config, quant_config=quant_config)
-        else:
-            self.DenseReluDense = T5DenseActDense(config, quant_config=quant_config)
-
+        dense_cls = T5DenseGatedActDense if config.is_gated_act else T5DenseActDense
+        self.DenseReluDense = dense_cls(config, quant_config=quant_config)
         self.layer_norm = RMSNorm(config.d_model, eps=config.layer_norm_epsilon)
 
     def forward(self, hidden_states) -> torch.Tensor:
-        forwarded_states = self.layer_norm(hidden_states)
-        forwarded_states = self.DenseReluDense(forwarded_states)
-        hidden_states = hidden_states + forwarded_states
-        return hidden_states
+        return hidden_states + self.DenseReluDense(self.layer_norm(hidden_states))
 
 
 # T5 has attn_bias and does not use softmax scaling
 class T5MultiHeadAttention(nn.Module):
 
-    def __init__(self) -> None:
-        super().__init__()
-
     def forward(self, q, k, v, attn_bias=None):
         b, _, n, c = q.shape
         attn = torch.einsum("binc,bjnc->bnij", q, k)
         if attn_bias is not None:
+            # In place, so attn keeps its dtype when the bias has a wider one.
             attn += attn_bias
-
         attn = F.softmax(attn.float(), dim=-1).type_as(attn)
-        x = torch.einsum("bnij,bjnc->binc", attn, v)
-        x = x.reshape(b, -1, n * c)
-        return x
+        return torch.einsum("bnij,bjnc->binc", attn, v).reshape(b, -1, n * c)
 
 
 class T5Attention(nn.Module):
@@ -148,20 +123,18 @@ class T5Attention(nn.Module):
         # Cross-attention has no relative pos encoding anyway
         self.is_decoder = attn_type == AttentionType.DECODER
         self.has_relative_attention_bias = has_relative_attention_bias
-        self.relative_attention_num_buckets = (config.relative_attention_num_buckets)
-        self.relative_attention_max_distance = (config.relative_attention_max_distance)
+        self.relative_attention_num_buckets = config.relative_attention_num_buckets
+        self.relative_attention_max_distance = config.relative_attention_max_distance
         self.d_model = config.d_model
         self.key_value_proj_dim = config.d_kv
+        # No GQA in t5.
         self.total_num_heads = self.total_num_kv_heads = config.num_heads
 
         # Partition heads across multiple tensor parallel GPUs.
         tp_world_size = get_tp_world_size()
         assert config.num_heads % tp_world_size == 0
         self.n_heads = config.num_heads // tp_world_size
-
         self.inner_dim = self.n_heads * self.key_value_proj_dim
-        # No GQA in t5.
-        # self.n_kv_heads = self.n_heads
 
         self.qkv_proj = QKVParallelLinear(
             self.d_model,
@@ -172,9 +145,7 @@ class T5Attention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.qkv_proj",
         )
-
         self.attn = T5MultiHeadAttention()
-
         if self.has_relative_attention_bias:
             self.relative_attention_bias = VocabParallelEmbedding(
                 self.relative_attention_num_buckets,
@@ -199,24 +170,11 @@ class T5Attention(nn.Module):
         """
         Adapted from Mesh Tensorflow:
         https://github.com/tensorflow/mesh/blob/0cb87fe07da627bf0b7e60475d59f95ed6b5be3d/mesh_tensorflow/transformer/transformer_layers.py#L593
-        Translate relative position to a bucket number for relative attention.
-        The relative position is defined as memory_position - query_position,
-        i.e. the distance in tokens from the attending position to the
-        attended-to position. If bidirectional=False, then positive relative
-        positions are invalid. We use smaller buckets for small absolute
-        relative_position and larger buckets for larger absolute
-        relative_positions. All relative positions >=max_distance map to the
-        same bucket. All relative positions <=-max_distance map to the same
-        bucket. This should allow for more graceful generalization to longer
-        sequences than the model has been trained on
-        Args:
-            relative_position: an int32 Tensor
-            bidirectional: a boolean - whether the attention is bidirectional
-            num_buckets: an integer
-            max_distance: an integer
-        Returns:
-            a Tensor with the same shape as relative_position, containing int32
-            values in the range [0, num_buckets)
+        Translate relative position (memory_position - query_position) to a
+        bucket number in [0, num_buckets). If bidirectional=False, positive
+        relative positions are invalid. Small distances get exact buckets,
+        larger ones logarithmic buckets, and everything at or beyond
+        max_distance shares one bucket.
         """  # noqa: E501
         relative_buckets = 0
         if bidirectional:
@@ -225,14 +183,10 @@ class T5Attention(nn.Module):
             relative_position = torch.abs(relative_position)
         else:
             relative_position = -torch.min(relative_position, torch.zeros_like(relative_position))
-        # now relative_position is in the range [0, inf)
 
-        # half of the buckets are for exact increments in positions
+        # Half of the buckets are for exact increments in positions, the other
+        # half for logarithmically bigger bins in positions up to max_distance.
         max_exact = num_buckets // 2
-        is_small = relative_position < max_exact
-
-        # The other half of the buckets are for logarithmically bigger bins
-        # in positions up to max_distance
         relative_position_if_large = max_exact + (torch.log(relative_position.float() / max_exact) /
                                                   math.log(max_distance / max_exact) *
                                                   (num_buckets - max_exact)).to(torch.long)
@@ -240,8 +194,7 @@ class T5Attention(nn.Module):
             relative_position_if_large,
             torch.full_like(relative_position_if_large, num_buckets - 1),
         )
-
-        relative_buckets += torch.where(is_small, relative_position, relative_position_if_large)
+        relative_buckets += torch.where(relative_position < max_exact, relative_position, relative_position_if_large)
         return relative_buckets
 
     def compute_bias(self, query_length, key_length, device=None) -> torch.Tensor:
@@ -250,44 +203,35 @@ class T5Attention(nn.Module):
             device = self.relative_attention_bias.weight.device
         context_position = torch.arange(query_length, dtype=torch.long, device=device)[:, None]
         memory_position = torch.arange(key_length, dtype=torch.long, device=device)[None, :]
-        # max_seq_len, nh
-        relative_position = memory_position - context_position
         relative_position_bucket = self._relative_position_bucket(
-            relative_position,  # shape (query_length, key_length)
+            memory_position - context_position,
             bidirectional=(not self.is_decoder),
             num_buckets=self.relative_attention_num_buckets,
             max_distance=self.relative_attention_max_distance,
         )
-        values = self.relative_attention_bias(relative_position_bucket)  # shape (query_length, key_length, num_heads)
-        x = values.permute([2, 0, 1]).unsqueeze(0)  # shape (1, num_heads, query_length, key_length)
-        return x
+        # (query_length, key_length, num_heads) -> (1, num_heads, query_length, key_length)
+        return self.relative_attention_bias(relative_position_bucket).permute([2, 0, 1]).unsqueeze(0)
 
     def forward(
         self,
-        hidden_states: torch.Tensor,  # (num_tokens, d_model)
+        hidden_states: torch.Tensor,
         attention_mask: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
         bs, seq_len, _ = hidden_states.shape
-        num_seqs = bs
-        n, c = self.n_heads, self.key_value_proj_dim
         qkv, _ = self.qkv_proj(hidden_states)
-        # Projection of 'own' hidden state (self-attention). No GQA here.
-        q, k, v = qkv.split(self.inner_dim, dim=-1)
-        q = q.reshape(bs, seq_len, n, c)
-        k = k.reshape(bs, seq_len, n, c)
-        v = v.reshape(bs, seq_len, n, c)
+        q, k, v = (x.reshape(bs, seq_len, self.n_heads, self.key_value_proj_dim)
+                   for x in qkv.split(self.inner_dim, dim=-1))
 
         assert attn_metadata is not None
         attn_bias = attn_metadata.attn_bias
         # Not compatible with CP here (as all encoder-decoder models),
         # as it assumes homogeneous batch (prefills or decodes).
         if self.has_relative_attention_bias:
-            # Self-attention. Compute T5 relative positional encoding.
             # The bias term is computed on longest sequence in batch. Biases
             # for shorter sequences are slices of the longest.
             assert self.attn_type == AttentionType.ENCODER
-            attn_bias = self.compute_bias(seq_len, seq_len).repeat(num_seqs, 1, 1, 1)
+            attn_bias = self.compute_bias(seq_len, seq_len).repeat(bs, 1, 1, 1)
             attn_metadata.attn_bias = attn_bias
         else:
             # Encoder/Decoder Self-Attention Layer, attn bias already cached.
@@ -304,9 +248,7 @@ class T5Attention(nn.Module):
         if get_tp_world_size() > 1:
             rank = get_tp_rank()
             attn_bias = attn_bias[:, rank * self.n_heads:(rank + 1) * self.n_heads, :, :]
-        attn_output = self.attn(q, k, v, attn_bias)
-        output, _ = self.o(attn_output)
-        return output
+        return self.o(self.attn(q, k, v, attn_bias))[0]
 
 
 class T5LayerSelfAttention(nn.Module):
@@ -334,24 +276,16 @@ class T5LayerSelfAttention(nn.Module):
         attention_mask: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
-        normed_hidden_states = self.layer_norm(hidden_states)
-        attention_output = self.SelfAttention(
-            hidden_states=normed_hidden_states,
+        return hidden_states + self.SelfAttention(
+            hidden_states=self.layer_norm(hidden_states),
             attention_mask=attention_mask,
             attn_metadata=attn_metadata,
         )
-        hidden_states = hidden_states + attention_output
-        return hidden_states
 
 
 class T5LayerCrossAttention(nn.Module):
 
-    def __init__(
-        self,
-        config,
-        quant_config: QuantizationConfig | None = None,
-        prefix: str = "",
-    ):
+    def __init__(self, config, quant_config: QuantizationConfig | None = None, prefix: str = ""):
         super().__init__()
         self.EncDecAttention = T5Attention(
             config,
@@ -362,18 +296,11 @@ class T5LayerCrossAttention(nn.Module):
         )
         self.layer_norm = RMSNorm(config.d_model, eps=config.layer_norm_epsilon)
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        attn_metadata: AttentionMetadata | None = None,
-    ) -> torch.Tensor:
-        normed_hidden_states = self.layer_norm(hidden_states)
-        attention_output = self.EncDecAttention(
-            hidden_states=normed_hidden_states,
+    def forward(self, hidden_states: torch.Tensor, attn_metadata: AttentionMetadata | None = None) -> torch.Tensor:
+        return hidden_states + self.EncDecAttention(
+            hidden_states=self.layer_norm(hidden_states),
             attn_metadata=attn_metadata,
         )
-        hidden_states = hidden_states + attention_output
-        return hidden_states
 
 
 class T5Block(nn.Module):
@@ -396,14 +323,8 @@ class T5Block(nn.Module):
                 quant_config=quant_config,
                 prefix=f"{prefix}.self_attn",
             ))
-
         if self.is_decoder:
-            self.layer.append(T5LayerCrossAttention(
-                config,
-                quant_config=quant_config,
-                prefix=f"{prefix}.cross_attn",
-            ))
-
+            self.layer.append(T5LayerCrossAttention(config, quant_config=quant_config, prefix=f"{prefix}.cross_attn"))
         self.layer.append(T5LayerFF(config, quant_config=quant_config))
 
     def forward(
@@ -419,12 +340,7 @@ class T5Block(nn.Module):
         )
         if self.is_decoder:
             hidden_states = self.layer[1](hidden_states=hidden_states, attn_metadata=attn_metadata)
-
-            # Apply Feed Forward layer
-            hidden_states = self.layer[2](hidden_states)
-        else:
-            hidden_states = self.layer[1](hidden_states)
-        return hidden_states
+        return self.layer[-1](hidden_states)
 
 
 class T5Stack(nn.Module):
@@ -442,27 +358,16 @@ class T5Stack(nn.Module):
         super().__init__()
         self.embed_tokens = embed_tokens
         self.is_umt5 = is_umt5
-        if is_umt5:
-            self.block = nn.ModuleList([
-                T5Block(
-                    config,
-                    is_decoder=is_decoder,
-                    has_relative_attention_bias=True,
-                    quant_config=quant_config,
-                    prefix=f"{prefix}.blocks.{i}",
-                ) for i in range(n_layers)
-            ])
-        else:
-            # Only the first block has relative positional encoding.
-            self.block = nn.ModuleList([
-                T5Block(
-                    config,
-                    is_decoder=is_decoder,
-                    has_relative_attention_bias=i == 0,
-                    quant_config=quant_config,
-                    prefix=f"{prefix}.blocks.{i}",
-                ) for i in range(n_layers)
-            ])
+        # In T5 only the first block has relative positional encoding, in UMT5 every block has.
+        self.block = nn.ModuleList([
+            T5Block(
+                config,
+                is_decoder=is_decoder,
+                has_relative_attention_bias=is_umt5 or i == 0,
+                quant_config=quant_config,
+                prefix=f"{prefix}.blocks.{i}",
+            ) for i in range(n_layers)
+        ])
         self.final_layer_norm = RMSNorm(config.d_model, eps=config.layer_norm_epsilon)
 
     def forward(
@@ -472,18 +377,17 @@ class T5Stack(nn.Module):
         attn_metadata: AttentionMetadata,
     ) -> torch.Tensor:
         hidden_states = self.embed_tokens(input_ids)
-
-        for idx, block in enumerate(self.block):
+        for block in self.block:
             hidden_states = block(
                 hidden_states=hidden_states,
                 attention_mask=attention_mask,
                 attn_metadata=attn_metadata,
             )
-        hidden_states = self.final_layer_norm(hidden_states)
-        return hidden_states
+        return self.final_layer_norm(hidden_states)
 
 
-class T5EncoderModel(TextEncoder):
+class _T5EncoderBase(TextEncoder):
+    _is_umt5: bool
 
     def __init__(self, config: T5Config, prefix: str = ""):
         super().__init__(config)
@@ -493,7 +397,6 @@ class T5EncoderModel(TextEncoder):
             config.d_model,
             org_num_embeddings=config.vocab_size,
         )
-
         self.encoder = T5Stack(
             config,
             False,
@@ -501,7 +404,7 @@ class T5EncoderModel(TextEncoder):
             self.shared,
             quant_config=config.quant_config,
             prefix=f"{prefix}.encoder",
-            is_umt5=False,
+            is_umt5=self._is_umt5,
         )
 
     def get_input_embeddings(self):
@@ -516,147 +419,49 @@ class T5EncoderModel(TextEncoder):
         output_hidden_states: bool | None = None,
         **kwargs,
     ) -> BaseEncoderOutput:
-        attn_metadata = AttentionMetadata(None)
         hidden_states = self.encoder(
             input_ids=input_ids,
             attention_mask=attention_mask,
-            attn_metadata=attn_metadata,
+            attn_metadata=AttentionMetadata(None),
         )
+        return BaseEncoderOutput(last_hidden_state=hidden_states, attention_mask=attention_mask)
 
-        return BaseEncoderOutput(
-            last_hidden_state=hidden_states,
-            attention_mask=attention_mask,
-        )
-
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            (".qkv_proj", ".q", "q"),
-            (".qkv_proj", ".k", "k"),
-            (".qkv_proj", ".v", "v"),
-        ]
-        params_dict = dict(self.named_parameters())
-        loaded_params: set[str] = set()
-        for name, loaded_weight in weights:
-            loaded = False
-            if "decoder" in name or "lm_head" in name:
-                continue
-            for param_name, weight_name, shard_id in stacked_params_mapping:
-                if weight_name not in name:
-                    continue
-                name = name.replace(weight_name, param_name)
-                # Skip loading extra bias for GPTQ models.
-                if name.endswith(".bias") and name not in params_dict:
-                    continue
-
-                if name not in params_dict:
-                    continue
-
-                param = params_dict[name]
-                weight_loader = param.weight_loader
-                weight_loader(param, loaded_weight, shard_id)
-                loaded = True
-                break
-            if not loaded:
-                # Skip loading extra bias for GPTQ models.
-                if name.endswith(".bias") and name not in params_dict:
-                    continue
-
-                if name not in params_dict:
-                    continue
-
-                param = params_dict[name]
-                weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                weight_loader(param, loaded_weight)
-            loaded_params.add(name)
-        return loaded_params
-
-
-class UMT5EncoderModel(TextEncoder):
-
-    def __init__(self, config: T5Config, prefix: str = ""):
-        super().__init__(config)
-
-        self.shared = VocabParallelEmbedding(
-            config.vocab_size,
-            config.d_model,
-            org_num_embeddings=config.vocab_size,
-        )
-
-        self.encoder = T5Stack(
-            config,
-            False,
-            config.num_layers,
-            self.shared,
-            quant_config=config.quant_config,
-            prefix=f"{prefix}.encoder",
-            is_umt5=True,
-        )
-
-    def get_input_embeddings(self):
-        return self.shared
-
-    def forward(
-        self,
-        input_ids: torch.Tensor | None,
-        position_ids: torch.Tensor | None = None,
-        attention_mask: torch.Tensor | None = None,
-        inputs_embeds: torch.Tensor | None = None,
-        output_hidden_states: bool | None = None,
-        **kwargs,
-    ) -> BaseEncoderOutput:
-        attn_metadata = AttentionMetadata(None)
-        hidden_states = self.encoder(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            attn_metadata=attn_metadata,
-        )
-
-        return BaseEncoderOutput(
-            last_hidden_state=hidden_states,
-            attention_mask=attention_mask,
-        )
+    def _qkv_mapping(self) -> Iterable[tuple[str, str, str]]:
+        return self.config.arch_config.stacked_params_mapping
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
         for name, loaded_weight in weights:
-            loaded = False
             if "decoder" in name or "lm_head" in name:
                 continue
-            for (
-                    param_name,
-                    weight_name,
-                    shard_id,
-            ) in self.config.arch_config.stacked_params_mapping:
+            for param_name, weight_name, shard_id in self._qkv_mapping():
                 if weight_name not in name:
                     continue
                 name = name.replace(weight_name, param_name)
-                # Skip loading extra bias for GPTQ models.
-                if name.endswith(".bias") and name not in params_dict:
-                    continue
-
+                if name in params_dict:
+                    param = params_dict[name]
+                    param.weight_loader(param, loaded_weight, shard_id)
+                    break
+            else:
+                # Skip unknown names, such as the extra bias of GPTQ models.
                 if name not in params_dict:
                     continue
-
                 param = params_dict[name]
-                weight_loader = param.weight_loader
-                weight_loader(param, loaded_weight, shard_id)
-                loaded = True
-                break
-            if not loaded:
-                # Skip loading extra bias for GPTQ models.
-                if name.endswith(".bias") and name not in params_dict:
-                    continue
-
-                if name not in params_dict:
-                    continue
-
-                param = params_dict[name]
-                weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                weight_loader(param, loaded_weight)
+                getattr(param, "weight_loader", default_weight_loader)(param, loaded_weight)
             loaded_params.add(name)
         return loaded_params
+
+
+class T5EncoderModel(_T5EncoderBase):
+    _is_umt5 = False
+
+    def _qkv_mapping(self) -> Iterable[tuple[str, str, str]]:
+        return ((".qkv_proj", ".q", "q"), (".qkv_proj", ".k", "k"), (".qkv_proj", ".v", "v"))
+
+
+class UMT5EncoderModel(_T5EncoderBase):
+    _is_umt5 = True
 
 
 # Entry point for model registry

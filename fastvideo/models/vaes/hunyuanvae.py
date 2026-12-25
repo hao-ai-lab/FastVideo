@@ -23,6 +23,7 @@ import torch.nn.functional as F
 from fastvideo.configs.models.vaes import HunyuanVAEConfig
 from fastvideo.layers.activation import get_act_fn
 from fastvideo.models.vaes.common import ParallelTiledVAE
+from fastvideo.models.vaes.hunyuan15vae import HunyuanVideo15CausalConv3d, run_block
 
 
 def prepare_causal_attention_mask(num_frames: int,
@@ -30,10 +31,8 @@ def prepare_causal_attention_mask(num_frames: int,
                                   dtype: torch.dtype,
                                   device: torch.device,
                                   batch_size: int | None = None) -> torch.Tensor:
-    indices = torch.arange(1, num_frames + 1, dtype=torch.int32, device=device)
-    indices_blocks = indices.repeat_interleave(height_width)
-    x, y = torch.meshgrid(indices_blocks, indices_blocks, indexing="xy")
-    mask = torch.where(x <= y, 0, -float("inf")).to(dtype=dtype)
+    frames = torch.arange(num_frames, dtype=torch.int32, device=device).repeat_interleave(height_width)
+    mask = torch.where(frames <= frames[:, None], 0, -float("inf")).to(dtype=dtype)
 
     if batch_size is not None:
         mask = mask.unsqueeze(0).expand(batch_size, -1, -1)
@@ -53,87 +52,33 @@ class HunyuanVAEAttention(nn.Module):
 
         inner_dim = heads * dim_head
 
-        # Define the projection layers
         self.to_q = nn.Linear(in_channels, inner_dim, bias=bias)
         self.to_k = nn.Linear(in_channels, inner_dim, bias=bias)
         self.to_v = nn.Linear(in_channels, inner_dim, bias=bias)
         self.to_out = nn.Sequential(nn.Linear(inner_dim, in_channels, bias=bias))
 
-        # Optional normalization layers
         self.group_norm = nn.GroupNorm(norm_num_groups, in_channels, eps=eps, affine=True)
 
     def forward(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None) -> torch.Tensor:
+        batch_size, _, _ = hidden_states.shape
         residual = hidden_states
-
-        batch_size, sequence_length, _ = hidden_states.shape
-
         hidden_states = self.group_norm(hidden_states.transpose(1, 2)).transpose(1, 2)
 
-        # Project to query, key, value
-        query = self.to_q(hidden_states)
-        key = self.to_k(hidden_states)
-        value = self.to_v(hidden_states)
-
-        # Reshape for multi-head attention
-        head_dim = self.dim_head
-
-        query = query.view(batch_size, -1, self.heads, head_dim).transpose(1, 2)
-        key = key.view(batch_size, -1, self.heads, head_dim).transpose(1, 2)
-        value = value.view(batch_size, -1, self.heads, head_dim).transpose(1, 2)
-
-        # Perform scaled dot-product attention
+        query, key, value = (
+            proj(hidden_states).view(batch_size, -1, self.heads, self.dim_head).transpose(1, 2)
+            for proj in (self.to_q, self.to_k, self.to_v))
         hidden_states = F.scaled_dot_product_attention(query,
                                                        key,
                                                        value,
                                                        attn_mask=attention_mask,
                                                        dropout_p=0.0,
                                                        is_causal=False)
-
-        # Reshape back
-        hidden_states = hidden_states.transpose(1, 2).reshape(batch_size, -1, self.heads * head_dim)
-        hidden_states = hidden_states.to(query.dtype)
-
-        # Linear projection
-        hidden_states = self.to_out(hidden_states)
-
-        # Residual connection and rescale
-        hidden_states = hidden_states + residual
-
-        return hidden_states
+        hidden_states = hidden_states.transpose(1, 2).reshape(batch_size, -1, self.heads * self.dim_head)
+        return self.to_out(hidden_states.to(query.dtype)) + residual
 
 
-class HunyuanVideoCausalConv3d(nn.Module):
-
-    def __init__(
-        self,
-        in_channels: int,
-        out_channels: int,
-        kernel_size: int | tuple[int, int, int] = 3,
-        stride: int | tuple[int, int, int] = 1,
-        padding: int | tuple[int, int, int] = 0,
-        dilation: int | tuple[int, int, int] = 1,
-        bias: bool = True,
-        pad_mode: str = "replicate",
-    ) -> None:
-        super().__init__()
-
-        kernel_size = (kernel_size, kernel_size, kernel_size) if isinstance(kernel_size, int) else kernel_size
-
-        self.pad_mode = pad_mode
-        self.time_causal_padding = (
-            kernel_size[0] // 2,
-            kernel_size[0] // 2,
-            kernel_size[1] // 2,
-            kernel_size[1] // 2,
-            kernel_size[2] - 1,
-            0,
-        )
-
-        self.conv = nn.Conv3d(in_channels, out_channels, kernel_size, stride, padding, dilation, bias=bias)
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        hidden_states = F.pad(hidden_states, self.time_causal_padding, mode=self.pad_mode)
-        return self.conv(hidden_states)
+class HunyuanVideoCausalConv3d(HunyuanVideo15CausalConv3d):
+    """Same layer as in HunyuanVideo-1.5."""
 
 
 class HunyuanVideoUpsampleCausal3D(nn.Module):
@@ -174,8 +119,7 @@ class HunyuanVideoUpsampleCausal3D(nn.Module):
         else:
             hidden_states = first_frame
 
-        hidden_states = self.conv(hidden_states)
-        return hidden_states
+        return self.conv(hidden_states)
 
 
 class HunyuanVideoDownsampleCausal3D(nn.Module):
@@ -195,8 +139,7 @@ class HunyuanVideoDownsampleCausal3D(nn.Module):
         self.conv = HunyuanVideoCausalConv3d(channels, out_channels, kernel_size, stride, padding, bias=bias)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        hidden_states = self.conv(hidden_states)
-        return hidden_states
+        return self.conv(hidden_states)
 
 
 class HunyuanVideoResnetBlockCausal3D(nn.Module):
@@ -230,20 +173,13 @@ class HunyuanVideoResnetBlockCausal3D(nn.Module):
         hidden_states = hidden_states.contiguous()
         residual = hidden_states
 
-        hidden_states = self.norm1(hidden_states)
-        hidden_states = self.nonlinearity(hidden_states)
-        hidden_states = self.conv1(hidden_states)
-
-        hidden_states = self.norm2(hidden_states)
-        hidden_states = self.nonlinearity(hidden_states)
-        hidden_states = self.dropout(hidden_states)
-        hidden_states = self.conv2(hidden_states)
+        for layer in (self.norm1, self.nonlinearity, self.conv1, self.norm2, self.nonlinearity, self.dropout,
+                      self.conv2):
+            hidden_states = layer(hidden_states)
 
         if self.conv_shortcut is not None:
             residual = self.conv_shortcut(residual)
-
-        hidden_states = hidden_states + residual
-        return hidden_states
+        return hidden_states + residual
 
 
 class HunyuanVideoMidBlock3D(nn.Module):
@@ -263,9 +199,8 @@ class HunyuanVideoMidBlock3D(nn.Module):
         resnet_groups = resnet_groups if resnet_groups is not None else min(in_channels // 4, 32)
         self.add_attention = add_attention
 
-        # There is always at least one resnet
-        resnets = [
-            HunyuanVideoResnetBlockCausal3D(
+        def make_resnet() -> HunyuanVideoResnetBlockCausal3D:
+            return HunyuanVideoResnetBlockCausal3D(
                 in_channels=in_channels,
                 out_channels=in_channels,
                 eps=resnet_eps,
@@ -273,7 +208,9 @@ class HunyuanVideoMidBlock3D(nn.Module):
                 dropout=dropout,
                 non_linearity=resnet_act_fn,
             )
-        ]
+
+        # There is always at least one resnet
+        resnets = [make_resnet()]
         attentions: list[HunyuanVAEAttention | None] = []
 
         for _ in range(num_layers):
@@ -289,16 +226,7 @@ class HunyuanVideoMidBlock3D(nn.Module):
                     ))
             else:
                 attentions.append(None)
-
-            resnets.append(
-                HunyuanVideoResnetBlockCausal3D(
-                    in_channels=in_channels,
-                    out_channels=in_channels,
-                    eps=resnet_eps,
-                    groups=resnet_groups,
-                    dropout=dropout,
-                    non_linearity=resnet_act_fn,
-                ))
+            resnets.append(make_resnet())
 
         self.attentions = nn.ModuleList(attentions)
         self.resnets = nn.ModuleList(resnets)
@@ -306,40 +234,20 @@ class HunyuanVideoMidBlock3D(nn.Module):
         self.gradient_checkpointing = False
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if torch.is_grad_enabled() and self.gradient_checkpointing:
-            hidden_states = self._gradient_checkpointing_func(self.resnets[0], hidden_states)
-
-            for attn, resnet in zip(self.attentions, self.resnets[1:], strict=True):
-                if attn is not None:
-                    batch_size, num_channels, num_frames, height, width = hidden_states.shape
-                    hidden_states = hidden_states.permute(0, 2, 3, 4, 1).flatten(1, 3)
-                    attention_mask = prepare_causal_attention_mask(num_frames,
-                                                                   height * width,
-                                                                   hidden_states.dtype,
-                                                                   hidden_states.device,
-                                                                   batch_size=batch_size)
-                    hidden_states = attn(hidden_states, attention_mask=attention_mask)
-                    hidden_states = hidden_states.unflatten(1, (num_frames, height, width)).permute(0, 4, 1, 2, 3)
-
-                hidden_states = self._gradient_checkpointing_func(resnet, hidden_states)
-
-        else:
-            hidden_states = self.resnets[0](hidden_states)
-
-            for attn, resnet in zip(self.attentions, self.resnets[1:], strict=True):
-                if attn is not None:
-                    batch_size, num_channels, num_frames, height, width = hidden_states.shape
-                    hidden_states = hidden_states.permute(0, 2, 3, 4, 1).flatten(1, 3)
-                    attention_mask = prepare_causal_attention_mask(num_frames,
-                                                                   height * width,
-                                                                   hidden_states.dtype,
-                                                                   hidden_states.device,
-                                                                   batch_size=batch_size)
-                    hidden_states = attn(hidden_states, attention_mask=attention_mask)
-                    hidden_states = hidden_states.unflatten(1, (num_frames, height, width)).permute(0, 4, 1, 2, 3)
-
-                hidden_states = resnet(hidden_states)
-
+        # Only the resnets are checkpointed
+        hidden_states = run_block(self, self.resnets[0], hidden_states)
+        for attn, resnet in zip(self.attentions, self.resnets[1:], strict=True):
+            if attn is not None:
+                batch_size, _, num_frames, height, width = hidden_states.shape
+                hidden_states = hidden_states.permute(0, 2, 3, 4, 1).flatten(1, 3)
+                attention_mask = prepare_causal_attention_mask(num_frames,
+                                                               height * width,
+                                                               hidden_states.dtype,
+                                                               hidden_states.device,
+                                                               batch_size=batch_size)
+                hidden_states = attn(hidden_states, attention_mask=attention_mask)
+                hidden_states = hidden_states.unflatten(1, (num_frames, height, width)).permute(0, 4, 1, 2, 3)
+            hidden_states = run_block(self, resnet, hidden_states)
         return hidden_states
 
 
@@ -359,21 +267,16 @@ class HunyuanVideoDownBlock3D(nn.Module):
         downsample_padding: int = 1,
     ) -> None:
         super().__init__()
-        resnets = []
-
-        for i in range(num_layers):
-            in_channels = in_channels if i == 0 else out_channels
-            resnets.append(
-                HunyuanVideoResnetBlockCausal3D(
-                    in_channels=in_channels,
-                    out_channels=out_channels,
-                    eps=resnet_eps,
-                    groups=resnet_groups,
-                    dropout=dropout,
-                    non_linearity=resnet_act_fn,
-                ))
-
-        self.resnets = nn.ModuleList(resnets)
+        self.resnets = nn.ModuleList([
+            HunyuanVideoResnetBlockCausal3D(
+                in_channels=in_channels if i == 0 else out_channels,
+                out_channels=out_channels,
+                eps=resnet_eps,
+                groups=resnet_groups,
+                dropout=dropout,
+                non_linearity=resnet_act_fn,
+            ) for i in range(num_layers)
+        ])
 
         if add_downsample:
             self.downsamplers = nn.ModuleList([
@@ -390,17 +293,10 @@ class HunyuanVideoDownBlock3D(nn.Module):
         self.gradient_checkpointing = False
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if torch.is_grad_enabled() and self.gradient_checkpointing:
-            for resnet in self.resnets:
-                hidden_states = self._gradient_checkpointing_func(resnet, hidden_states)
-        else:
-            for resnet in self.resnets:
-                hidden_states = resnet(hidden_states)
-
-        if self.downsamplers is not None:
-            for downsampler in self.downsamplers:
-                hidden_states = downsampler(hidden_states)
-
+        for resnet in self.resnets:
+            hidden_states = run_block(self, resnet, hidden_states)
+        for downsampler in self.downsamplers or ():
+            hidden_states = downsampler(hidden_states)
         return hidden_states
 
 
@@ -419,22 +315,16 @@ class HunyuanVideoUpBlock3D(nn.Module):
             upsample_scale_factor: tuple[int, ...] = (2, 2, 2),
     ) -> None:
         super().__init__()
-        resnets = []
-
-        for i in range(num_layers):
-            input_channels = in_channels if i == 0 else out_channels
-
-            resnets.append(
-                HunyuanVideoResnetBlockCausal3D(
-                    in_channels=input_channels,
-                    out_channels=out_channels,
-                    eps=resnet_eps,
-                    groups=resnet_groups,
-                    dropout=dropout,
-                    non_linearity=resnet_act_fn,
-                ))
-
-        self.resnets = nn.ModuleList(resnets)
+        self.resnets = nn.ModuleList([
+            HunyuanVideoResnetBlockCausal3D(
+                in_channels=in_channels if i == 0 else out_channels,
+                out_channels=out_channels,
+                eps=resnet_eps,
+                groups=resnet_groups,
+                dropout=dropout,
+                non_linearity=resnet_act_fn,
+            ) for i in range(num_layers)
+        ])
 
         if add_upsample:
             self.upsamplers = nn.ModuleList([
@@ -450,18 +340,10 @@ class HunyuanVideoUpBlock3D(nn.Module):
         self.gradient_checkpointing = False
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if torch.is_grad_enabled() and self.gradient_checkpointing:
-            for resnet in self.resnets:
-                hidden_states = self._gradient_checkpointing_func(resnet, hidden_states)
-
-        else:
-            for resnet in self.resnets:
-                hidden_states = resnet(hidden_states)
-
-        if self.upsamplers is not None:
-            for upsampler in self.upsamplers:
-                hidden_states = upsampler(hidden_states)
-
+        for resnet in self.resnets:
+            hidden_states = run_block(self, resnet, hidden_states)
+        for upsampler in self.upsamplers or ():
+            hidden_states = upsampler(hidden_states)
         return hidden_states
 
 
@@ -474,12 +356,7 @@ class HunyuanVideoEncoder3D(nn.Module):
         self,
         in_channels: int = 3,
         out_channels: int = 3,
-        down_block_types: tuple[str, ...] = (
-            "HunyuanVideoDownBlock3D",
-            "HunyuanVideoDownBlock3D",
-            "HunyuanVideoDownBlock3D",
-            "HunyuanVideoDownBlock3D",
-        ),
+        down_block_types: tuple[str, ...] = ("HunyuanVideoDownBlock3D", ) * 4,
         block_out_channels: tuple[int, ...] = (128, 256, 512, 512),
         layers_per_block: int = 2,
         norm_num_groups: int = 32,
@@ -492,7 +369,6 @@ class HunyuanVideoEncoder3D(nn.Module):
         super().__init__()
 
         self.conv_in = HunyuanVideoCausalConv3d(in_channels, block_out_channels[0], kernel_size=3, stride=1)
-        self.mid_block: HunyuanVideoMidBlock3D | None = None
         self.down_blocks = nn.ModuleList([])
 
         output_channel = block_out_channels[0]
@@ -506,29 +382,26 @@ class HunyuanVideoEncoder3D(nn.Module):
             num_spatial_downsample_layers = int(np.log2(spatial_compression_ratio))
             num_time_downsample_layers = int(np.log2(temporal_compression_ratio))
 
+            add_spatial_downsample = i < num_spatial_downsample_layers
             if temporal_compression_ratio == 4:
-                add_spatial_downsample = bool(i < num_spatial_downsample_layers)
-                add_time_downsample = bool(i >= (len(block_out_channels) - 1 - num_time_downsample_layers)
-                                           and not is_final_block)
+                add_time_downsample = (i >= len(block_out_channels) - 1 - num_time_downsample_layers
+                                       and not is_final_block)
             elif temporal_compression_ratio == 8:
-                add_spatial_downsample = bool(i < num_spatial_downsample_layers)
-                add_time_downsample = bool(i < num_time_downsample_layers)
+                add_time_downsample = i < num_time_downsample_layers
             else:
                 raise ValueError(f"Unsupported time_compression_ratio: {temporal_compression_ratio}")
 
-            downsample_stride_HW = (2, 2) if add_spatial_downsample else (1, 1)
-            downsample_stride_T = (2, ) if add_time_downsample else (1, )
-            downsample_stride = tuple(downsample_stride_T + downsample_stride_HW)
+            stride_T, stride_HW = 2 if add_time_downsample else 1, 2 if add_spatial_downsample else 1
 
             down_block = HunyuanVideoDownBlock3D(
                 num_layers=layers_per_block,
                 in_channels=input_channel,
                 out_channels=output_channel,
-                add_downsample=bool(add_spatial_downsample or add_time_downsample),
+                add_downsample=add_spatial_downsample or add_time_downsample,
                 resnet_eps=1e-6,
                 resnet_act_fn=act_fn,
                 resnet_groups=norm_num_groups,
-                downsample_stride=downsample_stride,
+                downsample_stride=(stride_T, stride_HW, stride_HW),
                 downsample_padding=0,
             )
 
@@ -553,22 +426,10 @@ class HunyuanVideoEncoder3D(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         hidden_states = self.conv_in(hidden_states)
-
-        if torch.is_grad_enabled() and self.gradient_checkpointing:
-            for down_block in self.down_blocks:
-                hidden_states = self._gradient_checkpointing_func(down_block, hidden_states)
-
-            hidden_states = self._gradient_checkpointing_func(self.mid_block, hidden_states)
-        else:
-            for down_block in self.down_blocks:
-                hidden_states = down_block(hidden_states)
-            assert self.mid_block is not None
-            hidden_states = self.mid_block(hidden_states)
-
-        hidden_states = self.conv_norm_out(hidden_states)
-        hidden_states = self.conv_act(hidden_states)
-        hidden_states = self.conv_out(hidden_states)
-
+        for block in (*self.down_blocks, self.mid_block):
+            hidden_states = run_block(self, block, hidden_states)
+        for layer in (self.conv_norm_out, self.conv_act, self.conv_out):
+            hidden_states = layer(hidden_states)
         return hidden_states
 
 
@@ -581,12 +442,7 @@ class HunyuanVideoDecoder3D(nn.Module):
         self,
         in_channels: int = 3,
         out_channels: int = 3,
-        up_block_types: tuple[str, ...] = (
-            "HunyuanVideoUpBlock3D",
-            "HunyuanVideoUpBlock3D",
-            "HunyuanVideoUpBlock3D",
-            "HunyuanVideoUpBlock3D",
-        ),
+        up_block_types: tuple[str, ...] = ("HunyuanVideoUpBlock3D", ) * 4,
         block_out_channels: tuple[int, ...] = (128, 256, 512, 512),
         layers_per_block: int = 2,
         norm_num_groups: int = 32,
@@ -624,30 +480,25 @@ class HunyuanVideoDecoder3D(nn.Module):
             num_spatial_upsample_layers = int(np.log2(spatial_compression_ratio))
             num_time_upsample_layers = int(np.log2(time_compression_ratio))
 
-            if time_compression_ratio == 4:
-                add_spatial_upsample = bool(i < num_spatial_upsample_layers)
-                add_time_upsample = bool(i >= len(block_out_channels) - 1 - num_time_upsample_layers
-                                         and not is_final_block)
-            else:
+            if time_compression_ratio != 4:
                 raise ValueError(f"Unsupported time_compression_ratio: {time_compression_ratio}")
+            add_spatial_upsample = i < num_spatial_upsample_layers
+            add_time_upsample = i >= len(block_out_channels) - 1 - num_time_upsample_layers and not is_final_block
 
-            upsample_scale_factor_HW = (2, 2) if add_spatial_upsample else (1, 1)
-            upsample_scale_factor_T = (2, ) if add_time_upsample else (1, )
-            upsample_scale_factor = tuple(upsample_scale_factor_T + upsample_scale_factor_HW)
+            scale_T, scale_HW = 2 if add_time_upsample else 1, 2 if add_spatial_upsample else 1
 
             up_block = HunyuanVideoUpBlock3D(
                 num_layers=self.layers_per_block + 1,
                 in_channels=prev_output_channel,
                 out_channels=output_channel,
-                add_upsample=bool(add_spatial_upsample or add_time_upsample),
-                upsample_scale_factor=upsample_scale_factor,
+                add_upsample=add_spatial_upsample or add_time_upsample,
+                upsample_scale_factor=(scale_T, scale_HW, scale_HW),
                 resnet_eps=1e-6,
                 resnet_act_fn=act_fn,
                 resnet_groups=norm_num_groups,
             )
 
             self.up_blocks.append(up_block)
-            prev_output_channel = output_channel
 
         # out
         self.conv_norm_out = nn.GroupNorm(num_channels=block_out_channels[0], num_groups=norm_num_groups, eps=1e-6)
@@ -658,23 +509,10 @@ class HunyuanVideoDecoder3D(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         hidden_states = self.conv_in(hidden_states)
-
-        if torch.is_grad_enabled() and self.gradient_checkpointing:
-            hidden_states = self._gradient_checkpointing_func(self.mid_block, hidden_states)
-
-            for up_block in self.up_blocks:
-                hidden_states = self._gradient_checkpointing_func(up_block, hidden_states)
-        else:
-            hidden_states = self.mid_block(hidden_states)
-
-            for up_block in self.up_blocks:
-                hidden_states = up_block(hidden_states)
-
-        # post-process
-        hidden_states = self.conv_norm_out(hidden_states)
-        hidden_states = self.conv_act(hidden_states)
-        hidden_states = self.conv_out(hidden_states)
-
+        for block in (self.mid_block, *self.up_blocks):
+            hidden_states = run_block(self, block, hidden_states)
+        for layer in (self.conv_norm_out, self.conv_act, self.conv_out):
+            hidden_states = layer(hidden_states)
         return hidden_states
 
 
@@ -732,14 +570,10 @@ class AutoencoderKLHunyuanVideo(nn.Module, ParallelTiledVAE):
             self.post_quant_conv = nn.Conv3d(config.latent_channels, config.latent_channels, kernel_size=1)
 
     def _encode(self, x: torch.Tensor) -> torch.Tensor:
-        x = self.encoder(x)
-        enc = self.quant_conv(x)
-        return enc
+        return self.quant_conv(self.encoder(x))
 
     def _decode(self, z: torch.Tensor) -> torch.Tensor:
-        z = self.post_quant_conv(z)
-        dec = self.decoder(z)
-        return dec
+        return self.decoder(self.post_quant_conv(z))
 
     def forward(
         self,
@@ -753,11 +587,9 @@ class AutoencoderKLHunyuanVideo(nn.Module, ParallelTiledVAE):
             sample_posterior (`bool`, *optional*, defaults to `False`):
                 Whether to sample from the posterior.
         """
-        x = sample
-        posterior = self.encode(x).latent_dist
+        posterior = self.encode(sample).latent_dist
         z = posterior.sample(generator=generator) if sample_posterior else posterior.mode()
-        dec = self.decode(z)
-        return dec
+        return self.decode(z)
 
 
 # Entry point for model registry

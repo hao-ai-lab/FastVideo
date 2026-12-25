@@ -95,85 +95,57 @@ class _AppendReference(argparse.Action):
     """Collect --image/--video/--audio into one list that keeps command-line order."""
 
     def __call__(self, parser, namespace, value, option_string=None):
-        references = list(getattr(namespace, self.dest, None) or [])
-        references.append((self.const, value))
-        setattr(namespace, self.dest, references)
+        setattr(namespace, self.dest, [*(getattr(namespace, self.dest, None) or []), (self.const, value)])
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--model-path",
-                        required=True,
-                        help="FastH3 OmniRef PDD export: a local directory or a Hugging Face repo id")
-    parser.add_argument("--revision", default=None, help="revision of --model-path when it is a Hugging Face repo")
-    parser.add_argument("--base-model-path",
-                        default=None,
-                        help="base MiniMax-H3 snapshot (local directory or repo id). Default: the repo and revision "
-                        "pinned by the export's base_model_revision")
-    parser.add_argument("--base-revision",
-                        default=None,
-                        help="revision of --base-model-path when it is a repo id (the export's pinned revision "
-                        "applies only to its own base repo); without --base-model-path, overrides that pin")
-    parser.add_argument("--composed-dir",
-                        default=None,
-                        help="where to write the composed model directory of symlinks (default: "
-                        "<output>/fasth3_omniref_model)")
+    add = parser.add_argument
+    add("--model-path", required=True, help="FastH3 OmniRef PDD export: a local directory or a Hugging Face repo id")
+    add("--revision", default=None, help="revision of --model-path when it is a Hugging Face repo")
+    add("--base-model-path", default=None,
+        help="base MiniMax-H3 snapshot (local directory or repo id). Default: the repo and revision pinned by the "
+        "export's base_model_revision")
+    add("--base-revision", default=None,
+        help="revision of --base-model-path when it is a repo id (the export's pinned revision applies only to its "
+        "own base repo); without --base-model-path, overrides that pin")
+    add("--composed-dir", default=None,
+        help="where to write the composed model directory of symlinks (default: <output>/fasth3_omniref_model)")
     for flag in ("image", "video", "audio"):
-        parser.add_argument(f"--{flag}",
-                            dest="references",
-                            action=_AppendReference,
-                            const=flag,
-                            metavar="PATH",
-                            help=f"an ordered {flag} reference (repeatable)")
-    parser.add_argument("--prompt", required=True)
-    parser.add_argument("--output", default="outputs/fasth3_omniref_pdd")
-    parser.add_argument("--height", type=int, default=None)
-    parser.add_argument("--width", type=int, default=None)
-    parser.add_argument("--num-frames", type=int, default=124)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--num-gpus", type=int, default=1, help="sequence-parallel GPUs (must divide 56 heads)")
-    parser.add_argument("--lossless-accel",
-                        action="store_true",
-                        help="enable every bit-identical speed-up (output unchanged; about 125 GB per GPU)")
-    parser.add_argument("--profile",
-                        choices=sorted(DEVICE_PROFILES),
-                        default=None,
-                        help="run the full NVFP4 consumer stack for one device, with its offload policy and "
-                        "environment (see docs/inference/fasth3_omniref.md); the checkpoint must be "
-                        "the packed NVFP4 export on Blackwell, or a dense/FP8 export on the 4090")
-    parser.add_argument("--attention-prefix",
-                        choices=("default", "fp8", "bf16"),
-                        default="default",
-                        help="numerics for the dense attention prefix rows (text, reference and audio). "
-                        "'fp8' is the validated-quality mode and the device-profile default; 'bf16' is "
-                        "higher precision but slower; 'default' keeps the profile's choice")
-    parser.add_argument("--decoder",
-                        default=None,
-                        help="pre-packed NVFP4 VAE decoder (decoder-nvfp4.safetensors) used by --profile "
-                        "instead of the VAE folder's own decoder")
-    parser.add_argument("--adaln-table",
-                        default=None,
-                        help="precomputed AdaLN modulation table, so the 26 GB of adaln_proj never loads "
-                        "(write one once with FASTVIDEO_H3_ADALN_DUMP). Strongly recommended: the 24/32 GB "
-                        "profiles need it to keep the DiT resident")
-    parser.add_argument("--token-reduction",
-                        action="store_true",
-                        help="training-free speed mode after antirez/h3.c: pair horizontally adjacent generated-video "
-                        "tokens inside the middle DiT blocks; faster, but can change composition")
-    parser.add_argument("--token-reduction-blocks",
-                        default=None,
-                        metavar="BEGIN:END",
-                        help="blocks that run reduced (default 4:30)")
-    parser.add_argument("--token-reduction-early",
-                        default=None,
-                        metavar="STEPS:END",
-                        help="for the first STEPS forwards, reduce up to block END instead (default 4:40; 0:0 "
-                        "disables)")
-    parser.add_argument("--token-reduction-scale",
-                        type=float,
-                        default=None,
-                        help="scale of the update each paired token gets from its pair (default 1.0); unpaired "
-                        "tokens, such as the last column of an odd-width video, take the full update as in h3.c")
+        add(f"--{flag}", dest="references", action=_AppendReference, const=flag, metavar="PATH",
+            help=f"an ordered {flag} reference (repeatable)")
+    add("--prompt", required=True)
+    add("--output", default="outputs/fasth3_omniref_pdd")
+    add("--height", type=int, default=None)
+    add("--width", type=int, default=None)
+    add("--num-frames", type=int, default=124)
+    add("--seed", type=int, default=0)
+    add("--num-gpus", type=int, default=1, help="sequence-parallel GPUs (must divide 56 heads)")
+    add("--lossless-accel", action="store_true",
+        help="enable every bit-identical speed-up (output unchanged; about 125 GB per GPU)")
+    add("--profile", choices=sorted(DEVICE_PROFILES), default=None,
+        help="run the full NVFP4 consumer stack for one device, with its offload policy and environment (see "
+        "docs/inference/fasth3_omniref.md); the checkpoint must be the packed NVFP4 export on Blackwell, or a "
+        "dense/FP8 export on the 4090")
+    add("--attention-prefix", choices=("default", "fp8", "bf16"), default="default",
+        help="numerics for the dense attention prefix rows (text, reference and audio). 'fp8' is the "
+        "validated-quality mode and the device-profile default; 'bf16' is higher precision but slower; 'default' "
+        "keeps the profile's choice")
+    add("--decoder", default=None,
+        help="pre-packed NVFP4 VAE decoder (decoder-nvfp4.safetensors) used by --profile instead of the VAE folder's "
+        "own decoder")
+    add("--adaln-table", default=None,
+        help="precomputed AdaLN modulation table, so the 26 GB of adaln_proj never loads (write one once with "
+        "FASTVIDEO_H3_ADALN_DUMP). Strongly recommended: the 24/32 GB profiles need it to keep the DiT resident")
+    add("--token-reduction", action="store_true",
+        help="training-free speed mode after antirez/h3.c: pair horizontally adjacent generated-video tokens inside "
+        "the middle DiT blocks; faster, but can change composition")
+    add("--token-reduction-blocks", default=None, metavar="BEGIN:END", help="blocks that run reduced (default 4:30)")
+    add("--token-reduction-early", default=None, metavar="STEPS:END",
+        help="for the first STEPS forwards, reduce up to block END instead (default 4:40; 0:0 disables)")
+    add("--token-reduction-scale", type=float, default=None,
+        help="scale of the update each paired token gets from its pair (default 1.0); unpaired tokens, such as the "
+        "last column of an odd-width video, take the full update as in h3.c")
     return parser
 
 
@@ -182,12 +154,10 @@ def token_reduction_options(args: argparse.Namespace) -> dict[str, Any] | None:
     if not args.token_reduction:
         return None
     options: dict[str, Any] = {"enabled": True}
-    if args.token_reduction_blocks is not None:
-        options["blocks"] = args.token_reduction_blocks
-    if args.token_reduction_early is not None:
-        options["early"] = args.token_reduction_early
-    if args.token_reduction_scale is not None:
-        options["update_scale"] = args.token_reduction_scale
+    for name, key in (("blocks", "blocks"), ("early", "early"), ("scale", "update_scale")):
+        value = getattr(args, f"token_reduction_{name}")
+        if value is not None:
+            options[key] = value
     return options
 
 
@@ -270,9 +240,9 @@ def _declares_components(manifest: Path) -> bool:
 def select_manifest(export_dir: Path, base_dir: Path) -> Path:
     """The export's manifest when it declares every composed component, else the base's."""
     for root in (export_dir, base_dir):
-        for name in MANIFESTS:
-            if (root / name).is_file() and _declares_components(root / name):
-                return root / name
+        for manifest in (root / name for name in MANIFESTS):
+            if manifest.is_file() and _declares_components(manifest):
+                return manifest
     raise FileNotFoundError("Neither the export nor the base snapshot has a Diffusers model manifest that declares "
                             f"{', '.join(MANIFEST_COMPONENTS)} and transformer_ref.")
 
@@ -358,11 +328,7 @@ DEVICE_PROFILES: dict[str, DeviceProfile] = {
         height=480,
         # 128 GB unified holds the encoder, the DiT and the decoder at once:
         # the same resident policy as the released Spark recipe.
-        offload=OffloadConfig(dit=False,
-                              dit_layerwise=False,
-                              text_encoder=False,
-                              vae=False,
-                              pin_cpu_memory=False,
+        offload=OffloadConfig(dit=False, dit_layerwise=False, text_encoder=False, vae=False, pin_cpu_memory=False,
                               lazy_module_load=False),
         env={
             **_CONSUMER_ENV,
@@ -383,11 +349,7 @@ DEVICE_PROFILES: dict[str, DeviceProfile] = {
         width=1344,
         height=768,
         # 96 GB fits the encoder, the DiT and the decoder at once.
-        offload=OffloadConfig(dit=False,
-                              dit_layerwise=False,
-                              text_encoder=False,
-                              vae=False,
-                              pin_cpu_memory=True,
+        offload=OffloadConfig(dit=False, dit_layerwise=False, text_encoder=False, vae=False, pin_cpu_memory=True,
                               lazy_module_load=False),
         env={**_CONSUMER_ENV, "FASTVIDEO_H3_VAE_TILE_BATCH": "8"},
     ),
@@ -465,12 +427,11 @@ def apply_profile(profile: DeviceProfile, decoder: str | None, adaln_table: str 
         os.environ.setdefault("FASTVIDEO_H3_ADALN_TABLE", adaln_table)
 
 
-def build_generator_config(model_dir: Path,
-                           num_gpus: int,
-                           lossless_accel: bool = False,
+def build_generator_config(model_dir: Path, num_gpus: int, lossless_accel: bool = False,
                            profile: DeviceProfile | None = None,
                            token_reduction: dict[str, Any] | None = None) -> GeneratorConfig:
     quantization = None
+    experimental: dict[str, Any] = {}
     if profile is not None:
         # `h3_dit_vsa` matches the packed export the consumer weights ship; the
         # export's metadata names its bf16 blocks, so no skip list is needed.
@@ -479,9 +440,9 @@ def build_generator_config(model_dir: Path,
         offload = profile.offload
         # Explicit: on unified memory the auto rule would defer the DiT and load
         # 50+ GB at the first denoise call even when everything fits.
-        experimental = {"h3_sequential_load": profile.sequential_load}
+        experimental = {"h3_sequential_load": profile.sequential_load, "video_decode_backend": "h3-vae"}
         if num_gpus > 1:
-            experimental.update({"vae_parallel_decode": True, "vae_parallel_encode": True})
+            experimental.update(vae_parallel_decode=True, vae_parallel_encode=True)
     elif lossless_accel:
         # Resident encoders skip streaming the 63 GB text encoder (and the
         # VAEs) from host memory on every clip; pinned buffers copy the
@@ -491,7 +452,6 @@ def build_generator_config(model_dir: Path,
         experimental = {"vae_parallel_decode": num_gpus > 1, "vae_parallel_encode": num_gpus > 1}
     else:
         offload = OffloadConfig(dit=False, dit_layerwise=False, text_encoder=True, vae=True, pin_cpu_memory=False)
-        experimental = {}
     if token_reduction is not None:
         experimental["h3_token_reduction"] = dict(token_reduction)
     return GeneratorConfig(
@@ -516,9 +476,7 @@ def build_generator_config(model_dir: Path,
             # settings from the composed directory's fastvideo_inference.json.
             components=ComponentConfig(override_pipeline_cls_name="MiniMaxH3Ref2VAModularPipeline"),
             vae_tiling=profile is not None,
-            experimental={
-                **experimental, "video_decode_backend": "h3-vae"
-            } if profile is not None else experimental,
+            experimental=experimental,
         ),
     )
 
@@ -554,21 +512,12 @@ def main() -> None:
                 negative_prompt="",
                 inputs=InputConfig(references=references),
                 sampling=SamplingConfig(
-                    height=args.height,
-                    width=args.width,
-                    num_frames=args.num_frames,
-                    fps=24,
+                    height=args.height, width=args.width, num_frames=args.num_frames, fps=24, seed=args.seed,
                     # PDD counts fused blocks: one transformer forward each.
-                    num_inference_steps=contract["num_inference_steps"],
-                    guidance_scale=1.0,
-                    batch_cfg=False,
-                    seed=args.seed,
+                    num_inference_steps=contract["num_inference_steps"], guidance_scale=1.0, batch_cfg=False,
                 ),
-                output=OutputConfig(
-                    output_path=str(output_dir / "fasth3_omniref_pdd.mp4"),
-                    save_video=True,
-                    return_frames=False,
-                ),
+                output=OutputConfig(output_path=str(output_dir / "fasth3_omniref_pdd.mp4"), save_video=True,
+                                    return_frames=False),
             ))
         print(f"Output written to: {result.video_path}")
         if result.generation_time is not None:

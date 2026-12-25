@@ -25,6 +25,7 @@ DEFAULT_VOCAB_PADDING_SIZE = 64
 
 
 class UnquantizedEmbeddingMethod(QuantizeMethodBase):
+
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -143,6 +144,7 @@ def get_masked_input_and_mask(
 
 # Adapted from torch.nn.Embedding, note that we pad the vocabulary size to
 class VocabParallelEmbedding(torch.nn.Module):
+
     def __init__(
         self,
         num_embeddings: int,
@@ -181,10 +183,8 @@ class VocabParallelEmbedding(torch.nn.Module):
         if qmethod is None:
             qmethod = UnquantizedEmbeddingMethod()
         if type(self.__class__) is VocabParallelEmbedding and not method_has_implemented_embedding(type(qmethod)):
-            raise NotImplementedError(
-                f"The class {type(qmethod).__name__} must implement "
-                "the 'embedding' method, see UnquantizedEmbeddingMethod."
-            )
+            raise NotImplementedError(f"The class {type(qmethod).__name__} must implement "
+                                      "the 'embedding' method, see UnquantizedEmbeddingMethod.")
         self.quant_method: QuantizeMethodBase = qmethod
 
         eff_dtype = torch.get_default_dtype() if params_dtype is None else params_dtype
@@ -308,8 +308,6 @@ class VocabParallelEmbedding(torch.nn.Module):
         return tensor_model_parallel_all_reduce(emb)
 
     def extra_repr(self) -> str:
-        return (
-            f"num_embeddings={self.num_embeddings_per_partition}, embedding_dim={self.embedding_dim}, "
-            f"org_vocab_size={self.org_vocab_size}, num_embeddings_padded={self.num_embeddings_padded}, "
-            f"tp_size={self.tp_size}"
-        )
+        return (f"num_embeddings={self.num_embeddings_per_partition}, embedding_dim={self.embedding_dim}, "
+                f"org_vocab_size={self.org_vocab_size}, num_embeddings_padded={self.num_embeddings_padded}, "
+                f"tp_size={self.tp_size}")

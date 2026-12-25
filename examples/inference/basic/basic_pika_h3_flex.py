@@ -53,7 +53,6 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
-from typing import Any
 
 from fastvideo import VideoGenerator, envs
 from fastvideo.api import (
@@ -106,13 +105,8 @@ def _reference(value: str) -> MiniMaxH3Reference:
 
 
 WEIGHT_PRESETS = {
-    "bf16": {
-        "model_path": "Pika-Labs/Pika-H3-Flex"
-    },
-    "nvfp4-qad": {
-        "model_path": "FastVideo/Pika-H3-Flex-NVFP4-QAD",
-        "nvfp4_dit": "h3_dit"
-    },
+    "bf16": {"model_path": "Pika-Labs/Pika-H3-Flex"},
+    "nvfp4-qad": {"model_path": "FastVideo/Pika-H3-Flex-NVFP4-QAD", "nvfp4_dit": "h3_dit"},
     "nvfp4-qad-fp4-attention": {
         "model_path": "FastVideo/Pika-H3-Flex-NVFP4-FP4Attn-QAD",
         "nvfp4_dit": "h3_dit",
@@ -124,53 +118,40 @@ WEIGHT_PRESETS = {
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--weights",
-                        choices=tuple(WEIGHT_PRESETS),
-                        default="bf16",
-                        help="bf16: Pika's release; nvfp4-qad: FastVideo's NVFP4 QAD release; "
-                        "nvfp4-qad-fp4-attention: NVFP4 QAD with FP4 attention (both need Blackwell)")
-    parser.add_argument("--model-path", help="local model directory or Hub repo (overrides --weights)")
-    parser.add_argument("--task", choices=TASKS, default="t2va")
-    parser.add_argument("--prompt", required=True)
-    parser.add_argument("--image", help="first frame (i2va/fl2va)")
-    parser.add_argument("--last-image", help="last frame (l2va/fl2va)")
-    parser.add_argument("--reference",
-                        action="append",
-                        type=_reference,
-                        default=[],
-                        help="ordered reference (repeatable; ref2va)")
-    parser.add_argument("--resolution", choices=tuple(RESOLUTIONS), default="768p", help="Pika resolution tier")
-    parser.add_argument("--aspect", choices=PIKA_ASPECTS, default="16:9", help="bucket aspect ratio (W:H)")
-    parser.add_argument("--duration",
-                        type=float,
-                        default=5.0,
-                        help=f"seconds ({PIKA_MIN_DURATION:g}-{PIKA_MAX_DURATION:g}); rounded up to the 17n+5 grid")
-    parser.add_argument("--height", type=int, help="explicit canvas height (with --width; overrides the bucket)")
-    parser.add_argument("--width", type=int, help="explicit canvas width (with --height; overrides the bucket)")
-    parser.add_argument("--num-frames", type=int, help="explicit frame count (overrides --duration)")
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--num-gpus", type=int, default=1)
-    parser.add_argument("--compile", action="store_true", help="torch.compile the DiT")
-    parser.add_argument("--lossless-accel", action="store_true", help="enable bit-identical speed-ups")
-    parser.add_argument("--offload",
-                        choices=("lazy", "resident"),
-                        default="lazy",
-                        help="lazy: load components on demand and offload the encoders/VAE (fits smaller devices); "
-                        "resident: keep everything on the GPU (fastest, about 105-130 GiB on GB200)")
-    parser.add_argument("--low-vram", action="store_true", help="stream the DiT layerwise (lazy offload only)")
-    parser.add_argument("--nvfp4-decoder",
-                        help="Blackwell-only NVFP4 H3 decoder (quality-36L or fast-8L decoder-nvfp4.safetensors)")
-    parser.add_argument("--nvfp4-text-encoder",
-                        help="Blackwell-only serialized NVFP4 Qwen3-VL text_encoder directory")
-    parser.add_argument("--nvfp4-dit",
-                        choices=("h3_dit", "h3_dit_ffn"),
-                        help="load a packed NVFP4 DiT export with this layer profile (h3_dit: attention + FFN linears)")
-    parser.add_argument("--nvfp4-attention",
-                        choices=tuple(QK_TRANSFORMS),
-                        help="FA4 NVFP4 Q/K attention with this exact Q/K preconditioning (default: BF16 attention)")
-    parser.add_argument("--nvfp4-attention-bf16-blocks",
-                        help="comma-separated transformer_blocks indices that keep BF16 attention, e.g. 45,49")
-    parser.add_argument("--output", default="outputs/pika_h3_flex")
+    add = parser.add_argument
+    add("--weights", choices=tuple(WEIGHT_PRESETS), default="bf16",
+        help="bf16: Pika's release; nvfp4-qad: FastVideo's NVFP4 QAD release; nvfp4-qad-fp4-attention: NVFP4 QAD with "
+        "FP4 attention (both need Blackwell)")
+    add("--model-path", help="local model directory or Hub repo (overrides --weights)")
+    add("--task", choices=TASKS, default="t2va")
+    add("--prompt", required=True)
+    add("--image", help="first frame (i2va/fl2va)")
+    add("--last-image", help="last frame (l2va/fl2va)")
+    add("--reference", action="append", type=_reference, default=[], help="ordered reference (repeatable; ref2va)")
+    add("--resolution", choices=tuple(RESOLUTIONS), default="768p", help="Pika resolution tier")
+    add("--aspect", choices=PIKA_ASPECTS, default="16:9", help="bucket aspect ratio (W:H)")
+    add("--duration", type=float, default=5.0,
+        help=f"seconds ({PIKA_MIN_DURATION:g}-{PIKA_MAX_DURATION:g}); rounded up to the 17n+5 grid")
+    add("--height", type=int, help="explicit canvas height (with --width; overrides the bucket)")
+    add("--width", type=int, help="explicit canvas width (with --height; overrides the bucket)")
+    add("--num-frames", type=int, help="explicit frame count (overrides --duration)")
+    add("--seed", type=int, default=0)
+    add("--num-gpus", type=int, default=1)
+    add("--compile", action="store_true", help="torch.compile the DiT")
+    add("--lossless-accel", action="store_true", help="enable bit-identical speed-ups")
+    add("--offload", choices=("lazy", "resident"), default="lazy",
+        help="lazy: load components on demand and offload the encoders/VAE (fits smaller devices); resident: keep "
+        "everything on the GPU (fastest, about 105-130 GiB on GB200)")
+    add("--low-vram", action="store_true", help="stream the DiT layerwise (lazy offload only)")
+    add("--nvfp4-decoder", help="Blackwell-only NVFP4 H3 decoder (quality-36L or fast-8L decoder-nvfp4.safetensors)")
+    add("--nvfp4-text-encoder", help="Blackwell-only serialized NVFP4 Qwen3-VL text_encoder directory")
+    add("--nvfp4-dit", choices=("h3_dit", "h3_dit_ffn"),
+        help="load a packed NVFP4 DiT export with this layer profile (h3_dit: attention + FFN linears)")
+    add("--nvfp4-attention", choices=tuple(QK_TRANSFORMS),
+        help="FA4 NVFP4 Q/K attention with this exact Q/K preconditioning (default: BF16 attention)")
+    add("--nvfp4-attention-bf16-blocks",
+        help="comma-separated transformer_blocks indices that keep BF16 attention, e.g. 45,49")
+    add("--output", default="outputs/pika_h3_flex")
     args = parser.parse_args()
     for name, value in WEIGHT_PRESETS[args.weights].items():
         if getattr(args, name) is None:
@@ -198,21 +179,9 @@ def parse_args() -> argparse.Namespace:
 
 
 def _offload(args: argparse.Namespace) -> OffloadConfig:
-    if args.offload == "resident":
-        return OffloadConfig(dit=False,
-                             dit_layerwise=False,
-                             text_encoder=False,
-                             vae=False,
-                             pin_cpu_memory=False,
-                             lazy_module_load=False)
-    return OffloadConfig(
-        dit=False,
-        dit_layerwise=args.low_vram,
-        text_encoder=True,
-        vae=True,
-        pin_cpu_memory=not args.low_vram,
-        lazy_module_load=True,
-    )
+    lazy = args.offload != "resident"
+    return OffloadConfig(dit=False, dit_layerwise=lazy and args.low_vram, text_encoder=lazy, vae=lazy,
+                         pin_cpu_memory=lazy and not args.low_vram, lazy_module_load=lazy)
 
 
 def _canvas(args: argparse.Namespace) -> tuple[int, int]:
@@ -244,11 +213,8 @@ def _pipeline(args: argparse.Namespace) -> PipelineSelection:
         components.h3_vae_nvfp4_decoder = args.nvfp4_decoder
     if args.nvfp4_text_encoder:
         components.text_encoder_weights = args.nvfp4_text_encoder
-    return PipelineSelection(
-        workload_type="t2v" if args.task == "t2va" else "i2v",
-        components=components,
-        vae_tiling=True,
-    )
+    return PipelineSelection(workload_type="t2v" if args.task == "t2va" else "i2v", components=components,
+                             vae_tiling=True)
 
 
 def _apply_nvfp4_attention(args: argparse.Namespace) -> None:
@@ -273,7 +239,6 @@ def main() -> None:
     print(f"Pika H3 Flex {args.task}: {width}x{height}, {num_frames} frames ({num_frames / PIKA_FPS:.2f} s)")
     output_path = Path(args.output) / f"pika_h3_flex_{args.task}.mp4"
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    offload = _offload(args)
     generator = VideoGenerator.from_config(
         GeneratorConfig(
             model_path=args.model_path,
@@ -281,7 +246,7 @@ def main() -> None:
                 num_gpus=args.num_gpus,
                 use_fsdp_inference=args.num_gpus > 1,
                 parallelism=ParallelismConfig(tp_size=1, sp_size=args.num_gpus),
-                offload=offload,
+                offload=_offload(args),
                 compile=CompileConfig(enabled=args.compile),
                 quantization=(QuantizationConfig(transformer_quant="NVFP4", layer_profile=args.nvfp4_dit)
                               if args.nvfp4_dit else None),
@@ -294,21 +259,9 @@ def main() -> None:
                 prompt=args.prompt,
                 negative_prompt="",
                 inputs=_inputs(args),
-                sampling=SamplingConfig(
-                    height=height,
-                    width=width,
-                    num_frames=num_frames,
-                    fps=24,
-                    num_inference_steps=6,
-                    guidance_scale=1.0,
-                    batch_cfg=False,
-                    seed=args.seed,
-                ),
-                output=OutputConfig(
-                    output_path=str(output_path),
-                    save_video=True,
-                    return_frames=False,
-                ),
+                sampling=SamplingConfig(height=height, width=width, num_frames=num_frames, fps=24,
+                                        num_inference_steps=6, guidance_scale=1.0, batch_cfg=False, seed=args.seed),
+                output=OutputConfig(output_path=str(output_path), save_video=True, return_frames=False),
             ))
         print(f"Output written to: {result.video_path}")
     finally:

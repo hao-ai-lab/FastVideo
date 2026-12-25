@@ -1,30 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU pool manager for the streaming server.
 
-Replaces the single-generator path in PR 7.5 with a typed pool
-abstraction. Three implementations ship here:
+:class:`InProcessGpuPool` wraps one in-process ``VideoGenerator`` (tests and
+single-GPU dev deployments); :class:`SubprocessGpuPool` runs one
+:func:`worker_main` process per GPU, started from a typed ``GeneratorConfig``.
 
-* :class:`InProcessGpuPool` — one in-process ``VideoGenerator``; used
-  by tests and single-GPU dev deployments.
-* :class:`SubprocessGpuPool` — one ``multiprocessing.Process`` per
-  GPU, each running :func:`worker_main` against a ``GeneratorConfig``.
-  Jobs are dispatched via ``multiprocessing.Queue``.
-* :class:`GpuPool` (abstract) — the interface both use.
-
-Session-to-GPU binding lives in the pool so continuation state stays
-on the GPU that generated the previous segment (matching the internal
-``gpu_pool.py``'s per-GPU cache behavior). Cross-GPU handoff is
-supported via :class:`SessionStore` snapshot + hydrate, which
-serializes the state before the migration and rehydrates it on the
-new worker.
-
-Typed config: workers start from a :class:`GeneratorConfig` (no flat
-LTX-2 kwargs), satisfying the PR 6 + PR 7 contracts that the public
-surface doesn't reintroduce the legacy kwarg bag.
+Session-to-GPU binding lives in the pool so continuation state stays on the GPU
+that generated the previous segment. Cross-GPU handoff goes through
+:class:`SessionStore` snapshot + hydrate.
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import multiprocessing as mp
 import queue
 import threading
@@ -35,28 +23,15 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from fastvideo.api.schema import (
-    GeneratorConfig,
-    GenerationRequest,
-    GpuPoolConfig,
-    WarmupConfig,
-)
-from fastvideo.entrypoints.streaming.session_store import (
-    InMemorySessionStore,
-    SessionStore,
-)
+from fastvideo.api.schema import GenerationRequest, GeneratorConfig, GpuPoolConfig, WarmupConfig
+from fastvideo.entrypoints.streaming.session_store import InMemorySessionStore, SessionStore
 from fastvideo.entrypoints.streaming.worker import worker_main
 from fastvideo.logger import init_logger
 
 logger = init_logger(__name__)
 
-# ---------------------------------------------------------------------------
-# Public interface
-# ---------------------------------------------------------------------------
-
 
 class _GeneratorLike(Protocol):
-    """Subset the pool calls on a worker-side generator."""
 
     def generate(self, request: GenerationRequest) -> Any:
         ...
@@ -74,29 +49,16 @@ class PoolAssignment:
 class GpuPool(ABC):
     """Abstract GPU pool.
 
-    ``acquire`` binds a session to a worker and holds that binding
-    across segments so continuation state can stay hot. ``run`` submits
-    a single ``GenerationRequest`` for a bound session.
-
-    Acquire / release are independent of run — a session can run many
-    segments on one acquired worker, and must release on disconnect.
+    ``acquire`` binds a session to a worker so continuation state can stay hot;
+    the session can ``run`` many segments on it and must ``release`` on disconnect.
     """
 
     @abstractmethod
-    async def acquire(
-        self,
-        session_id: str,
-        *,
-        timeout: float | None = None,
-    ) -> PoolAssignment:
+    async def acquire(self, session_id: str, *, timeout: float | None = None) -> PoolAssignment:
         ...
 
     @abstractmethod
-    async def run(
-        self,
-        session_id: str,
-        request: GenerationRequest,
-    ) -> Any:
+    async def run(self, session_id: str, request: GenerationRequest) -> Any:
         ...
 
     @abstractmethod
@@ -124,18 +86,8 @@ class PoolAcquireTimeout(RuntimeError):
     """Raised when ``acquire`` times out waiting for a free worker."""
 
 
-# ---------------------------------------------------------------------------
-# In-process implementation (single-worker, test / dev)
-# ---------------------------------------------------------------------------
-
-
 class InProcessGpuPool(GpuPool):
-    """Single-process pool backed by one :class:`_GeneratorLike`.
-
-    This is what PR 7.5's server uses by default; PR 7.6 adds the real
-    ``SubprocessGpuPool`` alternative but keeps this one for tests and
-    small deployments.
-    """
+    """Single-process pool backed by one :class:`_GeneratorLike`; the server's default."""
 
     def __init__(
         self,
@@ -152,32 +104,16 @@ class InProcessGpuPool(GpuPool):
         self._lock = asyncio.Lock()
         self._gen_lock = asyncio.Lock()
 
-    async def acquire(
-        self,
-        session_id: str,
-        *,
-        timeout: float | None = None,
-    ) -> PoolAssignment:
+    async def acquire(self, session_id: str, *, timeout: float | None = None) -> PoolAssignment:
         async with self._lock:
-            existing = self._active.get(session_id)
-            if existing is not None:
-                return existing
-            assignment = PoolAssignment(gpu_id=self._gpu_id, worker_id=self._worker_id)
-            self._active[session_id] = assignment
-            return assignment
+            return self._active.setdefault(session_id, PoolAssignment(gpu_id=self._gpu_id, worker_id=self._worker_id))
 
-    async def run(
-        self,
-        session_id: str,
-        request: GenerationRequest,
-    ) -> Any:
+    async def run(self, session_id: str, request: GenerationRequest) -> Any:
         if session_id not in self._active:
             raise RuntimeError(f"session {session_id!r} is not acquired on this pool")
-        # Serialize generator access so one GPU runs one request at a
-        # time, matching the internal gpu_pool's per-GPU lock.
+        # Serialize generator access so one GPU runs one request at a time.
         async with self._gen_lock:
-            loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(None, self._generator.generate, request)
+            return await asyncio.get_running_loop().run_in_executor(None, self._generator.generate, request)
 
     async def release(self, session_id: str) -> None:
         async with self._lock:
@@ -192,11 +128,6 @@ class InProcessGpuPool(GpuPool):
             available_workers=1 if not self._active else 0,
             active_sessions=len(self._active),
         )
-
-
-# ---------------------------------------------------------------------------
-# Subprocess implementation (multi-worker, real deployment)
-# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -223,18 +154,10 @@ class _PendingJob:
 
 
 class SubprocessGpuPool(GpuPool):
-    """One ``multiprocessing.Process`` per GPU.
+    """One ``multiprocessing.Process`` per GPU, consuming jobs from an mp Queue.
 
-    Each worker boots :class:`fastvideo.VideoGenerator` from a typed
-    :class:`GeneratorConfig` inside the child process (post-
-    ``CUDA_VISIBLE_DEVICES`` setup) and consumes jobs from an mp Queue.
-
-    This is the production shape: the parent process stays CPU-only, and
-    GPU state never crosses process boundaries. Continuation state is
-    serialized through :class:`SessionStore` for cross-GPU handoff.
-
-    PR 7.6 ships this as an opt-in; PR 7.5's in-process pool remains the
-    default until nightly runs validate the subprocess path.
+    The parent process stays CPU-only, and GPU state never crosses process
+    boundaries. Opt-in: the in-process pool remains the default.
     """
 
     def __init__(
@@ -261,48 +184,28 @@ class SubprocessGpuPool(GpuPool):
 
     async def start(self) -> None:
         """Spawn worker processes and wait for each to report ready."""
-        num_workers = self._pool_config.num_workers or 1
-        for gpu_id in range(num_workers):
-            handle = self._worker_factory(
-                gpu_id=gpu_id,
-                generator_config=self._generator_config,
-                warmup_config=self._warmup_config,
-            )
+        for gpu_id in range(self._pool_config.num_workers or 1):
+            handle = self._worker_factory(gpu_id=gpu_id,
+                                          generator_config=self._generator_config,
+                                          warmup_config=self._warmup_config)
             self._workers.append(handle)
             self._worker_by_id[handle.worker_id] = handle
 
-        # Wait for each worker's ready event in a thread to avoid
-        # blocking the event loop.
+        # Wait for each worker's ready event in a thread to avoid blocking the event loop.
         loop = asyncio.get_running_loop()
-        await asyncio.gather(*[
-            loop.run_in_executor(None, handle.ready.wait, self._warmup_config.timeout_seconds)
-            for handle in self._workers
-        ])
+        await asyncio.gather(*(loop.run_in_executor(None, handle.ready.wait, self._warmup_config.timeout_seconds)
+                               for handle in self._workers))
+        self._result_reader_tasks.extend(asyncio.create_task(self._drain_results(handle)) for handle in self._workers)
 
-        # Start background result readers — one task per worker
-        # drains its result queue and resolves futures in _pending.
-        for handle in self._workers:
-            task = asyncio.create_task(self._drain_results(handle))
-            self._result_reader_tasks.append(task)
-
-        # Only admit workers that successfully booted. Anything that
-        # failed boot (timeout, crash, error sentinel) stays out of the
-        # available queue so we never assign a session to it.
+        # Anything that failed boot (timeout, crash, error sentinel) stays out of
+        # the available queue so we never assign a session to it.
         for idx, handle in enumerate(self._workers):
             if handle.boot_ok.is_set():
                 await self._available.put(idx)
             else:
-                logger.error(
-                    "pool: worker %s failed to boot; skipping",
-                    handle.worker_id,
-                )
+                logger.error("pool: worker %s failed to boot; skipping", handle.worker_id)
 
-    async def acquire(
-        self,
-        session_id: str,
-        *,
-        timeout: float | None = None,
-    ) -> PoolAssignment:
+    async def acquire(self, session_id: str, *, timeout: float | None = None) -> PoolAssignment:
         async with self._lock:
             existing = self._assignments.get(session_id)
             if existing is not None:
@@ -317,37 +220,21 @@ class SubprocessGpuPool(GpuPool):
             self._assignments[session_id] = assignment
         return assignment
 
-    async def run(
-        self,
-        session_id: str,
-        request: GenerationRequest,
-    ) -> Any:
+    async def run(self, session_id: str, request: GenerationRequest) -> Any:
         assignment = self._assignments.get(session_id)
         if assignment is None:
             raise RuntimeError(f"session {session_id!r} not acquired on this pool")
         handle = self._worker_by_id[assignment.worker_id]
         job_id = uuid.uuid4().hex
         future: Future = Future()
-        self._pending[job_id] = _PendingJob(
-            job_id=job_id,
-            future=future,
-            session_id=session_id,
-            worker_id=handle.worker_id,
-        )
+        self._pending[job_id] = _PendingJob(job_id, future, session_id, handle.worker_id)
         # mp.Queue.put can block if the underlying pipe buffer is full;
         # offload to a thread so the event loop keeps serving other
         # sessions. A cancelled caller cannot stop the executor thread or
         # generation, so detach its pending entry and discard late replies.
         loop = asyncio.get_running_loop()
         try:
-            await loop.run_in_executor(
-                None,
-                handle.job_queue.put,
-                {
-                    "job_id": job_id,
-                    "request": request
-                },
-            )
+            await loop.run_in_executor(None, handle.job_queue.put, {"job_id": job_id, "request": request})
             return await asyncio.wrap_future(future)
         finally:
             self._pending.pop(job_id, None)
@@ -364,10 +251,7 @@ class SubprocessGpuPool(GpuPool):
         # Don't return a dead worker to the pool; otherwise the next
         # acquire will hand a session to a process that can't run jobs.
         if not self._workers[idx].process.is_alive():
-            logger.warning(
-                "pool: worker %s died; not returning to available queue",
-                self._workers[idx].worker_id,
-            )
+            logger.warning("pool: worker %s died; not returning to available queue", assignment.worker_id)
             return
         await self._available.put(idx)
 
@@ -377,11 +261,9 @@ class SubprocessGpuPool(GpuPool):
         # Signal all workers in parallel; .put may block on a full pipe,
         # so off-load it the same way run() does.
         async def _signal(handle: _WorkerHandle) -> None:
-            try:
+            with contextlib.suppress(Exception):  # best-effort cleanup
                 handle.shutdown_event.set()
                 await loop.run_in_executor(None, handle.job_queue.put, None)
-            except Exception:  # pragma: no cover - best-effort cleanup
-                pass
 
         await asyncio.gather(*(_signal(h) for h in self._workers))
         # Join in parallel so total shutdown is bounded by the slowest
@@ -437,8 +319,7 @@ class SubprocessGpuPool(GpuPool):
                 pending = self._pending.pop(jid, None)
                 if pending is not None and not pending.future.done():
                     pending.future.set_exception(
-                        RuntimeError(f"worker {handle.worker_id} result reader exited "
-                                     "with pending jobs"))
+                        RuntimeError(f"worker {handle.worker_id} result reader exited with pending jobs"))
 
 
 def _safe_queue_get(q: mp.Queue, timeout: float) -> Any | None:
@@ -448,36 +329,15 @@ def _safe_queue_get(q: mp.Queue, timeout: float) -> Any | None:
         return None
 
 
-# ---------------------------------------------------------------------------
-# Worker process
-# ---------------------------------------------------------------------------
-
-
 class WorkerFactory(Protocol):
 
-    def __call__(
-        self,
-        *,
-        gpu_id: int,
-        generator_config: GeneratorConfig,
-        warmup_config: WarmupConfig,
-    ) -> _WorkerHandle:
+    def __call__(self, *, gpu_id: int, generator_config: GeneratorConfig, warmup_config: WarmupConfig) -> _WorkerHandle:
         ...
 
 
-def _default_worker_factory(
-    *,
-    gpu_id: int,
-    generator_config: GeneratorConfig,
-    warmup_config: WarmupConfig,
-) -> _WorkerHandle:
-    """Spawn a real multiprocessing worker.
-
-    The child process calls :func:`worker_main` which constructs a
-    :class:`VideoGenerator` from ``generator_config`` and runs a
-    blocking job loop. The ``ready`` event flips after the warmup
-    request completes.
-    """
+def _default_worker_factory(*, gpu_id: int, generator_config: GeneratorConfig,
+                            warmup_config: WarmupConfig) -> _WorkerHandle:
+    """Spawn a :func:`worker_main` process; ``ready`` flips after its warmup request completes."""
     ctx = mp.get_context("spawn")
     job_queue: mp.Queue = ctx.Queue()
     result_queue: mp.Queue = ctx.Queue()
@@ -500,26 +360,19 @@ def _default_worker_factory(
     )
     process.start()
 
-    # Block the parent-side ``ready`` flag until the worker posts a
-    # ready acknowledgement on the result queue. We drain that single
-    # sentinel here; subsequent results belong to jobs. ``boot_ok``
-    # only flips on a real ready; on error we set ``ready`` to unblock
-    # the parent's wait but leave ``boot_ok`` clear so the pool keeps
-    # the worker out of the available queue.
+    # Drain the single boot sentinel the worker posts on the result queue;
+    # subsequent results belong to jobs.
     def _await_ready() -> None:
         while not shutdown_event.is_set():
-            try:
-                msg = result_queue.get(timeout=1.0)
-            except queue.Empty:
+            msg = _safe_queue_get(result_queue, 1.0)
+            if not isinstance(msg, dict) or msg.get("kind") not in ("ready", "error"):
                 continue
-            if isinstance(msg, dict) and msg.get("kind") == "ready":
+            if msg["kind"] == "ready":
                 boot_ok.set()
-                ready.set()
-                return
-            if isinstance(msg, dict) and msg.get("kind") == "error":
+            else:
                 logger.error("pool: worker %s failed to boot: %s", worker_id, msg.get("error"))
-                ready.set()
-                return
+            ready.set()
+            return
 
     threading.Thread(target=_await_ready, daemon=True).start()
 

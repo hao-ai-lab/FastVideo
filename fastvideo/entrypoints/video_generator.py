@@ -1,24 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
-"""
-VideoGenerator module for FastVideo.
+"""Consolidated interface for generating videos using diffusion models."""
 
-This module provides a consolidated interface for generating videos using
-diffusion models.
-"""
-
+import asyncio
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
-import tempfile
+import traceback
 import types
 import warnings
-from collections.abc import Callable, Mapping
-from contextlib import suppress
+import wave
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, suppress
 from copy import deepcopy
-from functools import partial
+from functools import cache, partial
 from typing import Any, cast, TypeVar
 
 import imageio
@@ -28,32 +26,14 @@ import torchvision
 from einops import rearrange
 
 import fastvideo.envs as envs
-from fastvideo.api.compat import (
-    REQUEST_BATCH_EXTRA_PASSTHROUGH_FIELDS,
-    expand_request_prompt_batch,
-    generator_config_to_fastvideo_args,
-    legacy_from_pretrained_to_config,
-    legacy_generate_call_to_request,
-    load_generator_config_from_file,
-    normalize_generation_request,
-    normalize_generator_config,
-    request_to_batch_extra,
-    validate_request_batch_extra,
-    request_to_pipeline_overrides,
-    request_to_sampling_param,
-)
-from fastvideo.api.results import (
-    GenerationResult,
-    VideoFinalEvent,
-    VideoProgressEvent,
-)
-from fastvideo.api.schema import (
-    GenerationRequest,
-    GeneratorConfig,
-    InputConfig,
-    OutputConfig,
-    SamplingConfig,
-)
+from fastvideo.api.compat import (REQUEST_BATCH_EXTRA_PASSTHROUGH_FIELDS, expand_request_prompt_batch,
+                                  generator_config_to_fastvideo_args, legacy_from_pretrained_to_config,
+                                  legacy_generate_call_to_request, load_generator_config_from_file,
+                                  normalize_generation_request, normalize_generator_config, request_to_batch_extra,
+                                  request_to_pipeline_overrides, request_to_sampling_param,
+                                  validate_request_batch_extra)
+from fastvideo.api.results import GenerationResult, VideoFinalEvent, VideoProgressEvent
+from fastvideo.api.schema import GenerationRequest, GeneratorConfig, InputConfig, OutputConfig, SamplingConfig
 from fastvideo.api.sampling_param import SamplingParam
 from fastvideo.fastvideo_args import FastVideoArgs, WorkloadType
 from fastvideo.logger import init_logger
@@ -70,38 +50,42 @@ except ImportError:
     fcntl = None
 
 logger = init_logger(__name__)
-_FFMPEG_ENCODER_OPTION_CACHE: dict[tuple[str, str, str], bool] = {}
 _T = TypeVar("_T")
 
 _BATCH_EXTRA_PASSTHROUGH_KEYS = tuple(REQUEST_BATCH_EXTRA_PASSTHROUGH_FIELDS)
 
 _FROM_PRETRAINED_CONVENIENCE_KWARGS = frozenset({
-    "num_gpus",
-    "revision",
-    "trust_remote_code",
-    "distributed_executor_backend",
-    "tp_size",
-    "sp_size",
-    "hsdp_replicate_dim",
-    "hsdp_shard_dim",
-    "dist_timeout",
-    "use_fsdp_inference",
-    "disable_autocast",
-    "enable_stage_verification",
-    "dit_cpu_offload",
-    "dit_layerwise_offload",
-    "text_encoder_cpu_offload",
-    "image_encoder_cpu_offload",
-    "vae_cpu_offload",
-    "pin_cpu_memory",
-    "enable_torch_compile",
-    "torch_compile_kwargs",
-    "lora_path",
-    "lora_strength",
-    "output_type",
-    "nvfp4_fa4",
-    "fa4_pv_mode",
+    "num_gpus", "revision", "trust_remote_code", "distributed_executor_backend", "tp_size", "sp_size",
+    "hsdp_replicate_dim", "hsdp_shard_dim", "dist_timeout", "use_fsdp_inference", "disable_autocast",
+    "enable_stage_verification", "dit_cpu_offload", "dit_layerwise_offload", "text_encoder_cpu_offload",
+    "image_encoder_cpu_offload", "vae_cpu_offload", "pin_cpu_memory", "enable_torch_compile", "torch_compile_kwargs",
+    "lora_path", "lora_strength", "output_type", "nvfp4_fa4", "fa4_pv_mode"
 })
+_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+
+
+@contextmanager
+def _worker_log_queue(generator: "VideoGenerator", log_queue) -> Iterator[None]:
+    """Forward worker logs to ``log_queue`` inside the block; without one, never touch ``generator.executor``."""
+    if log_queue:
+        generator.executor.set_log_queue(log_queue)
+    try:
+        yield
+    finally:
+        if log_queue:
+            generator.executor.clear_log_queue()
+
+
+def _log_stage_time(logging_info, stage: str, seconds: float) -> None:
+    logger.info("%s completed in %.3f s", stage, seconds)
+    if logging_info is not None:
+        logging_info.add_stage_execution_time(stage, seconds)
+
+
+def _sanitize_filename_component(name: str) -> str:
+    """Remove characters that are invalid on common filesystems, strip spaces/dots and collapse whitespace."""
+    sanitized = re.sub(r'[\\/:*?"<>|]', '', name).strip().strip('.')
+    return re.sub(r'\s+', ' ', sanitized) or "output"
 
 
 def _infer_latent_batch_size(batch: ForwardBatch) -> int:
@@ -135,54 +119,51 @@ def _resolve_output_size(
     return fallback
 
 
-def _quantize_video_frames_to_uint8(src: torch.Tensor) -> torch.Tensor:
-    """`[b, c, t, h, w]` decoded output -> CPU uint8 `[t, b, c, h, w]`.
+def _layout_uint8_on_host(src: torch.Tensor, layout: Callable[[torch.Tensor], torch.Tensor],
+                          oom_message: str) -> torch.Tensor:
+    """Quantize ``src`` to uint8 and apply ``layout`` on ``src``'s own device, then copy the result to the host.
 
-    Quantizes on ``src``'s own device (typically CUDA) before the device->host copy: a full fp32 D->H copy scales with
-    resolution x frames x batch, while casting to uint8 first makes the transfer 4x smaller and moves the elementwise
-    work onto the GPU. ``clamp_()`` also fixes a latent overflow bug (VAE output slightly outside [0, 1] wrapped mod
-    256 in the old unclamped cast). Equivalence with a CPU quantize is SSIM-gated, not bit-exact (float->uint8 differs
-    <=1 LSB CPU vs GPU). uint8 input is already quantized by the worker (MiniMax-H3 decode stage) and passes through
-    untouched (see ``pixels_to_uint8``).
+    A full fp32 D->H copy scales with resolution x frames x batch; casting to uint8 first makes the transfer 4x smaller
+    and moves the elementwise work onto the GPU. ``pixels_to_uint8`` clamps, because a VAE output slightly outside
+    [0, 1] wraps mod 256 in an unclamped cast, and passes uint8 input (already quantized by the MiniMax-H3 decode stage)
+    through untouched. Float->uint8 differs by <=1 LSB between CPU and GPU.
 
-    A large DiT run with ``dit_cpu_offload=False`` can leave a GPU with only a few hundred MB free once denoising and
-    decode are done, in a *different* process than the one that allocates ``src`` (the worker keeps the model
-    resident); the tiny elementwise allocation this needs can then be the single straw that OOMs. That failure is
-    recoverable -- the data itself is already on the device (``src`` is IPC-shared, not a fresh allocation) and only
-    needs a device->host copy, which does not need a device allocation -- so on ``torch.cuda.OutOfMemoryError`` this
-    falls back to copying ``src`` to CPU first and quantizing there instead of crashing the whole generation.
+    A large DiT run with ``dit_cpu_offload=False`` can leave a GPU with only a few hundred MB free, in a *different*
+    process than this one, so the tiny allocation needed here can be the one that OOMs. ``src`` is already on the device
+    (IPC-shared) and copying it to the host needs no device allocation, so on ``torch.cuda.OutOfMemoryError`` this
+    copies ``src`` first and quantizes on the CPU instead of crashing the whole generation.
     """
     try:
-        vid_u8 = pixels_to_uint8(src)
-        return rearrange(vid_u8, "b c t h w -> t b c h w").cpu()
+        return layout(pixels_to_uint8(src)).cpu()
     except torch.cuda.OutOfMemoryError:
-        logger.warning("GPU out of memory quantizing the decoded video (the DiT/VAE likely still hold the device "
-                       "resident); falling back to a CPU quantize. Pass dit_cpu_offload=True / "
-                       "vae_cpu_offload=True to avoid this, at some speed cost.")
+        logger.warning(oom_message)
         src_cpu = src.detach().to("cpu")
-        vid_u8 = pixels_to_uint8(src_cpu if src_cpu.dtype == torch.uint8 else src_cpu.float())
-        return rearrange(vid_u8, "b c t h w -> t b c h w")
+        return layout(pixels_to_uint8(src_cpu if src_cpu.dtype == torch.uint8 else src_cpu.float()))
+
+
+def _quantize_video_frames_to_uint8(src: torch.Tensor) -> torch.Tensor:
+    """`[b, c, t, h, w]` decoded output -> CPU uint8 `[t, b, c, h, w]` (see `_layout_uint8_on_host`)."""
+    return _layout_uint8_on_host(
+        src, lambda video: rearrange(video, "b c t h w -> t b c h w"),
+        "GPU out of memory quantizing the decoded video (the DiT/VAE likely still hold the device "
+        "resident); falling back to a CPU quantize. Pass dit_cpu_offload=True / "
+        "vae_cpu_offload=True to avoid this, at some speed cost.")
 
 
 def _video_frames(src: torch.Tensor) -> list[np.ndarray]:
     """`[b, c, t, h, w]` decoded output -> one host uint8 frame `[h, w, 3]` per time step, the batch tiled six to a
     row by `torchvision.utils.make_grid` (which also repeats a single channel three times).
 
-    One RGB video, every request of most pipelines, is quantized and laid out frames-first and channels-last on
-    ``src``'s device, copied to the host once, and its frames are views of that one array. Building each frame on the
-    CPU instead (a channels-last copy per frame) took 0.48 s against 0.38 s for 241 frames of 704 x 1248 on a B300
-    node, and 1-2 s in a job pinned to two CPUs. Same values either way; the out-of-memory fallback of
-    `_quantize_video_frames_to_uint8` applies to both.
+    One RGB video, every request of most pipelines, is laid out frames-first and channels-last on ``src``'s device and
+    copied to the host once; its frames are views of that one array. Building each frame on the CPU instead took 0.48 s
+    against 0.38 s for 241 frames of 704 x 1248 on a B300 node, and 1-2 s in a job pinned to two CPUs. Same values
+    either way.
     """
     if src.ndim == 5 and src.shape[0] == 1 and src.shape[1] == 3:
-        try:
-            host = pixels_to_uint8(src)[0].permute(1, 2, 3, 0).contiguous().cpu()
-        except torch.cuda.OutOfMemoryError:
-            logger.warning("GPU out of memory laying out the decoded video's frames; doing it on the CPU instead.")
-            src_cpu = src.detach().to("cpu")
-            host = pixels_to_uint8(src_cpu if src_cpu.dtype == torch.uint8 else src_cpu.float())[0].permute(
-                1, 2, 3, 0).contiguous()
-        return list(host.numpy())
+        return list(
+            _layout_uint8_on_host(
+                src, lambda video: video[0].permute(1, 2, 3, 0).contiguous(),
+                "GPU out of memory laying out the decoded video's frames; doing it on the CPU instead.").numpy())
     return [
         torchvision.utils.make_grid(x, nrow=6).permute(1, 2, 0).squeeze(-1).contiguous().numpy()
         for x in _quantize_video_frames_to_uint8(src)
@@ -198,32 +179,19 @@ def _validate_request_stage_overrides(model_path: str, request: GenerationReques
     preset_name, model_family = get_preset_selection(model_path)
     if preset_name is None or model_family is None:
         raise ValueError(f"Model {model_path!r} has no preset for stage override validation")
-    validate_preset_selection(
-        preset_name,
-        model_family,
-        stage_overrides=request.stage_overrides,
-    )
+    validate_preset_selection(preset_name, model_family, stage_overrides=request.stage_overrides)
 
 
 class VideoGenerator:
-    """
-    A unified class for generating videos using diffusion models.
-    
-    This class provides a simple interface for video generation with rich
-    customization options, similar to popular frameworks like HF Diffusers.
-    """
+    """A unified class for generating videos using diffusion models, similar to frameworks like HF Diffusers."""
 
-    def __init__(
-        self,
-        fastvideo_args: FastVideoArgs,
-        executor_class: type[Executor],
-        log_stats: bool,
-        *,
-        log_queue=None,
-    ):
+    def __init__(self,
+                 fastvideo_args: FastVideoArgs,
+                 executor_class: type[Executor],
+                 log_stats: bool,
+                 *,
+                 log_queue=None):
         """
-        Initialize the video generator.
-
         Args:
             fastvideo_args: The inference arguments
             executor_class: The executor class to use for inference
@@ -235,21 +203,16 @@ class VideoGenerator:
         self.executor = executor_class(fastvideo_args, log_queue=log_queue)
 
     @classmethod
-    def from_pretrained(
-        cls,
-        model_path: str | GeneratorConfig | Mapping[str, Any] | None = None,
-        **kwargs,
-    ) -> "VideoGenerator":
+    def from_pretrained(cls,
+                        model_path: str | GeneratorConfig | Mapping[str, Any] | None = None,
+                        **kwargs) -> "VideoGenerator":
         """
         Create a video generator from a pretrained model.
-        
+
         Args:
             model_path: Path or identifier for the pretrained model
             pipeline_config: Pipeline config to use for inference
             **kwargs: Additional arguments to customize model loading, set any FastVideoArgs or PipelineConfig attributes here.
-                
-        Returns:
-            The created video generator
 
         Priority level: Default pipeline config < User's pipeline config < User's kwargs
 
@@ -259,7 +222,6 @@ class VideoGenerator:
         """
         log_queue = kwargs.pop("log_queue", None)
         if kwargs.pop("nvfp4_fa4", False):
-            import os
             os.environ["FASTVIDEO_NVFP4_FA4"] = "1"
             envs.setdefault_external("CUTE_DSL_ENABLE_TVM_FFI", "1")
         fa4_pv_mode = kwargs.pop("fa4_pv_mode", None)
@@ -268,21 +230,15 @@ class VideoGenerator:
             # impls with fixed literals, so the knob has no kwarg path of its
             # own (and FastVideoArgs would drop it).
             envs.FASTVIDEO_FA4_PV_MODE.set(str(fa4_pv_mode))
-        typed_config = kwargs.pop("config", None)
-        if typed_config is not None:
-            if model_path is not None:
-                raise TypeError("Pass either model_path or config to from_pretrained, not both")
-            if kwargs:
-                unexpected = ", ".join(sorted(kwargs))
-                raise TypeError(f"Unexpected keyword arguments with config: {unexpected}")
-            return cls.from_config(typed_config, log_queue=log_queue)
-
+        typed_config, source = kwargs.pop("config", None), "config"
+        if typed_config is not None and model_path is not None:
+            raise TypeError("Pass either model_path or config to from_pretrained, not both")
         if isinstance(model_path, GeneratorConfig | Mapping):
+            typed_config, source = model_path, "typed config"
+        if typed_config is not None:
             if kwargs:
-                unexpected = ", ".join(sorted(kwargs))
-                raise TypeError(f"Unexpected keyword arguments with typed config: {unexpected}")
-            return cls.from_config(model_path, log_queue=log_queue)
-
+                raise TypeError(f"Unexpected keyword arguments with {source}: {', '.join(sorted(kwargs))}")
+            return cls.from_config(typed_config, log_queue=log_queue)
         if model_path is None:
             raise TypeError("model_path or config is required")
 
@@ -293,73 +249,40 @@ class VideoGenerator:
                 f"({', '.join(legacy_only_kwargs)}); prefer VideoGenerator.from_config(...) "
                 "for advanced configuration.",
                 DeprecationWarning,
-                stacklevel=2,
-            )
-        return cls.from_config(
-            legacy_from_pretrained_to_config(model_path, kwargs),
-            log_queue=log_queue,
-        )
+                stacklevel=2)
+        return cls.from_config(legacy_from_pretrained_to_config(model_path, kwargs), log_queue=log_queue)
 
     @classmethod
-    def from_config(
-        cls,
-        config: GeneratorConfig | Mapping[str, Any],
-        *,
-        log_queue=None,
-    ) -> "VideoGenerator":
+    def from_config(cls, config: GeneratorConfig | Mapping[str, Any], *, log_queue=None) -> "VideoGenerator":
         normalized = normalize_generator_config(config)
-        fastvideo_args = generator_config_to_fastvideo_args(normalized)
-        generator = cls.from_fastvideo_args(fastvideo_args, log_queue=log_queue)
+        generator = cls.from_fastvideo_args(generator_config_to_fastvideo_args(normalized), log_queue=log_queue)
         generator.config = normalized
         return generator
 
     @classmethod
-    def from_file(
-        cls,
-        path: str,
-        overrides: list[str] | Mapping[str, Any] | None = None,
-        *,
-        log_queue=None,
-    ) -> "VideoGenerator":
-        return cls.from_config(
-            load_generator_config_from_file(path, overrides=overrides),
-            log_queue=log_queue,
-        )
+    def from_file(cls,
+                  path: str,
+                  overrides: list[str] | Mapping[str, Any] | None = None,
+                  *,
+                  log_queue=None) -> "VideoGenerator":
+        return cls.from_config(load_generator_config_from_file(path, overrides=overrides), log_queue=log_queue)
 
     @classmethod
-    def from_fastvideo_args(
-        cls,
-        fastvideo_args: FastVideoArgs,
-        *,
-        log_queue=None,
-    ) -> "VideoGenerator":
+    def from_fastvideo_args(cls, fastvideo_args: FastVideoArgs, *, log_queue=None) -> "VideoGenerator":
         """
         Create a video generator with the specified arguments.
 
         Args:
             fastvideo_args: The inference arguments
             log_queue: Optional multiprocessing.Queue to forward worker logs to
-
-        Returns:
-            The created video generator
         """
-        # Initialize distributed environment if needed
-        # initialize_distributed_and_parallelism(fastvideo_args)
-
-        executor_class = Executor.get_class(fastvideo_args, allow_external_launcher=True)
         return cls(
             fastvideo_args=fastvideo_args,
-            executor_class=executor_class,
+            executor_class=Executor.get_class(fastvideo_args, allow_external_launcher=True),
             log_stats=False,  # TODO: implement
-            log_queue=log_queue,
-        )
+            log_queue=log_queue)
 
-    def _run_on_output_rank(
-        self,
-        operation: Callable[[], _T],
-        *,
-        description: str,
-    ) -> _T:
+    def _run_on_output_rank(self, operation: Callable[[], _T], *, description: str) -> _T:
         """Run rank-local setup on rank zero and broadcast its result/error."""
         if not self.executor.uses_spmd_execution:
             return operation()
@@ -373,30 +296,33 @@ class VideoGenerator:
                 source_error = error
                 payload = (False, f"{type(error).__name__}: {error}")
 
-        synchronized = self.executor.broadcast_from_output_rank(payload)
-        if not synchronized[0]:
-            propagated = RuntimeError(f"External-launcher {description} failed on output rank: {synchronized[1]}")
+        succeeded, result = self.executor.broadcast_from_output_rank(payload)
+        if not succeeded:
+            propagated = RuntimeError(f"External-launcher {description} failed on output rank: {result}")
             if source_error is not None:
                 raise propagated from source_error
             raise propagated
-        return cast(_T, synchronized[1])
+        return cast(_T, result)
+
+    def _broadcast_from_output_rank(self, value: _T) -> _T:
+        """Return rank zero's ``value`` on every SPMD rank, and ``value`` itself outside SPMD execution."""
+        if not self.executor.uses_spmd_execution:
+            return value
+        return self.executor.broadcast_from_output_rank(value if self.executor.is_output_rank else None)
 
     def _synchronize_request_prompt(self, request: GenerationRequest) -> GenerationRequest:
         """Use rank zero's prompt selection for an offline SPMD request."""
         if not self.executor.uses_spmd_execution:
             return request
         synchronized = deepcopy(request)
-        prompt_and_path = self.executor.broadcast_from_output_rank((
-            request.prompt, request.inputs.prompt_path) if self.executor.is_output_rank else None)
-        synchronized.prompt, synchronized.inputs.prompt_path = prompt_and_path
+        synchronized.prompt, synchronized.inputs.prompt_path = self._broadcast_from_output_rank(
+            (request.prompt, request.inputs.prompt_path))
         return synchronized
 
-    def generate(
-        self,
-        request: GenerationRequest | Mapping[str, Any],
-        *,
-        log_queue=None,
-    ) -> GenerationResult | list[GenerationResult]:
+    def generate(self,
+                 request: GenerationRequest | Mapping[str, Any],
+                 *,
+                 log_queue=None) -> GenerationResult | list[GenerationResult]:
         """
         Generate video or image outputs from a typed inference request.
 
@@ -413,21 +339,10 @@ class VideoGenerator:
             prompts.
         """
         normalized_request = self._synchronize_request_prompt(normalize_generation_request(request))
-        if log_queue:
-            self.executor.set_log_queue(log_queue)
-
-        try:
+        with _worker_log_queue(self, log_queue):
             return self._generate_request_impl(normalized_request)
-        finally:
-            if log_queue:
-                self.executor.clear_log_queue()
 
-    async def generate_async(
-        self,
-        request: GenerationRequest | Mapping[str, Any],
-        *,
-        log_queue=None,
-    ):
+    async def generate_async(self, request: GenerationRequest | Mapping[str, Any], *, log_queue=None):
         """Async generation that yields typed :class:`VideoEvent`s.
 
         Three consumers share this substrate:
@@ -447,26 +362,16 @@ class VideoGenerator:
         so streaming consumers don't have to wait on a materialized
         final.
         """
-        import asyncio
-
         normalized = self._synchronize_request_prompt(normalize_generation_request(request))
         total_steps = max(1, normalized.sampling.num_inference_steps)
         yield VideoProgressEvent(step=0, total_steps=total_steps, stage="denoise")
 
-        if log_queue:
-            self.executor.set_log_queue(log_queue)
-        try:
+        with _worker_log_queue(self, log_queue):
             result = await asyncio.to_thread(self._generate_request_impl, normalized)
-        finally:
-            if log_queue:
-                self.executor.clear_log_queue()
 
-        if isinstance(result, list):
-            # Prompt-batch expansion — emit one Final per sub-result.
-            for sub in result:
-                yield await asyncio.to_thread(_final_event_from_result, sub)
-            return
-        yield await asyncio.to_thread(_final_event_from_result, result)
+        # Prompt-batch expansion emits one Final per sub-result.
+        for sub in (result if isinstance(result, list) else [result]):
+            yield await asyncio.to_thread(_final_event_from_result, sub)
 
     @staticmethod
     def default_health_check_request() -> GenerationRequest:
@@ -481,14 +386,12 @@ class VideoGenerator:
         return GenerationRequest(
             prompt="health check",
             inputs=InputConfig(),
-            sampling=SamplingConfig(
-                num_frames=8,
-                height=256,
-                width=256,
-                fps=24,
-                num_inference_steps=1,
-                guidance_scale=1.0,
-            ),
+            sampling=SamplingConfig(num_frames=8,
+                                    height=256,
+                                    width=256,
+                                    fps=24,
+                                    num_inference_steps=1,
+                                    guidance_scale=1.0),
             output=OutputConfig(save_video=False, return_frames=False),
         )
 
@@ -534,74 +437,22 @@ class VideoGenerator:
             DeprecationWarning,
             stacklevel=2,
         )
-        if log_queue:
-            self.executor.set_log_queue(log_queue)
+        with _worker_log_queue(self, log_queue):
+            extra_overrides = {key: kwargs.pop(key) for key in _BATCH_EXTRA_PASSTHROUGH_KEYS if key in kwargs}
+            request = legacy_generate_call_to_request(prompt,
+                                                      sampling_param,
+                                                      mouse_cond=mouse_cond,
+                                                      keyboard_cond=keyboard_cond,
+                                                      grid_sizes=grid_sizes,
+                                                      legacy_kwargs=kwargs)
+            fastvideo_args, resolved_sampling_param = self._resolve_request_args(request)
+            return self._generate_video_impl(prompt=request.prompt,
+                                             sampling_param=resolved_sampling_param,
+                                             fastvideo_args=fastvideo_args,
+                                             **extra_overrides)
 
-        try:
-            extra_overrides: dict[str, Any] = {}
-            for _ek in _BATCH_EXTRA_PASSTHROUGH_KEYS:
-                if _ek in kwargs:
-                    extra_overrides[_ek] = kwargs.pop(_ek)
-
-            request = legacy_generate_call_to_request(
-                prompt,
-                sampling_param,
-                mouse_cond=mouse_cond,
-                keyboard_cond=keyboard_cond,
-                grid_sizes=grid_sizes,
-                legacy_kwargs=kwargs,
-            )
-
-            fastvideo_args = self.fastvideo_args
-            pipeline_overrides = request_to_pipeline_overrides(request)
-            if pipeline_overrides:
-                fastvideo_args = deepcopy(self.fastvideo_args)
-                for key, value in pipeline_overrides.items():
-                    if not hasattr(fastvideo_args.pipeline_config, key):
-                        raise ValueError(f"Request field {key!r} is not supported by pipeline config overrides")
-                    setattr(fastvideo_args.pipeline_config, key, deepcopy(value))
-
-            resolved_sampling_param = fastvideo_args.pipeline_config.apply_request_constraints(
-                request,
-                request_to_sampling_param(request, model_path=self.fastvideo_args.model_path),
-            )
-            return self._generate_video_impl(
-                prompt=request.prompt,
-                sampling_param=resolved_sampling_param,
-                fastvideo_args=fastvideo_args,
-                **extra_overrides,
-            )
-        finally:
-            if log_queue:
-                self.executor.clear_log_queue()
-
-    def _generate_request_impl(
-        self,
-        request: GenerationRequest,
-    ) -> GenerationResult | list[GenerationResult]:
-        _validate_request_stage_overrides(self.fastvideo_args.model_path, request)
-        if isinstance(request.prompt, list):
-            if request.inputs.prompt_path is not None:
-                raise ValueError("request.prompt list cannot be combined with request.inputs.prompt_path")
-            results: list[GenerationResult] = []
-            for index, single_request in enumerate(expand_request_prompt_batch(request)):
-                prompt = single_request.prompt
-                wrapped = self._generate_single_request(single_request)
-                if isinstance(wrapped, list):
-                    results.extend(wrapped)
-                    continue
-                wrapped.prompt_index = index
-                if wrapped.prompt is None:
-                    wrapped.prompt = prompt
-                results.append(wrapped)
-            return results
-
-        return self._generate_single_request(request)
-
-    def _generate_single_request(
-        self,
-        request: GenerationRequest,
-    ) -> GenerationResult | list[GenerationResult]:
+    def _resolve_request_args(self, request: GenerationRequest) -> tuple[FastVideoArgs, SamplingParam]:
+        """Apply the request's pipeline overrides to a copy of the args, and build its sampling parameters."""
         fastvideo_args = self.fastvideo_args
         pipeline_overrides = request_to_pipeline_overrides(request)
         if pipeline_overrides:
@@ -610,19 +461,35 @@ class VideoGenerator:
                 if not hasattr(fastvideo_args.pipeline_config, key):
                     raise ValueError(f"Request field {key!r} is not supported by pipeline config overrides")
                 setattr(fastvideo_args.pipeline_config, key, deepcopy(value))
+        return fastvideo_args, fastvideo_args.pipeline_config.apply_request_constraints(
+            request, request_to_sampling_param(request, model_path=self.fastvideo_args.model_path))
 
-        sampling_param = fastvideo_args.pipeline_config.apply_request_constraints(
-            request,
-            request_to_sampling_param(request, model_path=self.fastvideo_args.model_path),
-        )
-        batch_extra = request_to_batch_extra(request)
-        result = self._generate_video_impl(
-            prompt=request.prompt,
-            sampling_param=sampling_param,
-            fastvideo_args=fastvideo_args,
-            **batch_extra,
-        )
-        return self._wrap_legacy_result(result)
+    def _generate_request_impl(self, request: GenerationRequest) -> GenerationResult | list[GenerationResult]:
+        _validate_request_stage_overrides(self.fastvideo_args.model_path, request)
+        if not isinstance(request.prompt, list):
+            return self._generate_single_request(request)
+        if request.inputs.prompt_path is not None:
+            raise ValueError("request.prompt list cannot be combined with request.inputs.prompt_path")
+        results: list[GenerationResult] = []
+        for index, single_request in enumerate(expand_request_prompt_batch(request)):
+            prompt = single_request.prompt
+            wrapped = self._generate_single_request(single_request)
+            if isinstance(wrapped, list):
+                results.extend(wrapped)
+                continue
+            wrapped.prompt_index = index
+            if wrapped.prompt is None:
+                wrapped.prompt = prompt
+            results.append(wrapped)
+        return results
+
+    def _generate_single_request(self, request: GenerationRequest) -> GenerationResult | list[GenerationResult]:
+        fastvideo_args, sampling_param = self._resolve_request_args(request)
+        return self._wrap_legacy_result(
+            self._generate_video_impl(prompt=request.prompt,
+                                      sampling_param=sampling_param,
+                                      fastvideo_args=fastvideo_args,
+                                      **request_to_batch_extra(request)))
 
     def _generate_video_impl(
         self,
@@ -638,39 +505,29 @@ class VideoGenerator:
         """Internal implementation of generate_video."""
         if fastvideo_args is None:
             fastvideo_args = self.fastvideo_args
-
         validate_request_batch_extra(kwargs, model_path=fastvideo_args.model_path)
-
-        # Handle batch processing from text file
         if sampling_param is None:
             sampling_param = SamplingParam.from_pretrained(fastvideo_args.model_path)
-
-        if self.executor.uses_spmd_execution:
-            prompt = self.executor.broadcast_from_output_rank(prompt if self.executor.is_output_rank else None)
+        prompt = self._broadcast_from_output_rank(prompt)
 
         # Add action control inputs to kwargs if provided
-        if mouse_cond is not None:
-            kwargs['mouse_cond'] = mouse_cond
-        if keyboard_cond is not None:
-            kwargs['keyboard_cond'] = keyboard_cond
-        if grid_sizes is not None:
-            kwargs['grid_sizes'] = grid_sizes
-
-        extra_overrides: dict[str, Any] = {}
-        for _ek in _BATCH_EXTRA_PASSTHROUGH_KEYS:
-            if _ek in kwargs:
-                extra_overrides[_ek] = kwargs.pop(_ek)
-
+        controls = {"mouse_cond": mouse_cond, "keyboard_cond": keyboard_cond, "grid_sizes": grid_sizes}
+        kwargs.update({key: value for key, value in controls.items() if value is not None})
+        extra_overrides = {key: kwargs.pop(key) for key in _BATCH_EXTRA_PASSTHROUGH_KEYS if key in kwargs}
         prompt_embeds = kwargs.pop("prompt_embeds", None)
         sampling_param.update(kwargs)
         kwargs["_extra_overrides"] = extra_overrides
         save_to_disk = sampling_param.save_video and fastvideo_args.output_type != "latent"
 
-        prompt_txt_path = sampling_param.prompt_path or fastvideo_args.prompt_txt
-        if self.executor.uses_spmd_execution:
-            prompt_txt_path = self.executor.broadcast_from_output_rank(
-                prompt_txt_path if self.executor.is_output_rank else None)
+        def _output_path_for(name: str) -> str:
+            return self._run_on_output_rank(partial(self._prepare_output_path,
+                                                    sampling_param.output_path,
+                                                    name,
+                                                    output_video_name=sampling_param.output_video_name,
+                                                    save_to_disk=save_to_disk),
+                                            description="output-path setup")
 
+        prompt_txt_path = self._broadcast_from_output_rank(sampling_param.prompt_path or fastvideo_args.prompt_txt)
         if prompt_txt_path is not None:
 
             def _load_prompt_file() -> tuple[str, list[str]]:
@@ -682,46 +539,26 @@ class VideoGenerator:
                     raise ValueError(f"No prompts found in file: {prompt_txt_path}")
                 return prompt_txt_path, prompts
 
-            prompt_txt_path, prompts = self._run_on_output_rank(
-                _load_prompt_file,
-                description="prompt-file setup",
-            )
-
+            prompt_txt_path, prompts = self._run_on_output_rank(_load_prompt_file, description="prompt-file setup")
             logger.info("Found %d prompts in %s", len(prompts), prompt_txt_path)
 
             results = []
             for i, batch_prompt in enumerate(prompts):
                 logger.info("Processing prompt %d/%d: %s...", i + 1, len(prompts), batch_prompt[:100])
                 try:
-                    # Generate video for this prompt using the same logic below
-                    output_path = self._run_on_output_rank(
-                        partial(self._prepare_output_path,
-                                sampling_param.output_path,
-                                batch_prompt,
-                                output_video_name=sampling_param.output_video_name,
-                                save_to_disk=save_to_disk),
-                        description="output-path setup",
-                    )
-                    kwargs["output_path"] = output_path
-                    result = self._generate_single_video(
-                        prompt=batch_prompt,
-                        sampling_param=sampling_param,
-                        fastvideo_args=fastvideo_args,
-                        **kwargs,
-                    )
-
-                    # Add prompt info to result
+                    kwargs["output_path"] = _output_path_for(batch_prompt)
+                    result = self._generate_single_video(prompt=batch_prompt,
+                                                         sampling_param=sampling_param,
+                                                         fastvideo_args=fastvideo_args,
+                                                         **kwargs)
                     result["prompt_index"] = i
                     result["prompt"] = batch_prompt
-
                     results.append(result)
                     logger.info("Successfully generated video for prompt %d", i + 1)
-
                 except Exception as e:
                     logger.error("Failed to generate video for prompt %d: %s", i + 1, e)
                     if self.executor.uses_spmd_execution:
                         raise
-                    continue
 
             logger.info("Completed batch processing. Generated %d videos successfully.", len(results))
             return results
@@ -743,36 +580,25 @@ class VideoGenerator:
                     output_name_hint = os.path.splitext(os.path.basename(sampling_param.video_path))[0]
             else:
                 raise ValueError("Either prompt or prompt_txt must be provided")
-        output_path = self._run_on_output_rank(
-            lambda: self._prepare_output_path(sampling_param.output_path,
-                                              output_name_hint if output_name_hint else prompt,
-                                              output_video_name=sampling_param.output_video_name,
-                                              save_to_disk=save_to_disk),
-            description="output-path setup",
-        )
-        kwargs["output_path"] = output_path
+        kwargs["output_path"] = _output_path_for(output_name_hint or prompt)
         if prompt_embeds is not None:
             kwargs["prompt_embeds"] = prompt_embeds
-        return self._generate_single_video(
-            prompt=prompt,
-            sampling_param=sampling_param,
-            fastvideo_args=fastvideo_args,
-            **kwargs,
-        )
+        return self._generate_single_video(prompt=prompt,
+                                           sampling_param=sampling_param,
+                                           fastvideo_args=fastvideo_args,
+                                           **kwargs)
+
+    def _workload_ends_with(self, suffix: str) -> bool:
+        args = getattr(self, "fastvideo_args", None)
+        return args is not None and args.workload_type.value.endswith(suffix)
 
     def _is_image_workload(self) -> bool:
         """Return True when the workload produces a single image (t2i, i2i …)."""
-        args = getattr(self, "fastvideo_args", None)
-        if args is None:
-            return False
-        return args.workload_type.value.endswith("2i")
+        return self._workload_ends_with("2i")
 
     def _is_audio_workload(self) -> bool:
         """Return True when the workload produces standalone audio."""
-        args = getattr(self, "fastvideo_args", None)
-        if args is None:
-            return False
-        return args.workload_type.value.endswith("2a")
+        return self._workload_ends_with("2a")
 
     def _prepare_output_path(
         self,
@@ -789,54 +615,33 @@ class VideoGenerator:
         extension_lower = extension.lower()
         is_directory = os.path.isdir(output_path)
         if self._is_image_workload():
-            image_extensions = {".png", ".jpg", ".jpeg", ".webp"}
             name_extension = os.path.splitext(output_video_name or "")[1].lower()
-            if not is_directory and extension_lower in image_extensions:
+            if not is_directory and extension_lower in _IMAGE_EXTENSIONS:
                 target_ext = extension_lower
             else:
-                target_ext = name_extension if name_extension in image_extensions else ".png"
-        elif self._is_audio_workload():
-            target_ext = ".wav"
+                target_ext = name_extension if name_extension in _IMAGE_EXTENSIONS else ".png"
         else:
-            target_ext = ".mp4"
-
-        def _sanitize_filename_component(name: str) -> str:
-            # Remove characters invalid on common filesystems, strip spaces/dots
-            sanitized = re.sub(r'[\\/:*?"<>|]', '', name)
-            sanitized = sanitized.strip().strip('.')
-            sanitized = re.sub(r'\s+', ' ', sanitized)
-            return sanitized or "output"
+            target_ext = ".wav" if self._is_audio_workload() else ".mp4"
 
         if extension_lower == target_ext and not is_directory:
             output_dir = os.path.dirname(output_path)
             base_name = os.path.basename(base_path)  # filename without extension
             sanitized_base = _sanitize_filename_component(base_name)
             if sanitized_base != base_name:
-                logger.warning(
-                    "The output name '%s' contained invalid characters. "
-                    "It has been renamed to '%s%s'",
-                    os.path.basename(output_path),
-                    sanitized_base,
-                    target_ext,
-                )
-            out_name = f"{sanitized_base}{target_ext}"
+                logger.warning("The output name '%s' contained invalid characters. It has been renamed to '%s%s'",
+                               os.path.basename(output_path), sanitized_base, target_ext)
+            name_part = sanitized_base
         else:
-            # Treat as directory; inform if an unexpected extension was
-            # provided.
+            # Treat as directory; inform if an unexpected extension was provided.
             if extension:
                 logger.info(
                     "Output path '%s' has extension '%s' which does not "
-                    "match the target '%s'; treating it as a directory",
-                    output_path,
-                    extension,
-                    target_ext,
-                )
+                    "match the target '%s'; treating it as a directory", output_path, extension, target_ext)
             output_dir = output_path
             name_component = output_video_name or prompt[:100]
             if output_video_name and name_component.lower().endswith(target_ext):
                 name_component = name_component[:-len(target_ext)]
-            sanitized_name = _sanitize_filename_component(name_component)
-            out_name = f"{sanitized_name}{target_ext}"
+            name_part = _sanitize_filename_component(name_component)
 
         if output_dir:
             os.makedirs(output_dir, exist_ok=True)
@@ -848,8 +653,7 @@ class VideoGenerator:
         if name_max <= 0:
             name_max = 255
 
-        name_part, ext_part = os.path.splitext(out_name)
-        candidate_name = out_name
+        candidate_name = f"{name_part}{target_ext}"
         counter = 0
         while True:
             if len(os.fsencode(candidate_name)) > name_max:
@@ -859,15 +663,13 @@ class VideoGenerator:
             if not os.path.exists(new_output_path):
                 return new_output_path
             counter += 1
-            candidate_name = f"{name_part}_{counter}{ext_part}"
+            candidate_name = f"{name_part}_{counter}{target_ext}"
 
-    def _generate_single_video(
-        self,
-        prompt: str,
-        sampling_param: SamplingParam | None = None,
-        fastvideo_args: FastVideoArgs | None = None,
-        **kwargs,
-    ) -> dict[str, Any]:
+    def _generate_single_video(self,
+                               prompt: str,
+                               sampling_param: SamplingParam | None = None,
+                               fastvideo_args: FastVideoArgs | None = None,
+                               **kwargs) -> dict[str, Any]:
         """Internal method for single video generation"""
         # Generation boundary: drop any stale cancellation left over from a
         # previous run so it can never silently skip this one, and open the
@@ -878,7 +680,6 @@ class VideoGenerator:
         if fastvideo_args is None:
             fastvideo_args = self.fastvideo_args
 
-        # Validate inputs
         if not isinstance(prompt, str):
             raise TypeError(f"`prompt` must be a string, but got {type(prompt)}")
         prompt = prompt.strip()
@@ -886,28 +687,22 @@ class VideoGenerator:
         output_path = kwargs["output_path"]
         prompt_embeds = kwargs.get("prompt_embeds")
         sampling_param.prompt = prompt
-        # Process negative prompt
         if sampling_param.negative_prompt is not None:
             keep_single_space = (sampling_param.negative_prompt == " " and getattr(
                 fastvideo_args.pipeline_config, "preserve_single_space_negative_prompt", False))
             if not keep_single_space:
                 sampling_param.negative_prompt = sampling_param.negative_prompt.strip()
 
-        # Validate dimensions
-        if (sampling_param.height <= 0 or sampling_param.width <= 0 or sampling_param.num_frames <= 0):
+        if sampling_param.height <= 0 or sampling_param.width <= 0 or sampling_param.num_frames <= 0:
             raise ValueError(f"Height, width, and num_frames must be positive integers, got "
                              f"height={sampling_param.height}, width={sampling_param.width}, "
                              f"num_frames={sampling_param.num_frames}")
 
-        # Calculate sizes
         target_height = align_to(sampling_param.height, 16)
         target_width = align_to(sampling_param.width, 16)
+        latent_frames = (sampling_param.num_frames - 1) // 4 + 1
+        n_tokens = latent_frames * (sampling_param.height // 8) * (sampling_param.width // 8)
 
-        # Calculate latent sizes
-        latents_size = [(sampling_param.num_frames - 1) // 4 + 1, sampling_param.height // 8, sampling_param.width // 8]
-        n_tokens = latents_size[0] * latents_size[1] * latents_size[2]
-
-        # Log parameters
         debug_str = f"""
                       height: {target_height}
                        width: {target_width}
@@ -927,67 +722,50 @@ class VideoGenerator:
         """ # type: ignore[attr-defined]
         logger.info(debug_str)
 
-        # Prepare batch
-        batch = ForwardBatch(
-            **shallow_asdict(sampling_param),
-            eta=0.0,
-            n_tokens=n_tokens,
-            VSA_sparsity=fastvideo_args.VSA_sparsity,
-        )
+        batch = ForwardBatch(**shallow_asdict(sampling_param),
+                             eta=0.0,
+                             n_tokens=n_tokens,
+                             VSA_sparsity=fastvideo_args.VSA_sparsity)
         # Allow precomputed prompt_embeds (e.g. from diffusers) to skip text encoding
         if prompt_embeds is not None:
             batch.prompt_embeds = (list(prompt_embeds) if isinstance(prompt_embeds, list | tuple) else [prompt_embeds])
 
-        extra_overrides = kwargs.pop("_extra_overrides", {})
-        for _ek, _ev in extra_overrides.items():
-            batch.extra[_ek] = _ev
+        batch.extra.update(kwargs.pop("_extra_overrides", {}))
 
         # External-launcher mode is SPMD: every rank runs the same pipeline
         # collectives, while only world rank 0 owns user-facing outputs. Keep
         # non-output ranks in the forward pass but skip their decoded-tensor
         # host copy and disk write.
-        if not self.executor.is_output_rank:
-            batch.save_video = False
-            batch.return_frames = False
-            batch.return_samples = False
-            batch.return_trajectory_latents = False
-            batch.return_trajectory_decoded = False
+        is_output_rank = self.executor.is_output_rank
+        if not is_output_rank:
+            batch.save_video = batch.return_frames = batch.return_samples = False
+            batch.return_trajectory_latents = batch.return_trajectory_decoded = False
             batch.return_continuation_state = False
 
-        # Run inference
         start_time = time.perf_counter()
 
         # Execute forward pass in a new thread for non-blocking tensor
         # allocation. Capture thread exceptions so we can surface the true
         # failure in the main thread instead of later hitting None outputs.
-        result_container = {"output_batch": ForwardBatch(data_type=batch.data_type)}
-        thread_error: dict[str, BaseException | None] = {"error": None}
-        thread_error_traceback: dict[str, str] = {"traceback": ""}
+        output_batch = ForwardBatch(data_type=batch.data_type)
+        thread_error: tuple[BaseException, str] | None = None
 
         def execute_forward_thread():
-            import traceback
+            nonlocal output_batch, thread_error
             try:
-                result_container["output_batch"] = self.executor.execute_forward(batch, fastvideo_args)
+                output_batch = self.executor.execute_forward(batch, fastvideo_args)
             except BaseException as error:  # noqa: BLE001
-                thread_error["error"] = error
-                thread_error_traceback["traceback"] = traceback.format_exc()
+                thread_error = (error, traceback.format_exc())
 
         thread = threading.Thread(target=execute_forward_thread)
         thread.start()
         latent_batch_size = _infer_latent_batch_size(batch)
         is_latent_output = fastvideo_args.output_type == "latent"
         needs_frame_output = batch.return_frames or (batch.save_video and not is_latent_output)
-        # A populated ``samples`` has exactly one consumer — the result
-        # dict (``"samples": samples if needs_samples_out else None``).
-        # Post-decode frame building reads ``output_batch.output``
-        # directly (the GPU ``vid_u8`` path), not ``samples``. So when
-        # neither frames nor samples are requested, the pinned fp32 allocation
-        # and D->H copy are dead weight — the CLI generate flow (``save_video=True``,
-        # ``return_frames=False``) hits this on every call.
-        # ``output_type == "latent"`` keeps its existing branch (shape
-        # mismatch falls through to ``.cpu()`` below) for callers that
-        # *do* ask for the latent samples via ``return_frames=True``.
-        # ``skip_pixel_prealloc`` also gates the slow-path warning.
+        # ``samples`` is only consumed by the result dict; frame building reads
+        # ``output_batch.output`` directly. When neither frames nor samples are
+        # requested (every ``save_video=True, return_frames=False`` CLI call),
+        # the pinned fp32 allocation and D->H copy would be dead weight.
         needs_samples_out = batch.return_frames or batch.return_samples
         # ``output_shape_from_input`` pipelines (Kandinsky6 SR) decide the output geometry from the input video, so the
         # request's height / width / num_frames say nothing about the buffer to pre-allocate.
@@ -1016,11 +794,8 @@ class VideoGenerator:
                 logger.debug("executor.interrupt() failed while aborting forward thread", exc_info=True)
             raise
 
-        if thread_error["error"] is not None:
-            raise RuntimeError("Forward execution thread failed.\n"
-                               f"{thread_error_traceback['traceback']}") from thread_error["error"]
-
-        output_batch = result_container["output_batch"]
+        if thread_error is not None:
+            raise RuntimeError(f"Forward execution thread failed.\n{thread_error[1]}") from thread_error[0]
         if output_batch.output is None:
             raise RuntimeError("Forward execution returned no output tensor. "
                                "This usually means the executor/pipeline failed earlier.")
@@ -1031,11 +806,7 @@ class VideoGenerator:
 
         audio_only = bool(output_batch.extra.get("audio_only"))
         if not needs_samples_out:
-            # Nothing downstream reads ``samples`` (the result dict
-            # returns None when neither output is requested); keep the empty
-            # placeholder allocated above and skip the fp32 D->H copy
-            # entirely.
-            pass
+            pass  # Nothing reads ``samples``; keep the empty placeholder and skip the fp32 D->H copy.
         elif audio_only:
             # Audio-only return-frames requests expose the small placeholder
             # without warning about expected video shape.
@@ -1058,25 +829,18 @@ class VideoGenerator:
         gen_time = time.perf_counter() - start_time
         logger.info("Generated successfully in %.2f seconds", gen_time)
 
-        # Three mutually-exclusive output modes determine whether (a) we
-        # build an RGB frame buffer and (b) what file we write to disk:
-        #
-        #   1. `output_type == "latent"` — VAE is bypassed in DecodingStage
-        #      and `samples` holds raw latents (arbitrary channel count).
-        #      The RGB grid / uint8 / mp4 / png pipeline below cannot
-        #      consume those, so we skip it entirely and let callers work
-        #      with the latent tensor directly via `result["samples"]`.
-        #   2. Audio-only workload — `samples` is a 1×3×1×8×8 placeholder
-        #      no caller will use; skip the grid loop and save a `.wav`.
-        #   3. Pixel video / image — the historical happy path.
-        # `GenerationResult.size` describes the produced media, not only the
-        # base-stage request. Refiner pipelines can change the final pixel
-        # dimensions, so derive this result metadata from the decoded output.
-        # Read the geometry from `output_batch.output` (a shape-only access,
-        # no D->H copy): when `return_frames=False` the `samples` mirror
-        # stays an empty placeholder and no longer carries the decoded
-        # shape. Metadata-only calls keep the request fallback and never
-        # inspect the (possibly dropped) worker output.
+        # Three mutually-exclusive output modes determine whether we build an
+        # RGB frame buffer and what file we write to disk:
+        #   1. `output_type == "latent"`: the VAE is bypassed and the output
+        #      holds raw latents (arbitrary channel count) that the RGB/mp4/png
+        #      path cannot consume; callers use `result["samples"]`.
+        #   2. Audio-only workload: the output is a 1x3x1x8x8 placeholder no
+        #      caller will use; save a `.wav`.
+        #   3. Pixel video / image.
+        # The reported size comes from the decoded output, because refiner
+        # pipelines can change the final pixel dimensions. Metadata-only calls
+        # keep the request fallback and never inspect the (possibly dropped)
+        # worker output.
         output_size = _resolve_output_size(
             output_batch.output if needs_frame_output else samples,
             (target_height, target_width, batch.num_frames),
@@ -1090,9 +854,6 @@ class VideoGenerator:
         elif not needs_frame_output:
             frames = None
         else:
-            # `samples` above is just the pinned-CPU mirror of `output_batch.output` (`samples.copy_(output)` or
-            # `output.cpu()`) with no intervening preprocessing, so reading `output_batch.output` here is the same
-            # data. See `_quantize_video_frames_to_uint8` for why this quantizes on-device and its OOM fallback.
             src_frames = output_batch.output
             if (isinstance(src_frames, torch.Tensor) and src_frames.dim() == 5 and src_frames.dtype == torch.uint8
                     and src_frames.shape[0] == 1 and src_frames.shape[2] > 1):
@@ -1100,126 +861,109 @@ class VideoGenerator:
             else:
                 frames = _video_frames(src_frames)
         postprocess_time = time.perf_counter() - postprocess_start
-        logger.info("PostDecodeFrameProcessStage completed in %.3f s", postprocess_time)
-        if logging_info is not None:
-            logging_info.add_stage_execution_time("PostDecodeFrameProcessStage", postprocess_time)
+        _log_stage_time(logging_info, "PostDecodeFrameProcessStage", postprocess_time)
 
         save_to_disk = batch.save_video and not is_latent_output
-        save_video_time = 0.0
-        audio_mux_time = 0.0
         if save_to_disk:
-            if audio_only:
-                # Audio-only workload: write a standalone .wav rather than
-                # muxing the audio into a placeholder mp4 (which forces
-                # ffmpeg to round 8x8 placeholder frames up to 16x16).
-                output_path = self._rewrite_extension(output_path, ".wav")
-                save_start = time.perf_counter()
-                self._write_pcm_wav(
-                    output_path,
-                    output_batch.extra["audio"],
-                    int(output_batch.extra["audio_sample_rate"]),
-                )
-                save_video_time = time.perf_counter() - save_start
-                logger.info("Saved audio to %s", output_path)
-            elif self._is_image_workload():
-                # Image workloads (t2i, i2i, …): save the first frame as PNG.
-                assert frames is not None  # implied by save_to_disk and not audio_only
-                save_start = time.perf_counter()
-                imageio.imwrite(output_path, frames[0])
-                save_video_time = time.perf_counter() - save_start
-                logger.info("Saved image to %s", output_path)
-            else:
-                assert frames is not None  # implied by save_to_disk and not audio_only
-                # ``batch`` is the request-side batch. A pipeline that derives the frame rate from its input (Kandinsky6
-                # SR follows the source clip) mutates a worker-side copy, so it reports the rate via ``extra``.
-                save_fps = int(output_batch.extra.get("output_fps") or batch.fps)
-                audio = output_batch.extra.get("audio")
-                audio_sample_rate = output_batch.extra.get("audio_sample_rate")
-                if audio is not None and audio_sample_rate is not None:
-                    # Single-pass save path: encode video+audio once, avoiding
-                    # second-pass remux overhead. AudioMuxStage remains 0.0 on
-                    # success because audio is already present in the saved MP4.
-                    save_start = time.perf_counter()
-                    save_ok = self._save_video_with_audio_ffmpeg_pipe(
-                        output_path=output_path,
-                        frames=frames,
-                        fps=save_fps,
-                        audio=audio,
-                        sample_rate=int(audio_sample_rate),
-                    )
-                    if not save_ok:
-                        logger.warning("ffmpeg pipe save failed; trying PyAV single-pass save.")
-                        save_ok = self._save_video_with_audio_single_pass(
-                            output_path=output_path,
-                            frames=frames,
-                            fps=save_fps,
-                            audio=audio,
-                            sample_rate=int(audio_sample_rate),
-                        )
-                    save_video_time = time.perf_counter() - save_start
-                    if save_ok:
-                        audio_mux_time = 0.0
-                    else:
-                        logger.warning("Single-pass save failed; falling back to two-step save/mux.")
-                        save_start = time.perf_counter()
-                        imageio.mimsave(output_path, frames, fps=save_fps, format="mp4")
-                        save_video_time = time.perf_counter() - save_start
-                        mux_start = time.perf_counter()
-                        mux_ok = self._mux_audio(output_path, audio, int(audio_sample_rate))
-                        audio_mux_time = time.perf_counter() - mux_start
-                        if not mux_ok:
-                            logger.warning("Audio mux failed; saved video without audio.")
-                else:
-                    save_start = time.perf_counter()
-                    imageio.mimsave(output_path, frames, fps=save_fps, format="mp4")
-                    save_video_time = time.perf_counter() - save_start
-                    audio_mux_time = 0.0
-                logger.info("Saved video to %s", output_path)
-
-            logger.info("VideoSaveStage completed in %.3f s", save_video_time)
-            if logging_info is not None:
-                logging_info.add_stage_execution_time("VideoSaveStage", save_video_time)
-            logger.info("AudioMuxStage completed in %.3f s", audio_mux_time)
-            if logging_info is not None:
-                logging_info.add_stage_execution_time("AudioMuxStage", audio_mux_time)
+            output_path, save_video_time, audio_mux_time = self._save_output(output_path, frames, batch, output_batch)
+            _log_stage_time(logging_info, "VideoSaveStage", save_video_time)
+            _log_stage_time(logging_info, "AudioMuxStage", audio_mux_time)
 
         e2e_time = time.perf_counter() - start_time
         logger.info("End-to-end latency: %.2f seconds", e2e_time)
 
-        result: dict[str, Any] = {
+        # Rank-owned outputs: only world rank 0 returns them.
+        output_extra = output_batch.extra if is_output_rank else {}
+        return {
             "prompts": prompt,
             "samples": samples if needs_samples_out else None,
             "frames": frames if batch.return_frames else None,
             # Audio is the primary output for audio workloads — return it
             # whenever the pipeline produced one, regardless of
             # `return_frames` (which gates the video-shaped buffers).
-            "audio": output_batch.extra.get("audio") if self.executor.is_output_rank else None,
-            "audio_sample_rate": output_batch.extra.get("audio_sample_rate") if self.executor.is_output_rank else None,
-            "ltx2_audio_latents":
-            output_batch.extra.get("ltx2_audio_latents") if self.executor.is_output_rank else None,
+            "audio": output_extra.get("audio"),
+            "audio_sample_rate": output_extra.get("audio_sample_rate"),
+            "ltx2_audio_latents": output_extra.get("ltx2_audio_latents"),
             "size": output_size,
             "generation_time": gen_time,
             "e2e_latency": e2e_time,
             "logging_info": logging_info,
-            "trajectory": output_batch.trajectory_latents if self.executor.is_output_rank else None,
-            "trajectory_timesteps": output_batch.trajectory_timesteps if self.executor.is_output_rank else None,
-            "trajectory_decoded": output_batch.trajectory_decoded if self.executor.is_output_rank else None,
+            "trajectory": output_batch.trajectory_latents if is_output_rank else None,
+            "trajectory_timesteps": output_batch.trajectory_timesteps if is_output_rank else None,
+            "trajectory_decoded": output_batch.trajectory_decoded if is_output_rank else None,
             "video_path": output_path if save_to_disk else None,
             "peak_memory_mb": output_batch.extra.get("peak_memory_mb"),
         }
 
-        return result
+    def _save_output(self, output_path: str, frames: list[np.ndarray] | None, batch: ForwardBatch,
+                     output_batch: ForwardBatch) -> tuple[str, float, float]:
+        """Write the generated media; returns the final path and the save and audio-mux durations."""
+        extra = output_batch.extra
+        save_start = time.perf_counter()
+        if extra.get("audio_only"):
+            # Audio-only workload: write a standalone .wav rather than
+            # muxing the audio into a placeholder mp4 (which forces
+            # ffmpeg to round 8x8 placeholder frames up to 16x16).
+            output_path = self._rewrite_extension(output_path, ".wav")
+            self._write_pcm_wav(output_path, extra["audio"], int(extra["audio_sample_rate"]))
+            save_time = time.perf_counter() - save_start
+            logger.info("Saved audio to %s", output_path)
+            return output_path, save_time, 0.0
+        assert frames is not None  # implied by save_to_disk and not audio_only
+        if self._is_image_workload():
+            # Image workloads (t2i, i2i, …): save the first frame.
+            imageio.imwrite(output_path, frames[0])
+            save_time = time.perf_counter() - save_start
+            logger.info("Saved image to %s", output_path)
+            return output_path, save_time, 0.0
+
+        # ``batch`` is the request-side batch. A pipeline that derives the frame rate from its input (Kandinsky6
+        # SR follows the source clip) mutates a worker-side copy, so it reports the rate via ``extra``.
+        fps = int(extra.get("output_fps") or batch.fps)
+        audio, audio_sample_rate = extra.get("audio"), extra.get("audio_sample_rate")
+        audio_mux_time = 0.0
+        if audio is None or audio_sample_rate is None:
+            imageio.mimsave(output_path, frames, fps=fps, format="mp4")
+            save_time = time.perf_counter() - save_start
+        else:
+            # Single-pass save path: encode video+audio once, avoiding
+            # second-pass remux overhead. AudioMuxStage remains 0.0 on
+            # success because audio is already present in the saved MP4.
+            sample_rate = int(audio_sample_rate)
+            save_args: dict[str, Any] = {
+                "output_path": output_path,
+                "frames": frames,
+                "fps": fps,
+                "audio": audio,
+                "sample_rate": sample_rate
+            }
+            save_ok = self._save_video_with_audio_ffmpeg_pipe(**save_args)
+            if not save_ok:
+                logger.warning("ffmpeg pipe save failed; trying PyAV single-pass save.")
+                save_ok = self._save_video_with_audio_single_pass(**save_args)
+            save_time = time.perf_counter() - save_start
+            if not save_ok:
+                logger.warning("Single-pass save failed; falling back to two-step save/mux.")
+                save_start = time.perf_counter()
+                imageio.mimsave(output_path, frames, fps=fps, format="mp4")
+                save_time = time.perf_counter() - save_start
+                mux_start = time.perf_counter()
+                mux_ok = self._mux_audio(output_path, audio, sample_rate)
+                audio_mux_time = time.perf_counter() - mux_start
+                if not mux_ok:
+                    logger.warning("Audio mux failed; saved video without audio.")
+        logger.info("Saved video to %s", output_path)
+        return output_path, save_time, audio_mux_time
 
     @staticmethod
-    def _wrap_legacy_result(
-        result: dict[str, Any] | list[dict[str, Any]], ) -> GenerationResult | list[GenerationResult]:
+    def _wrap_legacy_result(result: dict[str, Any] | list[dict[str, Any]]) -> GenerationResult | list[GenerationResult]:
         if isinstance(result, list):
             return [GenerationResult.from_legacy_result(item) for item in result]
         return GenerationResult.from_legacy_result(result)
 
     @staticmethod
     def _unwrap_typed_result(
-        result: GenerationResult | list[GenerationResult], ) -> dict[str, Any] | list[dict[str, Any]]:
+            result: GenerationResult | list[GenerationResult]) -> dict[str, Any] | list[dict[str, Any]]:
         if isinstance(result, list):
             return [item.to_legacy_dict() for item in result]
         return result.to_legacy_dict()
@@ -1227,18 +971,14 @@ class VideoGenerator:
     @staticmethod
     def _rewrite_extension(path: str, new_ext: str) -> str:
         root, old_ext = os.path.splitext(path)
-        new_path = root + new_ext
         if old_ext and old_ext.lower() != new_ext.lower():
             logger.info("Rewriting output extension %s -> %s.", old_ext, new_ext)
-        return new_path
+        return root + new_ext
 
     @staticmethod
-    def _audio_to_int16(audio: torch.Tensor | np.ndarray, ) -> tuple[np.ndarray, int]:
-        """Normalize `[samples]` / `[samples, channels]` / `[channels,
-        samples]` audio in roughly [-1, 1] to a `(int16 [samples,
-        channels], num_channels)` pair. Raises `ValueError` for shapes
-        we can't classify.
-        """
+    def _audio_to_int16(audio: torch.Tensor | np.ndarray) -> tuple[np.ndarray, int]:
+        """Normalize `[samples]` / `[samples, channels]` / `[channels, samples]` audio in roughly [-1, 1] to a
+        `(int16 [samples, channels], num_channels)` pair. Raises `ValueError` for shapes we can't classify."""
         if torch.is_tensor(audio):
             audio_np = audio.detach().cpu().float().numpy()
         else:
@@ -1250,19 +990,12 @@ class VideoGenerator:
                 audio_np = audio_np.T
         else:
             raise ValueError(f"Unexpected audio shape {audio_np.shape}.")
-        audio_np = np.clip(audio_np, -1.0, 1.0)
-        audio_int16 = (audio_np * 32767.0).astype(np.int16)
+        audio_int16 = (np.clip(audio_np, -1.0, 1.0) * 32767.0).astype(np.int16)
         return audio_int16, audio_int16.shape[1]
 
     @classmethod
-    def _write_pcm_wav(
-        cls,
-        wav_path: str,
-        audio: torch.Tensor | np.ndarray,
-        sample_rate: int,
-    ) -> int:
+    def _write_pcm_wav(cls, wav_path: str, audio: torch.Tensor | np.ndarray, sample_rate: int) -> int:
         """Write 16-bit PCM WAV; returns the channel count."""
-        import wave
         audio_int16, num_channels = cls._audio_to_int16(audio)
         with wave.open(wav_path, "wb") as f:
             f.setnchannels(num_channels)
@@ -1272,14 +1005,8 @@ class VideoGenerator:
         return num_channels
 
     @classmethod
-    def _save_video_with_audio_single_pass(
-        cls,
-        output_path: str,
-        frames: list[np.ndarray],
-        fps: int,
-        audio: torch.Tensor | np.ndarray,
-        sample_rate: int,
-    ) -> bool:
+    def _save_video_with_audio_single_pass(cls, output_path: str, frames: list[np.ndarray], fps: int,
+                                           audio: torch.Tensor | np.ndarray, sample_rate: int) -> bool:
         """Encode video+audio into MP4 in one pass using PyAV."""
         try:
             import av
@@ -1299,19 +1026,13 @@ class VideoGenerator:
             video_stream.width = int(frames[0].shape[1])
             video_stream.height = int(frames[0].shape[0])
             video_stream.pix_fmt = "yuv420p"
-            video_stream.options = {
-                "preset": "ultrafast",
-                "tune": "zerolatency",
-            }
-
+            video_stream.options = {"preset": "ultrafast", "tune": "zerolatency"}
             audio_stream = output.add_stream("aac", rate=sample_rate, layout=layout)
 
             for frame_np in frames:
                 vframe = av.VideoFrame.from_ndarray(np.ascontiguousarray(frame_np), format="rgb24")
-                for packet in video_stream.encode(vframe):
-                    output.mux(packet)
-            for packet in video_stream.encode():
-                output.mux(packet)
+                output.mux(video_stream.encode(vframe))
+            output.mux(video_stream.encode())
 
             # AAC commonly uses 1024 samples/frame. Pad the tail frame to avoid
             # shape errors in PyAV/FFmpeg.
@@ -1319,15 +1040,11 @@ class VideoGenerator:
             for start in range(0, audio_int16.shape[0], chunk_size):
                 chunk = audio_int16[start:start + chunk_size]
                 if chunk.shape[0] < chunk_size:
-                    pad = np.zeros((chunk_size - chunk.shape[0], chunk.shape[1]), dtype=chunk.dtype)
-                    chunk = np.concatenate([chunk, pad], axis=0)
-                chunk_planar = np.ascontiguousarray(chunk.T)
-                aframe = av.AudioFrame.from_ndarray(chunk_planar, format="s16p", layout=layout)
+                    chunk = np.pad(chunk, ((0, chunk_size - chunk.shape[0]), (0, 0)))
+                aframe = av.AudioFrame.from_ndarray(np.ascontiguousarray(chunk.T), format="s16p", layout=layout)
                 aframe.sample_rate = sample_rate
-                for packet in audio_stream.encode(aframe):
-                    output.mux(packet)
-            for packet in audio_stream.encode():
-                output.mux(packet)
+                output.mux(audio_stream.encode(aframe))
+            output.mux(audio_stream.encode())
 
             output.close()
             return True
@@ -1339,45 +1056,21 @@ class VideoGenerator:
             return False
 
     @staticmethod
+    @cache
     def _ffmpeg_encoder_supports_option(ffmpeg_bin: str, codec: str, option_name: str) -> bool:
         """Best-effort check whether ffmpeg encoder supports an option."""
-        cache_key = (ffmpeg_bin, codec, option_name)
-        cached = _FFMPEG_ENCODER_OPTION_CACHE.get(cache_key)
-        if cached is not None:
-            return cached
-
         try:
-            result = subprocess.run(
-                [
-                    ffmpeg_bin,
-                    "-hide_banner",
-                    "-h",
-                    f"encoder={codec}",
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode != 0:
-                _FFMPEG_ENCODER_OPTION_CACHE[cache_key] = False
-                return False
-            haystack = f"{result.stdout}\n{result.stderr}"
-            supported = f"-{option_name}" in haystack
-            _FFMPEG_ENCODER_OPTION_CACHE[cache_key] = supported
-            return supported
+            result = subprocess.run([ffmpeg_bin, "-hide_banner", "-h", f"encoder={codec}"],
+                                    check=False,
+                                    capture_output=True,
+                                    text=True)
+            return result.returncode == 0 and f"-{option_name}" in f"{result.stdout}\n{result.stderr}"
         except Exception:
-            _FFMPEG_ENCODER_OPTION_CACHE[cache_key] = False
             return False
 
     @classmethod
-    def _save_video_with_audio_ffmpeg_pipe(
-        cls,
-        output_path: str,
-        frames: list[np.ndarray],
-        fps: int,
-        audio: torch.Tensor | np.ndarray,
-        sample_rate: int,
-    ) -> bool:
+    def _save_video_with_audio_ffmpeg_pipe(cls, output_path: str, frames: list[np.ndarray], fps: int,
+                                           audio: torch.Tensor | np.ndarray, sample_rate: int) -> bool:
         """Encode video+audio using ffmpeg via rawvideo stdin + WAV input."""
         ffmpeg_bin = shutil.which(envs.FASTVIDEO_FFMPEG_BIN.get())
         if ffmpeg_bin is None:
@@ -1387,8 +1080,7 @@ class VideoGenerator:
         if not frames:
             return False
 
-        height = int(frames[0].shape[0])
-        width = int(frames[0].shape[1])
+        height, width = int(frames[0].shape[0]), int(frames[0].shape[1])
         codec = envs.FASTVIDEO_VIDEO_CODEC.get()
 
         try:
@@ -1400,59 +1092,28 @@ class VideoGenerator:
                     logger.warning("Unexpected audio tensor for ffmpeg pipe save: %s", e)
                     return False
 
-                cmd = [
-                    ffmpeg_bin,
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-y",
-                    "-f",
-                    "rawvideo",
-                    "-pix_fmt",
-                    "rgb24",
-                    "-s:v",
-                    f"{width}x{height}",
-                    "-r",
-                    str(fps),
-                    "-i",
-                    "pipe:0",
-                    "-i",
-                    wav_path,
-                    "-c:v",
-                    codec,
-                ]
-
+                cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y"]
+                cmd += ["-f", "rawvideo", "-pix_fmt", "rgb24", "-s:v", f"{width}x{height}", "-r", str(fps)]
+                cmd += ["-i", "pipe:0", "-i", wav_path, "-c:v", codec]
                 if codec.endswith("_nvenc"):
-                    nvenc_options = [
-                        ("preset", envs.FASTVIDEO_NVENC_PRESET.get()),
-                        ("tune", envs.FASTVIDEO_NVENC_TUNE.get()),
-                        ("rc", envs.FASTVIDEO_NVENC_RC.get()),
-                        ("qp", envs.FASTVIDEO_NVENC_QP.get()),
-                        ("bf", envs.FASTVIDEO_NVENC_BF.get()),
-                    ]
-                    for option_name, option_value in nvenc_options:
+                    nvenc_options = {
+                        "preset": envs.FASTVIDEO_NVENC_PRESET.get(),
+                        "tune": envs.FASTVIDEO_NVENC_TUNE.get(),
+                        "rc": envs.FASTVIDEO_NVENC_RC.get(),
+                        "qp": envs.FASTVIDEO_NVENC_QP.get(),
+                        "bf": envs.FASTVIDEO_NVENC_BF.get(),
+                    }
+                    for option_name, option_value in nvenc_options.items():
                         if cls._ffmpeg_encoder_supports_option(ffmpeg_bin, codec, option_name):
                             cmd += [f"-{option_name}", option_value]
                 else:
                     cmd += ["-preset", envs.FASTVIDEO_X264_PRESET.get()]
-
-                cmd += [
-                    "-c:a",
-                    "aac",
-                    "-pix_fmt",
-                    envs.FASTVIDEO_OUTPUT_PIX_FMT.get(),
-                    # Audio and video decoders may produce different durations.
-                    # Preserve every video frame and pad/trim audio to match.
-                    # No -frames:v: ffmpeg 4.4 closes every stream once the video
-                    # reaches that count, which cuts the padded audio short.
-                    "-af",
-                    "apad",
-                    "-t",
-                    str(len(frames) / fps),
-                    "-movflags",
-                    "+faststart",
-                    output_path,
-                ]
+                # Audio and video decoders may produce different durations.
+                # Preserve every video frame and pad/trim audio to match.
+                # No -frames:v: ffmpeg 4.4 closes every stream once the video
+                # reaches that count, which cuts the padded audio short.
+                cmd += ["-c:a", "aac", "-pix_fmt", envs.FASTVIDEO_OUTPUT_PIX_FMT.get(), "-af", "apad"]
+                cmd += ["-t", str(len(frames) / fps), "-movflags", "+faststart", output_path]
 
                 proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
                 if proc.stdin is None:
@@ -1484,12 +1145,7 @@ class VideoGenerator:
             return False
 
     @classmethod
-    def _mux_audio(
-        cls,
-        video_path: str,
-        audio: torch.Tensor | np.ndarray,
-        sample_rate: int,
-    ) -> bool:
+    def _mux_audio(cls, video_path: str, audio: torch.Tensor | np.ndarray, sample_rate: int) -> bool:
         """Mux audio into video using PyAV."""
         try:
             import av
@@ -1506,11 +1162,8 @@ class VideoGenerator:
                 num_channels = cls._write_pcm_wav(wav_path, audio, sample_rate)
                 layout = "stereo" if num_channels == 2 else "mono"
 
-                # Open input video and audio
                 input_video = av.open(video_path)
                 input_audio = av.open(wav_path)
-
-                # Create output with both streams
                 output = av.open(out_path, mode="w")
 
                 # Add video stream (copy codec from input)
@@ -1529,18 +1182,13 @@ class VideoGenerator:
 
                 # Remux video (decode and re-encode to be safe)
                 for frame in input_video.decode(video=0):
-                    for packet in out_video_stream.encode(frame):
-                        output.mux(packet)
-                for packet in out_video_stream.encode():
-                    output.mux(packet)
+                    output.mux(out_video_stream.encode(frame))
+                output.mux(out_video_stream.encode())
 
-                # Encode audio
                 for frame in input_audio.decode(audio=0):
                     frame.pts = None  # Let encoder assign PTS
-                    for packet in out_audio_stream.encode(frame):
-                        output.mux(packet)
-                for packet in out_audio_stream.encode():
-                    output.mux(packet)
+                    output.mux(out_audio_stream.encode(frame))
+                output.mux(out_audio_stream.encode())
 
                 input_video.close()
                 input_audio.close()
@@ -1563,19 +1211,14 @@ class VideoGenerator:
         self.executor.clear_lora_adapter()
 
     def unmerge_lora_weights(self) -> None:
-        """
-        Use unmerged weights for inference to produce videos that align with 
-        validation videos generated during training.
-        """
+        """Use unmerged weights, to align with the validation videos generated during training."""
         self.executor.unmerge_lora_weights()
 
     def merge_lora_weights(self) -> None:
         self.executor.merge_lora_weights()
 
     def shutdown(self):
-        """
-        Shutdown the video generator.
-        """
+        """Shutdown the video generator."""
         self.executor.shutdown()
         del self.executor
 
@@ -1583,11 +1226,8 @@ class VideoGenerator:
 def _final_event_from_result(result: GenerationResult) -> VideoFinalEvent:
     """Build a :class:`VideoFinalEvent` from a terminal result.
 
-    Streaming consumers prefer ``frames`` for the MSE-backed path;
-    server-side consumers prefer encoded ``video_bytes``. We carry both
-    — whichever the pipeline actually produced — and attach the full
-    :class:`GenerationResult` so callers that want the complete object
-    don't have to keep a second reference.
+    Streaming consumers prefer ``frames``, server-side consumers the encoded ``video_bytes``. We carry whichever the
+    pipeline produced, plus the full :class:`GenerationResult`.
     """
     video_bytes: bytes | None = None
     if result.video_path and os.path.isfile(result.video_path):

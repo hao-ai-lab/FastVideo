@@ -20,18 +20,7 @@ from fastvideo.mlx_runtime.memory import cleanup_mlx
 
 
 def _parse_modes(raw: str) -> list[str]:
-    """
-    Parse and validate a comma-separated list of quantization modes.
-
-    Parameters:
-        raw (str): Comma-separated mode names.
-
-    Returns:
-        list[str]: Normalized, whitespace-trimmed mode names.
-
-    Raises:
-        ValueError: If any mode is unsupported.
-    """
+    """Split a comma-separated list of quantization modes; raises ValueError on an unsupported one."""
     modes = [mode.strip() for mode in raw.split(",") if mode.strip()]
     allowed = {"none", "int8", "int4", "mxfp8", "mxfp4", "nvfp4"}
     unknown = sorted(set(modes) - allowed)
@@ -41,51 +30,31 @@ def _parse_modes(raw: str) -> list[str]:
 
 
 def _latent_delta_metrics(candidate: np.ndarray, baseline: np.ndarray) -> dict[str, float]:
-    """
-    Compare candidate and baseline latent arrays using error and signal-quality metrics.
-
-    Parameters:
-        candidate (np.ndarray): Latent array to evaluate.
-        baseline (np.ndarray): Reference latent array for comparison.
-
-    Returns:
-        dict[str, float]: Mean squared error, mean absolute error, maximum absolute
-        error, and signal-to-noise ratio in decibels between the arrays.
-    """
+    """MSE, MAE, max absolute error and SNR (dB) of the candidate latents against the baseline."""
     diff = candidate.astype(np.float32) - baseline.astype(np.float32)
     mse = float(np.mean(np.square(diff)))
-    mae = float(np.mean(np.abs(diff)))
-    max_abs = float(np.max(np.abs(diff)))
     signal = float(np.mean(np.square(baseline.astype(np.float32))))
     return {
         "latent_mse_vs_fp16": mse,
-        "latent_mae_vs_fp16": mae,
-        "latent_max_abs_vs_fp16": max_abs,
+        "latent_mae_vs_fp16": float(np.mean(np.abs(diff))),
+        "latent_max_abs_vs_fp16": float(np.max(np.abs(diff))),
         "latent_snr_db_vs_fp16": float(10.0 * np.log10(signal / mse)) if mse > 0 else float("inf"),
     }
 
 
 def _torch_mps_memory() -> dict[str, int | None]:
-    """
-    Report PyTorch MPS memory statistics when PyTorch MPS is available.
-
-    Returns:
-        dict[str, int | None]: A mapping of MPS memory metric names to byte counts, or `None` values when PyTorch or MPS is unavailable.
-    """
+    """PyTorch MPS memory statistics in bytes; every value is None when PyTorch or MPS is unavailable."""
+    unavailable = dict.fromkeys((
+        "torch_mps_current_allocated_bytes",
+        "torch_mps_driver_allocated_bytes",
+        "torch_mps_recommended_max_bytes",
+    ))
     try:
         import torch
     except ImportError:
-        return {
-            "torch_mps_current_allocated_bytes": None,
-            "torch_mps_driver_allocated_bytes": None,
-            "torch_mps_recommended_max_bytes": None,
-        }
+        return unavailable
     if not torch.backends.mps.is_available():
-        return {
-            "torch_mps_current_allocated_bytes": None,
-            "torch_mps_driver_allocated_bytes": None,
-            "torch_mps_recommended_max_bytes": None,
-        }
+        return unavailable
     return {
         "torch_mps_current_allocated_bytes": int(torch.mps.current_allocated_memory()),
         "torch_mps_driver_allocated_bytes": int(torch.mps.driver_allocated_memory()),
@@ -94,17 +63,7 @@ def _torch_mps_memory() -> dict[str, int | None]:
 
 
 def _decode_with_metrics(*, args, latents: np.ndarray, output_path: Path) -> dict[str, float | int | None | str]:
-    """
-    Decode latents to a video and collect export timing and PyTorch MPS memory metrics.
-
-    Parameters:
-        args: Configuration values for decoding and video export.
-        latents (np.ndarray): Latent representation to decode.
-        output_path (Path): Destination path for the exported video.
-
-    Returns:
-        dict[str, float | int | None | str]: Video export duration and PyTorch MPS memory measurements.
-    """
+    """Decode latents to a video; returns the decode/export time and the MPS memory around it."""
     before = _torch_mps_memory()
     decode_start = time.perf_counter()
     decode_latents_to_video(
@@ -131,32 +90,8 @@ def _decode_with_metrics(*, args, latents: np.ndarray, output_path: Path) -> dic
     }
 
 
-def _run_one_mode(
-    *,
-    mode: str,
-    args,
-    config: dict,
-    checkpoint_path: Path,
-    config_path: Path,
-    prompt_embeds,
-    freqs_cis,
-):
-    """
-    Run denoising for one quantization mode and collect performance and memory metrics.
-
-    Parameters:
-        mode (str): Quantization mode to benchmark.
-        args: Benchmark configuration, including dtype, dimensions, seed, scheduler, and denoising settings.
-        config (dict): Model configuration containing the input channel count.
-        checkpoint_path (Path): Path to the transformer checkpoint.
-        config_path (Path): Path to the transformer configuration.
-        prompt_embeds: Encoded prompt embeddings shared across benchmark modes.
-        freqs_cis: Rotary positional embeddings used during denoising.
-
-    Returns:
-        dict: The mode name, generated latent array, and metrics for model loading,
-        denoising, step timing, and MLX memory usage.
-    """
+def _run_one_mode(*, mode: str, args, config: dict, checkpoint_path: Path, config_path: Path, prompt_embeds, freqs_cis):
+    """Denoise with one quantization mode; returns the mode, its latents, and load/denoise/memory metrics."""
     import mlx.core as mx
     import torch
 
@@ -166,7 +101,6 @@ def _run_one_mode(
     from fastvideo.mlx_runtime.sampling import MLXDMDSchedule, dmd_step
 
     mx_dtype = mx.float16 if args.mlx_dtype == "fp16" else mx.float32
-    quantization = None if mode == "none" else mode
     latent_frames = (args.num_frames - 1) // 4 + 1
     latent_height = args.height // 8
     latent_width = args.width // 8
@@ -174,12 +108,8 @@ def _run_one_mode(
     load_start = time.perf_counter()
     mx.clear_cache()
     mx.reset_peak_memory()
-    dit = mlx_dit_from_diffusers_safetensors(
-        checkpoint_path,
-        config_path,
-        dtype=args.mlx_dtype,
-        quantization=quantization,
-    )
+    dit = mlx_dit_from_diffusers_safetensors(checkpoint_path, config_path, dtype=args.mlx_dtype,
+                                             quantization=None if mode == "none" else mode)
     load_time = time.perf_counter() - load_start
     load_peak_memory = mx.get_peak_memory()
 
@@ -234,29 +164,27 @@ def _run_one_mode(
 
 
 def main() -> None:
-    """
-    Run the MLX FastWan quantization benchmark for the selected modes and write latency, memory, output, and latent-difference metrics to the output directory.
-    """
     parser = argparse.ArgumentParser(description="Benchmark MLX FastWan quantization modes.")
-    parser.add_argument("--model-root", type=Path, default=DEFAULT_MODEL_ROOT)
-    parser.add_argument("--prompt", default="A snow leopard walks across a windy mountain ridge.")
-    parser.add_argument("--height", type=int, default=192)
-    parser.add_argument("--width", type=int, default=320)
-    parser.add_argument("--num-frames", type=int, default=17)
-    parser.add_argument("--dmd-denoising-steps", default="1000,757,522")
-    parser.add_argument("--flow-shift", type=float, default=8.0)
-    parser.add_argument("--max-sequence-length", type=int, default=256)
-    parser.add_argument("--seed", type=int, default=1024)
-    parser.add_argument("--fps", type=int, default=16)
-    parser.add_argument("--torch-device", default="auto")
-    parser.add_argument("--torch-dtype", choices=("fp16", "fp32"), default="fp16")
-    parser.add_argument("--mlx-dtype", choices=("fp16", "fp32"), default="fp16")
-    parser.add_argument("--modes", default="none,int8,int4,mxfp8,mxfp4,nvfp4")
-    parser.add_argument("--output-dir", type=Path, default=Path("video_samples/mlx_quant_benchmark"))
-    parser.add_argument("--decode-backend", choices=("none", "wan-vae", "taehv"), default="taehv")
-    parser.add_argument("--taehv-source-path", type=Path, default=None)
-    parser.add_argument("--taehv-checkpoint-path", type=Path, default=None)
-    parser.add_argument("--taehv-parallel", action="store_true")
+    add = parser.add_argument
+    add("--model-root", type=Path, default=DEFAULT_MODEL_ROOT)
+    add("--prompt", default="A snow leopard walks across a windy mountain ridge.")
+    add("--height", type=int, default=192)
+    add("--width", type=int, default=320)
+    add("--num-frames", type=int, default=17)
+    add("--dmd-denoising-steps", default="1000,757,522")
+    add("--flow-shift", type=float, default=8.0)
+    add("--max-sequence-length", type=int, default=256)
+    add("--seed", type=int, default=1024)
+    add("--fps", type=int, default=16)
+    add("--torch-device", default="auto")
+    add("--torch-dtype", choices=("fp16", "fp32"), default="fp16")
+    add("--mlx-dtype", choices=("fp16", "fp32"), default="fp16")
+    add("--modes", default="none,int8,int4,mxfp8,mxfp4,nvfp4")
+    add("--output-dir", type=Path, default=Path("video_samples/mlx_quant_benchmark"))
+    add("--decode-backend", choices=("none", "wan-vae", "taehv"), default="taehv")
+    add("--taehv-source-path", type=Path, default=None)
+    add("--taehv-checkpoint-path", type=Path, default=None)
+    add("--taehv-parallel", action="store_true")
     args = parser.parse_args()
 
     import mlx.core as mx
@@ -269,9 +197,6 @@ def main() -> None:
     config_path = args.model_root / "transformer/config.json"
     checkpoint_path = args.model_root / "transformer/diffusion_pytorch_model.safetensors"
     config = json.loads(config_path.read_text())
-    latent_frames = (args.num_frames - 1) // 4 + 1
-    latent_height = args.height // 8
-    latent_width = args.width // 8
 
     prompt_start = time.perf_counter()
     prompt_embeds = encode_prompt(
@@ -282,12 +207,8 @@ def main() -> None:
         dtype_arg=args.torch_dtype,
     )
     prompt_time = time.perf_counter() - prompt_start
-    freqs_cis = make_rotary_embeddings(
-        config,
-        latent_frames=latent_frames,
-        latent_height=latent_height,
-        latent_width=latent_width,
-    )
+    freqs_cis = make_rotary_embeddings(config, latent_frames=(args.num_frames - 1) // 4 + 1,
+                                       latent_height=args.height // 8, latent_width=args.width // 8)
 
     from fastvideo.mlx_runtime.fastwan import UnsupportedMLXQuantizationError
 
@@ -297,15 +218,8 @@ def main() -> None:
         print(f"=== MLX quant mode: {mode} ===")
         mode_start = time.perf_counter()
         try:
-            result = _run_one_mode(
-                mode=mode,
-                args=args,
-                config=config,
-                checkpoint_path=checkpoint_path,
-                config_path=config_path,
-                prompt_embeds=prompt_embeds,
-                freqs_cis=freqs_cis,
-            )
+            result = _run_one_mode(mode=mode, args=args, config=config, checkpoint_path=checkpoint_path,
+                                   config_path=config_path, prompt_embeds=prompt_embeds, freqs_cis=freqs_cis)
         except UnsupportedMLXQuantizationError as exc:
             print(f"skipping mode (unsupported by this MLX build): {exc}")
             rows.append({"mode": mode, "status": "unsupported_by_mlx", "error": str(exc)})

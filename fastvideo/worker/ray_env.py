@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Read the env vars that must not be copied from the driver to the Ray workers.
 import json
 import os
 
@@ -10,16 +9,17 @@ from fastvideo.logger import init_logger
 logger = init_logger(__name__)
 
 
-def _read_excluded_env_file(path: str) -> set[str]:
-    if not os.path.exists(path):
+def _load_non_carry_over_env_vars(non_carry_over_file: str) -> set[str]:
+    """Read the env vars that must not be copied from the driver to the Ray workers."""
+    if not os.path.exists(non_carry_over_file):
         return set()
     try:
-        with open(path) as handle:
+        with open(non_carry_over_file) as handle:
             return set(json.load(handle))
     except json.JSONDecodeError:
         logger.warning(
             "Failed to parse %s. Using an empty set for non-carry-over env vars.",
-            path,
+            non_carry_over_file,
         )
         return set()
 
@@ -29,9 +29,13 @@ def get_env_vars_to_copy(
     additional_vars: set[str] | None = None,
     destination: str | None = None,
 ) -> set[str]:
+    """Return the names of the environment variables to copy to downstream Ray actors.
+
+    A variable in both ``exclude_vars`` and ``additional_vars`` is excluded.
+    """
     config_file = os.path.join(envs.FASTVIDEO_CONFIG_ROOT.get(), "ray_non_carry_over_env_vars.json")
-    non_carry_over = _read_excluded_env_file(config_file)
-    blocked = non_carry_over | (exclude_vars or set())
+    non_carry_over = _load_non_carry_over_env_vars(config_file)
+    blocked = non_carry_over.union(exclude_vars or ())
 
     candidates: set[str] = set(additional_vars or ())
     for env_field in envs.environment_variables.values():

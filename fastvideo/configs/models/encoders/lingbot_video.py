@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Qwen3-VL text-only encoder configuration used by LingBot-Video."""
+
 from dataclasses import dataclass, field
 
 from fastvideo.configs.models.encoders.base import TextEncoderArchConfig
@@ -7,6 +9,8 @@ from fastvideo.configs.models.encoders.qwen3 import Qwen3TextArchConfig, Qwen3Te
 
 @dataclass
 class LingBotVideoQwen3VLTextArchConfig(Qwen3TextArchConfig):
+    """Exact Qwen3-VL language-model architecture released with LingBot-Video."""
+
     architectures: list[str] = field(default_factory=lambda: ["LingBotVideoQwen3VLTextModel"])
     vocab_size: int = 151936
     hidden_size: int = 2560
@@ -28,6 +32,7 @@ class LingBotVideoQwen3VLTextArchConfig(Qwen3TextArchConfig):
     require_processor: bool = True
 
     def __post_init__(self) -> None:
+        """Match the official processor call used by LingBotVideoPipeline."""
         self.tokenizer_kwargs = {
             "truncation": True,
             "max_length": self.text_len,
@@ -38,6 +43,8 @@ class LingBotVideoQwen3VLTextArchConfig(Qwen3TextArchConfig):
 
 @dataclass
 class LingBotVideoQwen3VLTextConfig(Qwen3TextConfig):
+    """FastVideo loader config for the LingBot-Video text-only Qwen3-VL path."""
+
     arch_config: TextEncoderArchConfig = field(default_factory=LingBotVideoQwen3VLTextArchConfig)
     prefix: str = "language_model"
     is_chat_model: bool = False

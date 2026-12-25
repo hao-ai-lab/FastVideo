@@ -7,21 +7,16 @@
 """General (non-causal) fast H3 VAE decoder: the released H3 VAE ViT decoder pruned to 24 layers, decoding whole
 native 5-latent blocks with window attention and no tiling / temporal-overlap recomputation.
 
-* time: native 5-latent H3 blocks (17 video frames). Attention is bidirectional inside a temporal window of 5
-  latent frames. Odd layers shift the temporal windows by 2 latent frames (Video-Swin style), so neighbouring
-  blocks exchange information inside the network; nothing is recomputed and nothing is cross-faded.
+* time: attention is bidirectional inside a window of 5 latent frames; odd layers shift it by 2 (Video-Swin style).
 * space: 16x16-token windows (256 px, the released tile size); odd layers shift them by half a window.
-* global tokens: every native 5-latent block owns 5 global tokens (4 register + 1 class, from the released decoder).
-  They attend to every token of their block; every window attends to the global tokens of the blocks it overlaps.
-* rotary positions: spatial ids are window-local (as in the released tile decode); time ids are window-local too,
-  so nothing depends on the absolute position in the video and any length decodes the same way.
-* output: per token a 3 x 4 x 16 x 16 pixel patch; the first latent of every block keeps 1 of its 4 frames,
-  exactly as the released decoder, so 5 latent frames give 17 video frames.
+* global tokens: every native block owns 5 (4 register + 1 class). They attend to every token of their block; every
+  window attends to the global tokens of the blocks it overlaps.
+* rotary positions: time and space ids are window-local, so any video length decodes the same way.
+* output: per token a 3 x 4 x 16 x 16 pixel patch; the first latent of every block keeps 1 of its 4 frames, exactly as
+  the released decoder, so 5 latent frames give 17 video frames.
 
-Input z: normalized latents (B, T, 24, H, W), t = 0 is the start of a native block. Output: decode_base-space
-pixels (B, 3, F, 16H, 16W) in the ImageNet-normalized space of the released VAE.
-
-Built from the config (no released-VAE object needed); the delivered weights overwrite every parameter.
+Input z: normalized latents (B, T, 24, H, W), t = 0 is the start of a native block. Output: pixels (B, 3, F, 16H, 16W)
+in the ImageNet-normalized space of the released VAE.
 """
 from __future__ import annotations
 
@@ -34,24 +29,19 @@ from torch.nn import functional as F
 import fastvideo.envs as envs
 
 
-# ---- the released H3 VAE ViT decoder modules the fast decoder is made of (same parameter names, so the delivered
-# weights load strictly); dim 2048 = 32 heads x 64, SwiGLU FFN x4, RMSNorm eps 1e-5, 3-axis RoPE on 48 of 64 channels.
-def _apply_qk_norm(norm, x):
-    """qk RMSNorm without affine, computed in fp32 and cast back (the released recipe)."""
+# The released H3 VAE ViT decoder modules keep their parameter names, so the delivered weights load strictly.
+def _apply_norm(norm, x):
+    """RMSNorm computed in fp32 and cast back (the released recipe)."""
     return norm(x.float()).to(x.dtype)
 
 
 def _attention_no_mask(q, k, v, ninvalid):
     """Flash attention without a mask, corrected for zero-padded (invalid) keys.
 
-    ``q``/``k``/``v`` are the flash layout ``(B*, heads, L, dh)`` and ``ninvalid`` is the
-    per-batch count of all-zero keys (``k == 0``), which the padding inserted.  Such a key
-    has score exactly 0 for every query, so it contributes ``exp(0) = 1`` to the softmax
-    denominator and 0 to the numerator.  The maskless output over the padded keys is
-    ``N / (D + P)`` with ``D`` the denominator over the real keys and ``P = ninvalid``, while
-    flash's log-sum-exp is ``log(D + P)``; the true output ``N / D`` is therefore
-    ``out * exp(lse) / (exp(lse) - P)``.  This lets the (key-only) padding mask be dropped,
-    which is what lets SDPA select the flash kernel instead of the sm_80 memory-efficient one.
+    ``q``/``k``/``v`` are ``(B*, heads, L, dh)`` and ``ninvalid`` is the per-batch count ``P`` of all-zero keys. Each
+    scores exactly 0, adding ``exp(0) = 1`` to the softmax denominator ``D`` and 0 to the numerator, and flash's
+    log-sum-exp is ``log(D + P)``, so the true output is ``out * exp(lse) / (exp(lse) - P)``. Without a mask SDPA can
+    select the flash kernel instead of the sm_80 memory-efficient one.
     """
     out, lse, *_ = torch.ops.aten._scaled_dot_product_flash_attention(q, k, v, 0.0, False, False)
     e = torch.exp(lse.float())
@@ -156,13 +146,10 @@ class NonCausalViTDecoder(nn.Module):
 
     def _rope(self, T, H, W, s, st, device):
         """cos/sin for tokens in (T, H, W) order with window-local time and space ids for shifts (st, s)."""
-        lt = ((torch.arange(T, device=device) + st) % self.block).float()
-        ly = ((torch.arange(H, device=device) + s) % self.window).float()
-        lx = ((torch.arange(W, device=device) + s) % self.window).float()
-        t = (lt + 0.5) / self.time_norm * 2 - 1
-        hy = (ly + 0.5) / self.window * 2 - 1
-        wx = (lx + 0.5) / self.window * 2 - 1
-        grid = torch.stack(torch.meshgrid(t, hy, wx, indexing="ij"), -1).reshape(1, -1, 3)
+        local = [((torch.arange(size, device=device) + shift) % window).float()
+                 for size, shift, window in ((T, st, self.block), (H, s, self.window), (W, s, self.window))]
+        ids = [(axis + 0.5) / norm * 2 - 1 for axis, norm in zip(local, (self.time_norm, self.window, self.window))]
+        grid = torch.stack(torch.meshgrid(*ids, indexing="ij"), -1).reshape(1, -1, 3)
         return self.pos_embed(grid.float())
 
     def _partition(self, x, s, st):
@@ -179,8 +166,7 @@ class NonCausalViTDecoder(nn.Module):
         valid = torch.zeros(Tp, Hp, Wp, dtype=torch.bool, device=x.device)
         valid[st:st + T, s:s + H, s:s + W] = True
         nt, nh, nw = Tp // tb, Hp // ws, Wp // ws
-        r = len(rest)
-        xw = xp.view(B, nt, tb, nh, ws, nw, ws, *rest).permute(0, 1, 3, 5, 2, 4, 6, *range(7, 7 + r))
+        xw = xp.view(B, nt, tb, nh, ws, nw, ws, *rest).permute(0, 1, 3, 5, 2, 4, 6, *range(7, 7 + len(rest)))
         xw = xw.reshape(B * nt * nh * nw, tb * ws * ws, *rest)
         vw = valid.view(nt, tb, nh, ws, nw, ws).permute(0, 2, 4, 1, 3, 5).reshape(nt * nh * nw, tb * ws * ws)
         return xw, vw, (B, T, H, W, Tp, Hp, Wp, nt, nh, nw)
@@ -189,31 +175,24 @@ class NonCausalViTDecoder(nn.Module):
         B, T, H, W, Tp, Hp, Wp, nt, nh, nw = info
         ws, tb = self.window, self.block
         rest = xw.shape[2:]
-        r = len(rest)
-        x = xw.view(B, nt, nh, nw, tb, ws, ws, *rest).permute(0, 1, 4, 2, 5, 3, 6, *range(7, 7 + r))
+        x = xw.view(B, nt, nh, nw, tb, ws, ws, *rest).permute(0, 1, 4, 2, 5, 3, 6, *range(7, 7 + len(rest)))
         x = x.reshape(B, Tp, Hp, Wp, *rest)
         return x[:, st:st + T, s:s + H, s:s + W]
 
     def _layer(self, li, blk, x, g):
         """One transformer layer on the tokens x (B,T,H,W,D) and the per-block global tokens g (B,nb,S,D)."""
         B, T, H, W, nb, S = self._geom
-        dev = x.device
-        tb = self.block
+        dev, tb, hd = x.device, self.block, (self.heads, self.dh)
         s, st = self._shifts(li)
-        h = blk.norm1(x.float()).to(x.dtype)
-        hg = blk.norm1(g.float()).to(g.dtype)
+        h, hg = _apply_norm(blk.norm1, x), _apply_norm(blk.norm1, g)
         q, k, v = blk.attn.to_qkv(h).view(B, T, H, W, self.heads, 3 * self.dh).chunk(3, -1)
         qg, kg, vg = blk.attn.to_qkv(hg).view(B, nb, S, self.heads, 3 * self.dh).chunk(3, -1)
-        if blk.attn.norm_q is not None:
-            q, qg = _apply_qk_norm(blk.attn.norm_q, q), _apply_qk_norm(blk.attn.norm_q, qg)
-            k, kg = _apply_qk_norm(blk.attn.norm_k, k), _apply_qk_norm(blk.attn.norm_k, kg)
-        cos, sin = self._rope(T, H, W, s, st, dev)
-        q = _apply_rotary_pos_emb_impl(q.reshape(B, T * H * W, self.heads, self.dh), (cos, sin)).view(B, T, H, W, self.heads, self.dh)
-        k = _apply_rotary_pos_emb_impl(k.reshape(B, T * H * W, self.heads, self.dh), (cos, sin)).view(B, T, H, W, self.heads, self.dh)
+        q, qg = _apply_norm(blk.attn.norm_q, q), _apply_norm(blk.attn.norm_q, qg)
+        k, kg = _apply_norm(blk.attn.norm_k, k), _apply_norm(blk.attn.norm_k, kg)
+        rope = self._rope(T, H, W, s, st, dev)
+        q, k = (_apply_rotary_pos_emb_impl(t.reshape(B, T * H * W, *hd), rope).view(B, T, H, W, *hd) for t in (q, k))
         # ---- window attention: tokens of a window + global tokens of the native blocks the window overlaps
-        qw, vmask, info = self._partition(q, s, st)
-        kw, _, _ = self._partition(k, s, st)
-        vw, _, _ = self._partition(v, s, st)
+        (qw, vmask, info), (kw, _, _), (vw, _, _) = (self._partition(t, s, st) for t in (q, k, v))
         nt, nh, nw = info[7:]
         nW = nt * nh * nw
         # native blocks overlapped by temporal window j: latent range [j*tb - st, (j+1)*tb - st)
@@ -222,10 +201,8 @@ class NonCausalViTDecoder(nn.Module):
         b0, b1 = tw_lo // tb, tw_hi // tb                         # at most 2 blocks per window
         gk_idx = torch.stack([b0, b1], 1)                          # nt, 2
         gk_valid = torch.stack([torch.ones_like(b0, dtype=torch.bool), b1 != b0], 1)   # nt, 2
-        kgw = kg[:, gk_idx].reshape(B, nt, 2 * S, self.heads, self.dh)
-        vgw = vg[:, gk_idx].reshape(B, nt, 2 * S, self.heads, self.dh)
-        kgw = kgw[:, :, None, None].expand(B, nt, nh, nw, 2 * S, self.heads, self.dh).reshape(B * nW, 2 * S, self.heads, self.dh)
-        vgw = vgw[:, :, None, None].expand(B, nt, nh, nw, 2 * S, self.heads, self.dh).reshape(B * nW, 2 * S, self.heads, self.dh)
+        gw = [t[:, gk_idx].reshape(B, nt, 2 * S, *hd) for t in (kg, vg)]
+        gw = [t[:, :, None, None].expand(B, nt, nh, nw, 2 * S, *hd).reshape(B * nW, 2 * S, *hd) for t in gw]
         gmask = gk_valid[:, :, None].expand(nt, 2, S).reshape(nt, 2 * S)
         gmask = gmask[:, None, None].expand(nt, nh, nw, 2 * S).reshape(nW, 2 * S)
         if self.attn_no_mask:
@@ -233,48 +210,48 @@ class NonCausalViTDecoder(nn.Module):
             # ``_attention_no_mask``; the invalid global slots must be exact zeros (score 0), not the
             # duplicated block the index gather produced.
             gmask_full = gmask.repeat(B, 1)
-            kgw = kgw * gmask_full[:, :, None, None]
-            vgw = vgw * gmask_full[:, :, None, None]
-            Kc = torch.cat([kw, kgw], 1).transpose(1, 2).contiguous()
-            Vc = torch.cat([vw, vgw], 1).transpose(1, 2).contiguous()
+            gw = [t * gmask_full[:, :, None, None] for t in gw]
+            Kc, Vc = (torch.cat(pair, 1).transpose(1, 2).contiguous() for pair in zip((kw, vw), gw))
             ninvalid = ((~vmask).sum(1) + (~gmask).sum(1)).repeat(B).to(torch.float32)
             ow = _attention_no_mask(qw.transpose(1, 2).contiguous(), Kc, Vc, ninvalid).transpose(1, 2)
         else:
-            Kc = torch.cat([kw, kgw], 1).transpose(1, 2)
-            Vc = torch.cat([vw, vgw], 1).transpose(1, 2)
+            Kc, Vc = (torch.cat(pair, 1).transpose(1, 2) for pair in zip((kw, vw), gw))
             kmask = torch.cat([vmask, gmask], 1).repeat(B, 1)[:, None, None, :]
             ow = F.scaled_dot_product_attention(qw.transpose(1, 2), Kc, Vc, attn_mask=kmask).transpose(1, 2)
         o = self._unpartition(ow, info, s, st).reshape(B, T, H, W, self.heads * self.dh)
+
         # ---- global tokens: attend to every token of their own native block + the block's global tokens
         Tp = nb * tb
-        kb = k.new_zeros(B, Tp, H, W, self.heads, self.dh); kb[:, :T] = k
-        vb = v.new_zeros(B, Tp, H, W, self.heads, self.dh); vb[:, :T] = v
-        kb = kb.view(B, nb, tb * H * W, self.heads, self.dh)
-        vb = vb.view(B, nb, tb * H * W, self.heads, self.dh)
+
+        def pad_blocks(t):
+            padded = t.new_zeros(B, Tp, H, W, *hd)
+            padded[:, :T] = t
+            return padded
+
+        blocks = [t.view(B, nb, tb * H * W, *hd) for t in [pad_blocks(k), pad_blocks(v)]]
         tvalid = torch.arange(Tp, device=dev) < T
         bmask = tvalid.view(nb, tb, 1).expand(nb, tb, H * W).reshape(nb, tb * H * W)
-        Kg = torch.cat([kb, kg], 2).reshape(B * nb, tb * H * W + S, self.heads, self.dh).transpose(1, 2)
-        Vg = torch.cat([vb, vg], 2).reshape(B * nb, tb * H * W + S, self.heads, self.dh).transpose(1, 2)
-        qgh = qg.reshape(B * nb, S, self.heads, self.dh).transpose(1, 2)
+        Kg, Vg = (torch.cat(pair, 2).reshape(B * nb, tb * H * W + S, *hd).transpose(1, 2)
+                  for pair in zip(blocks, (kg, vg)))
+        qgh = qg.reshape(B * nb, S, *hd).transpose(1, 2)
         if self.attn_no_mask:
-            # the invalid block tokens are already exact zeros (kb/vb padding), so the same correction applies
+            # the invalid block tokens are already exact zeros (padding), so the same correction applies
             ninvalid_g = (~bmask).sum(1).repeat(B).to(torch.float32)
-            og = _attention_no_mask(qgh.contiguous(), Kg.contiguous(), Vg.contiguous(),
-                                    ninvalid_g).transpose(1, 2).reshape(B, nb, S, -1)
+            og = _attention_no_mask(qgh.contiguous(), Kg.contiguous(), Vg.contiguous(), ninvalid_g)
         else:
             gm = torch.cat([bmask, torch.ones(nb, S, dtype=torch.bool, device=dev)], 1).repeat(B, 1)[:, None, None, :]
-            og = F.scaled_dot_product_attention(qgh, Kg, Vg, attn_mask=gm).transpose(1, 2).reshape(B, nb, S, -1)
+            og = F.scaled_dot_product_attention(qgh, Kg, Vg, attn_mask=gm)
+        og = og.transpose(1, 2).reshape(B, nb, S, -1)
         x = x + blk.attn.to_out(o) * blk.scale1
         g = g + blk.attn.to_out(og) * blk.scale1
-        x = x + blk.ff(blk.norm2(x.float()).to(x.dtype)) * blk.scale2
-        g = g + blk.ff(blk.norm2(g.float()).to(g.dtype)) * blk.scale2
+        x = x + blk.ff(_apply_norm(blk.norm2, x)) * blk.scale2
+        g = g + blk.ff(_apply_norm(blk.norm2, g)) * blk.scale2
         return x, g
 
     # ------------------------------------------------------------------ forward
     def forward(self, z):
         B, T, _, H, W = z.shape
-        dev = z.device
-        tb, ws = self.block, self.window
+        tb = self.block
         nb = (T + tb - 1) // tb                                     # native blocks
         compute_dtype = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else z.dtype
         raw = z.float() * self.latents_std.view(1, 1, -1, 1, 1) + self.latents_mean.view(1, 1, -1, 1, 1)
@@ -294,7 +271,7 @@ class NonCausalViTDecoder(nn.Module):
             out = self.proj_out(x.float())                                  # B,T,H,W,3*4*16*16
         out = out.view(B, T, H, W, OUT_CH, PATCH_T, PATCH, PATCH).permute(0, 4, 1, 5, 2, 6, 3, 7)
         out = out.reshape(B, OUT_CH, T * PATCH_T, H * PATCH, W * PATCH)
-        keep = torch.ones(T * PATCH_T, dtype=torch.bool, device=dev)
+        keep = torch.ones(T * PATCH_T, dtype=torch.bool, device=z.device)
         for t in range(0, T, tb):
             keep[t * PATCH_T: t * PATCH_T + self.frames_to_trim] = False
         return out[:, :, keep]

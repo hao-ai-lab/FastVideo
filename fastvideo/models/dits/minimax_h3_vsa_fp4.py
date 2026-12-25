@@ -1,33 +1,52 @@
 # SPDX-License-Identifier: Apache-2.0
 """Inference fast path: VSA-H3 attention on the block-sparse FP4 kernel.
 
-Opt-in with ``h3_vsa_fp4.enabled`` or ``FASTVIDEO_H3_VSA_FP4=1`` (no-grad,
-eager inference, ``fastvideo-kernel`` built with ``attn_qat_infer``). The selection is
-VSA-H3's own: tile pooling, top-k block mask and the gated compression branch
-are unchanged; only the block-sparse attention itself runs on SageAttention3's
-FP4 kernel (BF16 Triton otherwise), with 64-token tiles carried by quadrant
-masks on the kernel's 128x128 blocks.
+Opt-in with ``h3_vsa_fp4.enabled`` or ``FASTVIDEO_H3_VSA_FP4=1`` (no-grad, eager inference, ``fastvideo-kernel``
+built with ``attn_qat_infer``). Tile pooling, the top-k block mask and the gated compression branch are VSA-H3's own;
+only the block-sparse attention runs on SageAttention3's FP4 kernel, with 64-token tiles carried by quadrant masks on
+its 128x128 blocks.
 
-The attention input is gathered into tile order once per block (one
-``hidden_size``-wide pass; pad rows stay zero, so q/k/v pad rows are exactly
-zero through the bias-free projections, RMSNorm and RoPE). That replaces the
-generic path's concat, four tile scatters and three transposes, and lets q, k
-and v share one activation quantization. The output returns to packed order
-with one gather before ``to_out``.
+The attention input is gathered into tile order once per block. Pad rows stay zero, so q/k/v pad rows are exactly zero
+through the bias-free projections, RMSNorm and RoPE, and q, k and v share one activation quantization.
 """
 
 from __future__ import annotations
 
+import contextlib
 import math
 from collections.abc import Callable
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 
 import fastvideo.envs as envs
 
 from fastvideo.attention.backends.video_sparse_attn_h3 import (MiniMaxH3VSAMetadata, _build_block_mask, _pool_tiles)
 from fastvideo.models.dits.minimax_h3_fusions.prefix_attention import has_dense_fp4_prefix_api
+
+
+def _has_quant_api(api: Any, *quantizers: str) -> bool:
+    """Whether the installed kernel exposes the prequantized entry point and these ``scale_and_quant_fp4*`` ops."""
+    return all(hasattr(api, name) for name in ("blockscaled_fp4_attn_sparse", "_zero_delta_s", "scale_and_quant_fp4",
+                                               *quantizers))
+
+
+def _eager_sm100(device: torch.device) -> bool:
+    """No-grad, uncompiled execution on Blackwell (sm_100) or newer; ``device`` must be CUDA."""
+    return (not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+            and torch.cuda.get_device_capability(device)[0] >= 10)
+
+
+def _unit_nvfp4_method(linear: Any) -> Any | None:
+    """The linear's NVFP4 method when it takes a prequantized input at unit activation scale."""
+    from fastvideo.layers.quantization.nvfp4_config import NVFP4QuantizeMethod
+
+    method = getattr(linear, "quant_method", None)
+    if (type(method) is NVFP4QuantizeMethod and method.wants_prequantized_input()
+            and method.uses_unit_activation_scale(linear)):
+        return method
+    return None
 
 
 def _tile_mask_to_fp4_blocks(api: Any, mask: torch.Tensor, tile: int, valid: torch.Tensor):
@@ -41,16 +60,9 @@ def _tile_mask_to_fp4_blocks(api: Any, mask: torch.Tensor, tile: int, valid: tor
 
 
 def _fp4_kernel_kwargs(two_level_p: bool | None = None) -> dict[str, object]:
-    """Quantization options for the FP4 video kernel.
-
-    The native route defaults to single-level P; the QAD student trained with
-    two-level P, selected here by an inference-only switch.
-    """
-    kwargs: dict[str, object] = {}
+    """The native route defaults to single-level P; the QAD student trained with two-level P."""
     enabled = envs.FASTVIDEO_H3_VSA_FP4_TWO_LEVEL_P.get() if two_level_p is None else two_level_p
-    if enabled:
-        kwargs["single_level_p_quant"] = False
-    return kwargs
+    return {"single_level_p_quant": False} if enabled else {}
 
 
 def _sparse_fp4_attention(api: Any, *args: Any, two_level_p: bool | None = None,
@@ -70,10 +82,7 @@ def _sparse_fp4_attention(api: Any, *args: Any, two_level_p: bool | None = None,
     key = args[1]
     if (smooth and prepared_key is None and key.is_cuda and key.dtype == torch.bfloat16
             and key.shape[-1] == 128 and key.shape[1] % 128 == 0 and key.stride(-1) == 1
-            and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
-            and torch.cuda.get_device_capability(key.device)[0] >= 10
-            and all(hasattr(api, name) for name in ("blockscaled_fp4_attn_sparse", "_zero_delta_s",
-                                                    "scale_and_quant_fp4", "scale_and_quant_fp4_transpose"))):
+            and _eager_sm100(key.device) and _has_quant_api(api, "scale_and_quant_fp4_transpose")):
         from fastvideo.models.dits.minimax_h3_fusions.key_quant import quantize_smoothed_keys_only
 
         prepared_key = quantize_smoothed_keys_only(key, key.mean(dim=1, keepdim=True))
@@ -98,6 +107,7 @@ def _sparse_fp4_attention(api: Any, *args: Any, two_level_p: bool | None = None,
             raise
         return api.sageattn_blackwell_sparse_bshd(*args, **_fp4_kernel_kwargs(two_level_p))
 
+
 _BLOCK = 128
 
 
@@ -107,11 +117,7 @@ def _resolve_prefix_mode(mode: str, steps: int, step: int) -> str:
 
 
 class _StageTimer:
-    """Opt-in (``FASTVIDEO_H3_SP_PROFILE=1``) CUDA-event spans summed per stage over one DiT forward.
-
-    Events are only recorded during the forward; ``flush`` synchronizes once
-    and returns milliseconds per stage, so enabling it costs one sync per step.
-    """
+    """Opt-in (``FASTVIDEO_H3_SP_PROFILE=1``) CUDA-event spans, summed in ms per stage by ``flush`` (one sync)."""
 
     def __init__(self) -> None:
         self.enabled = envs.FASTVIDEO_H3_SP_PROFILE.get()
@@ -119,7 +125,6 @@ class _StageTimer:
         self._spans: list[tuple[str, torch.cuda.Event, torch.cuda.Event]] = []
 
     def span(self, name: str):
-        import contextlib
         if self.enabled:
             return self._record(name)
         if self.nvtx:
@@ -127,18 +132,13 @@ class _StageTimer:
             return nvtx_range(f"h3.{name}")
         return contextlib.nullcontext()
 
+    @contextlib.contextmanager
     def _record(self, name: str):
-        import contextlib
-
-        @contextlib.contextmanager
-        def ctx():
-            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-            start.record()
-            yield
-            end.record()
-            self._spans.append((name, start, end))
-
-        return ctx()
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        start.record()
+        yield
+        end.record()
+        self._spans.append((name, start, end))
 
     def flush(self) -> dict[str, float]:
         torch.cuda.synchronize()
@@ -172,11 +172,7 @@ def _api() -> Any:
 
 
 class _KeyIndexCache:
-    """The prefix split's valid-key positions, computed once per step layout.
-
-    ``kv_valid`` comes from the tile sizes alone, so every block of the forward
-    gets the same index; only the first block pays the host sync.
-    """
+    """The prefix split's valid-key positions, one per step layout; only the first block pays the host sync."""
     tile: int
     n_tiles: int
     _valid_key_index: torch.Tensor | None = None
@@ -237,9 +233,7 @@ class _TileLayout(_KeyIndexCache):
     def gather_in(self, x: torch.Tensor) -> torch.Tensor:
         """Packed ``[B, L, C]`` -> tile-ordered ``[B, rows, C]``; pad rows stay zero.
 
-        The buffer is reused across blocks: pad rows are never written and
-        every valid row is overwritten, and each block consumes it (q/k/v
-        projections) before the next block refills it.
+        The buffer is reused: each block consumes it (q/k/v projections) before the next block refills it.
         """
         shape = (x.shape[0], self.rows, x.shape[-1])
         if self._buf is None or self._buf.shape != shape or self._buf.dtype != x.dtype:
@@ -259,14 +253,11 @@ def _prequantized_input_key(method: Any, linear: Any) -> tuple[Any, ...] | None:
     """Key for linears that can share one pre-quantized input: MXFP8, unit-scale NVFP4, or FP8 by granularity."""
     from fastvideo.layers.quantization.fp8_config import FP8QuantizeMethod
     from fastvideo.layers.quantization.mxfp8_config import MXFP8QuantizeMethod
-    from fastvideo.layers.quantization.nvfp4_config import NVFP4QuantizeMethod
 
     if type(method) is MXFP8QuantizeMethod:
         return ("mxfp8", )
-    if type(method) is NVFP4QuantizeMethod:
-        if method.wants_prequantized_input() and method.uses_unit_activation_scale(linear):
-            return ("nvfp4", )
-        return None
+    if _unit_nvfp4_method(linear) is not None:
+        return ("nvfp4", )
     if type(method) is FP8QuantizeMethod:
         return ("fp8", method.granularity)
     return None
@@ -274,19 +265,15 @@ def _prequantized_input_key(method: Any, linear: Any) -> tuple[Any, ...] | None:
 
 def _lora_delta_pending(linear: Any) -> bool:
     """Whether a LoRA wrapper's forward would add a runtime delta that a direct base-layer call skips."""
-    if getattr(linear, "base_layer", None) is None:
-        return False
-    return (not getattr(linear, "merged", False) and not getattr(linear, "disable_lora", False)
-            and getattr(linear, "lora_A", None) is not None)
+    return (getattr(linear, "base_layer", None) is not None and not getattr(linear, "merged", False)
+            and not getattr(linear, "disable_lora", False) and getattr(linear, "lora_A", None) is not None)
 
 
 def _shared_input_projections(linears: tuple[Any, ...], x: torch.Tensor) -> list[torch.Tensor]:
     """Share compatible MXFP8 / FP8 preparation or unit-scale NVFP4 activation quantization.
 
-    H3 wraps its projections in ``BaseLayerWithLoRA``, which hides ``quant_method``; resolve
-    through ``base_layer`` so the merge-mode refine can share the QKV activation quantize, and
-    keep the wrapper path whenever a runtime LoRA delta is pending. Calibrated or dynamic NVFP4
-    activation scales retain independent preparation.
+    ``BaseLayerWithLoRA`` hides ``quant_method``; resolve through ``base_layer`` so merged LoRA layers still share,
+    and keep the wrapper path whenever a runtime LoRA delta is pending.
     """
     bases = [getattr(linear, "base_layer", linear) for linear in linears]
     methods = [getattr(base, "quant_method", None) for base in bases]
@@ -310,16 +297,12 @@ def _shared_input_projections(linears: tuple[Any, ...], x: torch.Tensor) -> list
 
 def _shared_qkv_gate_scale(attn: Any, x: torch.Tensor) -> torch.Tensor | None:
     """Return the common unit scale when QKV and the gate can share packed input."""
-    from fastvideo.layers.quantization.nvfp4_config import NVFP4QuantizeMethod
-
-    linears = (attn.to_q, attn.to_k, attn.to_v, attn.to_gate_compress)
     if attn.to_gate_compress is None or x.shape[0] != 1 or x.shape[-1] % 64 or not attn._gate_active():
         return None
-    if not all(type(getattr(linear, "quant_method", None)) is NVFP4QuantizeMethod
-               and linear.quant_method.wants_prequantized_input()
-               and linear.quant_method.uses_unit_activation_scale(linear) for linear in linears):
+    linears = (attn.to_q, attn.to_k, attn.to_v, attn.to_gate_compress)
+    if any(_unit_nvfp4_method(linear) is None for linear in linears):
         return None
-    return linears[0].quant_method.x_global_sf
+    return attn.to_q.quant_method.x_global_sf
 
 
 def _shared_qkv_gate_projections(
@@ -336,8 +319,8 @@ def _shared_qkv_gate_projections(
         if pre_quantized is not None:
             raise RuntimeError("Prequantized H3 input requires compatible QKV and gate projections")
         return None
-    linears = (attn.to_q, attn.to_k, attn.to_v, attn.to_gate_compress)
-    pre = linears[0].quant_method.quantize_input(x) if pre_quantized is None else pre_quantized
+    linears = (attn.to_q, attn.to_k, attn.to_v)
+    pre = attn.to_q.quant_method.quantize_input(x) if pre_quantized is None else pre_quantized
     qkv_pre, shape_view = pre, x
     if layout is not None:
         q, scales = layout.gather_quantized(pre[0], pre[1])
@@ -346,7 +329,7 @@ def _shared_qkv_gate_projections(
         # tile-order shape without allocating or scattering a full BF16 tensor.
         shape_view = x[:, :1].expand(-1, layout.rows, -1)
     projected = [linear.quant_method.apply(linear, shape_view, linear.bias, pre_quantized=qkv_pre)
-                 for linear in linears[:3]]
+                 for linear in linears]
     return projected, pre
 
 
@@ -382,24 +365,15 @@ def _prefix_dense_attention(query: torch.Tensor, key: torch.Tensor, value: torch
                             two_level_p: bool | None = None) -> torch.Tensor:
     """Dense attention for the prefix query rows, ``[B, H, prefix_rows, D]``.
 
-    VSA gives every prefix (non-video) query tile every key column, so those rows need no
-    block lists. Running them off the FP4 kernel lets their Q/K stay at 8-bit precision,
-    which is where most of the FP4 attention error sits (the dense prefix rows carry the
-    text, reference and audio queries).
-
-    K smoothing is exact - it shifts every score row by the same constant - and runs
-    before the FP8 rounding, in the order the emulator and the QAD student use.
+    Prefix (non-video) query tiles see every key column, so they need no block lists, and running them off the FP4
+    kernel keeps their Q/K at 8-bit precision, where most of the FP4 attention error sits. K smoothing is exact (it
+    shifts every score row by the same constant) and runs before the FP8 rounding, as the emulator and QAD student do.
     """
-    import torch.nn.functional as F
-
     q, k, v = query[:, :prefix_rows], key[:, :logical], value[:, :logical]
     if prepared_kv is not None and envs.FASTVIDEO_H3_VSA_PREFIX_DENSE_FP4.get():
         from fastvideo.models.dits.minimax_h3_fusions.prefix_attention import dense_fp4_prefix_attention
 
-        k8, v8 = prepared_kv[0], prepared_kv[1]
-        dense_k = prepared_kv[2] if len(prepared_kv) > 2 else None
-        dense_v = prepared_kv[3] if len(prepared_kv) > 3 else None
-        dense_q = prepared_kv[4] if len(prepared_kv) > 4 else None
+        k8, v8, dense_k, dense_v, dense_q = (*prepared_kv, None, None, None)[:5]
         dense = dense_fp4_prefix_attention(q.transpose(1, 2),
                                            None if k8 is None else k8.transpose(1, 2),
                                            None if v8 is None else v8.transpose(1, 2),
@@ -416,26 +390,20 @@ def _prefix_dense_attention(query: torch.Tensor, key: torch.Tensor, value: torch
             prepared_kv, key_is_smoothed = None, False
     if not key_is_smoothed:
         k = k - k.mean(dim=1, keepdim=True)
+    if precision == "fp8" and not query_is_fp8:
+        q = _fp8_per_token(q)
     # Attend only the valid keys. Gathering them keeps SDPA on its unmasked (flash) kernel; a boolean
     # mask over all rows falls back to the memory-efficient kernel, 3-4x slower at OmniRef prefix sizes.
     if prepared_kv is not None:
-        q = _fp8_per_token(q) if precision == "fp8" and not query_is_fp8 else q
-        k, v = prepared_kv[0], prepared_kv[1]
         # The producer pads the prefix K/V to the FP4 kernel's 128-row block; SDPA sees the valid keys.
-        valid_keys = valid_index.numel()
-        if k.shape[1] != valid_keys:
-            k, v = k[:, :valid_keys], v[:, :valid_keys]
-    elif (precision == "fp8" and k.is_cuda and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
-            and k.dtype == torch.bfloat16 and v.dtype == k.dtype
-            and k.shape[-1] == 128 and k.stride(-1) == 1 and v.stride(-1) == 1
-            and torch.cuda.get_device_capability(k.device)[0] >= 10):
+        k, v = (t[:, :valid_index.numel()] for t in prepared_kv[:2])
+    elif (precision == "fp8" and k.is_cuda and k.dtype == v.dtype == torch.bfloat16
+            and k.shape[-1] == 128 and k.stride(-1) == 1 and v.stride(-1) == 1 and _eager_sm100(k.device)):
         from fastvideo.models.dits.minimax_h3_fusions.prefix_quant import quantize_gather_prefix_kv
 
-        q = _fp8_per_token(q) if not query_is_fp8 else q
         k, v = quantize_gather_prefix_kv(k, v, valid_index)
     else:
         if precision == "fp8":
-            q = _fp8_per_token(q) if not query_is_fp8 else q
             k = _fp8_per_token(k)
         k, v = k.index_select(1, valid_index), v.index_select(1, valid_index)
     return F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
@@ -451,15 +419,9 @@ def _fp4_fine_attention(api: Any, query: torch.Tensor, key: torch.Tensor, value:
                         prepared_value: tuple[torch.Tensor, torch.Tensor] | None = None,
                         prefix_query_is_fp8: bool = False,
                         value_index: torch.Tensor | None = None,
-                        prepared_keys: tuple[
-                            tuple[torch.Tensor, torch.Tensor], torch.Tensor | None, torch.Tensor | None,
-                            tuple[torch.Tensor, torch.Tensor] | None,
-                            tuple[torch.Tensor, torch.Tensor] | None,
-                            tuple[torch.Tensor, torch.Tensor] | None,
-                        ] | tuple[
-                            tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor
-                        ] | None = None,
+                        prepared_keys: tuple[Any, ...] | None = None,
                         ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, int]:
+    """``prepared_keys`` is the packed FP4 K, the prefix K and V, then optional dense-prefix FP4 K, V and Q."""
     numerics = {"two_level_p": options.get("two_level_p"), "smooth_k": options.get("smooth_k")}
     if not prefix_rows:
         return _sparse_fp4_attention(api, query, key, value, q2k_idx, q2k_num, kv_valid, q2k_quad,
@@ -478,19 +440,12 @@ def _fp4_fine_attention(api: Any, query: torch.Tensor, key: torch.Tensor, value:
     shared_smoothing = bool(smooth and logical == key.shape[1])
     prepared_key, prepared_kv = None, None
     if prepared_keys is not None:
-        prepared_key, prefix_key, prefix_value = prepared_keys[:3]
-        dense_k = prepared_keys[3] if len(prepared_keys) > 3 else None
-        dense_v = prepared_keys[4] if len(prepared_keys) > 4 else None
-        dense_q = prepared_keys[5] if len(prepared_keys) > 5 else None
-        prepared_kv = (prefix_key, prefix_value, dense_k, dense_v, dense_q)
+        prepared_key, prepared_kv = prepared_keys[0], prepared_keys[1:]
         numerics["smooth_k"] = False
     elif (shared_smoothing and precision == "fp8" and layout is not None and key.is_cuda
-            and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
-            and key.dtype == torch.bfloat16 and value.dtype == key.dtype and key.shape[-1] == 128
-            and key.stride(-1) == 1 and value.stride(-1) == 1
-            and torch.cuda.get_device_capability(key.device)[0] >= 10
-            and all(hasattr(api, name) for name in ("blockscaled_fp4_attn_sparse", "_zero_delta_s",
-                                                    "scale_and_quant_fp4", "scale_and_quant_fp4_transpose"))):
+            and key.dtype == value.dtype == torch.bfloat16 and key.shape[-1] == 128
+            and key.stride(-1) == 1 and value.stride(-1) == 1 and _eager_sm100(key.device)
+            and _has_quant_api(api, "scale_and_quant_fp4_transpose")):
         from fastvideo.models.dits.minimax_h3_fusions.key_quant import quantize_smoothed_keys
 
         inverse = layout.valid_key_inverse(kv_valid, api.HALF_N)
@@ -526,8 +481,7 @@ def _fp4_fine_attention(api: Any, query: torch.Tensor, key: torch.Tensor, value:
 
 
 def _prefix_settings(attn: Any, meta: MiniMaxH3VSAMetadata, n_tiles: int) -> tuple[str, int]:
-    options = getattr(attn, "_vsa_fp4_options", {})
-    mode = options.get("prefix_precision")
+    mode = getattr(attn, "_vsa_fp4_options", {}).get("prefix_precision")
     if mode is None:
         mode = envs.FASTVIDEO_H3_VSA_FP4_PREFIX.get()
     mode = _resolve_prefix_mode(mode, envs.FASTVIDEO_H3_VSA_FP4_PREFIX_STEPS.get(), int(meta.current_timestep))
@@ -539,19 +493,14 @@ def _prefix_settings(attn: Any, meta: MiniMaxH3VSAMetadata, n_tiles: int) -> tup
 def vsa_tile_first_attention(attn: Any, hidden_states: torch.Tensor,
                              rotary_emb: tuple[torch.Tensor, torch.Tensor],
                              meta: MiniMaxH3VSAMetadata, use_fused_rope: bool) -> torch.Tensor:
-    """Single-rank BF16 VSA with one input scatter instead of a Q/K/V/gate stack.
-
-    The existing backend computes the same tile-64 mask, valid-key handling,
-    fine attention and compression branch. Bias-free projections keep pad
-    rows zero. This path is inference-only and keeps the checkpoint layout.
-    """
+    """Single-rank BF16 VSA with one input scatter instead of a Q/K/V/gate stack (inference only)."""
     layout = _layout_for(meta, rotary_emb)
     logical = layout.n_tiles * layout.tile
     heads, dim = attn.num_attention_heads, attn.attention_head_dim
     with STAGES.span("tile_input"):
         x_tiles = layout.gather_in(hidden_states)[:, :logical]
-    gate_linear = attn.to_gate_compress if attn.to_gate_compress is not None and attn._gate_active() else None
-    projections = (attn.to_q, attn.to_k, attn.to_v) + ((gate_linear, ) if gate_linear is not None else ())
+    gate_active = attn.to_gate_compress is not None and attn._gate_active()
+    projections = (attn.to_q, attn.to_k, attn.to_v) + ((attn.to_gate_compress, ) if gate_active else ())
     with STAGES.span("qkv_proj"):
         query, key, value, *gate_out = _shared_input_projections(projections, x_tiles)
         query, key, value = (t.unflatten(-1, (heads, dim)) for t in (query, key, value))
@@ -603,25 +552,22 @@ def vsa_fp4_attention(attn: Any, hidden_states: torch.Tensor, rotary_emb: tuple[
     heads, dim = attn.num_attention_heads, attn.attention_head_dim
     prefix_mode, prefix_rows = _prefix_settings(attn, meta, layout.n_tiles)
     sim_fp8 = envs.FASTVIDEO_H3_SIM_SP_FP8.get()
-    prepared_query, q_pooled = None, None
-    prefix_q_fp4 = None
-    prepared_key_mean = None
+    gate_active = attn.to_gate_compress is not None and attn._gate_active()
+    is_gb10 = hidden_states.is_cuda and torch.cuda.get_device_capability(hidden_states.device) == (12, 1)
+    prepared_query, q_pooled, prefix_q_fp4, prepared_key_mean = None, None, None, None
     prefix_query_is_fp8 = False
-    smooth = getattr(attn, "_vsa_fp4_options", {}).get("smooth_k")
+    options = getattr(attn, "_vsa_fp4_options", {})
+    smooth = options.get("smooth_k")
     smooth = envs.FASTVIDEO_H3_VSA_FP4_K_SMOOTH.get() if smooth is None else smooth
     # The measured cuDNN/GB10 route preserves every projected row while omitting
     # zero padding from QKV GEMMs. Other backends keep the tiled projection path.
     compact = (use_fused_rope and not sim_fp8 and layout.tile == 64
                and layout.rows == layout.n_tiles * layout.tile and dim == 128
-               and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16
-               and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+               and is_gb10 and hidden_states.dtype == torch.bfloat16 and _eager_sm100(hidden_states.device)
                and (not prefix_rows or (prefix_mode == "fp8" and smooth))
                and envs.FASTVIDEO_NVFP4_MM_BACKEND.get() == "cudnn"
-               and torch.cuda.get_device_capability(hidden_states.device) == (12, 1)
                and _shared_qkv_gate_scale(attn, hidden_states) is not None
-               and all(hasattr(api, name) for name in ("blockscaled_fp4_attn_sparse", "_zero_delta_s",
-                                                      "scale_and_quant_fp4", "scale_and_quant_fp4_permute",
-                                                      "scale_and_quant_fp4_transpose")))
+               and _has_quant_api(api, "scale_and_quant_fp4_permute", "scale_and_quant_fp4_transpose"))
     input_index = layout.packed_row_inverse() if compact else None
     with STAGES.span("qkv_proj_rope"):
         shared = _shared_qkv_gate_projections(attn, hidden_states, None if compact else layout, pre_quantized)
@@ -660,17 +606,10 @@ def vsa_fp4_attention(attn: Any, hidden_states: torch.Tensor, rotary_emb: tuple[
             from fastvideo.models.dits.minimax_h3_fusions import fused_qknorm_rope
             cos, sin = layout.cos.to(query.dtype), layout.sin.to(query.dtype)
             if (not sim_fp8 and query.is_cuda and query.dtype == torch.bfloat16
-                    and dim == 128 and query.shape[1] % 128 == 0
-                    and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
-                    and torch.cuda.get_device_capability(query.device)[0] >= 10
-                    and all(hasattr(api, name) for name in ("blockscaled_fp4_attn_sparse", "_zero_delta_s",
-                                                            "scale_and_quant_fp4", "scale_and_quant_fp4_permute",
-                                                            "scale_and_quant_fp4_transpose"))):
-                from fastvideo.models.dits.minimax_h3_fusions.qknorm_rope import qknorm_rope_quantize_fp4
-
+                    and dim == 128 and query.shape[1] % 128 == 0 and _eager_sm100(query.device)
+                    and _has_quant_api(api, "scale_and_quant_fp4_permute", "scale_and_quant_fp4_transpose")):
                 if (layout.tile == 128 and query.shape[1] == layout.n_tiles * layout.tile
-                        and prefix_mode == "fp8" and prefix_rows
-                        and torch.cuda.get_device_capability(query.device) == (12, 1)):
+                        and prefix_mode == "fp8" and prefix_rows and is_gb10):
                     from fastvideo.models.dits.minimax_h3_fusions.query_pool import prepare_pooled_queries
 
                     # Emit the dense-prefix FP4 query here (bit-identical to scale_and_quant_fp4) and skip
@@ -678,8 +617,7 @@ def vsa_fp4_attention(attn: Any, hidden_states: torch.Tensor, rotary_emb: tuple[
                     # so require that path's conditions (smooth_k and the compression gate).
                     want_prefix_q_fp4 = (
                         bool(envs.FASTVIDEO_H3_VSA_PREFIX_DENSE_FP4.get()) and bool(smooth)
-                        and attn.to_gate_compress is not None and attn._gate_active()
-                        and has_dense_fp4_prefix_api(api))
+                        and gate_active and has_dense_fp4_prefix_api(api))
                     query, prepared_query, q_pooled, prefix_q_fp4 = prepare_pooled_queries(
                         query, attn.norm_q.weight, cos, sin, attn.norm_q.eps, None,
                         meta.variable_block_sizes, prefix_rows, tile_elems=128, prefix_fp8=True,
@@ -688,6 +626,8 @@ def vsa_fp4_attention(attn: Any, hidden_states: torch.Tensor, rotary_emb: tuple[
                     )
                     prefix_query_is_fp8 = True
                 else:
+                    from fastvideo.models.dits.minimax_h3_fusions.qknorm_rope import qknorm_rope_quantize_fp4
+
                     query, prepared_query = qknorm_rope_quantize_fp4(
                         query, attn.norm_q.weight, cos, sin, attn.norm_q.eps, prefix_rows // _BLOCK * _BLOCK,
                     )
@@ -704,29 +644,22 @@ def vsa_fp4_attention(attn: Any, hidden_states: torch.Tensor, rotary_emb: tuple[
 
     vbs = meta.variable_block_sizes
     logical = layout.n_tiles * layout.tile
-    prepared_keys, k_pooled = None, None
-    v_pooled, prepared_value = None, None
-    fused_gate = (attn.to_gate_compress is not None and attn._gate_active()
-                  and not sim_fp8 and query.is_cuda and query.dtype == torch.bfloat16)
+    prepared_keys, k_pooled, v_pooled, prepared_value = None, None, None, None
+    fused_gate = gate_active and not sim_fp8 and query.is_cuda and query.dtype == torch.bfloat16
     omni_key_pool = (layout.tile == 128 and logical == key.shape[1] and prefix_mode == "fp8" and smooth
                      and not sim_fp8 and key.is_cuda and key.dtype == value.dtype == torch.bfloat16
-                     and dim == 128 and key.stride(-1) == value.stride(-1) == 1
-                     and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
-                     and torch.cuda.get_device_capability(key.device)[0] >= 10
-                     and all(hasattr(api, name) for name in ("blockscaled_fp4_attn_sparse", "_zero_delta_s",
-                                                             "scale_and_quant_fp4", "scale_and_quant_fp4_transpose")))
+                     and dim == 128 and key.stride(-1) == value.stride(-1) == 1 and _eager_sm100(key.device)
+                     and _has_quant_api(api, "scale_and_quant_fp4_transpose"))
     if prefix_rows and (compact or omni_key_pool):
         from fastvideo.models.dits.minimax_h3_fusions.key_quant import pool_quantize_smoothed_keys
 
         valid_index, inverse = layout.valid_keys_from_tiles(vbs, api.HALF_N)
         key_mean = key.mean(dim=1, keepdim=True) if prepared_key_mean is None else prepared_key_mean
-        if fused_gate and (compact or torch.cuda.get_device_capability(key.device) == (12, 1)):
+        if fused_gate and is_gb10:
             from fastvideo.models.dits.minimax_h3_fusions.kv_pool import pool_quantize_prefix_kv
 
             # Emit the dense-prefix FP4 K/V here (bit-identical to the CUDA quantizers) and skip the BF16 K/V.
-            dense_fp4 = (bool(envs.FASTVIDEO_H3_VSA_PREFIX_DENSE_FP4.get())
-                         and not sim_fp8 and prefix_rows % 128 == 0
-                         and torch.cuda.get_device_capability(key.device) == (12, 1)
+            dense_fp4 = (bool(envs.FASTVIDEO_H3_VSA_PREFIX_DENSE_FP4.get()) and prefix_rows % 128 == 0
                          and has_dense_fp4_prefix_api(api))
             key_result, value_result = pool_quantize_prefix_kv(
                 key, value, key_mean, inverse, valid_index.numel(), vbs, input_index,
@@ -754,18 +687,16 @@ def vsa_fp4_attention(attn: Any, hidden_states: torch.Tensor, rotary_emb: tuple[
         mask = _build_block_mask(scores, meta.num_prefix_tiles, sparsity, meta.exempt, meta.video_tile_spans,
                                  meta.span_sparsities)
         q2k_idx, q2k_num, kv_valid, q2k_quad = _tile_mask_to_fp4_blocks(api, mask, layout.tile, vbs)
-    if (prepared_value is None and fused_gate and layout.tile in (64, 128) and (compact or logical == value.shape[1]) and dim == 128
-            and value.stride(-1) == 1 and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
-            and torch.cuda.get_device_capability(value.device)[0] >= 10
-            and all(hasattr(api, name) for name in ("blockscaled_fp4_attn_sparse", "_zero_delta_s",
-                                                    "scale_and_quant_fp4", "scale_and_quant_fp4_permute"))):
+    if (prepared_value is None and fused_gate and layout.tile in (64, 128) and dim == 128
+            and (compact or logical == value.shape[1]) and value.stride(-1) == 1 and _eager_sm100(value.device)
+            and _has_quant_api(api, "scale_and_quant_fp4_permute")):
         from fastvideo.models.dits.minimax_h3_fusions.value_quant import pool_quantize_values
 
         v_pooled, prepared_value = pool_quantize_values(value, vbs, input_index=input_index, tile_elems=layout.tile)
     with STAGES.span("fp4_attention"):
         out = _fp4_fine_attention(api, query, key, value, q2k_idx, q2k_num, kv_valid, q2k_quad,
                                   logical=logical, prefix_rows=prefix_rows, precision=prefix_mode,
-                                  options=getattr(attn, "_vsa_fp4_options", {}), layout=layout,
+                                  options=options, layout=layout,
                                   return_split=fused_gate, prepared_query=prepared_query, prepared_value=prepared_value,
                                   prefix_query_is_fp8=prefix_query_is_fp8,
                                   value_index=input_index, prepared_keys=prepared_keys)
@@ -775,7 +706,7 @@ def vsa_fp4_attention(attn: Any, hidden_states: torch.Tensor, rotary_emb: tuple[
     if sim_fp8:
         out = _fp8_roundtrip(out)
 
-    if attn.to_gate_compress is not None and attn._gate_active():
+    if gate_active:
         with STAGES.span("gate_compress"):
             if gate_pre is None:
                 gate, _ = attn.to_gate_compress(hidden_states)
@@ -787,11 +718,9 @@ def vsa_fp4_attention(attn: Any, hidden_states: torch.Tensor, rotary_emb: tuple[
             out_c = torch.matmul(torch.softmax(scores, dim=-1), v_pooled).permute(0, 2, 1, 3).to(query.dtype)
             if fused_gate:
                 from fastvideo.models.dits.minimax_h3_fusions.untile_gate import untile_gate
-                from fastvideo.layers.quantization.nvfp4_config import NVFP4QuantizeMethod
 
-                method = getattr(attn.to_out, "quant_method", None)
-                if (type(method) is NVFP4QuantizeMethod and method.wants_prequantized_input()
-                        and method.uses_unit_activation_scale(attn.to_out) and gate.shape[-1] % 64 == 0):
+                method = _unit_nvfp4_method(attn.to_out)
+                if method is not None and gate.shape[-1] % 64 == 0:
                     prepared = untile_gate(out, out_c, gate, layout.untile, layout.row_tile, method.x_global_sf)
                     return gate, prepared
                 return untile_gate(out, out_c, gate, layout.untile, layout.row_tile)
@@ -813,14 +742,10 @@ def vsa_fp4_attention(attn: Any, hidden_states: torch.Tensor, rotary_emb: tuple[
 # Ulysses sequence parallelism: FP8 head/sequence exchange around the FP4 core
 # ---------------------------------------------------------------------------
 #
-# PCIe-only boxes (e.g. 8x RTX PRO 6000) move ~21 GB/s per GPU in an
-# all-to-all, so the Ulysses exchange, not compute, bounds multi-GPU latency.
-# q/k/v travel as FP8 (one scale per token and head): the attention kernel
-# re-quantizes them to FP4 on arrival, so FP8 transport adds error far below
-# that floor while halving the bytes. The VSA gate never travels: each rank
-# applies it to its own sequence rows after an all-gather of the tiny per-tile
-# compression output. The attention output returns as FP8 too; ``to_out``
-# re-quantizes it to FP4.
+# PCIe-only boxes (e.g. 8x RTX PRO 6000) move ~21 GB/s per GPU in an all-to-all, so the Ulysses exchange, not
+# compute, bounds multi-GPU latency. q/k/v and the attention output travel as FP8 (one scale per token and head) and
+# are re-quantized to FP4 on arrival, so FP8 transport adds error far below that floor while halving the bytes. The
+# VSA gate never travels: each rank applies it to its own rows after an all-gather of the per-tile compression output.
 
 _FP8 = torch.float8_e4m3fn
 _FP8_MAX = 448.0
@@ -864,7 +789,7 @@ def _pack_seq_fp8(out_bhsd: torch.Tensor, untile: torch.Tensor, world: int,
                   rows: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Tile-ordered ``[1, Hs, R, D]`` -> packed, padded, per-destination ``[W, rows, Hs, D]`` FP8 + scales."""
     x = out_bhsd[0].transpose(0, 1).index_select(0, untile).float()  # [L, Hs, D]
-    x = torch.nn.functional.pad(x, (0, 0, 0, 0, 0, world * rows - x.shape[0]))
+    x = F.pad(x, (0, 0, 0, 0, 0, world * rows - x.shape[0]))
     scale = (x.abs().amax(dim=-1) / _FP8_MAX).clamp_min(1e-12)
     payload = (x / scale[..., None]).to(_FP8)
     return payload.view(world, rows, *payload.shape[1:]), scale.view(world, rows, scale.shape[-1])
@@ -954,11 +879,13 @@ def vsa_fp4_attention_sp(attn: Any, hidden_states: torch.Tensor, rotary_emb: tup
     world, rank = sp_group.world_size, sp_group.rank_in_group
     heads, dim = attn.num_attention_heads, attn.attention_head_dim
     local_rows = hidden_states.shape[1]
-    chunks = getattr(attn, "_vsa_fp4_options", {}).get("sp_head_chunks", 1)
+    options = getattr(attn, "_vsa_fp4_options", {})
+    chunks = options.get("sp_head_chunks", 1)
     if heads % (world * chunks):
         raise ValueError("H3 SP attention heads must divide evenly across ranks and head chunks")
+    gate_active = attn.to_gate_compress is not None and attn._gate_active()
     if (chunks > 1 and use_fused_rope and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16
-            and attn.to_gate_compress is not None and attn._gate_active()):
+            and gate_active):
         from fastvideo.models.dits.minimax_h3_fusions.sp_head_pipeline import attention_pipelined
         return attention_pipelined(attn, hidden_states, rotary_emb, meta, sp_group, chunks, pre_quantized=pre_quantized)
     layout = getattr(meta, "_h3_fp4_sp_layout", None)
@@ -966,8 +893,7 @@ def vsa_fp4_attention_sp(attn: Any, hidden_states: torch.Tensor, rotary_emb: tup
         layout = _SPTileLayout(meta, rank, local_rows)
         meta._h3_fp4_sp_layout = layout  # type: ignore[attr-defined]
 
-    gate_linear = attn.to_gate_compress if attn.to_gate_compress is not None and attn._gate_active() else None
-    projections = (attn.to_q, attn.to_k, attn.to_v) + ((gate_linear, ) if gate_linear is not None else ())
+    projections = (attn.to_q, attn.to_k, attn.to_v) + ((attn.to_gate_compress, ) if gate_active else ())
     with STAGES.span("qkv_proj_rope"):
         shared = _shared_qkv_gate_projections(attn, hidden_states, pre_quantized=pre_quantized)
         gate_out: list[torch.Tensor] = []
@@ -992,7 +918,7 @@ def vsa_fp4_attention_sp(attn: Any, hidden_states: torch.Tensor, rotary_emb: tup
             query = attn._apply_rotary_emb(attn.norm_q(query), rotary_emb)
             key = attn._apply_rotary_emb(attn.norm_k(key), rotary_emb)
 
-    gate = None
+    gate: torch.Tensor | None = None
 
     def project_gate() -> None:
         nonlocal gate
@@ -1005,7 +931,6 @@ def vsa_fp4_attention_sp(attn: Any, hidden_states: torch.Tensor, rotary_emb: tup
                 linear = attn.to_gate_compress
                 gate = linear.quant_method.apply(linear, hidden_states, linear.bias, pre_quantized=gate_pre)
 
-    gate_active = attn.to_gate_compress is not None and attn._gate_active()
     with STAGES.span("qkv_pack"):
         if fused_transport:
             from fastvideo.models.dits.minimax_h3_fusions.sp_qkv_pack import pack_normalized_qkv_fp8
@@ -1035,7 +960,7 @@ def vsa_fp4_attention_sp(attn: Any, hidden_states: torch.Tensor, rotary_emb: tup
     with STAGES.span("fp4_attention"):
         out_bhsd = _fp4_fine_attention(api, q_t, k_t, v_t, q2k_idx, q2k_num, kv_valid, q2k_quad,
                                        logical=logical, prefix_rows=prefix_rows, precision=prefix_mode,
-                                       options=getattr(attn, "_vsa_fp4_options", {}), layout=layout)
+                                       options=options, layout=layout)
 
     out_c, gathered = None, None
 
@@ -1057,13 +982,11 @@ def vsa_fp4_attention_sp(attn: Any, hidden_states: torch.Tensor, rotary_emb: tup
             dist.all_gather_into_tensor(gathered, out_c.contiguous(), group=sp_group.device_group)
         with STAGES.span("gate_apply"):
             from fastvideo.models.dits.minimax_h3_fusions.sp_exchange import unpack_fp8_gate
-            from fastvideo.layers.quantization.nvfp4_config import NVFP4QuantizeMethod
 
             assert gate is not None
             local_gate = gate[0].unflatten(-1, (heads, dim))
-            method = getattr(attn.to_out, "quant_method", None)
-            if (type(method) is NVFP4QuantizeMethod and method.wants_prequantized_input()
-                    and method.uses_unit_activation_scale(attn.to_out) and gate.shape[-1] % 64 == 0):
+            method = _unit_nvfp4_method(attn.to_out)
+            if method is not None and gate.shape[-1] % 64 == 0:
                 prepared = unpack_fp8_gate(payload, scale, gathered, local_gate, layout.local_row_tile, method.x_global_sf)
                 return gate, prepared
             out = unpack_fp8_gate(payload, scale, gathered, local_gate, layout.local_row_tile)

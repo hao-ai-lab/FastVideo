@@ -20,20 +20,12 @@ logger = init_logger(__name__)
 
 
 def backend_name_to_enum(backend_name: str) -> AttentionBackendEnum | None:
-    """
-    Convert a string backend name to a _Backend enum value.
-
-    Returns:
-    * _Backend: enum value if backend_name is a valid in-tree type
-    * None: otherwise it's an invalid in-tree type or an out-of-tree platform is
-            loaded.
-    """
+    """The enum value of a backend name, or None when it is not a valid in-tree type."""
     assert backend_name is not None
-    return AttentionBackendEnum[backend_name] if backend_name in AttentionBackendEnum.__members__ else \
-          None
+    return AttentionBackendEnum.__members__.get(backend_name)
 
 
-def coerce_attn_backend(attn_backend: AttentionBackendEnum | str | None, ) -> AttentionBackendEnum | None:
+def coerce_attn_backend(attn_backend: AttentionBackendEnum | str | None) -> AttentionBackendEnum | None:
     """Normalize an explicit backend selection.
 
     Environment-variable parsing remains permissive via
@@ -46,8 +38,7 @@ def coerce_attn_backend(attn_backend: AttentionBackendEnum | str | None, ) -> At
         raise ValueError("attention backend must be a non-empty string, "
                          f"an AttentionBackendEnum, or None; got {attn_backend!r}")
 
-    backend_name = attn_backend.strip().upper()
-    backend = backend_name_to_enum(backend_name)
+    backend = backend_name_to_enum(attn_backend.strip().upper())
     if backend is None:
         raise ValueError(f"Unknown attention backend {attn_backend!r}. "
                          f"Expected one of {sorted(AttentionBackendEnum.__members__)}")
@@ -55,17 +46,9 @@ def coerce_attn_backend(attn_backend: AttentionBackendEnum | str | None, ) -> At
 
 
 def get_env_variable_attn_backend() -> AttentionBackendEnum | None:
-    '''
-    Get the backend override specified by the FastVideo attention
-    backend environment variable, if one is specified.
-
-    Returns:
-
-    * _Backend enum value if an override is specified
-    * None otherwise
-    '''
+    """The backend requested by the ``FASTVIDEO_ATTENTION_BACKEND`` environment variable, if any."""
     backend_name = envs.FASTVIDEO_ATTENTION_BACKEND.get()
-    return (None if backend_name is None else backend_name_to_enum(backend_name))
+    return None if backend_name is None else backend_name_to_enum(backend_name)
 
 
 class _NoRequest:
@@ -107,13 +90,11 @@ def _component_attention_backend_scope(
     load time and written onto the component's own config
     (``ModelConfig._resolved_attention_backend``); this scope exists only
     because the layer constructors nested inside a model do not yet receive
-    that config. They are handed a bare ``supported_attention_backends`` tuple,
-    threaded through block constructors up to four levels deep.
+    that config, only a bare ``supported_attention_backends`` tuple.
 
     Deletion path: thread the request alongside that tuple, one model family at
-    a time, starting with the families that carry per-role requests (Wan,
-    LTX-2, Kandinsky5). When the last family reads its request from its own
-    config, this scope, ``_SCOPE`` and ``_BackendScope`` all go away and
+    a time. When the last family reads its request from its own config, this
+    scope, ``_SCOPE`` and ``_BackendScope`` all go away and
     ``get_attn_backend`` takes the request as a plain argument.
 
     Nothing switches backends at runtime and nothing should: every caller wraps
@@ -152,6 +133,7 @@ def record_resolved_attention_backend(config: object) -> AttentionBackendEnum | 
     return resolved
 
 
+# and cannot be derived from the attribute's presence: ``ModelConfig`` declares
 def component_attention_backend(component: object) -> AttentionBackendEnum | _NoRequest:
     """Read back the decision :func:`record_resolved_attention_backend` wrote.
 
@@ -159,15 +141,10 @@ def component_attention_backend(component: object) -> AttentionBackendEnum | _No
     so a caller that passes this through only overrides the ambient fallback
     when there is a real decision to override it with.
 
-    ``NO_REQUEST`` rather than ``None`` for the no-decision case is deliberate,
-    and cannot be derived from the attribute's presence: ``ModelConfig`` declares
-    ``_resolved_attention_backend`` as a field defaulting to ``None``, so the
-    attribute always exists and a ``getattr`` default can never fire. Worse,
-    ``record_resolved_attention_backend`` writes ``None`` whenever no scope is
-    active, so "resolved to automatic selection" and "never recorded" are the
-    same stored value. Neither state should suppress the environment variable at
-    a call site that previously honoured it, and collapsing both to
-    ``NO_REQUEST`` keeps that behavior identical.
+    ``NO_REQUEST`` rather than ``None`` for the no-decision case is deliberate:
+    "resolved to automatic selection" and "never recorded" are both stored as
+    ``None``, and neither should suppress the environment variable at a call
+    site that previously honoured it.
     """
     resolved = getattr(getattr(component, "config", None), "_resolved_attention_backend", None)
     return NO_REQUEST if resolved is None else resolved
@@ -207,8 +184,7 @@ def effective_attention_backend(config: object) -> AttentionBackendEnum | None:
     scope = _SCOPE.get()
     if scope is not None and (scope.backend is not None or not scope.consult_env):
         return scope.backend
-    env_backend = envs.FASTVIDEO_ATTENTION_BACKEND.get()
-    return None if env_backend is None else backend_name_to_enum(env_backend)
+    return get_env_variable_attn_backend()
 
 
 def get_attn_backend(
@@ -239,19 +215,13 @@ def get_attn_backend(
     # live in the cache key: no mutation (env, scope) ever needs a cache_clear
     # again, and components with different requests get distinct cache entries
     # (per-component resolution).
-    if not isinstance(requested, _NoRequest):
-        # Explicit: the component's own decision outranks anything ambient.
-        component = None
-        env_backend = None
-    else:
+    component = None
+    env_backend = None
+    if isinstance(requested, _NoRequest):
         scope = _SCOPE.get()
-        if scope is not None:
-            requested = scope.backend
-            component = scope.component
-            env_backend = envs.FASTVIDEO_ATTENTION_BACKEND.get() if scope.consult_env else None
-        else:
-            requested = None
-            component = None
+        requested = scope.backend if scope is not None else None
+        component = scope.component if scope is not None else None
+        if scope is None or scope.consult_env:
             env_backend = envs.FASTVIDEO_ATTENTION_BACKEND.get()
     # The active device is a real selection input, not bookkeeping: the
     # platform's backend resolution runs capability probes against the
@@ -298,23 +268,17 @@ def _cached_get_attn_backend(
     # Precedence: the per-component request (explicit argument, else the
     # construction scope), then the env var (already resolved to None by the
     # wrapper whenever the caller supplied a request), then the layer-declared
-    # default. Every one of these arrived as an argument, so all of them are in
-    # the cache key.
+    # default (e.g. a checkpoint that requires a specific sparse backend).
     selected_backend = requested
     if selected_backend is None and env_backend is not None:
         selected_backend = backend_name_to_enum(env_backend)
-
-    # Layer-level default (e.g. a checkpoint that requires a specific sparse
-    # backend). Lower precedence than the force/scope/env requests, so
-    # users can still override it.
-    if selected_backend is None and default_backend is not None:
+    if selected_backend is None:
         selected_backend = default_backend
 
-    # get device-specific attn_backend
     from fastvideo.platforms import current_platform
 
-    if (selected_backend is not None and selected_backend not in supported_attention_backends):
-        fallback_backend = (default_backend if default_backend in supported_attention_backends else None)
+    if selected_backend is not None and selected_backend not in supported_attention_backends:
+        fallback_backend = default_backend if default_backend in supported_attention_backends else None
         logger.warning(
             "Requested attention backend %s is not supported by this "
             "layer; supported backends are %s. Falling back to %s.",

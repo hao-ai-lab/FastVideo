@@ -1,9 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""
-GEN3C-specific pipeline stages, allowing us to keep conditioning/latent/denoising logic 
-separate from pipeline orchestration.
-"""
-
 from typing import Any
 
 import torch
@@ -22,6 +17,10 @@ from fastvideo.pipelines.stages.latent_preparation import LatentPreparationStage
 logger = init_logger(__name__)
 
 
+def _module_dtype(module: Any) -> torch.dtype:
+    return next((module.module if hasattr(module, 'module') else module).parameters()).dtype
+
+
 class Gen3CCFGPolicyStage(PipelineStage):
     """
     Explicitly control when GEN3C runs a conditional/unconditional pair (CFG).
@@ -31,11 +30,7 @@ class Gen3CCFGPolicyStage(PipelineStage):
     - official_uncond_at_unity: also run CFG at guidance_scale == 1.0
     """
 
-    def forward(
-        self,
-        batch: ForwardBatch,
-        fastvideo_args: FastVideoArgs,
-    ) -> ForwardBatch:
+    def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
         pipeline_config = fastvideo_args.pipeline_config
         policy = getattr(pipeline_config, "cfg_behavior", "legacy")
 
@@ -45,8 +40,8 @@ class Gen3CCFGPolicyStage(PipelineStage):
 
         if policy == "official_uncond_at_unity":
             batch.do_classifier_free_guidance = batch.guidance_scale >= 1.0
-            has_negative_embeds = (batch.negative_prompt_embeds is not None and len(batch.negative_prompt_embeds) > 0)
-            if (batch.do_classifier_free_guidance and batch.negative_prompt is None and not has_negative_embeds):
+            has_negative_embeds = batch.negative_prompt_embeds is not None and len(batch.negative_prompt_embeds) > 0
+            if batch.do_classifier_free_guidance and batch.negative_prompt is None and not has_negative_embeds:
                 batch.negative_prompt = getattr(pipeline_config, "default_negative_prompt", "")
             return batch
 
@@ -57,13 +52,8 @@ class Gen3CConditioningStage(PipelineStage):
     """
     3D cache conditioning stage for GEN3C.
 
-    This stage performs the core GEN3C innovation:
-    1. Loads the input image
-    2. Predicts depth via MoGe
-    3. Initializes a 3D point cloud cache
-    4. Generates a camera trajectory
-    5. Renders warped frames from the cache at each target camera pose
-    6. Stores rendered warps on the batch for VAE encoding in the latent prep stage
+    Predicts the input image's depth via MoGe, builds a 3D point cloud cache from it, and renders the cache at each
+    camera pose of the requested trajectory. The rendered warps are stored on the batch for the latent prep stage.
     """
 
     def __init__(self, vae=None) -> None:
@@ -74,7 +64,7 @@ class Gen3CConditioningStage(PipelineStage):
     def _get_moge_model(self, device: torch.device, model_name: str) -> Any:
         """Lazy-load MoGe model on first use and ensure it is on target device."""
         if self._moge_model is None:
-            from fastvideo.pipelines.basic.gen3c.depth_estimation import (load_moge_model)
+            from fastvideo.pipelines.basic.gen3c.depth_estimation import load_moge_model
             self._moge_model = load_moge_model(model_name, device)
         else:
             first_param = next(self._moge_model.parameters(), None)
@@ -89,13 +79,8 @@ class Gen3CConditioningStage(PipelineStage):
             torch.cuda.empty_cache()
             logger.info("MoGe model offloaded to CPU")
 
-    def forward(
-        self,
-        batch: ForwardBatch,
-        fastvideo_args: FastVideoArgs,
-    ) -> ForwardBatch:
-        """Run 3D cache conditioning pipeline."""
-        pipeline_config = fastvideo_args.pipeline_config
+    def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
+        config = fastvideo_args.pipeline_config
         device = get_local_torch_device()
         batch_extra = getattr(batch, "extra", {}) or {}
 
@@ -107,101 +92,65 @@ class Gen3CConditioningStage(PipelineStage):
 
         logger.info("Running 3D cache conditioning with image: %s", image_path)
 
-        height = getattr(batch, 'height', None) or getattr(pipeline_config, 'video_resolution', (720, 1280))[0]
-        width = getattr(batch, 'width', None) or getattr(pipeline_config, 'video_resolution', (720, 1280))[1]
-        num_frames = getattr(batch, 'num_frames', None) or getattr(pipeline_config, 'num_frames', 121)
+        def requested(name: str, default: Any) -> Any:
+            return (getattr(batch, name, None) or batch_extra.get(name) or getattr(config, f'default_{name}', default))
 
-        trajectory_type = (getattr(batch, 'trajectory_type', None) or batch_extra.get("trajectory_type")
-                           or getattr(pipeline_config, 'default_trajectory_type', 'left'))
-        movement_distance = (getattr(batch, 'movement_distance', None) or batch_extra.get("movement_distance")
-                             or getattr(pipeline_config, 'default_movement_distance', 0.3))
-        camera_rotation = (getattr(batch, 'camera_rotation', None) or batch_extra.get("camera_rotation")
-                           or getattr(pipeline_config, 'default_camera_rotation', 'center_facing'))
-
-        frame_buffer_max = getattr(pipeline_config, 'frame_buffer_max', 2)
-        noise_aug_strength = getattr(pipeline_config, 'noise_aug_strength', 0.0)
-        filter_points_threshold = getattr(pipeline_config, 'filter_points_threshold', 0.05)
-
-        moge_model_name = getattr(pipeline_config, 'moge_model_name', 'Ruicheng/moge-vitl')
-
-        from fastvideo.pipelines.basic.gen3c.depth_estimation import (predict_depth_from_path)
-
-        moge_model = self._get_moge_model(device, moge_model_name)
-
-        (
-            image_b1chw,
-            depth_b11hw,
-            mask_b11hw,
-            w2c_b144,
-            intrinsics_b133,
-        ) = predict_depth_from_path(image_path, height, width, device, moge_model)
-
-        logger.info(
-            "Depth prediction complete. Depth range: [%.3f, %.3f]",
-            depth_b11hw.min().item(),
-            depth_b11hw.max().item(),
-        )
+        height = getattr(batch, 'height', None) or getattr(config, 'video_resolution', (720, 1280))[0]
+        width = getattr(batch, 'width', None) or getattr(config, 'video_resolution', (720, 1280))[1]
+        num_frames = getattr(batch, 'num_frames', None) or getattr(config, 'num_frames', 121)
+        trajectory_type = requested('trajectory_type', 'left')
+        movement_distance = requested('movement_distance', 0.3)
+        camera_rotation = requested('camera_rotation', 'center_facing')
+        frame_buffer_max = getattr(config, 'frame_buffer_max', 2)
 
         from fastvideo.pipelines.basic.gen3c.cache_3d import Cache3DBuffer
+        from fastvideo.pipelines.basic.gen3c.camera_utils import generate_camera_trajectory
+        from fastvideo.pipelines.basic.gen3c.depth_estimation import predict_depth_from_path
+
+        moge_model = self._get_moge_model(device, getattr(config, 'moge_model_name', 'Ruicheng/moge-vitl'))
+        image_b1chw, depth_b11hw, _, w2c_b144, intrinsics_b133 = predict_depth_from_path(
+            image_path, height, width, device, moge_model)
+        logger.info("Depth prediction complete. Depth range: [%.3f, %.3f]",
+                    depth_b11hw.min().item(),
+                    depth_b11hw.max().item())
 
         seed = getattr(batch, 'seed', None)
-        if seed is None:
-            seed = 42
-        generator = torch.Generator(device=device).manual_seed(seed)
-
         cache = Cache3DBuffer(
             frame_buffer_max=frame_buffer_max,
-            generator=generator,
-            noise_aug_strength=noise_aug_strength,
+            generator=torch.Generator(device=device).manual_seed(42 if seed is None else seed),
+            noise_aug_strength=getattr(config, 'noise_aug_strength', 0.0),
             input_image=image_b1chw[:, 0].clone(),
             input_depth=depth_b11hw[:, 0],
             input_w2c=w2c_b144[:, 0],
             input_intrinsics=intrinsics_b133[:, 0],
-            filter_points_threshold=filter_points_threshold,
+            filter_points_threshold=getattr(config, 'filter_points_threshold', 0.05),
         )
-
         logger.info("3D cache initialized with %d frame buffer(s)", frame_buffer_max)
-
-        from fastvideo.pipelines.basic.gen3c.camera_utils import (generate_camera_trajectory)
-
-        initial_w2c = w2c_b144[0, 0]
-        initial_intrinsics = intrinsics_b133[0, 0]
 
         generated_w2cs, generated_intrinsics = generate_camera_trajectory(
             trajectory_type=trajectory_type,
-            initial_w2c=initial_w2c,
-            initial_intrinsics=initial_intrinsics,
+            initial_w2c=w2c_b144[0, 0],
+            initial_intrinsics=intrinsics_b133[0, 0],
             num_frames=num_frames,
             movement_distance=movement_distance,
             camera_rotation=camera_rotation,
             center_depth=1.0,
             device=device.type if isinstance(device, torch.device) else device,
         )
+        logger.info("Camera trajectory generated: type=%s, frames=%d, distance=%.3f", trajectory_type, num_frames,
+                    movement_distance)
 
-        logger.info(
-            "Camera trajectory generated: type=%s, frames=%d, distance=%.3f",
-            trajectory_type,
-            num_frames,
-            movement_distance,
-        )
+        warp_images, warp_masks = cache.render_cache(generated_w2cs[:, :num_frames],
+                                                     generated_intrinsics[:, :num_frames])
+        logger.info("Cache rendered. Warped images shape: %s, non-zero mask ratio: %.3f", list(warp_images.shape),
+                    (warp_masks > 0).float().mean().item())
 
-        rendered_warp_images, rendered_warp_masks = cache.render_cache(
-            generated_w2cs[:, :num_frames],
-            generated_intrinsics[:, :num_frames],
-        )
-
-        logger.info(
-            "Cache rendered. Warped images shape: %s, non-zero mask ratio: %.3f",
-            list(rendered_warp_images.shape),
-            (rendered_warp_masks > 0).float().mean().item(),
-        )
-
-        batch.rendered_warp_images = rendered_warp_images.to(device)
-        batch.rendered_warp_masks = rendered_warp_masks.to(device)
+        batch.rendered_warp_images = warp_images.to(device)
+        batch.rendered_warp_masks = warp_masks.to(device)
         batch.input_image_conditioning = image_b1chw[:, 0].unsqueeze(2).contiguous().to(device)
         batch.cache_3d = cache
 
-        if getattr(pipeline_config, "offload_moge_after_depth", True):
+        if getattr(config, "offload_moge_after_depth", True):
             self._offload_moge()
 
         return batch
@@ -211,22 +160,15 @@ class Gen3CLatentPreparationStage(LatentPreparationStage):
     """
     Latent preparation stage for GEN3C.
 
-    This stage prepares latents and encodes 3D cache buffers through the VAE.
-    If rendered warped frames are available on the batch (from Gen3CConditioningStage),
-    they are VAE-encoded to produce real conditioning. Otherwise falls back to zeros.
+    VAE-encodes the warped frames rendered by Gen3CConditioningStage into real conditioning, or falls back to zeros.
     """
 
     def __init__(self, scheduler, transformer, vae) -> None:
         super().__init__(scheduler, transformer)
         self.vae = vae
 
-    def forward(
-        self,
-        batch: ForwardBatch,
-        fastvideo_args: FastVideoArgs,
-    ) -> ForwardBatch:
-        """Prepare latents and encode 3D cache buffers."""
-        pipeline_config = fastvideo_args.pipeline_config
+    def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
+        config = fastvideo_args.pipeline_config
         device = get_local_torch_device()
 
         if isinstance(batch.prompt, list):
@@ -239,36 +181,23 @@ class Gen3CLatentPreparationStage(LatentPreparationStage):
 
         num_channels_latents = getattr(self.transformer, 'num_channels_latents', 16)
 
-        fallback_num_frames = getattr(pipeline_config, 'num_frames', 121)
+        fallback_num_frames = getattr(config, 'num_frames', 121)
         if not isinstance(fallback_num_frames, int):
             fallback_num_frames = 121
-
-        num_frames_raw = getattr(batch, 'num_frames', None)
-        if num_frames_raw is None:
-            num_frames_raw = fallback_num_frames
-        if isinstance(num_frames_raw, list):
-            num_frames = int(num_frames_raw[0]) if len(num_frames_raw) > 0 else fallback_num_frames
-        elif isinstance(num_frames_raw, int):
-            num_frames = num_frames_raw
-        else:
+        num_frames = getattr(batch, 'num_frames', None)
+        if isinstance(num_frames, list):
+            num_frames = int(num_frames[0]) if len(num_frames) > 0 else fallback_num_frames
+        elif not isinstance(num_frames, int):
             num_frames = fallback_num_frames
+
+        vae_arch = config.vae_config.arch_config
         if hasattr(self.vae, "get_latent_num_frames"):
             latent_frames = int(self.vae.get_latent_num_frames(num_frames))
         else:
-            temporal_ratio = getattr(
-                pipeline_config.vae_config.arch_config,
-                "temporal_compression_ratio",
-                4,
-            )
-            latent_frames = int((num_frames - 1) // temporal_ratio + 1)
+            latent_frames = int((num_frames - 1) // getattr(vae_arch, "temporal_compression_ratio", 4) + 1)
         height = getattr(batch, 'height', 720)
         width = getattr(batch, 'width', 1280)
-
-        spatial_ratio = getattr(
-            pipeline_config.vae_config.arch_config,
-            "spatial_compression_ratio",
-            8,
-        )
+        spatial_ratio = getattr(vae_arch, "spatial_compression_ratio", 8)
         latent_height = height // spatial_ratio
         latent_width = width // spatial_ratio
 
@@ -276,19 +205,19 @@ class Gen3CLatentPreparationStage(LatentPreparationStage):
         if isinstance(generator, list) and len(generator) != batch_size:
             raise ValueError(f"Expected {batch_size} generators, got {len(generator)}.")
 
-        latents = randn_tensor(
-            (
-                batch_size,
-                num_channels_latents,
-                latent_frames,
-                latent_height,
-                latent_width,
-            ),
-            generator=generator,
-            device=device,
-            dtype=torch.float32,
-        )
+        def zeros(channels: int, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+            return torch.zeros(batch_size,
+                               channels,
+                               latent_frames,
+                               latent_height,
+                               latent_width,
+                               device=device,
+                               dtype=dtype)
 
+        latents = randn_tensor((batch_size, num_channels_latents, latent_frames, latent_height, latent_width),
+                               generator=generator,
+                               device=device,
+                               dtype=torch.float32)
         if hasattr(self.scheduler, 'init_noise_sigma'):
             latents = latents * self.scheduler.init_noise_sigma
 
@@ -301,116 +230,49 @@ class Gen3CLatentPreparationStage(LatentPreparationStage):
         batch.latent_frames = latent_frames
         batch.raw_latent_shape = latents.shape
 
-        frame_buffer_max = getattr(pipeline_config, 'frame_buffer_max', 2)
-        channels_per_buffer = 32
-        buffer_channels = frame_buffer_max * channels_per_buffer
+        frame_buffer_max = getattr(config, 'frame_buffer_max', 2)
+        warp_images = getattr(batch, 'rendered_warp_images', None)
+        warp_masks = getattr(batch, 'rendered_warp_masks', None)
 
-        rendered_warp_images = getattr(batch, 'rendered_warp_images', None)
-        rendered_warp_masks = getattr(batch, 'rendered_warp_masks', None)
-
-        if rendered_warp_images is not None and rendered_warp_masks is not None:
-            logger.info(
-                "Encoding rendered warped frames through VAE (%d buffers)...",
-                rendered_warp_images.shape[2],
-            )
+        if warp_images is not None and warp_masks is not None:
+            logger.info("Encoding rendered warped frames through VAE (%d buffers)...", warp_images.shape[2])
 
             self.vae = self.vae.to(device)
+            vae_dtype = _module_dtype(self.vae)
 
-            if hasattr(self.vae, 'module'):
-                vae_dtype = next(self.vae.module.parameters()).dtype
-            else:
-                vae_dtype = next(self.vae.parameters()).dtype
-
-            condition_video_pose = self.encode_warped_frames(
-                rendered_warp_images,
-                rendered_warp_masks,
-                self.vae,
-                frame_buffer_max,
-                vae_dtype,
-            )
-            batch.condition_video_pose = condition_video_pose.to(device)
-
-            logger.info(
-                "condition_video_pose encoded. Shape: %s, non-zero: %.4f",
-                list(batch.condition_video_pose.shape),
-                (batch.condition_video_pose != 0).float().mean().item(),
-            )
+            pose = self.encode_warped_frames(warp_images, warp_masks, self.vae, frame_buffer_max, vae_dtype)
+            batch.condition_video_pose = pose.to(device)
+            logger.info("condition_video_pose encoded. Shape: %s, non-zero: %.4f",
+                        list(batch.condition_video_pose.shape), (batch.condition_video_pose != 0).float().mean().item())
 
             source_image = getattr(batch, "input_image_conditioning", None)
             if source_image is None:
-                source_image = rendered_warp_images[:, 0, 0].unsqueeze(2)
-            first_frame = source_image.to(device=device, dtype=vae_dtype)
-            first_latent = self._retrieve_latents(self.vae.encode(first_frame))
-            conditioning_latents = torch.zeros(
-                batch_size,
-                num_channels_latents,
-                latent_frames,
-                latent_height,
-                latent_width,
-                device=device,
-                dtype=first_latent.dtype,
-            )
+                source_image = warp_images[:, 0, 0].unsqueeze(2)
+            first_latent = self._retrieve_latents(self.vae.encode(source_image.to(device=device, dtype=vae_dtype)))
+            conditioning_latents = zeros(num_channels_latents, first_latent.dtype)
             conditioning_latents[:, :, :first_latent.shape[2], :, :] = first_latent
             batch.conditioning_latents = conditioning_latents
 
             if fastvideo_args.vae_cpu_offload:
                 self.vae.to("cpu")
 
-            batch.condition_video_input_mask = torch.zeros(
-                batch_size,
-                1,
-                latent_frames,
-                latent_height,
-                latent_width,
-                device=device,
-                dtype=torch.float32,
-            )
+            batch.condition_video_input_mask = zeros(1)
             batch.condition_video_input_mask[:, :, 0, :, :] = 1.0
         else:
             logger.info("No rendered warps available - using zero conditioning")
-            batch.condition_video_pose = torch.zeros(
-                batch_size,
-                buffer_channels,
-                latent_frames,
-                latent_height,
-                latent_width,
-                device=device,
-                dtype=torch.float32,
-            )
-            batch.condition_video_input_mask = torch.zeros(
-                batch_size,
-                1,
-                latent_frames,
-                latent_height,
-                latent_width,
-                device=device,
-                dtype=torch.float32,
-            )
+            # 32 channels per buffer: 16 for the warped image, 16 for its mask
+            batch.condition_video_pose = zeros(frame_buffer_max * 32)
+            batch.condition_video_input_mask = zeros(1)
             batch.conditioning_latents = None
 
         batch.condition_video_augment_sigma = torch.zeros(batch_size, device=device, dtype=torch.float32)
-        batch.cond_indicator = torch.zeros(
-            batch_size,
-            1,
-            latent_frames,
-            latent_height,
-            latent_width,
-            device=device,
-            dtype=torch.float32,
-        )
+        batch.cond_indicator = zeros(1)
         batch.cond_indicator[:, :, 0, :, :] = 1.0
+        batch.cond_mask = batch.cond_indicator.clone()
 
-        ones_padding = torch.ones_like(batch.cond_indicator)
-        zeros_padding = torch.zeros_like(batch.cond_indicator)
-        batch.cond_mask = batch.cond_indicator * ones_padding + (1 - batch.cond_indicator) * zeros_padding
-
-        if batch.do_classifier_free_guidance:
-            batch.uncond_indicator = batch.cond_indicator.clone()
-            batch.uncond_mask = batch.cond_mask.clone()
-        else:
-            batch.uncond_indicator = None
-            batch.uncond_mask = None
-
+        use_cfg = batch.do_classifier_free_guidance
+        batch.uncond_indicator = batch.cond_indicator.clone() if use_cfg else None
+        batch.uncond_mask = batch.cond_mask.clone() if use_cfg else None
         return batch
 
     @staticmethod
@@ -457,21 +319,17 @@ class Gen3CLatentPreparationStage(LatentPreparationStage):
 
         condition_state_mask = (condition_state_mask * 2 - 1).repeat(1, 1, 1, 3, 1, 1)
 
-        latent_condition = []
+        latent_condition: list[torch.Tensor] = []
         num_buffers = condition_state.shape[2]
         for i in range(num_buffers):
-            img_input = condition_state[:, :, i].permute(0, 2, 1, 3, 4).to(dtype)
-            mask_input = condition_state_mask[:, :, i].permute(0, 2, 1, 3, 4).to(dtype)
-            batched_input = torch.cat([img_input, mask_input], dim=0)
+            batched_input = torch.cat(
+                [state[:, :, i].permute(0, 2, 1, 3, 4).to(dtype) for state in (condition_state, condition_state_mask)])
             batched_latent = self._retrieve_latents(vae.encode(batched_input)).contiguous()
-            current_video_latent, current_mask_latent = batched_latent.chunk(2, dim=0)
+            latent_condition.extend(batched_latent.chunk(2, dim=0))
 
-            latent_condition.append(current_video_latent)
-            latent_condition.append(current_mask_latent)
-
+        # Missing buffers are zeros: one image and one mask latent each.
         for _ in range(frame_buffer_max - num_buffers):
-            latent_condition.append(torch.zeros_like(current_video_latent))
-            latent_condition.append(torch.zeros_like(current_mask_latent))
+            latent_condition.extend([torch.zeros_like(latent) for latent in latent_condition[-2:]])
 
         return torch.cat(latent_condition, dim=1)
 
@@ -492,31 +350,17 @@ class Gen3CDenoisingStage(DenoisingStage):
     def _has_edm_preconditioning(self) -> bool:
         return hasattr(self.scheduler, "precondition_inputs")
 
-    def _precondition_inputs(
-        self,
-        sample: torch.Tensor,
-        sigma: float | torch.Tensor,
-    ) -> torch.Tensor:
-        if self._has_edm_preconditioning():
-            return self.scheduler.precondition_inputs(sample, sigma)
-        return sample
+    def _precondition_inputs(self, sample: torch.Tensor, sigma: float | torch.Tensor) -> torch.Tensor:
+        return self.scheduler.precondition_inputs(sample, sigma) if self._has_edm_preconditioning() else sample
 
     @staticmethod
-    def _reverse_precondition_input(
-        xt: torch.Tensor,
-        sigma: torch.Tensor,
-        sigma_data: float,
-    ) -> torch.Tensor:
+    def _reverse_precondition_input(xt: torch.Tensor, sigma: torch.Tensor, sigma_data: float) -> torch.Tensor:
         c_in = 1.0 / torch.sqrt(sigma**2 + sigma_data**2)
         return xt / c_in
 
     @staticmethod
-    def _reverse_precondition_output(
-        latent: torch.Tensor,
-        xt: torch.Tensor,
-        sigma: torch.Tensor,
-        sigma_data: float,
-    ) -> torch.Tensor:
+    def _reverse_precondition_output(latent: torch.Tensor, xt: torch.Tensor, sigma: torch.Tensor,
+                                     sigma_data: float) -> torch.Tensor:
         c_skip = sigma_data**2 / (sigma**2 + sigma_data**2)
         c_out = sigma * sigma_data / torch.sqrt(sigma**2 + sigma_data**2)
         return (latent - c_skip * xt) / c_out
@@ -531,9 +375,8 @@ class Gen3CDenoisingStage(DenoisingStage):
         sigma_data: float,
         generator: torch.Generator | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        active_indicator = indicator
         if float(condition_augment_sigma) >= float(sigma.item()):
-            active_indicator = torch.zeros_like(indicator)
+            indicator = torch.zeros_like(indicator)
 
         try:
             noise = torch.randn_like(latent, generator=generator)
@@ -541,52 +384,34 @@ class Gen3CDenoisingStage(DenoisingStage):
             noise = torch.randn_like(latent)
 
         augment_sigma = torch.tensor([condition_augment_sigma], device=latent.device, dtype=latent.dtype)
-        augment_latent = latent + noise * augment_sigma
-        augment_latent = self._precondition_inputs(augment_latent, condition_augment_sigma)
+        augment_latent = self._precondition_inputs(latent + noise * augment_sigma, condition_augment_sigma)
         if self._has_edm_preconditioning():
-            augment_latent_unscaled = self._reverse_precondition_input(augment_latent,
-                                                                       sigma=sigma,
-                                                                       sigma_data=sigma_data)
-        else:
-            augment_latent_unscaled = augment_latent
+            augment_latent = self._reverse_precondition_input(augment_latent, sigma=sigma, sigma_data=sigma_data)
+        return indicator * augment_latent + (1 - indicator) * xt, latent, indicator
 
-        new_xt = active_indicator * augment_latent_unscaled + (1 - active_indicator) * xt
-        return new_xt, latent, active_indicator
-
-    def forward(
-        self,
-        batch: ForwardBatch,
-        fastvideo_args: FastVideoArgs,
-    ) -> ForwardBatch:
+    def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
         pipeline = self.pipeline() if self.pipeline else None
         if not fastvideo_args.model_loaded["transformer"]:
-            loader = TransformerLoader()
-            self.transformer = loader.load(fastvideo_args.model_paths["transformer"], fastvideo_args)
+            self.transformer = TransformerLoader().load(fastvideo_args.model_paths["transformer"], fastvideo_args)
             if pipeline:
                 pipeline.add_module("transformer", self.transformer)
             fastvideo_args.model_loaded["transformer"] = True
 
-        extra_step_kwargs = self.prepare_extra_func_kwargs(
-            self.scheduler.step,
-            {
-                "generator": batch.generator,
-                "eta": batch.eta
-            },
-        )
+        extra_step_kwargs = self.prepare_extra_func_kwargs(self.scheduler.step, {
+            "generator": batch.generator,
+            "eta": batch.eta
+        })
 
-        if hasattr(self.transformer, 'module'):
-            transformer_dtype = next(self.transformer.module.parameters()).dtype
-        else:
-            transformer_dtype = next(self.transformer.parameters()).dtype
-        target_dtype = transformer_dtype
+        target_dtype = transformer_dtype = _module_dtype(self.transformer)
         autocast_enabled = (target_dtype != torch.float32) and not fastvideo_args.disable_autocast
 
         latents = batch.latents
         num_inference_steps = batch.num_inference_steps
         guidance_scale = batch.guidance_scale
-        fps = getattr(fastvideo_args.pipeline_config, 'fps', 24)
-        sigma_data = float(getattr(fastvideo_args.pipeline_config, "sigma_data", 0.5))
-        condition_augment_sigma = float(getattr(fastvideo_args.pipeline_config, "sigma_conditional", 0.001))
+        config = fastvideo_args.pipeline_config
+        fps = getattr(config, 'fps', 24)
+        sigma_data = float(getattr(config, "sigma_data", 0.5))
+        condition_augment_sigma = float(getattr(config, "sigma_conditional", 0.001))
 
         self.scheduler.set_timesteps(num_inference_steps, device=latents.device)
         timesteps = self.scheduler.timesteps
@@ -599,6 +424,19 @@ class Gen3CDenoisingStage(DenoisingStage):
         unconditioning_latents = conditioning_latents
         uncond_indicator = getattr(batch, "uncond_indicator", None)
 
+        def predict(step: int, prompt_embeds: torch.Tensor, pose: torch.Tensor | None, **inputs) -> torch.Tensor:
+            with set_forward_context(current_timestep=step, attn_metadata=None, forward_batch=batch):
+                noise_pred = self.transformer(
+                    encoder_hidden_states=prompt_embeds.to(target_dtype),
+                    fps=fps,
+                    condition_video_input_mask=condition_video_input_mask.to(target_dtype)
+                    if condition_video_input_mask is not None else None,
+                    condition_video_pose=pose.to(target_dtype) if pose is not None else None,
+                    condition_video_augment_sigma=condition_video_augment_sigma,
+                    **inputs,
+                )
+            return noise_pred[0] if isinstance(noise_pred, tuple) else noise_pred
+
         with self.progress_bar(total=num_inference_steps) as progress_bar:
             for i, t in enumerate(timesteps):
                 if hasattr(self, 'interrupt') and self.interrupt:
@@ -610,8 +448,8 @@ class Gen3CDenoisingStage(DenoisingStage):
                 model_input = latents
                 latent_for_replace = conditioning_latents
                 indicator_for_replace = cond_indicator
-                if (conditioning_latents is not None and cond_indicator is not None):
-                    model_input, latent_for_replace, indicator_for_replace = (self._augment_noise_with_latent(
+                if conditioning_latents is not None and cond_indicator is not None:
+                    model_input, latent_for_replace, indicator_for_replace = self._augment_noise_with_latent(
                         latents,
                         sigma=sigma,
                         latent=conditioning_latents,
@@ -619,96 +457,47 @@ class Gen3CDenoisingStage(DenoisingStage):
                         condition_augment_sigma=condition_augment_sigma,
                         sigma_data=sigma_data,
                         generator=batch.generator,
-                    ))
+                    )
 
                 timestep = t.flatten().expand(latents.size(0))
-                padding_mask = torch.zeros(
-                    batch.batch_size,
-                    1,
-                    batch.height,
-                    batch.width,
-                    device=model_input.device,
-                    dtype=target_dtype,
-                )
+                padding_mask = torch.zeros(batch.batch_size,
+                                           1,
+                                           batch.height,
+                                           batch.width,
+                                           device=model_input.device,
+                                           dtype=target_dtype)
 
                 with torch.autocast(device_type="cuda", dtype=target_dtype, enabled=autocast_enabled):
                     model_input_scaled = self.scheduler.scale_model_input(model_input, timestep=t).to(target_dtype)
-
-                    with set_forward_context(
-                            current_timestep=i,
-                            attn_metadata=None,
-                            forward_batch=batch,
-                    ):
-                        noise_pred = self.transformer(
-                            hidden_states=model_input_scaled,
-                            timestep=timestep.to(target_dtype),
-                            encoder_hidden_states=batch.prompt_embeds[0].to(target_dtype),
-                            fps=fps,
-                            condition_video_input_mask=condition_video_input_mask.to(target_dtype)
-                            if condition_video_input_mask is not None else None,
-                            condition_video_pose=condition_video_pose.to(target_dtype)
-                            if condition_video_pose is not None else None,
-                            condition_video_augment_sigma=condition_video_augment_sigma
-                            if condition_video_augment_sigma is not None else None,
-                            padding_mask=padding_mask,
-                        )
-
-                    if isinstance(noise_pred, tuple):
-                        noise_pred = noise_pred[0]
-                    cond_pred = noise_pred.float()
-
+                    inputs = {
+                        "hidden_states": model_input_scaled,
+                        "timestep": timestep.to(target_dtype),
+                        "padding_mask": padding_mask,
+                    }
+                    noise_pred = predict(i, batch.prompt_embeds[0], condition_video_pose, **inputs)
+                    pred = cond_pred = noise_pred.float()
                     if batch.do_classifier_free_guidance and batch.negative_prompt_embeds is not None:
-                        with set_forward_context(
-                                current_timestep=i,
-                                attn_metadata=None,
-                                forward_batch=batch,
-                        ):
-                            uncond_pose = torch.zeros_like(
-                                condition_video_pose) if condition_video_pose is not None else None
-
-                            uncond_noise_pred = self.transformer(
-                                hidden_states=model_input_scaled,
-                                timestep=timestep.to(target_dtype),
-                                encoder_hidden_states=batch.negative_prompt_embeds[0].to(target_dtype),
-                                fps=fps,
-                                condition_video_input_mask=condition_video_input_mask.to(target_dtype)
-                                if condition_video_input_mask is not None else None,
-                                condition_video_pose=uncond_pose.to(target_dtype) if uncond_pose is not None else None,
-                                condition_video_augment_sigma=condition_video_augment_sigma
-                                if condition_video_augment_sigma is not None else None,
-                                padding_mask=padding_mask,
-                            )
-
-                        if isinstance(uncond_noise_pred, tuple):
-                            uncond_noise_pred = uncond_noise_pred[0]
+                        uncond_pose = torch.zeros_like(
+                            condition_video_pose) if condition_video_pose is not None else None
+                        uncond_noise_pred = predict(i, batch.negative_prompt_embeds[0], uncond_pose, **inputs)
                         uncond_pred = uncond_noise_pred.float()
-
+                        # GEN3C guidance starts from the conditional prediction, not the unconditional one.
                         pred = cond_pred + guidance_scale * (cond_pred - uncond_pred)
-                    else:
-                        pred = cond_pred
 
                 model_output = pred
-                if (latent_for_replace is not None and indicator_for_replace is not None):
+                if latent_for_replace is not None and indicator_for_replace is not None:
+                    latent_unscaled = latent_for_replace
                     if self._has_edm_preconditioning():
-                        latent_unscaled = self._reverse_precondition_output(
-                            latent_for_replace,
-                            xt=model_input,
-                            sigma=sigma,
-                            sigma_data=sigma_data,
-                        )
-                    else:
-                        latent_unscaled = latent_for_replace
+                        latent_unscaled = self._reverse_precondition_output(latent_for_replace,
+                                                                            xt=model_input,
+                                                                            sigma=sigma,
+                                                                            sigma_data=sigma_data)
                     model_output = indicator_for_replace * latent_unscaled + (1 - indicator_for_replace) * model_output
 
-                latents = self.scheduler.step(
-                    model_output,
-                    t,
-                    model_input,
-                    **extra_step_kwargs,
-                    return_dict=False,
-                )[0]
+                latents = self.scheduler.step(model_output, t, model_input, **extra_step_kwargs, return_dict=False)[0]
 
                 if hasattr(self, "callback_on_step_end") and self.callback_on_step_end is not None:
+                    # The callback asks for this method's locals by name, so renaming one breaks callers.
                     callback_kwargs = {}
                     for k in self.callback_on_step_end_tensor_inputs:
                         callback_kwargs[k] = locals()[k]

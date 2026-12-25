@@ -35,11 +35,7 @@ _TEXT_TO_VIDEO_DIT_MODELS = {
     "LTX2Transformer3DModel": ("dits", "ltx2", "LTX2Transformer3DModel"),
     "SD3Transformer2DModel": ("dits", "sd3", "SD3Transformer2DModel"),
     "LingBotWorldTransformer3DModel": ("dits", "lingbotworld", "LingBotWorldTransformer3DModel"),
-    "LingBotWorld2CausalFastTransformer3DModel": (
-        "dits",
-        "lingbotworld2",
-        "LingBotWorld2CausalFastTransformer3DModel",
-    ),
+    "LingBotWorld2CausalFastTransformer3DModel": ("dits", "lingbotworld2", "LingBotWorld2CausalFastTransformer3DModel"),
     "Gen3CTransformer3DModel": ("dits", "gen3c", "Gen3CTransformer3DModel"),
     "Kandinsky5Transformer3DModel": ("dits", "kandinsky5", "Kandinsky5Transformer3DModel"),
     "Kandinsky6Transformer3DModel": ("dits", "kandinsky6", "Kandinsky6Transformer3DModel"),
@@ -48,22 +44,13 @@ _TEXT_TO_VIDEO_DIT_MODELS = {
 }
 
 _IMAGE_TO_VIDEO_DIT_MODELS = {
-    # "HunyuanVideoTransformer3DModel": ("dits", "hunyuanvideo", "HunyuanVideoDiT"),
     "WanTransformer3DModel": ("wan", "transformer", "WanTransformer3DModel"),
     "WanModel_S2V": ("dits", "wan_s2v", "WanS2VTransformer3DModel"),
     "CausalWanTransformer3DModel": ("wan", "causal_transformer", "CausalWanTransformer3DModel"),
-    "LingBotWorld2CausalFastTransformer3DModel": (
-        "dits",
-        "lingbotworld2",
-        "LingBotWorld2CausalFastTransformer3DModel",
-    ),
+    "LingBotWorld2CausalFastTransformer3DModel": ("dits", "lingbotworld2", "LingBotWorld2CausalFastTransformer3DModel"),
     # LingBot-World-Fast ships this class name; its tensor layout is identical
     # to the LingBot World 2 causal-fast DiT.
-    "CausalLingBotWorldTransformer3DModel": (
-        "dits",
-        "lingbotworld2",
-        "LingBotWorld2CausalFastTransformer3DModel",
-    ),
+    "CausalLingBotWorldTransformer3DModel": ("dits", "lingbotworld2", "LingBotWorld2CausalFastTransformer3DModel"),
     "MatrixGame2WanModel": ("dits", "matrixgame2", "MatrixGame2WanModel"),
     "CausalMatrixGame2WanModel": ("dits", "matrixgame2", "CausalMatrixGame2WanModel"),
     # Legacy aliases for older HF model_index.json files
@@ -97,12 +84,7 @@ _TEXT_ENCODER_MODELS = {
 
 _IMAGE_ENCODER_MODELS: dict[str, tuple] = {
     "MMAudioDFNCLIPVisionEncoder": ("encoders", "mmaudio_clip", "MMAudioDFNCLIPVisionEncoder"),
-    "MMAudioSynchformerVisualEncoder": (
-        "encoders",
-        "mmaudio_synchformer",
-        "MMAudioSynchformerVisualEncoder",
-    ),
-    # "HunyuanVideoTransformer3DModel": ("image_encoder", "hunyuanvideo", "HunyuanVideoImageEncoder"),
+    "MMAudioSynchformerVisualEncoder": ("encoders", "mmaudio_synchformer", "MMAudioSynchformerVisualEncoder"),
     "CLIPVisionModelWithProjection": ("encoders", "clip", "CLIPVisionModel"),
     "CLIPVisionModel": ("encoders", "clip", "CLIPVisionModel"),
     "SiglipVisionModel": ("encoders", "siglip", "SiglipVisionModel"),
@@ -134,23 +116,13 @@ _AUDIO_MODELS = {
 }
 
 _SCHEDULERS = {
-    "FlowMatchEulerDiscreteScheduler":
-    ("schedulers", "scheduling_flow_match_euler_discrete", "FlowMatchEulerDiscreteScheduler"),
+    "FlowMatchEulerDiscreteScheduler": ("schedulers", "scheduling_flow_match_euler_discrete", "FlowMatchEulerDiscreteScheduler"),
     "UniPCMultistepScheduler": ("schedulers", "scheduling_unipc_multistep", "UniPCMultistepScheduler"),
     "FlowUniPCMultistepScheduler": ("schedulers", "scheduling_flow_unipc_multistep", "FlowUniPCMultistepScheduler"),
-    "SelfForcingFlowMatchScheduler":
-    ("schedulers", "scheduling_self_forcing_flow_match", "SelfForcingFlowMatchScheduler"),
+    "SelfForcingFlowMatchScheduler": ("schedulers", "scheduling_self_forcing_flow_match", "SelfForcingFlowMatchScheduler"),
     "HeliosDMDScheduler": ("schedulers", "scheduling_helios_dmd", "HeliosDMDScheduler"),
-    "Cosmos25DistilledScheduler": (
-        "schedulers",
-        "scheduling_cosmos25_distilled",
-        "Cosmos25DistilledScheduler",
-    ),
-    "Cosmos25DFDScheduler": (
-        "schedulers",
-        "scheduling_cosmos25_dfd",
-        "Cosmos25DFDScheduler",
-    ),
+    "Cosmos25DistilledScheduler": ("schedulers", "scheduling_cosmos25_distilled", "Cosmos25DistilledScheduler"),
+    "Cosmos25DFDScheduler": ("schedulers", "scheduling_cosmos25_dfd", "Cosmos25DFDScheduler"),
 }
 
 _UPSAMPLERS = {
@@ -174,87 +146,62 @@ _LEGACY_FAST_VIDEO_MODELS = {
 MODELS_PATH = os.path.dirname(__file__)
 
 
+def _extract_entry_classes(tree: ast.AST) -> list[str]:
+    """Class names assigned to ``EntryClass`` in a module that also defines a class."""
+    val = None
+    has_cls = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            has_cls = True
+        elif isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "EntryClass" for t in node.targets
+        ):
+            val = node.value
+    if not has_cls or val is None:
+        return []
+    if isinstance(val, ast.Name):
+        return [val.id]
+    if isinstance(val, (ast.List, ast.Tuple)):
+        return [
+            e.value if isinstance(e, ast.Constant) and isinstance(e.value, str) else e.id
+            for e in val.elts
+            if (isinstance(e, ast.Constant) and isinstance(e.value, str)) or isinstance(e, ast.Name)
+        ]
+    return []
+
+
 @cache
 def _discover_and_register_models() -> dict[str, tuple[str, str, str]]:
-    discovered_models: dict[str, tuple[str, str, str]] = {}
+    found: dict[str, tuple[str, str, str]] = {}
     for root, dirs, files in os.walk(MODELS_PATH):
         dirs[:] = [d for d in dirs if not d.startswith(".") and d != "__pycache__"]
-
-        for filename in files:
-            if not filename.endswith(".py"):
+        rel_dir = os.path.relpath(root, MODELS_PATH)
+        comp, *nested = rel_dir.split(os.sep)
+        for fname in files:
+            if not fname.endswith(".py"):
                 continue
-
-            filepath = os.path.join(root, filename)
+            fpath = os.path.join(root, fname)
             try:
-                with open(filepath, encoding="utf-8") as f:
-                    source = f.read()
-                tree = ast.parse(source, filename=filename)
-
-                entry_class_node = None
-                first_class_def = None
-
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.Assign):
-                        for target in node.targets:
-                            if isinstance(target, ast.Name) and target.id == "EntryClass":
-                                entry_class_node = node
-                                break
-                    if first_class_def is None and isinstance(node, ast.ClassDef):
-                        first_class_def = node
-
-                if not entry_class_node or not first_class_def:
-                    continue
-
-                model_cls_name_list: list[str] = []
-                value_node = entry_class_node.value
-
-                if isinstance(value_node, ast.Name):
-                    model_cls_name_list.append(value_node.id)
-                elif isinstance(value_node, (ast.List, ast.Tuple)):
-                    for elt in value_node.elts:
-                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-                            model_cls_name_list.append(elt.value)
-                        elif isinstance(elt, ast.Name):
-                            model_cls_name_list.append(elt.id)
-
-                if not model_cls_name_list:
-                    continue
-
-                rel_dir = os.path.relpath(root, MODELS_PATH)
-                if rel_dir == ".":
-                    continue
-
-                rel_parts = rel_dir.split(os.sep)
-                component_name = rel_parts[0]
-                sub_parts = rel_parts[1:]
-
-                if filename == "__init__.py":
-                    mod_relname = ".".join(sub_parts)
-                else:
-                    mod_base = filename[:-3]
-                    mod_relname = ".".join(sub_parts + [mod_base]) if sub_parts else mod_base
-
-                for model_cls_str in model_cls_name_list:
-                    if model_cls_str in discovered_models:
-                        logger.warning("Duplicate architecture found: %s. Overwriting.", model_cls_str)
-                    discovered_models[model_cls_str] = (
-                        component_name,
-                        mod_relname,
-                        model_cls_str,
-                    )
-
-            except Exception as e:
-                logger.warning("Could not parse %s to find models: %s", filepath, e)
-
-    return discovered_models
+                with open(fpath, encoding="utf-8") as fh:
+                    names = _extract_entry_classes(ast.parse(fh.read(), filename=fname))
+            except Exception as exc:
+                logger.warning("Could not parse %s to find models: %s", fpath, exc)
+                continue
+            if rel_dir == ".":
+                continue
+            mod_rel = ".".join(nested if fname == "__init__.py" else [*nested, fname[:-3]])
+            for name in names:
+                if name in found:
+                    logger.warning("Duplicate architecture found: %s. Overwriting.", name)
+                found[name] = (comp, mod_rel, name)
+    return found
 
 
 _DISCOVERED_MODELS = _discover_and_register_models()
+# Discovered models take priority over the hardcoded entries.
 _FAST_VIDEO_MODELS = dict(_DISCOVERED_MODELS)
 for model_arch, spec in _LEGACY_FAST_VIDEO_MODELS.items():
-    if model_arch in _FAST_VIDEO_MODELS:
-        continue
-    _FAST_VIDEO_MODELS[model_arch] = spec
+    _FAST_VIDEO_MODELS.setdefault(model_arch, spec)
 
 _SUBPROCESS_COMMAND = [sys.executable, "-m", "fastvideo.models.dits.registry"]
 
@@ -267,7 +214,7 @@ class _ModelInfo:
 
     @staticmethod
     def from_model_cls(model: type[nn.Module]) -> "_ModelInfo":
-        return _ModelInfo(architecture=model.__name__, )
+        return _ModelInfo(architecture=model.__name__)
 
 
 class _BaseRegisteredModel(ABC):
@@ -283,19 +230,14 @@ class _BaseRegisteredModel(ABC):
 
 @dataclass(frozen=True)
 class _RegisteredModel(_BaseRegisteredModel):
-    """
-    Represents a model that has already been imported in the main process.
-    """
+    """Represents a model that has already been imported in the main process."""
 
     interfaces: _ModelInfo
     model_cls: type[nn.Module]
 
     @staticmethod
     def from_model_cls(model_cls: type[nn.Module]):
-        return _RegisteredModel(
-            interfaces=_ModelInfo.from_model_cls(model_cls),
-            model_cls=model_cls,
-        )
+        return _RegisteredModel(interfaces=_ModelInfo.from_model_cls(model_cls), model_cls=model_cls)
 
     def inspect_model_cls(self) -> _ModelInfo:
         return self.interfaces
@@ -310,20 +252,14 @@ def _run_in_subprocess(fn: Callable[[], _T]) -> _T:
     with tempfile.TemporaryDirectory() as tempdir:
         output_filepath = os.path.join(tempdir, "registry_output.tmp")
 
-        # `cloudpickle` allows pickling lambda functions directly
-        input_bytes = cloudpickle.dumps((fn, output_filepath))
-
-        # cannot use `sys.executable __file__` here because the script
-        # contains relative imports
-        returned = subprocess.run(_SUBPROCESS_COMMAND, input=input_bytes, capture_output=True)
-
-        # check if the subprocess is successful
+        # cannot use `sys.executable __file__` here because the script contains relative imports
+        returned = subprocess.run(_SUBPROCESS_COMMAND,
+                                  input=cloudpickle.dumps((fn, output_filepath)),
+                                  capture_output=True)
         try:
             returned.check_returncode()
         except Exception as e:
-            # wrap raised exception to provide more information
-            raise RuntimeError(f"Error raised in subprocess:\n"
-                               f"{returned.stderr.decode()}") from e
+            raise RuntimeError(f"Error raised in subprocess:\n{returned.stderr.decode()}") from e
 
         with open(output_filepath, "rb") as f:
             return cast(_T, pickle.load(f))
@@ -331,9 +267,7 @@ def _run_in_subprocess(fn: Callable[[], _T]) -> _T:
 
 @dataclass(frozen=True)
 class _LazyRegisteredModel(_BaseRegisteredModel):
-    """
-    Represents a model that has not been imported in the main process.
-    """
+    """Represents a model that has not been imported in the main process."""
     module_name: str
     component_name: str
     class_name: str
@@ -343,15 +277,11 @@ class _LazyRegisteredModel(_BaseRegisteredModel):
         return _run_in_subprocess(lambda: _ModelInfo.from_model_cls(self.load_model_cls()))
 
     def load_model_cls(self) -> type[nn.Module]:
-        mod = importlib.import_module(self.module_name)
-        return cast(type[nn.Module], getattr(mod, self.class_name))
+        return cast(type[nn.Module], getattr(importlib.import_module(self.module_name), self.class_name))
 
 
 @lru_cache(maxsize=128)
-def _try_load_model_cls(
-    model_arch: str,
-    model: _BaseRegisteredModel,
-) -> type[nn.Module] | None:
+def _try_load_model_cls(model_arch: str, model: _BaseRegisteredModel) -> type[nn.Module] | None:
     from fastvideo.platforms import current_platform
     current_platform.verify_model_arch(model_arch)
     try:
@@ -362,10 +292,7 @@ def _try_load_model_cls(
 
 
 @lru_cache(maxsize=128)
-def _try_inspect_model_cls(
-    model_arch: str,
-    model: _BaseRegisteredModel,
-) -> _ModelInfo | None:
+def _try_inspect_model_cls(model_arch: str, model: _BaseRegisteredModel) -> _ModelInfo | None:
     try:
         return model.inspect_model_cls()
     except Exception:
@@ -381,21 +308,12 @@ class _ModelRegistry:
     def get_supported_archs(self) -> Set[str]:
         return self.models.keys()
 
-    def register_model(
-        self,
-        model_arch: str,
-        model_cls: type[nn.Module] | str,
-    ) -> None:
-        """
-        Register an external model to be used in vLLM.
+    def register_model(self, model_arch: str, model_cls: type[nn.Module] | str) -> None:
+        """Register an external model.
 
-        :code:`model_cls` can be either:
-
-        - A :class:`torch.nn.Module` class directly referencing the model.
-        - A string in the format :code:`<module>:<class>` which can be used to
-          lazily import the model. This is useful to avoid initializing CUDA
-          when importing the model and thus the related error
-          :code:`RuntimeError: Cannot re-initialize CUDA in forked subprocess`.
+        :code:`model_cls` is either a :class:`torch.nn.Module` class or a string in the format
+        :code:`<module>:<class>`, which is imported lazily to avoid initializing CUDA on import and the related error
+        :code:`RuntimeError: Cannot re-initialize CUDA in forked subprocess`.
         """
         if model_arch in self.models:
             logger.warning(
@@ -405,14 +323,10 @@ class _ModelRegistry:
         if isinstance(model_cls, str):
             split_str = model_cls.split(":")
             if len(split_str) != 2:
-                msg = "Expected a string in the format `<module>:<class>`"
-                raise ValueError(msg)
-
-            model = _LazyRegisteredModel(*split_str)
+                raise ValueError("Expected a string in the format `<module>:<class>`")
+            self.models[model_arch] = _LazyRegisteredModel(*split_str)
         else:
-            model = _RegisteredModel.from_model_cls(model_cls)
-
-        self.models[model_arch] = model
+            self.models[model_arch] = _RegisteredModel.from_model_cls(model_cls)
 
     def _raise_for_unsupported(self, architectures: list[str]) -> NoReturn:
         all_supported_archs = self.get_supported_archs()
@@ -423,59 +337,28 @@ class _ModelRegistry:
         raise ValueError(f"Model architectures {architectures} are not supported for now. "
                          f"Supported architectures: {all_supported_archs}")
 
-    def _try_load_model_cls(self, model_arch: str) -> type[nn.Module] | None:
-        if model_arch not in self.models:
-            return None
-
-        return _try_load_model_cls(model_arch, self.models[model_arch])
-
-    def _try_inspect_model_cls(self, model_arch: str) -> _ModelInfo | None:
-        if model_arch not in self.models:
-            return None
-
-        return _try_inspect_model_cls(model_arch, self.models[model_arch])
-
-    def _normalize_archs(
-        self,
-        architectures: str | list[str],
-    ) -> list[str]:
+    def _normalize_archs(self, architectures: str | list[str]) -> list[str]:
         if isinstance(architectures, str):
             architectures = [architectures]
         if not architectures:
             logger.warning("No model architectures are specified")
+        return [arch if arch in self.models else "TransformersModel" for arch in architectures]
 
-        normalized_arch = []
-        for model in architectures:
-            if model not in self.models:
-                model = "TransformersModel"
-            normalized_arch.append(model)
-        return normalized_arch
-
-    def inspect_model_cls(
-        self,
-        architectures: str | list[str],
-    ) -> tuple[_ModelInfo, str]:
+    def _first_match(self, architectures: str | list[str],
+                     fn: Callable[[str, _BaseRegisteredModel], _T | None]) -> tuple[_T, str]:
+        """Return the first non-``None`` ``fn(arch, model)`` with its architecture, or raise ``ValueError``."""
         architectures = self._normalize_archs(architectures)
-
         for arch in architectures:
-            model_info = self._try_inspect_model_cls(arch)
-            if model_info is not None:
-                return (model_info, arch)
-
+            result = fn(arch, self.models[arch]) if arch in self.models else None
+            if result is not None:
+                return (result, arch)
         return self._raise_for_unsupported(architectures)
 
-    def resolve_model_cls(
-        self,
-        architectures: str | list[str],
-    ) -> tuple[type[nn.Module], str]:
-        architectures = self._normalize_archs(architectures)
+    def inspect_model_cls(self, architectures: str | list[str]) -> tuple[_ModelInfo, str]:
+        return self._first_match(architectures, _try_inspect_model_cls)
 
-        for arch in architectures:
-            model_cls = self._try_load_model_cls(arch)
-            if model_cls is not None:
-                return (model_cls, arch)
-
-        return self._raise_for_unsupported(architectures)
+    def resolve_model_cls(self, architectures: str | list[str]) -> tuple[type[nn.Module], str]:
+        return self._first_match(architectures, _try_load_model_cls)
 
 
 ModelRegistry = _ModelRegistry({

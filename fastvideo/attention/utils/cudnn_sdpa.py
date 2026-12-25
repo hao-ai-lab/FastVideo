@@ -2,16 +2,13 @@
 """cuDNN fused scaled-dot-product attention for dense ``[B, S, H, D]`` tensors.
 
 Drop-in alternative to ``flash_attn_func`` for the no-mask, inference-only dense
-self-attention call. It keeps the same precision contract (bf16/fp16 operands,
-fp32 softmax/accumulation, bf16/fp16 output) but uses cuDNN's attention engine,
-which has a different reduction order than FlashAttention.
+self-attention call: same precision contract (bf16/fp16 operands, fp32
+softmax/accumulation, bf16/fp16 output), but a different reduction order.
 
 The ATen entry point has no shape metadata: it always reads its inputs as
-``[B, H, S, D]``. Handing it the caller's contiguous ``[B, S, H, D]`` tensors is
-silently misread -- when ``H`` and ``S`` swap into the same output shape the
-call even returns a correctly-shaped tensor -- so every call here goes through
-``transpose(1, 2)`` to present a BHSD *strided view*, exactly like the
-documented PyTorch usage. Never pass contiguous BSHD to the op directly.
+``[B, H, S, D]`` and silently misreads contiguous ``[B, S, H, D]`` tensors, so
+every call here presents a BHSD *strided view* through ``transpose(1, 2)``.
+Never pass contiguous BSHD to the op directly.
 """
 
 from __future__ import annotations
@@ -29,32 +26,20 @@ if _ATEN_CUDNN_SDPA is not None:
     _ATEN_CUDNN_SDPA = _ATEN_CUDNN_SDPA.default
 
 
-def cudnn_sdpa_supported(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-) -> bool:
+def cudnn_sdpa_supported(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> bool:
     """Whether the dense cuDNN route can take this Q/K/V triple unchanged.
 
     Grad-enabled calls stay on the training path, and calls inside a compiled
     region fall through to the backend's traceable FlashAttention route so the
     opt-in never changes what ``torch.compile`` can capture.
     """
-    if _ATEN_CUDNN_SDPA is None:
-        return False
-    if torch.is_grad_enabled() or torch.compiler.is_compiling():
-        return False
-    if not (query.is_cuda and key.is_cuda and value.is_cuda):
-        return False
-    if query.dtype not in _CUDNN_SDPA_DTYPES or key.dtype != query.dtype or value.dtype != query.dtype:
-        return False
-    if query.ndim != 4 or key.shape != query.shape or value.shape != query.shape:
-        return False
-    if query.shape[-1] > _CUDNN_SDPA_MAX_HEAD_DIM:
+    if _ATEN_CUDNN_SDPA is None or torch.is_grad_enabled() or torch.compiler.is_compiling():
         return False
     # The BHSD view below only describes the intended (B, S, H, D) layout when
     # the caller's heads are head-dim contiguous; require that explicitly.
-    return query.is_contiguous() and key.is_contiguous() and value.is_contiguous()
+    return (query.ndim == 4 and query.shape[-1] <= _CUDNN_SDPA_MAX_HEAD_DIM and query.dtype in _CUDNN_SDPA_DTYPES
+            and all(t.is_cuda and t.dtype == query.dtype and t.shape == query.shape and t.is_contiguous()
+                    for t in (query, key, value)))
 
 
 def cudnn_sdpa_bshd(

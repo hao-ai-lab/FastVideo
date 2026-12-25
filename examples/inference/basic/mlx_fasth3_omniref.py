@@ -51,83 +51,73 @@ class _AppendReference(argparse.Action):
     """Collect --image/--video/--audio into one list that keeps command-line order."""
 
     def __call__(self, parser, namespace, value, option_string=None):
-        references = list(getattr(namespace, self.dest, None) or [])
-        references.append((self.const, value))
-        setattr(namespace, self.dest, references)
+        setattr(namespace, self.dest, [*(getattr(namespace, self.dest, None) or []), (self.const, value)])
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--export", type=Path,
-                        help="FastH3 OmniRef PDD export directory; composes it with --base-model-path")
-    parser.add_argument("--base-model-path", type=Path,
-                        help="base MiniMax-H3 snapshot (vae/, audio_vae/, text_encoder/, tokenizer/)")
-    parser.add_argument("--composed-dir", type=Path, default=Path("outputs/fasth3_omniref_mlx_model"),
-                        help="where the composed directory of symlinks is written")
-    parser.add_argument("--model-root", type=Path,
-                        help="an already-composed directory; skips composing")
-    parser.add_argument("--compose-only", action="store_true",
-                        help="compose --export with --base-model-path into --composed-dir and exit")
-    parser.add_argument("--mlx-checkpoint", type=Path,
-                        help="packed MLX checkpoint converted from the composed transformer_ref/")
+    add, toggle = parser.add_argument, argparse.BooleanOptionalAction
+    add("--export", type=Path, help="FastH3 OmniRef PDD export directory; composes it with --base-model-path")
+    add("--base-model-path", type=Path, help="base MiniMax-H3 snapshot (vae/, audio_vae/, text_encoder/, tokenizer/)")
+    add("--composed-dir", type=Path, default=Path("outputs/fasth3_omniref_mlx_model"),
+        help="where the composed directory of symlinks is written")
+    add("--model-root", type=Path, help="an already-composed directory; skips composing")
+    add("--compose-only", action="store_true",
+        help="compose --export with --base-model-path into --composed-dir and exit")
+    add("--mlx-checkpoint", type=Path, help="packed MLX checkpoint converted from the composed transformer_ref/")
     for flag in ("image", "video", "audio"):
-        parser.add_argument(f"--{flag}", dest="references", action=_AppendReference, const=flag, metavar="PATH",
-                            help=f"an ordered {flag} reference (repeatable)")
-    parser.add_argument("--prompt")
-    parser.add_argument("--output-path", type=Path, default=Path("outputs/mlx_fasth3_omniref.mp4"))
-    parser.add_argument("--height", type=int, default=480)
-    parser.add_argument("--width", type=int, default=832)
-    parser.add_argument("--num-frames", type=int, default=124)
-    parser.add_argument("--seed", type=int, default=2026)
-    parser.add_argument("--steps", type=int, default=0,
-                        help="transformer forwards; 0 uses the export contract's trained count")
-    parser.add_argument("--prompt-cache-dir", type=Path)
-    parser.add_argument("--metal-wired-limit-gib", type=float,
-                        help="keep this much unified memory wired so macOS does not page the DiT out mid-denoise")
-    parser.add_argument("--mlx-cache-limit-gib", type=float,
-                        help="bound MLX's freed-buffer cache; unbounded by default")
-    parser.add_argument("--quant-gemm", choices=("auto", "dequant", "qmm"), default=None,
-                        help="INT8/INT6/INT4 linear path: auto (measured default), dequant (dequantize + dense "
-                        "GEMM for wide inputs), qmm (mx.quantized_matmul). Unset defers to "
-                        "FASTVIDEO_MLX_QUANT_GEMM. Ignored by a bf16 checkpoint.")
-    parser.add_argument("--reference-max-pixels", default=None,
-                        help="opt-in cap on each image/video reference canvas (down only): a pixel count, or "
-                        "'match' for the clip's own area. Faster, but references lose detail versus the trained "
-                        "canvas.")
-    parser.add_argument("--vae-dtype", default="fp32")
-    parser.add_argument("--vae-decoder", type=Path,
-                        help="standalone video decoder (FastH3 decoder[-nvfp4].safetensors or a LightVAE decoder) "
-                        "replacing the base vae/ decoder")
-    parser.add_argument("--vae-encoder", type=Path,
-                        help="standalone video encoder (LightVAE) replacing the base vae/ encoder; with both flags "
-                        "vae/ only needs config.json")
-    parser.add_argument("--vae-decoder-quantization", choices=("nvfp4", "mxfp8", "int8", "int4"),
-                        help="quantize the decoder block linears of a dense decoder file as it loads")
-    parser.add_argument("--vsa", action=argparse.BooleanOptionalAction, default=None,
-                        help="VSA sparse attention (needs a checkpoint converted with --include-vsa). "
-                        "On by default when the contract is a VSA contract; --no-vsa runs dense.")
-    parser.add_argument("--vsa-sparsity", type=float, default=None,
-                        help="generated-video sparsity; default is the contract's trained value")
-    parser.add_argument("--vsa-tile-size", type=int, default=None,
-                        help="VSA tile: 64, 128 or 256. Must equal the contract's trained tile; "
-                        "default is the contract's.")
-    parser.add_argument("--vsa-ref-keep-rate", type=float, default=None,
-                        help="fraction of each reference video's tiles a query keeps (p2_multi_region); "
-                        "default is the contract's trained value")
-    parser.add_argument("--vsa-impl", choices=("auto", "reference", "simd", "sdpa", "nax"), default="auto",
-                        help="sparse attention backend; auto uses the SIMD Metal kernel for 128-token tiles and "
-                        "gather+SDPA otherwise, reference forces gather+SDPA; sdpa shares K/V with a tile mask "
-                        "and nax uses M5 TensorOps over selected blocks (both opt-in, incompatible with --reuse-prefix-kv)")
-    parser.add_argument("--reuse-prefix-kv", action="store_true",
-                        help="opt-in, lossy: record the text/reference rows' per-block K/V on step 1 and run later "
-                        "steps on the target audio/video rows only (faster, slightly different output)")
-    parser.add_argument("--prefix-kv-refresh-every", type=int, default=0,
-                        help="re-record the prefix K/V with a full forward every N steps (0 never)")
-    parser.add_argument("--prefix-kv-cache-max-gib", type=float, default=4.0,
-                        help="refuse prefix K/V reuse when the estimated cache exceeds this many GiB")
-    parser.add_argument("--prefix-kv-storage", choices=("bf16", "fp16", "int8"), default="bf16",
-                        help="prefix K/V cache storage dtype (int8 halves the cache)")
-    parser.add_argument("--inter-step-cooldown-s", type=float, default=0.0)
+        add(f"--{flag}", dest="references", action=_AppendReference, const=flag, metavar="PATH",
+            help=f"an ordered {flag} reference (repeatable)")
+    add("--prompt")
+    add("--output-path", type=Path, default=Path("outputs/mlx_fasth3_omniref.mp4"))
+    add("--height", type=int, default=480)
+    add("--width", type=int, default=832)
+    add("--num-frames", type=int, default=124)
+    add("--seed", type=int, default=2026)
+    add("--steps", type=int, default=0, help="transformer forwards; 0 uses the export contract's trained count")
+    add("--prompt-cache-dir", type=Path)
+    add("--metal-wired-limit-gib", type=float,
+        help="keep this much unified memory wired so macOS does not page the DiT out mid-denoise")
+    add("--mlx-cache-limit-gib", type=float, help="bound MLX's freed-buffer cache; unbounded by default")
+    add("--quant-gemm", choices=("auto", "dequant", "qmm"), default=None,
+        help="INT8/INT6/INT4 linear path: auto (measured default), dequant (dequantize + dense GEMM for wide inputs), "
+        "qmm (mx.quantized_matmul). Unset defers to FASTVIDEO_MLX_QUANT_GEMM. Ignored by a bf16 checkpoint.")
+    add("--reference-max-pixels", default=None,
+        help="opt-in cap on each image/video reference canvas (down only): a pixel count, or 'match' for the clip's "
+        "own area. Faster, but references lose detail versus the trained canvas.")
+    add("--vae-dtype", default="fp32")
+    add("--vae-decoder", type=Path,
+        help="standalone video decoder (FastH3 decoder[-nvfp4].safetensors or a LightVAE decoder) replacing the base "
+        "vae/ decoder")
+    add("--vae-encoder", type=Path,
+        help="standalone video encoder (LightVAE) replacing the base vae/ encoder; with both flags vae/ only needs "
+        "config.json")
+    add("--vae-decoder-quantization", choices=("nvfp4", "mxfp8", "int8", "int4"),
+        help="quantize the decoder block linears of a dense decoder file as it loads")
+    add("--vsa", action=toggle, default=None,
+        help="VSA sparse attention (needs a checkpoint converted with --include-vsa). On by default when the contract "
+        "is a VSA contract; --no-vsa runs dense.")
+    add("--vsa-sparsity", type=float, default=None,
+        help="generated-video sparsity; default is the contract's trained value")
+    add("--vsa-tile-size", type=int, default=None,
+        help="VSA tile: 64, 128 or 256. Must equal the contract's trained tile; default is the contract's.")
+    add("--vsa-ref-keep-rate", type=float, default=None,
+        help="fraction of each reference video's tiles a query keeps (p2_multi_region); default is the contract's "
+        "trained value")
+    add("--vsa-impl", choices=("auto", "reference", "simd", "sdpa", "nax"), default="auto",
+        help="sparse attention backend; auto uses the SIMD Metal kernel for 128-token tiles and gather+SDPA "
+        "otherwise, reference forces gather+SDPA; sdpa shares K/V with a tile mask and nax uses M5 TensorOps over "
+        "selected blocks (both opt-in, incompatible with --reuse-prefix-kv)")
+    add("--reuse-prefix-kv", action="store_true",
+        help="opt-in, lossy: record the text/reference rows' per-block K/V on step 1 and run later steps on the "
+        "target audio/video rows only (faster, slightly different output)")
+    add("--prefix-kv-refresh-every", type=int, default=0,
+        help="re-record the prefix K/V with a full forward every N steps (0 never)")
+    add("--prefix-kv-cache-max-gib", type=float, default=4.0,
+        help="refuse prefix K/V reuse when the estimated cache exceeds this many GiB")
+    add("--prefix-kv-storage", choices=("bf16", "fp16", "int8"), default="bf16",
+        help="prefix K/V cache storage dtype (int8 halves the cache)")
+    add("--inter-step-cooldown-s", type=float, default=0.0)
     return parser
 
 
@@ -166,8 +156,7 @@ def _link(destination: Path, source: Path) -> None:
 
 def compose_model_dir(export_dir: Path, base_dir: Path, composed_dir: Path) -> Path:
     """One MiniMax-H3 model directory: distilled components from the export, the rest from the base."""
-    contract = export_dir / CONTRACT
-    if not contract.is_file():
+    if not (export_dir / CONTRACT).is_file():
         raise FileNotFoundError(f"{export_dir} has no {CONTRACT}; it is not a FastH3 distilled export.")
     composed_dir.mkdir(parents=True, exist_ok=True)
     for name in (*EXPORT_COMPONENTS, CONTRACT):
@@ -252,20 +241,12 @@ def run(args: argparse.Namespace) -> None:
             args.prompt,
             output_path=args.output_path,
             references=references,
-            height=args.height,
-            width=args.width,
-            num_frames=args.num_frames,
-            seed=args.seed,
-            vsa=args.vsa,
-            vsa_sparsity=args.vsa_sparsity,
-            vsa_tile_size=args.vsa_tile_size,
-            vsa_ref_keep_rate=args.vsa_ref_keep_rate,
-            vsa_impl=args.vsa_impl,
+            height=args.height, width=args.width, num_frames=args.num_frames, seed=args.seed,
+            vsa=args.vsa, vsa_sparsity=args.vsa_sparsity, vsa_tile_size=args.vsa_tile_size,
+            vsa_ref_keep_rate=args.vsa_ref_keep_rate, vsa_impl=args.vsa_impl,
             inter_step_cooldown_s=args.inter_step_cooldown_s,
-            reuse_prefix_kv=args.reuse_prefix_kv,
-            prefix_kv_refresh_every=args.prefix_kv_refresh_every,
-            prefix_kv_cache_max_gib=args.prefix_kv_cache_max_gib,
-            prefix_kv_storage=args.prefix_kv_storage,
+            reuse_prefix_kv=args.reuse_prefix_kv, prefix_kv_refresh_every=args.prefix_kv_refresh_every,
+            prefix_kv_cache_max_gib=args.prefix_kv_cache_max_gib, prefix_kv_storage=args.prefix_kv_storage,
             reference_max_pixels=resolve_reference_max_pixels(args.reference_max_pixels, args.width, args.height),
             **kwargs,
         )

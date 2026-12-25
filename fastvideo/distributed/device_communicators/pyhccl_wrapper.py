@@ -86,9 +86,12 @@ class HCCLLibrary:
     exported_functions = [
         Function("HcclGetErrorString", ctypes.c_char_p, [hcclResult_t]),
         Function("HcclGetRootInfo", hcclResult_t, [_P(hcclUniqueId)]),
-        Function("HcclCommInitRootInfo", hcclResult_t, [_c_int, _P(hcclUniqueId), _c_int, _P(hcclComm_t)]),
-        Function("HcclAllReduce", hcclResult_t, [buffer_type, buffer_type, _c_size, hcclDataType_t, hcclRedOp_t, hcclComm_t, aclrtStream_t]),
-        Function("HcclBroadcast", hcclResult_t, [buffer_type, _c_size, hcclDataType_t, _c_int, hcclComm_t, aclrtStream_t]),
+        Function("HcclCommInitRootInfo", hcclResult_t,
+                 [_c_int, _P(hcclUniqueId), _c_int, _P(hcclComm_t)]),
+        Function("HcclAllReduce", hcclResult_t,
+                 [buffer_type, buffer_type, _c_size, hcclDataType_t, hcclRedOp_t, hcclComm_t, aclrtStream_t]),
+        Function("HcclBroadcast", hcclResult_t,
+                 [buffer_type, _c_size, hcclDataType_t, _c_int, hcclComm_t, aclrtStream_t]),
         Function("HcclCommDestroy", hcclResult_t, [hcclComm_t]),
     ]
 
@@ -138,17 +141,22 @@ class HCCLLibrary:
 
     def hcclCommInitRank(self, world_size: int, unique_id: hcclUniqueId, rank: int) -> hcclComm_t:
         comm = hcclComm_t()
-        self.HCCL_CHECK(self._funcs["HcclCommInitRootInfo"](world_size, ctypes.byref(unique_id), rank, ctypes.byref(comm)))
+        self.HCCL_CHECK(self._funcs["HcclCommInitRootInfo"](world_size, ctypes.byref(unique_id), rank,
+                                                            ctypes.byref(comm)))
         return comm
 
-    def hcclAllReduce(self, sendbuff: buffer_type, recvbuff: buffer_type, count: int, datatype: int, op: int, comm: hcclComm_t, stream: aclrtStream_t) -> None:
+    def hcclAllReduce(self, sendbuff: buffer_type, recvbuff: buffer_type, count: int, datatype: int, op: int,
+                      comm: hcclComm_t, stream: aclrtStream_t) -> None:
         self.HCCL_CHECK(self._funcs["HcclAllReduce"](sendbuff, recvbuff, count, datatype, op, comm, stream))
 
-    def hcclBroadcast(self, buf: buffer_type, count: int, datatype: int, root: int, comm: hcclComm_t, stream: aclrtStream_t) -> None:
+    def hcclBroadcast(self, buf: buffer_type, count: int, datatype: int, root: int, comm: hcclComm_t,
+                      stream: aclrtStream_t) -> None:
         self.HCCL_CHECK(self._funcs["HcclBroadcast"](buf, count, datatype, root, comm, stream))
 
     def hcclCommDestroy(self, comm: hcclComm_t) -> None:
         self.HCCL_CHECK(self._funcs["HcclCommDestroy"](comm))
 
 
-__all__ = ["HCCLLibrary", "hcclDataTypeEnum", "hcclRedOpTypeEnum", "hcclUniqueId", "hcclComm_t", "aclrtStream_t", "buffer_type"]
+__all__ = [
+    "HCCLLibrary", "hcclDataTypeEnum", "hcclRedOpTypeEnum", "hcclUniqueId", "hcclComm_t", "aclrtStream_t", "buffer_type"
+]

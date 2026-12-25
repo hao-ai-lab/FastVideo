@@ -23,12 +23,15 @@ DENSE_PIPELINE_CLASS = "LingBotVideoDensePipeline"
 MOE_PIPELINE_CLASS = "LingBotVideoMoePipeline"
 
 
+def _write_json(path: Path, value: dict) -> None:
+    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+
+
 def _copy_tree_with_weight_links(source: Path, destination: Path) -> None:
     """Copy metadata and hard-link immutable weight files on the same filesystem."""
     destination.mkdir(parents=True, exist_ok=False)
     for source_path in sorted(source.rglob("*")):
-        relative = source_path.relative_to(source)
-        destination_path = destination / relative
+        destination_path = destination / source_path.relative_to(source)
         if source_path.is_dir():
             destination_path.mkdir(parents=True, exist_ok=True)
         elif source_path.suffix == ".safetensors":
@@ -45,20 +48,15 @@ def _fuse_language_shard(state: dict[str, torch.Tensor]) -> dict[str, torch.Tens
     }
     layer_ids = {int(name.split(".")[1]) for name in converted if name.startswith("layers.")}
     for layer_id in sorted(layer_ids):
-        attention = f"layers.{layer_id}.self_attn"
-        qkv_names = [f"{attention}.{kind}_proj.weight" for kind in ("q", "k", "v")]
-        present_qkv = [name in converted for name in qkv_names]
-        if any(present_qkv):
-            if not all(present_qkv):
-                raise KeyError(f"QKV tensors cross shard boundary for layer {layer_id}")
-            converted[f"{attention}.qkv_proj.weight"] = torch.cat([converted.pop(name) for name in qkv_names], dim=0)
-        mlp = f"layers.{layer_id}.mlp"
-        gate_up_names = [f"{mlp}.{kind}_proj.weight" for kind in ("gate", "up")]
-        present_gate_up = [name in converted for name in gate_up_names]
-        if any(present_gate_up):
-            if not all(present_gate_up):
-                raise KeyError(f"gate/up tensors cross shard boundary for layer {layer_id}")
-            converted[f"{mlp}.gate_up_proj.weight"] = torch.cat([converted.pop(name) for name in gate_up_names], dim=0)
+        for label, module, kinds, fused in (("QKV", "self_attn", ("q", "k", "v"), "qkv_proj"),
+                                            ("gate/up", "mlp", ("gate", "up"), "gate_up_proj")):
+            prefix = f"layers.{layer_id}.{module}"
+            names = [f"{prefix}.{kind}_proj.weight" for kind in kinds]
+            present = [name in converted for name in names]
+            if any(present):
+                if not all(present):
+                    raise KeyError(f"{label} tensors cross shard boundary for layer {layer_id}")
+                converted[f"{prefix}.{fused}.weight"] = torch.cat([converted.pop(name) for name in names], dim=0)
     return converted
 
 
@@ -66,33 +64,29 @@ def _convert_text_encoder(source: Path, destination: Path) -> dict[str, str]:
     """Convert each source shard independently and emit a valid safetensors index."""
     destination.mkdir(parents=True, exist_ok=False)
     source_index = json.loads((source / "model.safetensors.index.json").read_text())
-    source_shards = sorted(set(source_index["weight_map"].values()))
     weight_map: dict[str, str] = {}
     total_size = 0
-    for shard_name in source_shards:
-        source_state = load_file(source / shard_name, device="cpu")
-        converted = _fuse_language_shard(source_state)
+    for shard_name in sorted(set(source_index["weight_map"].values())):
+        converted = _fuse_language_shard(load_file(source / shard_name, device="cpu"))
         if not converted:
             continue
-        output_name = shard_name
-        save_file(converted, destination / output_name, metadata={"format": "pt"})
+        save_file(converted, destination / shard_name, metadata={"format": "pt"})
         for name, tensor in converted.items():
             if name in weight_map:
                 raise ValueError(f"duplicate converted text-encoder tensor: {name}")
-            weight_map[name] = output_name
+            weight_map[name] = shard_name
             total_size += tensor.numel() * tensor.element_size()
-    index = {"metadata": {"total_size": total_size}, "weight_map": dict(sorted(weight_map.items()))}
-    (destination / "model.safetensors.index.json").write_text(json.dumps(index, indent=2, sort_keys=True) + "\n")
+    _write_json(destination / "model.safetensors.index.json",
+                {"metadata": {"total_size": total_size}, "weight_map": weight_map})
     return weight_map
 
 
 def _write_text_encoder_config(source: Path, destination: Path) -> dict:
     """Flatten the compound Qwen3-VL config into FastVideo's text-model bucket."""
-    official = json.loads((source / "config.json").read_text())
-    text = dict(official["text_config"])
+    text = dict(json.loads((source / "config.json").read_text())["text_config"])
     valid = {item.name for item in fields(LingBotVideoQwen3VLTextConfig().arch_config)}
-    config = {key: value for key, value in text.items() if key in valid}
-    config.update({
+    config = {
+        **{key: value for key, value in text.items() if key in valid},
         "_class_name": "LingBotVideoQwen3VLTextModel",
         "architectures": ["LingBotVideoQwen3VLTextModel"],
         "pad_token_id": 151643,
@@ -102,13 +96,12 @@ def _write_text_encoder_config(source: Path, destination: Path) -> dict:
         "rope_scaling": None,
         "mrope_interleaved": True,
         "mrope_section": [24, 20, 20],
-    })
+    }
     LingBotVideoQwen3VLTextConfig().update_model_arch(config)
-    (destination / "config.json").write_text(json.dumps(config, indent=2, sort_keys=True) + "\n")
-    for filename in ("generation_config.json", ):
-        candidate = source / filename
-        if candidate.is_file():
-            shutil.copy2(candidate, destination / filename)
+    _write_json(destination / "config.json", config)
+    generation_config = source / "generation_config.json"
+    if generation_config.is_file():
+        shutil.copy2(generation_config, destination / generation_config.name)
     return config
 
 
@@ -134,13 +127,14 @@ def _write_model_index(destination: Path, *, has_refiner: bool) -> None:
     }
     if has_refiner:
         model_index["transformer_2"] = ["diffusers", "LingBotVideoTransformer3DModel"]
-    (destination / "model_index.json").write_text(json.dumps(model_index, indent=2, sort_keys=True) + "\n")
+    _write_json(destination / "model_index.json", model_index)
 
 
 def convert(source: Path, destination: Path) -> None:
     """Create a Dense or MoE/refiner T2V layout without altering source assets."""
-    required = (*PASSTHROUGH_COMPONENTS, "text_encoder", "processor")
-    missing = [name for name in required if not (source / name).is_dir()]
+    missing = [
+        name for name in (*PASSTHROUGH_COMPONENTS, "text_encoder", "processor") if not (source / name).is_dir()
+    ]
     if missing:
         raise FileNotFoundError(f"missing official component directories: {missing}")
     if destination.exists() and any(destination.iterdir()):
@@ -149,14 +143,12 @@ def convert(source: Path, destination: Path) -> None:
     for component in PASSTHROUGH_COMPONENTS:
         _copy_tree_with_weight_links(source / component, destination / component)
     _validate_transformer_config(destination / "transformer" / "config.json")
-    refiner_source = source / "refiner"
-    has_refiner = refiner_source.is_dir()
+    has_refiner = (source / "refiner").is_dir()
     if has_refiner:
-        _copy_tree_with_weight_links(refiner_source, destination / "transformer_2")
+        _copy_tree_with_weight_links(source / "refiner", destination / "transformer_2")
         _validate_transformer_config(destination / "transformer_2" / "config.json")
-    text_destination = destination / "text_encoder"
-    weight_map = _convert_text_encoder(source / "text_encoder", text_destination)
-    text_config = _write_text_encoder_config(source / "text_encoder", text_destination)
+    weight_map = _convert_text_encoder(source / "text_encoder", destination / "text_encoder")
+    text_config = _write_text_encoder_config(source / "text_encoder", destination / "text_encoder")
     _copy_tree_with_weight_links(source / "processor", destination / "tokenizer")
     _write_model_index(destination, has_refiner=has_refiner)
     print(f"converted text tensors: {len(weight_map)}")

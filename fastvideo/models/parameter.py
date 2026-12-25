@@ -25,7 +25,14 @@ class BasevLLMParameter(Parameter):
     def __init__(self, data: torch.Tensor, weight_loader: Callable):
         from fastvideo.platforms import current_platform
 
-        # Sync narrowed copies immediately on TPU to avoid retaining full base storage.
+        # During weight loading, we often do something like:
+        # narrowed_tensor = param.data.narrow(0, offset, len)
+        # narrowed_tensor.copy_(real_weight)
+        # expecting narrowed_tensor and param.data to share the same storage.
+        # However, on TPUs, narrowed_tensor will lazily propagate to the base
+        # tensor, which is param.data, leading to the redundant memory usage.
+        # This sometimes causes OOM errors during model loading. To avoid this,
+        # we sync the param tensor after its weight loader is called.
         self._weight_loader = _make_synced_weight_loader(weight_loader) if current_platform.is_tpu() else weight_loader
 
     @property
@@ -79,8 +86,9 @@ class _ColumnvLLMParameter(BasevLLMParameter):
         if offset is None or width is None:
             raise ValueError("shard_offset and shard_size must be provided")
         width, offset = self._maybe_adjust_packing(width, offset)
+        rank = get_tp_rank()
         dst = self.data.narrow(self.output_dim, offset, width)
-        src = loaded_weight.narrow(self.output_dim, get_tp_rank() * width, width)
+        src = loaded_weight.narrow(self.output_dim, rank * width, width)
         assert dst.shape == src.shape
         dst.copy_(src)
 
@@ -109,8 +117,9 @@ class RowvLLMParameter(BasevLLMParameter):
         return self._input_dim
 
     def load_row_parallel_weight(self, loaded_weight: torch.Tensor) -> None:
+        rank = get_tp_rank()
         width = self.data.shape[self.input_dim]
-        sliced = loaded_weight.narrow(self.input_dim, get_tp_rank() * width, width)
+        sliced = loaded_weight.narrow(self.input_dim, rank * width, width)
         if sliced.ndim == 0:
             sliced = sliced.reshape(1)
         assert self.data.shape == sliced.shape
@@ -134,6 +143,12 @@ class BlockQuantScaleParameter(_ColumnvLLMParameter, RowvLLMParameter):
 
 
 class PerTensorScaleParameter(BasevLLMParameter):
+    """One scale per logical matrix of a fused linear layer (e.g. 3 for QKV), loaded by shard id.
+
+    Additional parameter manipulation may be handled for each quantization config
+    specifically, within process_weights_after_loading.
+    """
+
     def __init__(self, **kwargs):
         self.qkv_idxs = {"q": 0, "k": 1, "v": 2}
         super().__init__(**kwargs)
@@ -144,6 +159,8 @@ class PerTensorScaleParameter(BasevLLMParameter):
         assert isinstance(shard_id, str) and shard_id in self.qkv_idxs
         return self.qkv_idxs[shard_id]
 
+    # For row parallel layers, no sharding needed
+    # load weight into parameter as is
     def load_row_parallel_weight(self, *args, **kwargs) -> None:
         super().load_row_parallel_weight(*args, **kwargs)
 
@@ -158,6 +175,8 @@ class PerTensorScaleParameter(BasevLLMParameter):
 
     def _load_into_shard_id(self, loaded_weight: torch.Tensor, shard_id: str | int, **kwargs) -> None:
         idx = self._shard_id_as_int(shard_id)
+        # AutoFP8 scales do not have a shape
+        # compressed-tensors scales do have a shape
         if loaded_weight.ndim != 0:
             assert loaded_weight.shape[0] == 1
             loaded_weight = loaded_weight[0]
@@ -181,7 +200,7 @@ class _PackedParamMixin:
         return self._packed_factor
 
     def adjust_shard_indexes_for_packing(self, shard_size, shard_offset) -> tuple[Any, Any]:
-        return _adjust_shard_indexes_for_packing(shard_size, shard_offset, self._packed_factor)
+        return _adjust_shard_indexes_for_packing(shard_size, shard_offset, self.packed_factor)
 
 
 class PackedColumnParameter(_PackedParamMixin, _ColumnvLLMParameter):
@@ -189,10 +208,11 @@ class PackedColumnParameter(_PackedParamMixin, _ColumnvLLMParameter):
 
 
 class PackedvLLMParameter(_PackedParamMixin, ModelWeightParameter):
-    pass
+    """Weights packed on disk, e.g. GPTQ Marlin int4 or int8 weights packed into int32."""
 
 
 def permute_param_layout_(param: BasevLLMParameter, input_dim: int, output_dim: int, **kwargs) -> BasevLLMParameter:
+    """Permute ``param`` in place to the given input/output (and packed) dims, asserting if it would need repacking."""
     cur_in = getattr(param, "input_dim", None)
     cur_out = getattr(param, "output_dim", None)
     if cur_in is None or cur_out is None:

@@ -16,7 +16,7 @@ def _preset(name: str, desc: str, steps: int) -> InferencePreset:
         model_family="hunyuan",
         description=desc,
         workload_type="t2v",
-        stage_schemas=(_DENOISE_STAGE,),
+        stage_schemas=(_DENOISE_STAGE, ),
         defaults={
             "height": 720,
             "width": 1280,

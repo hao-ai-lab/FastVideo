@@ -1,6 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-from fastvideo.train.methods.rl.common.prompt_sampling import KRepeatSample, distributed_k_repeat_indices
-from fastvideo.train.methods.rl.common.sampling import DiffusionSampler, SamplingConfig, SamplingResult
+"""Reusable RL training primitives."""
+
+from fastvideo.train.methods.rl.common.sampling import (
+    DiffusionSampler,
+    SamplingConfig,
+    SamplingResult,
+)
+from fastvideo.train.methods.rl.common.prompt_sampling import (
+    KRepeatSample,
+    distributed_k_repeat_indices,
+)
 from fastvideo.train.methods.rl.common.validation import (
     RLValidationConfig,
     media_to_video_array,

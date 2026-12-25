@@ -37,9 +37,7 @@ def _vision_interpolation_indices_and_weights(
     spatial_merge_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build Qwen3-VL's bilinear position-table gather in merge-block order."""
-    side = num_grid_per_side
-    merge = spatial_merge_size
-
+    side, merge = num_grid_per_side, spatial_merge_size
     counts = grid_thw[:, 0] * grid_thw[:, 1] * grid_thw[:, 2]
     heights = torch.repeat_interleave(grid_thw[:, 1], counts)
     widths = torch.repeat_interleave(grid_thw[:, 2], counts)
@@ -47,23 +45,15 @@ def _vision_interpolation_indices_and_weights(
     within = (torch.arange(counts.sum(), device=grid_thw.device) - starts) % (heights * widths)
 
     blocks_wide = widths // merge
-    within_col = within % merge
-    within_row = (within // merge) % merge
-    block_col = (within // (merge * merge)) % blocks_wide
-    block_row = within // (merge * merge * blocks_wide)
-    rows = block_row * merge + within_row
-    cols = block_col * merge + within_col
+    rows = within // (merge * merge * blocks_wide) * merge + (within // merge) % merge
+    cols = (within // (merge * merge)) % blocks_wide * merge + within % merge
 
-    def axis_taps_and_weights(
-        indices: torch.Tensor,
-        sizes: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        positions = indices.to(torch.float32) * (side - 1) / torch.clamp(sizes - 1, min=1)
+    def axis_taps_and_weights(positions: torch.Tensor, sizes: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        positions = positions.to(torch.float32) * (side - 1) / torch.clamp(sizes - 1, min=1)
         floors = torch.floor(positions)
         offsets = torch.arange(2, device=grid_thw.device)
-        taps = (floors.long()[:, None] + offsets).clamp(0, side - 1)
         distances = (positions[:, None] - floors[:, None] - offsets).abs()
-        return taps, (1 - distances).clamp(min=0)
+        return (floors.long()[:, None] + offsets).clamp(0, side - 1), (1 - distances).clamp(min=0)
 
     row_taps, row_weights = axis_taps_and_weights(rows, heights)
     col_taps, col_weights = axis_taps_and_weights(cols, widths)
@@ -82,20 +72,15 @@ def _interpolate_vision_position_embeddings(
     grid_thw = grid_thw.to(position_embedding.device)
     indices, weights = _vision_interpolation_indices_and_weights(grid_thw, num_grid_per_side, spatial_merge_size)
     output_dtype = torch.promote_types(position_embedding.dtype, weights.dtype)
-    output = torch.empty(
-        (indices.shape[0], position_embedding.shape[1]),
-        dtype=output_dtype,
-        device=position_embedding.device,
-    )
+    output = torch.empty((indices.shape[0], position_embedding.shape[1]), dtype=output_dtype, device=indices.device)
 
     # Packed reference videos can otherwise promote a multi-GiB four-tap gather at once.
     bytes_per_patch = indices.shape[1] * position_embedding.shape[1] * (
         position_embedding.element_size() + torch.empty((), dtype=output_dtype).element_size())
     chunk_size = max(1, _VISION_INTERPOLATION_WORKSPACE_BYTES // bytes_per_patch)
     for start in range(0, indices.shape[0], chunk_size):
-        stop = min(start + chunk_size, indices.shape[0])
-        output[start:stop] = (F.embedding(indices[start:stop], position_embedding) *
-                              weights[start:stop, :, None]).sum(1)
+        chunk = slice(start, start + chunk_size)
+        output[chunk] = (F.embedding(indices[chunk], position_embedding) * weights[chunk, :, None]).sum(1)
     return output
 
 
@@ -122,9 +107,19 @@ class MiniMaxH3Qwen3VLTextRotaryEmbedding(nn.Module):
                 stop = self.mrope_section[dimension] * 3
                 interleaved[..., offset:stop:3] = frequencies[dimension, ..., offset:stop:3]
             embedding = torch.cat((interleaved, interleaved), dim=-1)
-            cos = embedding.cos()
-            sin = embedding.sin()
-        return cos.to(hidden_states.dtype), sin.to(hidden_states.dtype)
+            return embedding.cos().to(hidden_states.dtype), embedding.sin().to(hidden_states.dtype)
+
+
+def _projection(
+    cls: type[ColumnParallelLinear] | type[RowParallelLinear],
+    config: MiniMaxH3Qwen3VLConfig,
+    input_size: int,
+    output_size: int,
+    prefix: str,
+    bias: bool = False,
+) -> ColumnParallelLinear | RowParallelLinear:
+    quant_config = getattr(config, "quant_config", None)
+    return cls(input_size, output_size, bias=bias, quant_config=quant_config, prefix=prefix)
 
 
 class MiniMaxH3Qwen3VLTextAttention(nn.Module):
@@ -146,35 +141,12 @@ class MiniMaxH3Qwen3VLTextAttention(nn.Module):
         self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
         self.head_dim = config.head_dim
         self.scaling = self.head_dim**-0.5
-        quant_config = getattr(config, "quant_config", None)
-        self.q_proj = ColumnParallelLinear(
-            input_size=config.hidden_size,
-            output_size=self.total_num_heads * self.head_dim,
-            bias=config.attention_bias,
-            quant_config=quant_config,
-            prefix=f"{prefix}.q_proj",
-        )
-        self.k_proj = ColumnParallelLinear(
-            input_size=config.hidden_size,
-            output_size=self.total_num_kv_heads * self.head_dim,
-            bias=config.attention_bias,
-            quant_config=quant_config,
-            prefix=f"{prefix}.k_proj",
-        )
-        self.v_proj = ColumnParallelLinear(
-            input_size=config.hidden_size,
-            output_size=self.total_num_kv_heads * self.head_dim,
-            bias=config.attention_bias,
-            quant_config=quant_config,
-            prefix=f"{prefix}.v_proj",
-        )
-        self.o_proj = RowParallelLinear(
-            input_size=self.total_num_heads * self.head_dim,
-            output_size=config.hidden_size,
-            bias=config.attention_bias,
-            quant_config=quant_config,
-            prefix=f"{prefix}.o_proj",
-        )
+        hidden, bias = config.hidden_size, config.attention_bias
+        heads_size, kv_size = self.total_num_heads * self.head_dim, self.total_num_kv_heads * self.head_dim
+        self.q_proj = _projection(ColumnParallelLinear, config, hidden, heads_size, f"{prefix}.q_proj", bias)
+        self.k_proj = _projection(ColumnParallelLinear, config, hidden, kv_size, f"{prefix}.k_proj", bias)
+        self.v_proj = _projection(ColumnParallelLinear, config, hidden, kv_size, f"{prefix}.v_proj", bias)
+        self.o_proj = _projection(RowParallelLinear, config, heads_size, hidden, f"{prefix}.o_proj", bias)
         self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
 
@@ -192,9 +164,7 @@ class MiniMaxH3Qwen3VLTextAttention(nn.Module):
         key = self.k_norm(key.view(batch_size, sequence_length, self.num_kv_heads, self.head_dim)).transpose(1, 2)
         value = value.view(batch_size, sequence_length, self.num_kv_heads, self.head_dim).transpose(1, 2)
 
-        cos, sin = position_embeddings
-        cos = cos.unsqueeze(1)
-        sin = sin.unsqueeze(1)
+        cos, sin = (embedding.unsqueeze(1) for embedding in position_embeddings)
         query = query * cos + _rotate_half(query) * sin
         key = key * cos + _rotate_half(key) * sin
 
@@ -203,7 +173,6 @@ class MiniMaxH3Qwen3VLTextAttention(nn.Module):
                 query,
                 key,
                 value,
-                dropout_p=0.0,
                 is_causal=sequence_length > 1,
                 scale=self.scaling,
                 enable_gqa=self.num_heads != self.num_kv_heads,
@@ -211,60 +180,28 @@ class MiniMaxH3Qwen3VLTextAttention(nn.Module):
         else:
             if self.num_heads != self.num_kv_heads:
                 groups = self.num_heads // self.num_kv_heads
-                key = key[:, :, None].expand(-1, -1, groups, -1, -1).reshape(batch_size, self.num_heads,
-                                                                             sequence_length, self.head_dim)
-                value = value[:, :, None].expand(-1, -1, groups, -1, -1).reshape(batch_size, self.num_heads,
-                                                                                 sequence_length, self.head_dim)
+                key, value = (tensor[:, :, None].expand(-1, -1, groups, -1, -1).reshape(
+                    batch_size, self.num_heads, sequence_length, self.head_dim) for tensor in (key, value))
             causal = torch.ones(sequence_length, sequence_length, device=query.device, dtype=torch.bool).tril()
             key_mask = attention_mask.to(device=query.device, dtype=torch.bool)
             mask = causal[None, None] & key_mask[:, None, None]
-            output = F.scaled_dot_product_attention(
-                query,
-                key,
-                value,
-                attn_mask=mask,
-                dropout_p=0.0,
-                is_causal=False,
-                scale=self.scaling,
-            )
-        output = output.transpose(1, 2).reshape(batch_size, sequence_length, -1)
-        output, _ = self.o_proj(output)
-        return output
+            output = F.scaled_dot_product_attention(query, key, value, attn_mask=mask, scale=self.scaling)
+        return self.o_proj(output.transpose(1, 2).reshape(batch_size, sequence_length, -1))[0]
 
 
 class MiniMaxH3Qwen3VLTextMLP(nn.Module):
 
     def __init__(self, config: MiniMaxH3Qwen3VLConfig, prefix: str) -> None:
         super().__init__()
-        quant_config = getattr(config, "quant_config", None)
-        self.gate_proj = ColumnParallelLinear(
-            input_size=config.hidden_size,
-            output_size=config.intermediate_size,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.gate_proj",
-        )
-        self.up_proj = ColumnParallelLinear(
-            input_size=config.hidden_size,
-            output_size=config.intermediate_size,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.up_proj",
-        )
-        self.down_proj = RowParallelLinear(
-            input_size=config.intermediate_size,
-            output_size=config.hidden_size,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.down_proj",
-        )
+        hidden, intermediate = config.hidden_size, config.intermediate_size
+        self.gate_proj = _projection(ColumnParallelLinear, config, hidden, intermediate, f"{prefix}.gate_proj")
+        self.up_proj = _projection(ColumnParallelLinear, config, hidden, intermediate, f"{prefix}.up_proj")
+        self.down_proj = _projection(RowParallelLinear, config, intermediate, hidden, f"{prefix}.down_proj")
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         gate, _ = self.gate_proj(hidden_states)
         up, _ = self.up_proj(hidden_states)
-        hidden_states = F.silu(gate) * up
-        hidden_states, _ = self.down_proj(hidden_states)
-        return hidden_states
+        return self.down_proj(F.silu(gate) * up)[0]
 
 
 class MiniMaxH3Qwen3VLTextDecoderLayer(nn.Module):
@@ -282,14 +219,9 @@ class MiniMaxH3Qwen3VLTextDecoderLayer(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None,
     ) -> torch.Tensor:
-        residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
-        hidden_states = self.self_attn(hidden_states, position_embeddings, attention_mask)
-        hidden_states = residual + hidden_states
-        residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = self.mlp(hidden_states)
-        return residual + hidden_states
+        hidden_states = hidden_states + self.self_attn(self.input_layernorm(hidden_states), position_embeddings,
+                                                       attention_mask)
+        return hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))
 
 
 class MiniMaxH3Qwen3VLLanguageModel(nn.Module):
@@ -333,8 +265,7 @@ class MiniMaxH3Qwen3VLLanguageModel(nn.Module):
                     raise ValueError("Qwen3-VL DeepStack features require visual token positions")
                 mask = visual_pos_masks.to(hidden_states.device)
                 visual = deepstack_visual_embeds[layer_index].to(hidden_states.device, hidden_states.dtype)
-                updated = hidden_states[mask].clone() + visual
-                hidden_states[mask] = updated
+                hidden_states[mask] = hidden_states[mask] + visual
             if layer_index + 1 == self.output_hidden_state_index:
                 return hidden_states
         raise RuntimeError(f"MiniMax-H3 text stack did not reach hidden_states[{self.output_hidden_state_index}]")
@@ -387,12 +318,9 @@ class MiniMaxH3Qwen3VLVisionPatchMerger(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self.use_postshuffle_norm:
-            hidden_states = self.norm(hidden_states.view(-1, self.hidden_size))
-        else:
-            hidden_states = self.norm(hidden_states)
-        hidden_states = hidden_states.view(-1, self.hidden_size)
-        hidden_states = F.gelu(self.linear_fc1(hidden_states))
-        return self.linear_fc2(hidden_states)
+            hidden_states = hidden_states.view(-1, self.hidden_size)
+        hidden_states = self.norm(hidden_states).view(-1, self.hidden_size)
+        return self.linear_fc2(F.gelu(self.linear_fc1(hidden_states)))
 
 
 class MiniMaxH3Qwen3VLVisionMLP(nn.Module):
@@ -460,12 +388,9 @@ class MiniMaxH3Qwen3VLVisionAttention(nn.Module):
         if attention_metadata is None:
             attention_metadata = _vision_attention_metadata(sequence_lengths, sequence_length, hidden_states.device)
         query, key, value = self.qkv(hidden_states).view(sequence_length, 3, self.num_heads, self.head_dim).unbind(1)
-        cos, sin = position_embeddings
-        query_dtype, key_dtype = query.dtype, key.dtype
-        cos = cos.unsqueeze(-2).float()
-        sin = sin.unsqueeze(-2).float()
-        query = (query.float() * cos + _rotate_half(query.float()) * sin).to(query_dtype)
-        key = (key.float() * cos + _rotate_half(key.float()) * sin).to(key_dtype)
+        cos, sin = (embedding.unsqueeze(-2).float() for embedding in position_embeddings)
+        query, key = ((tensor.float() * cos + _rotate_half(tensor.float()) * sin).to(tensor.dtype)
+                      for tensor in (query, key))
 
         if _can_use_vision_varlen(query, key, value):
             hidden_states = varlen_attn(
@@ -479,13 +404,8 @@ class MiniMaxH3Qwen3VLVisionAttention(nn.Module):
             offset = 0
             for length in sequence_lengths:
                 end = offset + length
-                output = F.scaled_dot_product_attention(
-                    query[offset:end].transpose(0, 1).unsqueeze(0),
-                    key[offset:end].transpose(0, 1).unsqueeze(0),
-                    value[offset:end].transpose(0, 1).unsqueeze(0),
-                    dropout_p=0.0, is_causal=False, scale=self.scaling,
-                )
-                outputs.append(output.transpose(1, 2))
+                frame = (tensor[offset:end].transpose(0, 1).unsqueeze(0) for tensor in (query, key, value))
+                outputs.append(F.scaled_dot_product_attention(*frame, scale=self.scaling).transpose(1, 2))
                 offset = end
             hidden_states = torch.cat(outputs, dim=1).reshape(sequence_length, -1)
         return self.proj(hidden_states)
@@ -507,12 +427,8 @@ class MiniMaxH3Qwen3VLVisionBlock(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_metadata: _VisionAttentionMetadata | None = None,
     ) -> torch.Tensor:
-        hidden_states = hidden_states + self.attn(
-            self.norm1(hidden_states),
-            sequence_lengths,
-            position_embeddings,
-            attention_metadata,
-        )
+        hidden_states = hidden_states + self.attn(self.norm1(hidden_states), sequence_lengths, position_embeddings,
+                                                  attention_metadata)
         return hidden_states + self.mlp(self.norm2(hidden_states))
 
 
@@ -534,35 +450,21 @@ class MiniMaxH3Qwen3VLVisionModel(nn.Module):
             MiniMaxH3Qwen3VLVisionPatchMerger(config, use_postshuffle_norm=True) for _ in self.deepstack_visual_indexes)
 
     def _rotary_positions(self, grid_thw: torch.Tensor) -> torch.Tensor:
-        max_height_width = int(grid_thw[:, 1:].max().item())
-        frequency_table = self.rotary_pos_emb(max_height_width)
-        total_tokens = int(torch.prod(grid_thw, dim=1).sum().item())
-        position_ids = torch.empty((total_tokens, 2), dtype=torch.long, device=frequency_table.device)
-        offset = 0
-        merge = self.spatial_merge_size
-        for frames_tensor, height_tensor, width_tensor in grid_thw:
-            frames, height, width = int(frames_tensor), int(height_tensor), int(width_tensor)
-            merged_height, merged_width = height // merge, width // merge
-            block_rows = torch.arange(merged_height, device=frequency_table.device)
-            block_cols = torch.arange(merged_width, device=frequency_table.device)
-            intra_rows = torch.arange(merge, device=frequency_table.device)
-            intra_cols = torch.arange(merge, device=frequency_table.device)
-            rows = block_rows[:, None, None, None] * merge + intra_rows[None, None, :, None]
-            cols = block_cols[None, :, None, None] * merge + intra_cols[None, None, None, :]
-            rows = rows.expand(merged_height, merged_width, merge, merge).reshape(-1)
-            cols = cols.expand(merged_height, merged_width, merge, merge).reshape(-1)
-            coordinates = torch.stack((rows, cols), dim=-1).repeat(frames, 1)
-            position_ids[offset:offset + coordinates.shape[0]] = coordinates
-            offset += coordinates.shape[0]
-        return frequency_table[position_ids].flatten(1)
+        frequency_table = self.rotary_pos_emb(int(grid_thw[:, 1:].max().item()))
+        device, merge = frequency_table.device, self.spatial_merge_size
+        coordinates = []
+        for frames, height, width in grid_thw.tolist():
+            blocks = (height // merge, width // merge, merge, merge)
+            rows = (torch.arange(blocks[0], device=device)[:, None, None, None] * merge +
+                    torch.arange(merge, device=device)[:, None])
+            cols = torch.arange(blocks[1], device=device)[:, None, None] * merge + torch.arange(merge, device=device)
+            frame = torch.stack((rows.expand(blocks), cols.expand(blocks)), dim=-1)
+            coordinates.append(frame.reshape(-1, 2).repeat(frames, 1))
+        return frequency_table[torch.cat(coordinates)].flatten(1)
 
     def _interpolate_position_embeddings(self, grid_thw: torch.Tensor) -> torch.Tensor:
-        return _interpolate_vision_position_embeddings(
-            self.pos_embed.weight,
-            grid_thw,
-            self.num_grid_per_side,
-            self.spatial_merge_size,
-        )
+        return _interpolate_vision_position_embeddings(self.pos_embed.weight, grid_thw, self.num_grid_per_side,
+                                                       self.spatial_merge_size)
 
     def forward(self, pixels: torch.Tensor, grid_thw: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor]]:
         sequence_lengths = torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0]).tolist()
@@ -595,10 +497,7 @@ class MiniMaxH3Qwen3VLConditioner(TextEncoder[torch.Tensor]):
     supported_checkpoint_quantization_methods = frozenset(_checkpoint_quantization_configs)
 
     @classmethod
-    def checkpoint_quantization_config_from_metadata(
-        cls,
-        metadata: dict[str, Any],
-    ) -> QuantizationConfig:
+    def checkpoint_quantization_config_from_metadata(cls, metadata: dict[str, Any]) -> QuantizationConfig:
         quant_method = str(metadata.get("quant_method", "")).lower()
         config_cls = cls._checkpoint_quantization_configs.get(quant_method)
         if config_cls is None:
@@ -662,11 +561,7 @@ class MiniMaxH3Qwen3VLConditioner(TextEncoder[torch.Tensor]):
             video_grid_thw = torch.repeat_interleave(video_grid_thw, video_grid_thw[:, 0], dim=0).clone()
             video_grid_thw[:, 0] = 1
         mask = torch.ones_like(input_ids) if attention_mask is None else attention_mask
-        position_ids = torch.ones(3,
-                                  input_ids.shape[0],
-                                  input_ids.shape[1],
-                                  dtype=input_ids.dtype,
-                                  device=input_ids.device)
+        position_ids = torch.ones(3, *input_ids.shape, dtype=input_ids.dtype, device=input_ids.device)
         image_index = 0
         video_index = 0
         merge = self.config.vision_spatial_merge_size
@@ -677,7 +572,13 @@ class MiniMaxH3Qwen3VLConditioner(TextEncoder[torch.Tensor]):
             image_count = int((vision_tokens == self.config.image_token_id).sum())
             video_count = int((vision_tokens == self.config.video_token_id).sum())
             tokens = sequence.tolist()
-            pieces = []
+            pieces: list[torch.Tensor] = []
+
+            def append_text(length: int, pieces: list[torch.Tensor] = pieces) -> int:
+                offset = int(pieces[-1].max()) + 1 if pieces else 0
+                pieces.append(torch.arange(length).expand(3, -1) + offset)
+                return offset
+
             start = 0
             remaining_images, remaining_videos = image_count, video_count
             for _ in range(image_count + video_count):
@@ -697,20 +598,13 @@ class MiniMaxH3Qwen3VLConditioner(TextEncoder[torch.Tensor]):
                     video_index += 1
                     remaining_videos -= 1
                     end = video_end
-                grid_frames, grid_height, grid_width = frames, height // merge, width // merge
-                text_length = end - start
-                offset = int(pieces[-1].max()) + 1 if pieces else 0
-                pieces.append(torch.arange(text_length).view(1, -1).expand(3, -1) + offset)
-                temporal = torch.arange(grid_frames).view(-1, 1).expand(-1, grid_height * grid_width).flatten()
-                rows = torch.arange(grid_height).view(1, -1, 1).expand(grid_frames, -1, grid_width).flatten()
-                columns = torch.arange(grid_width).view(1, 1, -1).expand(grid_frames, grid_height, -1).flatten()
-                pieces.append(torch.stack((temporal, rows, columns)) + text_length + offset)
-                start = end + grid_frames * grid_height * grid_width
+                offset = append_text(end - start) + end - start
+                grid = [torch.arange(size) for size in (frames, height // merge, width // merge)]
+                pieces.append(torch.stack(torch.meshgrid(*grid, indexing="ij")).flatten(1) + offset)
+                start = end + pieces[-1].shape[1]
             if start < len(tokens):
-                offset = int(pieces[-1].max()) + 1 if pieces else 0
-                pieces.append(torch.arange(len(tokens) - start).view(1, -1).expand(3, -1) + offset)
-            positions = torch.cat(pieces, dim=1).to(position_ids.device)
-            position_ids[:, batch_index, mask[batch_index] == 1] = positions
+                append_text(len(tokens) - start)
+            position_ids[:, batch_index, mask[batch_index] == 1] = torch.cat(pieces, dim=1).to(position_ids.device)
         return position_ids
 
     def _visual_features(
@@ -729,8 +623,7 @@ class MiniMaxH3Qwen3VLConditioner(TextEncoder[torch.Tensor]):
         label: str,
     ) -> torch.Tensor:
         mask = input_ids == token_id
-        expanded = mask.unsqueeze(-1).expand_as(inputs_embeds)
-        if inputs_embeds[expanded].numel() != features.numel():
+        if int(mask.sum()) * inputs_embeds.shape[-1] != features.numel():
             raise ValueError(f"Qwen3-VL {label} features and placeholder tokens do not match: "
                              f"tokens={int(mask.sum())}, features={features.shape[0]}")
         return mask
@@ -771,55 +664,32 @@ class MiniMaxH3Qwen3VLConditioner(TextEncoder[torch.Tensor]):
             inputs_embeds = inputs_embeds.to(stream_device)
             input_ids = input_ids.to(stream_device)
 
-        image_mask = None
-        video_mask = None
-        image_deepstack = None
-        video_deepstack = None
-        if pixel_values is not None:
-            if image_grid_thw is None:
-                raise ValueError("pixel_values require input_ids and image_grid_thw")
-            image_features, image_deepstack = self._visual_features(pixel_values, image_grid_thw)
-            image_features = image_features.to(inputs_embeds.device, inputs_embeds.dtype)
-            image_mask = self._placeholder_mask(input_ids, inputs_embeds, self.config.image_token_id, image_features,
-                                                "image")
-            inputs_embeds = inputs_embeds.masked_scatter(image_mask.unsqueeze(-1), image_features)
-        if pixel_values_videos is not None:
-            if video_grid_thw is None:
-                raise ValueError("pixel_values_videos require input_ids and video_grid_thw")
-            video_features, video_deepstack = self._visual_features(pixel_values_videos, video_grid_thw)
-            video_features = video_features.to(inputs_embeds.device, inputs_embeds.dtype)
-            video_mask = self._placeholder_mask(input_ids, inputs_embeds, self.config.video_token_id, video_features,
-                                                "video")
-            inputs_embeds = inputs_embeds.masked_scatter(video_mask.unsqueeze(-1), video_features)
+        masks, deepstacks = [], []
+        for label, pixels, grid_thw, token_id in (
+            ("image", pixel_values, image_grid_thw, self.config.image_token_id),
+            ("video", pixel_values_videos, video_grid_thw, self.config.video_token_id),
+        ):
+            if pixels is None:
+                continue
+            features, deepstack = self._visual_features(pixels, grid_thw)
+            features = features.to(inputs_embeds.device, inputs_embeds.dtype)
+            mask = self._placeholder_mask(input_ids, inputs_embeds, token_id, features, label)
+            inputs_embeds = inputs_embeds.masked_scatter(mask.unsqueeze(-1), features)
+            masks.append(mask)
+            deepstacks.append(deepstack)
 
-        visual_mask = None
-        deepstack_features = None
-        if image_mask is not None and video_mask is not None:
-            visual_mask = image_mask | video_mask
+        visual_mask, deepstack_features = (masks[0], deepstacks[0]) if masks else (None, None)
+        if len(masks) == 2:
+            visual_mask = masks[0] | masks[1]
             deepstack_features = []
-            image_joint = image_mask[visual_mask]
-            video_joint = video_mask[visual_mask]
-            assert image_deepstack is not None and video_deepstack is not None
-            for image_features, video_features in zip(image_deepstack, video_deepstack, strict=True):
+            for image_features, video_features in zip(*deepstacks, strict=True):
                 combined = image_features.new_zeros((int(visual_mask.sum()), image_features.shape[-1]))
-                combined[image_joint] = image_features
-                combined[video_joint] = video_features
+                combined[masks[0][visual_mask]] = image_features
+                combined[masks[1][visual_mask]] = video_features
                 deepstack_features.append(combined)
-        elif image_mask is not None:
-            visual_mask = image_mask
-            deepstack_features = image_deepstack
-        elif video_mask is not None:
-            visual_mask = video_mask
-            deepstack_features = video_deepstack
 
         position_ids = self._get_rope_index(input_ids, image_grid_thw, video_grid_thw, None)
-        hidden_states = self.language_model(
-            inputs_embeds,
-            position_ids,
-            None,
-            visual_mask,
-            deepstack_features,
-        )
+        hidden_states = self.language_model(inputs_embeds, position_ids, None, visual_mask, deepstack_features)
         if hidden_states.ndim != 3 or hidden_states.shape[0] != 1:
             raise RuntimeError(f"MiniMax-H3 language model returned unexpected shape={tuple(hidden_states.shape)}")
         return hidden_states[0]
@@ -830,7 +700,6 @@ class MiniMaxH3Qwen3VLConditioner(TextEncoder[torch.Tensor]):
             return
         if device.type != "cuda":
             raise ValueError("Layerwise H3 encoder requires CUDA")
-        from fastvideo.distributed import get_tp_world_size
         from fastvideo.hooks.layerwise_offload import enable_layerwise_offload
 
         if get_tp_world_size() != 1:
@@ -874,16 +743,13 @@ class MiniMaxH3Qwen3VLConditioner(TextEncoder[torch.Tensor]):
                 continue
             if name not in parameters:
                 raise ValueError(f"Unexpected MiniMax-H3 Qwen3-VL checkpoint key: {source_name}")
-            parameter = parameters[name]
-            loader = getattr(parameter, "weight_loader", default_weight_loader)
-            loader(parameter, tensor)
+            getattr(parameters[name], "weight_loader", default_weight_loader)(parameters[name], tensor)
             loaded.add(name)
         return loaded
 
     def _is_omitted_checkpoint_key(self, name: str) -> bool:
         """Return whether a valid checkpoint key belongs to an unbuilt layer."""
-        language_model = self.language_model
-        if language_model.norm is not None:
+        if self.language_model.norm is not None:
             return False
         if name == "language_model.norm.weight":
             return True
@@ -891,7 +757,7 @@ class MiniMaxH3Qwen3VLConditioner(TextEncoder[torch.Tensor]):
         if not name.startswith(prefix):
             return False
         index = name[len(prefix):].split(".", 1)[0]
-        return (index.isdigit() and language_model.num_layers <= int(index) < self.config.num_hidden_layers)
+        return index.isdigit() and self.language_model.num_layers <= int(index) < self.config.num_hidden_layers
 
 
 EntryClass = MiniMaxH3Qwen3VLConditioner

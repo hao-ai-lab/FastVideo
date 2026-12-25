@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import contextlib
 import copy
 import gc
 import json
@@ -46,15 +47,8 @@ logger = init_logger(__name__)
 
 
 class DistillationPipeline(TrainingPipeline):
-    """
-    A distillation pipeline for training a 3 step model.
-    Inherits from TrainingPipeline to reuse training infrastructure.
-    """
-    _required_config_modules = [
-        "scheduler",
-        "transformer",
-        "vae",
-    ]
+    """A distillation pipeline for training a 3 step model."""
+    _required_config_modules = ["scheduler", "transformer", "vae"]
     # used by lora training
     trainable_transformer_names: list[str] = ["transformer", "fake_score_transformer"]
     validation_pipeline: ComposedPipelineBase
@@ -87,6 +81,15 @@ class DistillationPipeline(TrainingPipeline):
             setattr(cloned_batch, key, self._clone_batch_value(value))
         return cloned_batch
 
+    def _next_loader_batch(self) -> dict[str, Any]:
+        """Return the next dataloader batch, starting a new epoch when the loader is exhausted."""
+        batch = next(self.train_loader_iter, None)  # type: ignore
+        if batch is None:
+            self.current_epoch += 1
+            self.train_loader_iter = iter(self.train_dataloader)
+            batch = next(self.train_loader_iter)
+        return batch
+
     def create_pipeline_stages(self, fastvideo_args: FastVideoArgs):
         raise RuntimeError("create_pipeline_stages should not be called for training pipeline")
 
@@ -94,42 +97,51 @@ class DistillationPipeline(TrainingPipeline):
         modules = super().load_modules(fastvideo_args, loaded_modules)
         training_args = cast(TrainingArgs, fastvideo_args)
 
-        if training_args.real_score_model_path:
-            logger.info("Loading real score transformer from: %s", training_args.real_score_model_path)
+        # TODO(will): can use deepcopy instead if the model is the same
+        for prefix in ("real_score", "fake_score"):
+            model_path = getattr(training_args, f"{prefix}_model_path")
+            if not model_path:
+                raise ValueError(f"{prefix}_model_path is required for DMD distillation pipeline")
+            label = prefix.replace("_", " ")
+            logger.info("Loading %s transformer from: %s", label, model_path)
             training_args.override_transformer_cls_name = "WanTransformer3DModel"
-            # TODO(will): can use deepcopy instead if the model is the same
-            self.real_score_transformer = self.load_module_from_path(training_args.real_score_model_path, "transformer",
-                                                                     training_args)
-            modules["real_score_transformer"] = self.real_score_transformer
+            transformer = self.load_module_from_path(model_path, "transformer", training_args)
+            setattr(self, f"{prefix}_transformer", transformer)
+            modules[f"{prefix}_transformer"] = transformer
             try:
-                self.real_score_transformer_2 = self.load_module_from_path(training_args.real_score_model_path,
-                                                                           "transformer_2", training_args)
-                logger.info("Loaded real score transformer_2 for MoE support")
-                modules["real_score_transformer_2"] = self.real_score_transformer_2
+                transformer_2 = self.load_module_from_path(model_path, "transformer_2", training_args)
+                logger.info("Loaded %s transformer_2 for MoE support", label)
+                modules[f"{prefix}_transformer_2"] = transformer_2
             except Exception:
-                logger.info("real score transformer_2 not found, using single transformer")
-                self.real_score_transformer_2 = None
-        else:
-            raise ValueError("real_score_model_path is required for DMD distillation pipeline")
-
-        if training_args.fake_score_model_path:
-            logger.info("Loading fake score transformer from: %s", training_args.fake_score_model_path)
-            training_args.override_transformer_cls_name = "WanTransformer3DModel"
-            self.fake_score_transformer = self.load_module_from_path(training_args.fake_score_model_path, "transformer",
-                                                                     training_args)
-            modules["fake_score_transformer"] = self.fake_score_transformer
-            try:
-                self.fake_score_transformer_2 = self.load_module_from_path(training_args.fake_score_model_path,
-                                                                           "transformer_2", training_args)
-                logger.info("Loaded fake score transformer_2 for MoE support")
-                modules["fake_score_transformer_2"] = self.fake_score_transformer_2
-            except Exception:
-                logger.info("fake score transformer_2 not found, using single transformer")
-                self.fake_score_transformer_2 = None
-        else:
-            raise ValueError("fake_score_model_path is required for DMD distillation pipeline")
+                logger.info("%s transformer_2 not found, using single transformer", label)
+                transformer_2 = None
+            setattr(self, f"{prefix}_transformer_2", transformer_2)
 
         return modules
+
+    def _create_fake_score_optimizer(self, transformer: torch.nn.Module, training_args: TrainingArgs):
+        # Use separate learning rate for fake_score_transformer if specified
+        lr = training_args.fake_score_learning_rate
+        if lr == 0.0:
+            lr = training_args.learning_rate
+        optimizer = torch.optim.AdamW(
+            [p for p in transformer.parameters() if p.requires_grad],
+            lr=lr,
+            betas=tuple(float(x.strip()) for x in training_args.fake_score_betas.split(",")),
+            weight_decay=training_args.weight_decay,
+            eps=1e-8,
+        )
+        lr_scheduler = get_scheduler(
+            training_args.fake_score_lr_scheduler,
+            optimizer=optimizer,
+            num_warmup_steps=training_args.lr_warmup_steps,
+            num_training_steps=training_args.max_train_steps,
+            num_cycles=training_args.lr_num_cycles,
+            power=training_args.lr_power,
+            min_lr_ratio=training_args.min_lr_ratio,
+            last_epoch=self.init_steps - 1,
+        )
+        return optimizer, lr_scheduler
 
     def initialize_training_pipeline(self, training_args: TrainingArgs):
         """Initialize the distillation training pipeline with multiple models."""
@@ -137,7 +149,6 @@ class DistillationPipeline(TrainingPipeline):
 
         super().initialize_training_pipeline(training_args)
 
-        self.noise_scheduler = self.get_module("scheduler")
         self.vae = self.get_module("vae")
         self.vae.requires_grad_(False)
 
@@ -149,75 +160,26 @@ class DistillationPipeline(TrainingPipeline):
         else:
             self.boundary_timestep = None
 
-        # make sure the real score transformer is not trainable
-        self.real_score_transformer.requires_grad_(False)
-        self.real_score_transformer.eval()
-        if self.real_score_transformer_2 is not None:
-            self.real_score_transformer_2.requires_grad_(False)
-            self.real_score_transformer_2.eval()
+        # make sure the real score transformers are not trainable
+        for transformer in (self.real_score_transformer, self.real_score_transformer_2):
+            if transformer is not None:
+                transformer.requires_grad_(False)
+                transformer.eval()
 
         if training_args.enable_gradient_checkpointing_type is not None:
-            self.fake_score_transformer = apply_activation_checkpointing(
-                self.fake_score_transformer, checkpointing_type=training_args.enable_gradient_checkpointing_type)
-            if self.fake_score_transformer_2 is not None:
-                self.fake_score_transformer_2 = apply_activation_checkpointing(
-                    self.fake_score_transformer_2, checkpointing_type=training_args.enable_gradient_checkpointing_type)
+            for name in ("fake_score_transformer", "fake_score_transformer_2", "real_score_transformer",
+                         "real_score_transformer_2"):
+                if getattr(self, name) is not None:
+                    setattr(
+                        self, name,
+                        apply_activation_checkpointing(
+                            getattr(self, name), checkpointing_type=training_args.enable_gradient_checkpointing_type))
 
-            self.real_score_transformer = apply_activation_checkpointing(
-                self.real_score_transformer, checkpointing_type=training_args.enable_gradient_checkpointing_type)
-            if self.real_score_transformer_2 is not None:
-                self.real_score_transformer_2 = apply_activation_checkpointing(
-                    self.real_score_transformer_2, checkpointing_type=training_args.enable_gradient_checkpointing_type)
-
-        # Initialize optimizers
-        fake_score_params = list(filter(lambda p: p.requires_grad, self.fake_score_transformer.parameters()))
-
-        # Use separate learning rate for fake_score_transformer if specified
-        fake_score_lr = training_args.fake_score_learning_rate
-        if fake_score_lr == 0.0:
-            fake_score_lr = training_args.learning_rate
-
-        betas_str = training_args.fake_score_betas
-        betas = tuple(float(x.strip()) for x in betas_str.split(","))
-
-        self.fake_score_optimizer = torch.optim.AdamW(
-            fake_score_params,
-            lr=fake_score_lr,
-            betas=betas,
-            weight_decay=training_args.weight_decay,
-            eps=1e-8,
-        )
-
-        self.fake_score_lr_scheduler = get_scheduler(
-            training_args.fake_score_lr_scheduler,
-            optimizer=self.fake_score_optimizer,
-            num_warmup_steps=training_args.lr_warmup_steps,
-            num_training_steps=training_args.max_train_steps,
-            num_cycles=training_args.lr_num_cycles,
-            power=training_args.lr_power,
-            min_lr_ratio=training_args.min_lr_ratio,
-            last_epoch=self.init_steps - 1,
-        )
-
+        self.fake_score_optimizer, self.fake_score_lr_scheduler = self._create_fake_score_optimizer(
+            self.fake_score_transformer, training_args)
         if self.fake_score_transformer_2 is not None:
-            fake_score_params_2 = list(filter(lambda p: p.requires_grad, self.fake_score_transformer_2.parameters()))
-            self.fake_score_optimizer_2 = torch.optim.AdamW(
-                fake_score_params_2,
-                lr=fake_score_lr,
-                betas=betas,
-                weight_decay=training_args.weight_decay,
-                eps=1e-8,
-            )
-            self.fake_score_lr_scheduler_2 = get_scheduler(
-                training_args.fake_score_lr_scheduler,
-                optimizer=self.fake_score_optimizer_2,
-                num_warmup_steps=training_args.lr_warmup_steps,
-                num_training_steps=training_args.max_train_steps,
-                num_cycles=training_args.lr_num_cycles,
-                power=training_args.lr_power,
-                min_lr_ratio=training_args.min_lr_ratio,
-                last_epoch=self.init_steps - 1,
-            )
+            self.fake_score_optimizer_2, self.fake_score_lr_scheduler_2 = self._create_fake_score_optimizer(
+                self.fake_score_transformer_2, training_args)
 
         logger.info("Distillation optimizers initialized: generator and fake_score")
 
@@ -260,17 +222,7 @@ class DistillationPipeline(TrainingPipeline):
             logger.info("Generator EMA disabled (ema_decay <= 0.0)")
 
     def load_module_from_path(self, model_path: str, module_type: str, training_args: "TrainingArgs"):
-        """
-        Load a module from a specific path using the same loading logic as the pipeline.
-        
-        Args:
-            model_path: Path to the model
-            module_type: Type of module to load (e.g., "transformer")
-            training_args: Training arguments
-            
-        Returns:
-            The loaded module
-        """
+        """Load a module from a specific path using the same loading logic as the pipeline."""
         logger.info("Loading %s from custom path: %s", module_type, model_path)
         # Set flag to prevent custom weight loading for teacher/critic models
         training_args._loading_teacher_critic_model = True
@@ -284,21 +236,17 @@ class DistillationPipeline(TrainingPipeline):
             config = verify_model_config_and_directory(local_model_path)
 
             if module_type not in config:
-                if hasattr(self, '_extra_config_module_map') and module_type in self._extra_config_module_map:
-                    extra_module = self._extra_config_module_map[module_type]
-                    if extra_module in config:
-                        module_type = extra_module
-                        logger.info("Using %s for %s", extra_module, module_type)
-                    else:
-                        raise ValueError(f"Module {module_type} not found in config at {local_model_path}")
-                else:
+                extra_module: str = getattr(self, '_extra_config_module_map', {}).get(module_type, "")
+                if extra_module not in config:
                     raise ValueError(f"Module {module_type} not found in config at {local_model_path}")
+                module_type = extra_module
+                logger.info("Using %s for %s", extra_module, module_type)
 
             module_info = config[module_type]
             if module_info is None:
                 raise ValueError(f"Module {module_type} has null value in config at {local_model_path}")
 
-            transformers_or_diffusers, architecture = module_info
+            transformers_or_diffusers, _ = module_info
             component_path = os.path.join(local_model_path, module_type)
             module = PipelineComponentLoader.load_module(
                 module_name=module_type,
@@ -346,63 +294,34 @@ class DistillationPipeline(TrainingPipeline):
             return
 
         try:
-            # Save main transformer EMA
-            if self.generator_ema is not None:
-                ema_save_dir = os.path.join(output_dir, f"ema_checkpoint-{step}")
+            from safetensors.torch import save_file
+
+            from fastvideo.training.training_utils import (custom_to_hf_state_dict, gather_state_dict_on_cpu_rank0)
+
+            for ema, transformer, prefix, label in (
+                (self.generator_ema, self.transformer, "ema_checkpoint", "EMA"),
+                (self.generator_ema_2, self.transformer_2, "ema_2_checkpoint", "EMA_2"),
+            ):
+                if ema is None or transformer is None:
+                    continue
+                ema_save_dir = os.path.join(output_dir, f"{prefix}-{step}")
                 os.makedirs(ema_save_dir, exist_ok=True)
 
-                # save as diffusers format
-                from safetensors.torch import save_file
-
-                from fastvideo.training.training_utils import (custom_to_hf_state_dict, gather_state_dict_on_cpu_rank0)
                 # Swap EMA weights into the live FSDP module in place (no deepcopy) and gather the
                 # full state dict within the context; weights are restored on exit.
-                with self.generator_ema.apply_to_model(self.transformer):
-                    cpu_state = gather_state_dict_on_cpu_rank0(self.transformer, device=None)
+                with ema.apply_to_model(transformer):
+                    cpu_state = gather_state_dict_on_cpu_rank0(transformer, device=None)
 
                 if self.global_rank == 0:
+                    # save as diffusers format
                     weight_path = os.path.join(ema_save_dir, "diffusion_pytorch_model.safetensors")
-                    diffusers_state_dict = custom_to_hf_state_dict(cpu_state,
-                                                                   self.transformer.reverse_param_names_mapping)
-                    save_file(diffusers_state_dict, weight_path)
+                    save_file(custom_to_hf_state_dict(cpu_state, transformer.reverse_param_names_mapping), weight_path)
 
-                    # deepcopy so deleting "dtype" doesn't mutate the live model's hf_config
-                    config_dict = copy.deepcopy(self.transformer.hf_config)
-                    if "dtype" in config_dict:
-                        del config_dict["dtype"]
-                    config_path = os.path.join(ema_save_dir, "config.json")
-                    with open(config_path, "w") as f:
+                    config_dict = {k: v for k, v in transformer.hf_config.items() if k != "dtype"}
+                    with open(os.path.join(ema_save_dir, "config.json"), "w") as f:
                         json.dump(config_dict, f, indent=4)
 
-                    logger.info("EMA weights saved to %s", weight_path)
-
-            # Save transformer_2 EMA
-            if self.generator_ema_2 is not None and self.transformer_2 is not None:
-                ema_2_save_dir = os.path.join(output_dir, f"ema_2_checkpoint-{step}")
-                os.makedirs(ema_2_save_dir, exist_ok=True)
-
-                # save as diffusers format
-                from safetensors.torch import save_file
-
-                from fastvideo.training.training_utils import (custom_to_hf_state_dict, gather_state_dict_on_cpu_rank0)
-                with self.generator_ema_2.apply_to_model(self.transformer_2):
-                    cpu_state_2 = gather_state_dict_on_cpu_rank0(self.transformer_2, device=None)
-
-                if self.global_rank == 0:
-                    weight_path_2 = os.path.join(ema_2_save_dir, "diffusion_pytorch_model.safetensors")
-                    diffusers_state_dict_2 = custom_to_hf_state_dict(cpu_state_2,
-                                                                     self.transformer_2.reverse_param_names_mapping)
-                    save_file(diffusers_state_dict_2, weight_path_2)
-
-                    # deepcopy so deleting "dtype" doesn't mutate the live model's hf_config
-                    config_dict_2 = copy.deepcopy(self.transformer_2.hf_config)
-                    if "dtype" in config_dict_2:
-                        del config_dict_2["dtype"]
-                    config_path_2 = os.path.join(ema_2_save_dir, "config.json")
-                    with open(config_path_2, "w") as f:
-                        json.dump(config_dict_2, f, indent=4)
-
-                    logger.info("EMA_2 weights saved to %s", weight_path_2)
+                    logger.info("%s weights saved to %s", label, weight_path)
 
         except Exception as e:
             logger.error("Failed to save EMA weights: %s", str(e))
@@ -411,78 +330,47 @@ class DistillationPipeline(TrainingPipeline):
         """Get EMA statistics for monitoring."""
         ema_enabled = self.generator_ema is not None
         ema_2_enabled = self.generator_ema_2 is not None
-
-        if not ema_enabled and not ema_2_enabled:
-            return {
-                "ema_enabled": False,
-                "ema_2_enabled": False,
-                "ema_decay": None,
-                "ema_start_step": self.training_args.ema_start_step,
-                "ema_ready": False,
-                "ema_2_ready": False,
-                "ema_step": self.current_trainstep,
-            }
-
         return {
             "ema_enabled": ema_enabled,
             "ema_2_enabled": ema_2_enabled,
-            "ema_decay": self.training_args.ema_decay,
+            "ema_decay": self.training_args.ema_decay if ema_enabled or ema_2_enabled else None,
             "ema_start_step": self.training_args.ema_start_step,
-            "ema_ready": self.is_ema_ready() if ema_enabled else False,
-            "ema_2_ready": self.is_ema_ready() if ema_2_enabled else False,
+            "ema_ready": ema_enabled and self.is_ema_ready(),
+            "ema_2_ready": ema_2_enabled and self.is_ema_ready(),
             "ema_step": self.current_trainstep,
         }
 
     def reset_ema(self):
         """Reset EMA to current model weights."""
-        if self.generator_ema is not None:
-            logger.info("Resetting EMA to current model weights")
-            self.generator_ema.update(self.transformer)
-            # Force update to current weights by setting decay to 0 temporarily
-            original_decay = self.generator_ema.decay
-            self.generator_ema.decay = 0.0
-            self.generator_ema.update(self.transformer)
-            self.generator_ema.decay = original_decay
-            logger.info("EMA reset completed")
-        else:
+        if self.generator_ema is None:
             logger.warning("Cannot reset EMA: EMA not initialized")
 
-        if self.generator_ema_2 is not None:
-            logger.info("Resetting EMA_2 to current model weights")
-            self.generator_ema_2.update(self.transformer_2)
+        for ema, transformer, label in ((self.generator_ema, self.transformer, "EMA"), (self.generator_ema_2,
+                                                                                        self.transformer_2, "EMA_2")):
+            if ema is None:
+                continue
+            logger.info("Resetting %s to current model weights", label)
+            ema.update(transformer)
             # Force update to current weights by setting decay to 0 temporarily
-            original_decay_2 = self.generator_ema_2.decay
-            self.generator_ema_2.decay = 0.0
-            self.generator_ema_2.update(self.transformer_2)
-            self.generator_ema_2.decay = original_decay_2
-            logger.info("EMA_2 reset completed")
+            original_decay = ema.decay
+            ema.decay = 0.0
+            ema.update(transformer)
+            ema.decay = original_decay
+            logger.info("%s reset completed", label)
 
     def _get_real_score_transformer(self, timestep: torch.Tensor):
-        """
-        Get the appropriate real score transformer based on timestep and boundary logic.
-        """
-        if self.real_score_transformer_2 is not None and self.boundary_timestep is not None:
-            if timestep.item() < self.boundary_timestep:
-                return self.real_score_transformer_2  # Low noise expert
-            else:
-                return self.real_score_transformer  # High noise expert
-        else:
-            return self.real_score_transformer
+        """Get the low noise expert (transformer_2) below the boundary timestep, else the high noise expert."""
+        if (self.real_score_transformer_2 is not None and self.boundary_timestep is not None
+                and timestep.item() < self.boundary_timestep):
+            return self.real_score_transformer_2
+        return self.real_score_transformer
 
     def _get_fake_score_transformer(self, timestep: torch.Tensor):
-        """
-        Get the appropriate fake score transformer based on timestep and boundary logic.
-        """
-        if self.fake_score_transformer_2 is not None and self.boundary_timestep is not None:
-            if timestep.item() < self.boundary_timestep:
-                self.train_fake_score_transformer_2 = True
-                return self.fake_score_transformer_2  # Low noise expert
-            else:
-                self.train_fake_score_transformer_2 = False
-                return self.fake_score_transformer  # High noise expert
-        else:
-            self.train_fake_score_transformer_2 = False
-            return self.fake_score_transformer
+        """Same as _get_real_score_transformer; also record which expert is being trained."""
+        self.train_fake_score_transformer_2 = (self.fake_score_transformer_2 is not None
+                                               and self.boundary_timestep is not None
+                                               and timestep.item() < self.boundary_timestep)
+        return self.fake_score_transformer_2 if self.train_fake_score_transformer_2 else self.fake_score_transformer
 
     def _build_distill_input_kwargs(self, noise_input: torch.Tensor, timestep: torch.Tensor,
                                     text_dict: dict[str, torch.Tensor] | None,
@@ -500,92 +388,67 @@ class DistillationPipeline(TrainingPipeline):
 
         return training_batch
 
-    def _generator_forward(self, training_batch: TrainingBatch) -> torch.Tensor:
+    def _pred_noise_to_video(self, pred_noise: torch.Tensor, noisy_latent: torch.Tensor,
+                             timestep: torch.Tensor) -> torch.Tensor:
+        """Convert a [B, T, C, H, W] noise prediction into the clean video latent."""
+        return pred_noise_to_pred_video(pred_noise=pred_noise.flatten(0, 1),
+                                        noise_input_latent=noisy_latent.flatten(0, 1),
+                                        timestep=timestep,
+                                        scheduler=self.noise_scheduler).unflatten(0, pred_noise.shape[:2])
 
+    def _predict_video(self, transformer: torch.nn.Module, noisy_latent: torch.Tensor, timestep: torch.Tensor,
+                       text_dict: dict[str, torch.Tensor] | None, training_batch: TrainingBatch) -> torch.Tensor:
+        training_batch = self._build_distill_input_kwargs(noisy_latent, timestep, text_dict, training_batch)
+        pred_noise = transformer(**training_batch.input_kwargs).permute(0, 2, 1, 3, 4)
+        return self._pred_noise_to_video(pred_noise, noisy_latent, timestep)
+
+    def _sample_score_timestep(self) -> torch.Tensor:
+        """Sample the shifted, clamped timestep at which the score models are evaluated."""
+        timestep = torch.randint(0, self.num_train_timestep, [1], device=self.device, dtype=torch.long)
+        timestep = shift_timestep(timestep, self.timestep_shift, self.num_train_timestep)  # type: ignore
+        return timestep.clamp(self.min_timestep, self.max_timestep)
+
+    def _generator_forward(self, training_batch: TrainingBatch) -> torch.Tensor:
         latents = training_batch.latents
-        dtype = latents.dtype
         index = torch.randint(0, len(self.denoising_step_list), [1], device=self.device, dtype=torch.long)
         timestep = self.denoising_step_list[index]
         training_batch.dmd_latent_vis_dict["generator_timestep"] = timestep
 
-        noise = torch.randn(self.video_latent_shape, device=self.device, dtype=dtype)
+        noise = torch.randn(self.video_latent_shape, device=self.device, dtype=latents.dtype)
         noisy_latent = self.noise_scheduler.add_noise(latents.flatten(0, 1), noise.flatten(0, 1),
                                                       timestep).unflatten(0, (1, latents.shape[1]))
-
-        training_batch = self._build_distill_input_kwargs(noisy_latent, timestep, training_batch.conditional_dict,
-                                                          training_batch)
-
-        pred_noise = self.transformer(**training_batch.input_kwargs).permute(0, 2, 1, 3, 4)
-        pred_video = pred_noise_to_pred_video(pred_noise=pred_noise.flatten(0, 1),
-                                              noise_input_latent=noisy_latent.flatten(0, 1),
-                                              timestep=timestep,
-                                              scheduler=self.noise_scheduler).unflatten(0, pred_noise.shape[:2])
-
-        return pred_video
+        return self._predict_video(self.transformer, noisy_latent, timestep, training_batch.conditional_dict,
+                                   training_batch)
 
     def _generator_multi_step_simulation_forward(self, training_batch: TrainingBatch) -> torch.Tensor:
         """Forward pass through student transformer matching inference procedure."""
-        latents = training_batch.latents
-        dtype = latents.dtype
+        dtype = training_batch.latents.dtype
+        text_dict = training_batch.conditional_dict
 
         # Step 1: Randomly sample a target timestep index from denoising_step_list
         target_timestep_idx = torch.randint(0, len(self.denoising_step_list), [1], device=self.device, dtype=torch.long)
-        target_timestep_idx_int = target_timestep_idx.item()
         target_timestep = self.denoising_step_list[target_timestep_idx]
 
-        # Step 2: Simulate the multi-step inference process up to the target timestep
-        # Start from pure noise like in inference
-        current_noise_latents = torch.randn(self.video_latent_shape, device=self.device, dtype=dtype)
-        current_noise_latents_copy = current_noise_latents.clone()
+        # Step 2: Simulate the multi-step inference process, starting from pure noise like in inference.
+        # noisy_inputs[k] is the student input at step k: pure noise for k = 0, otherwise the result of
+        # k denoising steps plus noise at the level of step k.
+        noisy_latent = torch.randn(self.video_latent_shape, device=self.device, dtype=dtype)
+        noisy_inputs = [noisy_latent]
+        with torch.no_grad():
+            for current_timestep, next_timestep in zip(self.denoising_step_list[:-1],
+                                                       self.denoising_step_list[1:],
+                                                       strict=True):
+                ones = torch.ones(1, device=self.device, dtype=torch.long)
+                pred_clean = self._predict_video(self.transformer, noisy_latent, current_timestep * ones, text_dict,
+                                                 training_batch)
+                noise = torch.randn(self.video_latent_shape, device=self.device, dtype=pred_clean.dtype)
+                noisy_latent = self.noise_scheduler.add_noise(pred_clean.flatten(0, 1), noise.flatten(0, 1),
+                                                              next_timestep * ones).unflatten(0, pred_clean.shape[:2])
+                noisy_inputs.append(noisy_latent)
 
-        # Only run intermediate steps if target_timestep_idx > 0
-        max_target_idx = len(self.denoising_step_list) - 1
-        noise_latents = []
-        noise_latent_index = target_timestep_idx_int - 1
-        if max_target_idx > 0:
-            # Run student model for all steps before the target timestep
-            with torch.no_grad():
-                for step_idx in range(max_target_idx):
-                    current_timestep = self.denoising_step_list[step_idx]
-                    current_timestep_tensor = current_timestep * torch.ones(1, device=self.device, dtype=torch.long)
-                    # Run student model to get flow prediction
-                    training_batch_temp = self._build_distill_input_kwargs(current_noise_latents,
-                                                                           current_timestep_tensor,
-                                                                           training_batch.conditional_dict,
-                                                                           training_batch)
-                    pred_flow = self.transformer(**training_batch_temp.input_kwargs).permute(0, 2, 1, 3, 4)
-                    pred_clean = pred_noise_to_pred_video(pred_noise=pred_flow.flatten(0, 1),
-                                                          noise_input_latent=current_noise_latents.flatten(0, 1),
-                                                          timestep=current_timestep_tensor,
-                                                          scheduler=self.noise_scheduler).unflatten(
-                                                              0, pred_flow.shape[:2])
-
-                    # Add noise for the next timestep
-                    next_timestep = self.denoising_step_list[step_idx + 1]
-                    next_timestep_tensor = next_timestep * torch.ones(1, device=self.device, dtype=torch.long)
-                    noise = torch.randn(self.video_latent_shape, device=self.device, dtype=pred_clean.dtype)
-                    current_noise_latents = self.noise_scheduler.add_noise(pred_clean.flatten(0, 1), noise.flatten(
-                        0, 1), next_timestep_tensor).unflatten(0, pred_clean.shape[:2])
-                    latent_copy = current_noise_latents.clone()
-                    noise_latents.append(latent_copy)
-
-        # Step 3: Use the simulated noisy input for the final training step
-        # For timestep index 0, this is pure noise
-        # For timestep index k > 0, this is the result after k denoising steps + noise at target level
-        if noise_latent_index >= 0:
-            assert noise_latent_index < len(self.denoising_step_list) - 1, "noise_latent_index is out of bounds"
-            noisy_input = noise_latents[noise_latent_index]
-        else:
-            noisy_input = current_noise_latents_copy
-
-        # Step 4: Final student prediction (this is what we train on)
-        training_batch = self._build_distill_input_kwargs(noisy_input, target_timestep, training_batch.conditional_dict,
-                                                          training_batch)
-        pred_noise = self.transformer(**training_batch.input_kwargs).permute(0, 2, 1, 3, 4)
-        pred_video = pred_noise_to_pred_video(pred_noise=pred_noise.flatten(0, 1),
-                                              noise_input_latent=noisy_input.flatten(0, 1),
-                                              timestep=target_timestep,
-                                              scheduler=self.noise_scheduler).unflatten(0, pred_noise.shape[:2])
+        # Step 3: Final student prediction at the target timestep (this is what we train on)
+        pred_video = self._predict_video(self.transformer, noisy_inputs[int(target_timestep_idx.item())],
+                                         target_timestep, text_dict, training_batch)
         training_batch.dmd_latent_vis_dict["generator_timestep"] = target_timestep.float().detach()
         return pred_video
 
@@ -593,58 +456,21 @@ class DistillationPipeline(TrainingPipeline):
         """Compute DMD (Diffusion Model Distillation) loss."""
         original_latent = generator_pred_video
         with torch.no_grad():
-            timestep = torch.randint(0, self.num_train_timestep, [1], device=self.device, dtype=torch.long)
-
-            timestep = shift_timestep(
-                timestep,
-                self.timestep_shift,  # type: ignore
-                self.num_train_timestep)
-
-            timestep = timestep.clamp(self.min_timestep, self.max_timestep)
-
-            noise = torch.randn(self.video_latent_shape, device=self.device, dtype=generator_pred_video.dtype)
-
-            noisy_latent = self.noise_scheduler.add_noise(generator_pred_video.flatten(0, 1), noise.flatten(0, 1),
+            timestep = self._sample_score_timestep()
+            noise = torch.randn(self.video_latent_shape, device=self.device, dtype=original_latent.dtype)
+            noisy_latent = self.noise_scheduler.add_noise(original_latent.flatten(0, 1), noise.flatten(0, 1),
                                                           timestep).detach().unflatten(
-                                                              0, (1, generator_pred_video.shape[1]))
+                                                              0, (1, original_latent.shape[1]))
 
-            # fake_score_transformer forward
-            training_batch = self._build_distill_input_kwargs(noisy_latent, timestep, training_batch.conditional_dict,
-                                                              training_batch)
-            current_fake_score_transformer = self._get_fake_score_transformer(timestep)
-            fake_score_pred_noise = current_fake_score_transformer(**training_batch.input_kwargs).permute(0, 2, 1, 3, 4)
+            faker_score_pred_video = self._predict_video(self._get_fake_score_transformer(timestep), noisy_latent,
+                                                         timestep, training_batch.conditional_dict, training_batch)
 
-            faker_score_pred_video = pred_noise_to_pred_video(pred_noise=fake_score_pred_noise.flatten(0, 1),
-                                                              noise_input_latent=noisy_latent.flatten(0, 1),
-                                                              timestep=timestep,
-                                                              scheduler=self.noise_scheduler).unflatten(
-                                                                  0, fake_score_pred_noise.shape[:2])
-
-            # real_score_transformer cond forward
-            training_batch = self._build_distill_input_kwargs(noisy_latent, timestep, training_batch.conditional_dict,
-                                                              training_batch)
-            current_real_score_transformer = self._get_real_score_transformer(timestep)
-            real_score_pred_noise_cond = current_real_score_transformer(**training_batch.input_kwargs).permute(
-                0, 2, 1, 3, 4)
-
-            pred_real_video_cond = pred_noise_to_pred_video(pred_noise=real_score_pred_noise_cond.flatten(0, 1),
-                                                            noise_input_latent=noisy_latent.flatten(0, 1),
-                                                            timestep=timestep,
-                                                            scheduler=self.noise_scheduler).unflatten(
-                                                                0, real_score_pred_noise_cond.shape[:2])
-
-            # real_score_transformer uncond forward
-            training_batch = self._build_distill_input_kwargs(noisy_latent, timestep, training_batch.unconditional_dict,
-                                                              training_batch)
-            # Use same transformer as conditional forward for consistency
-            real_score_pred_noise_uncond = current_real_score_transformer(**training_batch.input_kwargs).permute(
-                0, 2, 1, 3, 4)
-
-            pred_real_video_uncond = pred_noise_to_pred_video(pred_noise=real_score_pred_noise_uncond.flatten(0, 1),
-                                                              noise_input_latent=noisy_latent.flatten(0, 1),
-                                                              timestep=timestep,
-                                                              scheduler=self.noise_scheduler).unflatten(
-                                                                  0, real_score_pred_noise_uncond.shape[:2])
+            # Use the same teacher for the conditional and unconditional forward
+            real_score_transformer = self._get_real_score_transformer(timestep)
+            pred_real_video_cond = self._predict_video(real_score_transformer, noisy_latent, timestep,
+                                                       training_batch.conditional_dict, training_batch)
+            pred_real_video_uncond = self._predict_video(real_score_transformer, noisy_latent, timestep,
+                                                         training_batch.unconditional_dict, training_batch)
 
             # CFG on the real-score teacher. Uses the DMD2 parameterization
             # x_cond + w * (x_cond - x_uncond), which is offset by 1 from the
@@ -653,6 +479,14 @@ class DistillationPipeline(TrainingPipeline):
             real_score_pred_video = pred_real_video_cond + (pred_real_video_cond -
                                                             pred_real_video_uncond) * self.real_score_guidance_scale
 
+        return self._dmd_loss(original_latent, real_score_pred_video, faker_score_pred_video, timestep, training_batch)
+
+    @staticmethod
+    def _dmd_loss(original_latent: torch.Tensor, real_score_pred_video: torch.Tensor,
+                  faker_score_pred_video: torch.Tensor, timestep: torch.Tensor,
+                  training_batch: TrainingBatch) -> torch.Tensor:
+        """Turn the score difference into a loss and record the latents to visualize."""
+        with torch.no_grad():
             grad = (faker_score_pred_video - real_score_pred_video) / torch.abs(original_latent -
                                                                                 real_score_pred_video).mean()
             grad = torch.nan_to_num(grad)
@@ -669,25 +503,18 @@ class DistillationPipeline(TrainingPipeline):
 
         return dmd_loss
 
+    def _run_generator(self, training_batch: TrainingBatch) -> torch.Tensor:
+        if self.training_args.simulate_generator_forward:
+            return self._generator_multi_step_simulation_forward(training_batch)
+        return self._generator_forward(training_batch)
+
     def faker_score_forward(self, training_batch: TrainingBatch) -> tuple[TrainingBatch, torch.Tensor]:
         with torch.no_grad(), set_forward_context(current_timestep=training_batch.timesteps,
                                                   attn_metadata=training_batch.attn_metadata_vsa):
-            if self.training_args.simulate_generator_forward:
-                generator_pred_video = self._generator_multi_step_simulation_forward(training_batch)
-            else:
-                generator_pred_video = self._generator_forward(training_batch)
+            generator_pred_video = self._run_generator(training_batch)
 
-        fake_score_timestep = torch.randint(0, self.num_train_timestep, [1], device=self.device, dtype=torch.long)
-
-        fake_score_timestep = shift_timestep(
-            fake_score_timestep,
-            self.timestep_shift,  # type: ignore
-            self.num_train_timestep)
-
-        fake_score_timestep = fake_score_timestep.clamp(self.min_timestep, self.max_timestep)
-
+        fake_score_timestep = self._sample_score_timestep()
         fake_score_noise = torch.randn(self.video_latent_shape, device=self.device, dtype=generator_pred_video.dtype)
-
         noisy_generator_pred_video = self.noise_scheduler.add_noise(generator_pred_video.flatten(0, 1),
                                                                     fake_score_noise.flatten(0, 1),
                                                                     fake_score_timestep).unflatten(
@@ -696,10 +523,17 @@ class DistillationPipeline(TrainingPipeline):
         with set_forward_context(current_timestep=training_batch.timesteps, attn_metadata=training_batch.attn_metadata):
             training_batch = self._build_distill_input_kwargs(noisy_generator_pred_video, fake_score_timestep,
                                                               training_batch.conditional_dict, training_batch)
+            fake_score_transformer = self._get_fake_score_transformer(fake_score_timestep)
+            fake_score_pred_noise = fake_score_transformer(**training_batch.input_kwargs).permute(0, 2, 1, 3, 4)
 
-            current_fake_score_transformer = self._get_fake_score_transformer(fake_score_timestep)
-            fake_score_pred_noise = current_fake_score_transformer(**training_batch.input_kwargs).permute(0, 2, 1, 3, 4)
+        return self._fake_score_loss(fake_score_pred_noise, fake_score_noise, generator_pred_video, fake_score_timestep,
+                                     training_batch)
 
+    @staticmethod
+    def _fake_score_loss(fake_score_pred_noise: torch.Tensor, fake_score_noise: torch.Tensor,
+                         generator_pred_video: torch.Tensor, fake_score_timestep: torch.Tensor,
+                         training_batch: TrainingBatch) -> tuple[TrainingBatch, torch.Tensor]:
+        """Flow matching loss between noise and generator output; record the latents to visualize."""
         target = fake_score_noise - generator_pred_video
         flow_matching_loss = torch.mean((fake_score_pred_noise - target)**2)
 
@@ -712,104 +546,72 @@ class DistillationPipeline(TrainingPipeline):
         return training_batch, flow_matching_loss
 
     def _clip_model_grad_norm_(self, training_batch: TrainingBatch, transformer) -> TrainingBatch:
-
         max_grad_norm = self.training_args.max_grad_norm
-
+        training_batch.grad_norm = 0.0
         if max_grad_norm is not None:
-            model_parts = [transformer]
-            grad_norm = clip_grad_norm_while_handling_failing_dtensor_cases(
-                [p for m in model_parts for p in m.parameters()],
-                max_grad_norm,
-                foreach=None,
-            )
+            grad_norm = clip_grad_norm_while_handling_failing_dtensor_cases(list(transformer.parameters()),
+                                                                            max_grad_norm,
+                                                                            foreach=None)
             if grad_norm is not None:
                 assert torch.isfinite(grad_norm), (f"grad_norm is not finite: {grad_norm}")
-                grad_norm = grad_norm.item()
-            else:
-                grad_norm = 0.0
-        else:
-            grad_norm = 0.0
-        training_batch.grad_norm = grad_norm
+                training_batch.grad_norm = grad_norm.item()
         return training_batch
 
     def _prepare_dit_inputs(self, training_batch: TrainingBatch) -> TrainingBatch:
         super()._prepare_dit_inputs(training_batch)
-        conditional_dict = {
+        training_batch.conditional_dict = {
             "encoder_hidden_states": training_batch.encoder_hidden_states,
             "encoder_attention_mask": training_batch.encoder_attention_mask,
         }
         if getattr(self, "negative_prompt_embeds", None) is not None:
-            unconditional_dict = {
+            training_batch.unconditional_dict = {
                 "encoder_hidden_states": self.negative_prompt_embeds,
                 "encoder_attention_mask": self.negative_prompt_attention_mask,
             }
-            training_batch.unconditional_dict = unconditional_dict
 
         training_batch.dmd_latent_vis_dict = {}
         training_batch.fake_score_latent_vis_dict = {}
 
-        training_batch.conditional_dict = conditional_dict
         training_batch.raw_latent_shape = training_batch.latents.shape
         training_batch.latents = training_batch.latents.permute(0, 2, 1, 3, 4)
         self.video_latent_shape = training_batch.latents.shape
-
         self.video_latent_shape_sp = training_batch.latents.shape
 
         return training_batch
 
+    def _latent_shape(self, batch_size: int) -> tuple[int, ...]:
+        """Shape [B, C, T, H, W] of the latents for the configured video size."""
+        vae_config = self.training_args.pipeline_config.vae_config.arch_config
+        spatial_compression_ratio = vae_config.spatial_compression_ratio
+        return (batch_size, vae_config.z_dim, self.training_args.num_latent_t,
+                self.training_args.num_height // spatial_compression_ratio,
+                self.training_args.num_width // spatial_compression_ratio)
+
     def _get_next_batch(self, training_batch: TrainingBatch) -> TrainingBatch:
         with self.tracker.timed("timing/get_next_batch"):
-            batch = next(self.train_loader_iter, None)  # type: ignore
-            if batch is None:
-                self.current_epoch += 1
-                # Reset iterator for next epoch
-                self.train_loader_iter = iter(self.train_dataloader)
-                # Get first batch of new epoch
-                batch = next(self.train_loader_iter)
-
+            batch = self._next_loader_batch()
             device = get_local_torch_device()
             dtype = torch.bfloat16
 
-            encoder_hidden_states = batch['text_embedding']
-            encoder_attention_mask = batch['text_attention_mask']
-            infos = batch['info_list']
-
             if self.training_args.simulate_generator_forward:
-                batch_size = encoder_hidden_states.shape[0]
-                vae_config = self.training_args.pipeline_config.vae_config.arch_config
-                num_channels = vae_config.z_dim
-                spatial_compression_ratio = vae_config.spatial_compression_ratio
-
-                latent_height = self.training_args.num_height // spatial_compression_ratio
-                latent_width = self.training_args.num_width // spatial_compression_ratio
-
-                latents = torch.zeros(
-                    batch_size,
-                    num_channels,
-                    self.training_args.num_latent_t,
-                    latent_height,
-                    latent_width,
-                    device=device,
-                    dtype=dtype,
-                )
+                training_batch.latents = torch.zeros(self._latent_shape(batch['text_embedding'].shape[0]),
+                                                     device=device,
+                                                     dtype=dtype)
             else:
                 if 'vae_latent' not in batch:
                     raise ValueError("vae_latent not found in batch and simulate_generator_forward is False")
-                latents = batch['vae_latent']
-                latents = latents[:, :, :self.training_args.num_latent_t]
-                latents = latents.to(device, dtype=dtype)
+                latents = batch['vae_latent'][:, :, :self.training_args.num_latent_t]
+                training_batch.latents = latents.to(device, dtype=dtype)
 
-            training_batch.latents = latents
-            training_batch.encoder_hidden_states = encoder_hidden_states.to(device, dtype=dtype)
-            training_batch.encoder_attention_mask = encoder_attention_mask.to(device, dtype=dtype)
-            training_batch.infos = infos
+            training_batch.encoder_hidden_states = batch['text_embedding'].to(device, dtype=dtype)
+            training_batch.encoder_attention_mask = batch['text_attention_mask'].to(device, dtype=dtype)
+            training_batch.infos = batch['info_list']
         return training_batch
 
-    def train_one_step(self, training_batch: TrainingBatch) -> TrainingBatch:
-        gradient_accumulation_steps = getattr(self.training_args, 'gradient_accumulation_steps', 1)
+    def _collect_batches(self, training_batch: TrainingBatch, num_batches: int) -> list[TrainingBatch]:
+        """Collect N batches for gradient accumulation."""
         batches = []
-        # Collect N batches for gradient accumulation
-        for _ in range(gradient_accumulation_steps):
+        for _ in range(num_batches):
             batch = self._get_next_batch(training_batch)
             batch = self._normalize_dit_input(batch)
             batch = self._prepare_dit_inputs(batch)
@@ -818,21 +620,44 @@ class DistillationPipeline(TrainingPipeline):
             if batch.attn_metadata is not None:
                 batch.attn_metadata.VSA_sparsity = 0.0  # type: ignore
             batches.append(batch)
+        return batches
+
+    def _average_loss(self, loss: float) -> float:
+        """Average a scalar loss over all ranks."""
+        avg_loss = torch.tensor(loss, device=self.device)
+        get_world_group().all_reduce(avg_loss, op=torch.distributed.ReduceOp.AVG)
+        return avg_loss.item()
+
+    def _step_fake_score(self, training_batch: TrainingBatch) -> None:
+        """Clip and step the fake score expert that is currently training."""
+        if self.train_fake_score_transformer_2 and self.fake_score_transformer_2 is not None:
+            self._clip_model_grad_norm_(training_batch, self.fake_score_transformer_2)
+            self.fake_score_optimizer_2.step()
+            self.fake_score_lr_scheduler_2.step()
+        else:
+            self._clip_model_grad_norm_(training_batch, self.fake_score_transformer)
+            self.fake_score_optimizer.step()
+            self.fake_score_lr_scheduler.step()
+
+    def _zero_fake_score_grad(self) -> None:
+        self.fake_score_optimizer.zero_grad(set_to_none=True)
+        if self.fake_score_transformer_2 is not None:
+            self.fake_score_optimizer_2.zero_grad(set_to_none=True)
+
+    def train_one_step(self, training_batch: TrainingBatch) -> TrainingBatch:
+        gradient_accumulation_steps = getattr(self.training_args, 'gradient_accumulation_steps', 1)
+        batches = self._collect_batches(training_batch, gradient_accumulation_steps)
 
         self.optimizer.zero_grad(set_to_none=True)
-        total_dmd_loss = 0.0
         dmd_latent_vis_dict = {}
-        fake_score_latent_vis_dict = {}
         if (self.current_trainstep % self.generator_update_interval == 0):
+            total_dmd_loss = 0.0
             for batch in batches:
                 batch_gen = self._clone_training_batch(batch)
 
                 with set_forward_context(current_timestep=batch_gen.timesteps,
                                          attn_metadata=batch_gen.attn_metadata_vsa):
-                    if self.training_args.simulate_generator_forward:
-                        generator_pred_video = self._generator_multi_step_simulation_forward(batch_gen)
-                    else:
-                        generator_pred_video = self._generator_forward(batch_gen)
+                    generator_pred_video = self._run_generator(batch_gen)
 
                 with set_forward_context(current_timestep=batch_gen.timesteps, attn_metadata=batch_gen.attn_metadata):
                     dmd_loss = self._dmd_forward(generator_pred_video=generator_pred_video, training_batch=batch_gen)
@@ -842,7 +667,6 @@ class DistillationPipeline(TrainingPipeline):
                     (dmd_loss / gradient_accumulation_steps).backward()
                 total_dmd_loss += dmd_loss.detach().item()
 
-            # Only clip gradients for the model that is currently training
             self._clip_model_grad_norm_(batch_gen, self.transformer)
             self.optimizer.step()
             self.optimizer.zero_grad(set_to_none=True)
@@ -852,17 +676,12 @@ class DistillationPipeline(TrainingPipeline):
             if self.generator_ema_2 is not None:
                 self.generator_ema_2.update(self.transformer_2)
 
-            avg_dmd_loss = torch.tensor(total_dmd_loss / gradient_accumulation_steps, device=self.device)
-            world_group = get_world_group()
-            world_group.all_reduce(avg_dmd_loss, op=torch.distributed.ReduceOp.AVG)
-            training_batch.generator_loss = avg_dmd_loss.item()
+            training_batch.generator_loss = self._average_loss(total_dmd_loss / gradient_accumulation_steps)
             dmd_latent_vis_dict = batch_gen.dmd_latent_vis_dict
         else:
             training_batch.generator_loss = 0.0
 
-        self.fake_score_optimizer.zero_grad(set_to_none=True)
-        if self.fake_score_transformer_2 is not None:
-            self.fake_score_optimizer_2.zero_grad(set_to_none=True)
+        self._zero_fake_score_grad()
         total_fake_score_loss = 0.0
         for batch in batches:
             batch_fake = self._clone_training_batch(batch)
@@ -870,29 +689,11 @@ class DistillationPipeline(TrainingPipeline):
             with set_forward_context(current_timestep=batch_fake.timesteps, attn_metadata=batch_fake.attn_metadata):
                 (fake_score_loss / gradient_accumulation_steps).backward()
             total_fake_score_loss += fake_score_loss.detach().item()
-            fake_score_latent_vis_dict.update(batch_fake.fake_score_latent_vis_dict)
-        if self.train_fake_score_transformer_2 and self.fake_score_transformer_2 is not None:
-            self._clip_model_grad_norm_(batch_fake, self.fake_score_transformer_2)
-        else:
-            self._clip_model_grad_norm_(batch_fake, self.fake_score_transformer)
-
-        if self.train_fake_score_transformer_2 and self.fake_score_transformer_2 is not None:
-            self.fake_score_optimizer_2.step()
-            self.fake_score_lr_scheduler_2.step()
-        else:
-            self.fake_score_optimizer.step()
-            self.fake_score_lr_scheduler.step()
-
-        # Step the appropriate scheduler
+        self._step_fake_score(batch_fake)
         self.lr_scheduler.step()
+        self._zero_fake_score_grad()
 
-        self.fake_score_optimizer.zero_grad(set_to_none=True)
-        if self.fake_score_transformer_2 is not None:
-            self.fake_score_optimizer_2.zero_grad(set_to_none=True)
-        avg_fake_score_loss = torch.tensor(total_fake_score_loss / gradient_accumulation_steps, device=self.device)
-        world_group = get_world_group()
-        world_group.all_reduce(avg_fake_score_loss, op=torch.distributed.ReduceOp.AVG)
-        training_batch.fake_score_loss = avg_fake_score_loss.item()
+        training_batch.fake_score_loss = self._average_loss(total_fake_score_loss / gradient_accumulation_steps)
         training_batch.dmd_latent_vis_dict = dmd_latent_vis_dict
         training_batch.fake_score_latent_vis_dict = batch_fake.fake_score_latent_vis_dict
 
@@ -902,34 +703,50 @@ class DistillationPipeline(TrainingPipeline):
     def _build_generator_emas(self, context: str = "") -> None:
         # Idempotently construct whichever generator EMA shadows are missing, per-expert and
         # decoupled. Safe to call repeatedly; no-op once both exist or when EMA is disabled.
-        if (self.training_args.ema_decay is None) or (self.training_args.ema_decay <= 0.0):
+        decay = self.training_args.ema_decay
+        if decay is None or decay <= 0.0:
             return
         suffix = f" [{context}]" if context else ""
-        if self.generator_ema is None:
-            self.generator_ema = EMA_FSDP(self.transformer, decay=self.training_args.ema_decay)
-            logger.info("Built generator EMA (decay=%s)%s", self.training_args.ema_decay, suffix)
-        if self.transformer_2 is not None and self.generator_ema_2 is None:
-            self.generator_ema_2 = EMA_FSDP(self.transformer_2, decay=self.training_args.ema_decay)
-            logger.info("Built generator EMA_2 (decay=%s)%s", self.training_args.ema_decay, suffix)
+        for name, transformer, label in (("generator_ema", self.transformer, "EMA"), ("generator_ema_2",
+                                                                                      self.transformer_2, "EMA_2")):
+            if transformer is not None and getattr(self, name) is None:
+                setattr(self, name, EMA_FSDP(transformer, decay=decay))
+                logger.info("Built generator %s (decay=%s)%s", label, decay, suffix)
 
     def _build_deferred_ema_for_resume(self) -> None:
         # Build a deferred EMA before checkpoint load only when a saved shard exists, so the
         # shadow reloads instead of being skipped and rebuilt fresh. Gating on shard existence
         # matters: building when none exists would reintroduce cold-init contamination.
-        if (self.training_args.ema_decay is None) or (self.training_args.ema_decay <= 0.0):
+        decay = self.training_args.ema_decay
+        if decay is None or decay <= 0.0:
             return
 
         ema_shard_dir = os.path.join(self.training_args.resume_from_checkpoint, "ema_local_shard")
+        for name, transformer, label in (("generator_ema", self.transformer, "EMA"), ("generator_ema_2",
+                                                                                      self.transformer_2, "EMA_2")):
+            shard_path = os.path.join(ema_shard_dir, f"{name}_rank{self.global_rank}.pt")
+            if transformer is not None and getattr(self, name) is None and os.path.exists(shard_path):
+                setattr(self, name, EMA_FSDP(transformer, decay=decay))
+                logger.info("Pre-built generator %s for resume from existing shard", label)
 
-        if (self.generator_ema is None
-                and os.path.exists(os.path.join(ema_shard_dir, f"generator_ema_rank{self.global_rank}.pt"))):
-            self.generator_ema = EMA_FSDP(self.transformer, decay=self.training_args.ema_decay)
-            logger.info("Pre-built generator EMA for resume from existing shard")
+    def _moe_checkpoint_kwargs(self) -> dict[str, Any]:
+        """Second-expert (MoE) states for save/load_distillation_checkpoint."""
+        return {
+            "generator_transformer_2": getattr(self, 'transformer_2', None),
+            "real_score_transformer_2": getattr(self, 'real_score_transformer_2', None),
+            "fake_score_transformer_2": getattr(self, 'fake_score_transformer_2', None),
+            "generator_optimizer_2": getattr(self, 'optimizer_2', None),
+            "fake_score_optimizer_2": getattr(self, 'fake_score_optimizer_2', None),
+            "generator_scheduler_2": getattr(self, 'lr_scheduler_2', None),
+            "fake_score_scheduler_2": getattr(self, 'fake_score_lr_scheduler_2', None),
+            "generator_ema_2": getattr(self, 'generator_ema_2', None),
+        }
 
-        if (self.transformer_2 is not None and self.generator_ema_2 is None
-                and os.path.exists(os.path.join(ema_shard_dir, f"generator_ema_2_rank{self.global_rank}.pt"))):
-            self.generator_ema_2 = EMA_FSDP(self.transformer_2, decay=self.training_args.ema_decay)
-            logger.info("Pre-built generator EMA_2 for resume from existing shard")
+    def _save_training_state(self, step: int) -> None:
+        save_distillation_checkpoint(self.transformer, self.fake_score_transformer, self.global_rank,
+                                     self.training_args.output_dir, step, self.optimizer, self.fake_score_optimizer,
+                                     self.train_dataloader, self.lr_scheduler, self.fake_score_lr_scheduler,
+                                     self.noise_random_generator, self.generator_ema, **self._moe_checkpoint_kwargs())
 
     def _resume_from_checkpoint(self) -> None:
         """Resume training from checkpoint with distillation models."""
@@ -950,15 +767,8 @@ class DistillationPipeline(TrainingPipeline):
             self.fake_score_lr_scheduler,
             self.noise_random_generator,
             self.generator_ema,
-            # MoE support
-            generator_transformer_2=getattr(self, 'transformer_2', None),
-            real_score_transformer_2=getattr(self, 'real_score_transformer_2', None),
-            fake_score_transformer_2=getattr(self, 'fake_score_transformer_2', None),
-            generator_optimizer_2=getattr(self, 'optimizer_2', None),
-            fake_score_optimizer_2=getattr(self, 'fake_score_optimizer_2', None),
-            generator_scheduler_2=getattr(self, 'lr_scheduler_2', None),
-            fake_score_scheduler_2=getattr(self, 'fake_score_lr_scheduler_2', None),
-            generator_ema_2=getattr(self, 'generator_ema_2', None))
+            **self._moe_checkpoint_kwargs(),
+        )
 
         if resumed_step > 0:
             self.init_steps = resumed_step
@@ -978,21 +788,15 @@ class DistillationPipeline(TrainingPipeline):
         assert isinstance(self.training_args, TrainingArgs)
         logger.info("  Max gradient norm: %s", self.training_args.max_grad_norm)
 
-        logger.info("  Real score transformer (high noise expert) parameters: %s B",
-                    sum(p.numel() for p in self.real_score_transformer.parameters()) / 1e9)
-
-        if self.real_score_transformer_2 is not None:
-            logger.info("  Real score transformer_2 (low noise expert) parameters: %s B",
-                        sum(p.numel() for p in self.real_score_transformer_2.parameters()) / 1e9)
-            logger.info("  Real score MoE enabled with boundary_timestep: %s", self.boundary_timestep)
-
-        logger.info("  Fake score transformer (high noise expert) parameters: %s B",
-                    sum(p.numel() for p in self.fake_score_transformer.parameters()) / 1e9)
-
-        if self.fake_score_transformer_2 is not None:
-            logger.info("  Fake score transformer_2 (low noise expert) parameters: %s B",
-                        sum(p.numel() for p in self.fake_score_transformer_2.parameters()) / 1e9)
-            logger.info("  Fake score MoE enabled with boundary_timestep: %s", self.boundary_timestep)
+        for prefix, label in (("real_score", "Real score"), ("fake_score", "Fake score")):
+            transformer = getattr(self, f"{prefix}_transformer")
+            transformer_2 = getattr(self, f"{prefix}_transformer_2")
+            logger.info("  %s transformer (high noise expert) parameters: %s B", label,
+                        sum(p.numel() for p in transformer.parameters()) / 1e9)
+            if transformer_2 is not None:
+                logger.info("  %s transformer_2 (low noise expert) parameters: %s B", label,
+                            sum(p.numel() for p in transformer_2.parameters()) / 1e9)
+                logger.info("  %s MoE enabled with boundary_timestep: %s", label, self.boundary_timestep)
 
         if self.generator_ema is not None:
             logger.info("  Generator EMA enabled with decay: %s", self.training_args.ema_decay)
@@ -1005,6 +809,53 @@ class DistillationPipeline(TrainingPipeline):
             logger.info("  Generator EMA start step: %s", self.training_args.ema_start_step)
         else:
             logger.info("  Generator EMA disabled")
+
+    def _run_validation_prompts(self, validation_dataloader: DataLoader, sampling_param: SamplingParam, training_args,
+                                num_inference_steps: int) -> tuple[list[Any], list[str], list[Any], list[Any]]:
+        """Run every validation prompt; return the videos, captions, audios and audio sample rates.
+
+        A separate method so that the last GPU batch is released before _log_validation empties the cache.
+        """
+        videos: list[list[np.ndarray]] = []
+        captions: list[str] = []
+        audios: list[Any] = []
+        audio_sample_rates: list[Any] = []
+        for validation_batch in validation_dataloader:
+            batch = self._prepare_validation_batch(sampling_param, training_args, validation_batch, num_inference_steps)
+
+            batch_negative = ForwardBatch(
+                data_type="video",
+                prompt=batch.negative_prompt,
+                prompt_embeds=[],
+                prompt_attention_mask=[],
+            )
+            result_batch = self.validation_pipeline.prompt_encoding_stage(  # type: ignore
+                batch_negative, training_args)
+            self.negative_prompt_embeds = result_batch.prompt_embeds[0]
+            self.negative_prompt_attention_mask = result_batch.prompt_attention_mask[0]
+
+            logger.info("rank: %s: rank_in_sp_group: %s, batch.prompt: %s",
+                        self.global_rank,
+                        self.rank_in_sp_group,
+                        batch.prompt,
+                        local_main_process_only=False)
+
+            assert batch.prompt is not None and isinstance(batch.prompt, str)
+            captions.append(batch.prompt)
+
+            output_batch = self.validation_pipeline.forward(batch, training_args)
+            samples = output_batch.output.cpu()
+            if self.rank_in_sp_group != 0:
+                continue
+
+            frames = []
+            for x in rearrange(samples, "b c t h w -> t b c h w"):
+                x = torchvision.utils.make_grid(x, nrow=6)
+                frames.append(pixels_to_uint8(x.permute(1, 2, 0).squeeze(-1)).numpy())
+            videos.append(frames)
+            audios.append(output_batch.extra.get("audio"))
+            audio_sample_rates.append(output_batch.extra.get("audio_sample_rate"))
+        return videos, captions, audios, audio_sample_rates
 
     @torch.no_grad()
     def _log_validation(self, transformer, training_args, global_step) -> None:
@@ -1016,12 +867,7 @@ class DistillationPipeline(TrainingPipeline):
             raise ValueError("Validation pipeline is not set")
 
         logger.info("Starting validation")
-
-        # Create sampling parameters if not provided
         sampling_param = SamplingParam.from_pretrained(training_args.model_path)
-
-        # Set deterministic seed for validation
-
         logger.info("Using validation seed: %s", self.seed)
 
         # Prepare validation prompts
@@ -1032,273 +878,154 @@ class DistillationPipeline(TrainingPipeline):
         validation_dataset = ValidationDataset(training_args.validation_dataset_file)
         validation_dataloader = DataLoader(validation_dataset, batch_size=None, num_workers=0)
 
-        # Set both transformers to eval mode
+        transformer_2 = getattr(self, 'transformer_2', None)
         transformer.eval()
-        if hasattr(self, 'transformer_2') and self.transformer_2 is not None:
-            self.transformer_2.eval()
+        if transformer_2 is not None:
+            transformer_2.eval()
 
         # Optionally use EMA model for validation if available and ready
-        use_ema_for_validation = (self.training_args.use_ema and self.is_ema_ready(global_step))
-        ema_context = None
-        ema_2_context = None
-
-        if use_ema_for_validation:
+        ema_context: contextlib.AbstractContextManager = contextlib.nullcontext()
+        ema_2_context: contextlib.AbstractContextManager = contextlib.nullcontext()
+        if self.training_args.use_ema and self.is_ema_ready(global_step):
             logger.info("Using EMA model for validation")
-            # Use self.transformer for consistency (the passed transformer should be self.transformer anyway)
-            validation_transformer = self.transformer
             if self.generator_ema is not None:
-                ema_context = self.generator_ema.apply_to_model(validation_transformer)
-
-            # Handle transformer_2 EMA if available
-            if hasattr(self, 'transformer_2') and self.transformer_2 is not None and self.generator_ema_2 is not None:
-                ema_2_context = self.generator_ema_2.apply_to_model(self.transformer_2)
+                ema_context = self.generator_ema.apply_to_model(self.transformer)
+            if transformer_2 is not None and self.generator_ema_2 is not None:
+                ema_2_context = self.generator_ema_2.apply_to_model(transformer_2)
                 logger.info("Using EMA_2 model for transformer_2 validation")
-        else:
-            # Use self.transformer for consistency, but the passed transformer should be the same
-            validation_transformer = self.transformer
 
-        validation_steps = training_args.validation_sampling_steps.split(",")
-        validation_steps = [int(step) for step in validation_steps]
-        validation_steps = [step for step in validation_steps if step > 0]
-        # Log validation results for this step
+        validation_steps = [int(step) for step in training_args.validation_sampling_steps.split(",")]
         world_group = get_world_group()
         num_sp_groups = world_group.world_size // self.sp_group.world_size
-        # Process each validation prompt for each validation step
         for num_inference_steps in validation_steps:
+            if num_inference_steps <= 0:
+                continue
             logger.info("rank: %s: num_inference_steps: %s",
                         self.global_rank,
                         num_inference_steps,
                         local_main_process_only=False)
-            step_videos: list[np.ndarray] = []
-            step_captions: list[str] = []
-
-            # Helper function to run validation with optional EMA contexts
-            def run_validation_with_ema(steps: int) -> tuple[list[np.ndarray], list[str], list[Any], list[Any]]:
-                videos: list[np.ndarray] = []
-                captions: list[str] = []
-                audios: list[Any] = []
-                audio_sample_rates: list[Any] = []
-                for validation_batch in validation_dataloader:
-                    batch = self._prepare_validation_batch(sampling_param, training_args, validation_batch, steps)
-
-                    negative_prompt = batch.negative_prompt
-                    batch_negative = ForwardBatch(
-                        data_type="video",
-                        prompt=negative_prompt,
-                        prompt_embeds=[],
-                        prompt_attention_mask=[],
-                    )
-                    result_batch = self.validation_pipeline.prompt_encoding_stage(  # type: ignore
-                        batch_negative, training_args)
-                    self.negative_prompt_embeds, self.negative_prompt_attention_mask = result_batch.prompt_embeds[
-                        0], result_batch.prompt_attention_mask[0]
-
-                    logger.info("rank: %s: rank_in_sp_group: %s, batch.prompt: %s",
-                                self.global_rank,
-                                self.rank_in_sp_group,
-                                batch.prompt,
-                                local_main_process_only=False)
-
-                    assert batch.prompt is not None and isinstance(batch.prompt, str)
-                    captions.append(batch.prompt)
-
-                    # Run validation inference
-                    with torch.no_grad():
-                        output_batch = self.validation_pipeline.forward(batch, training_args)
-                    samples = output_batch.output.cpu()
-                    if self.rank_in_sp_group != 0:
-                        continue
-
-                    # Process outputs
-                    video = rearrange(samples, "b c t h w -> t b c h w")
-                    frames = []
-                    for x in video:
-                        x = torchvision.utils.make_grid(x, nrow=6)
-                        x = x.transpose(0, 1).transpose(1, 2).squeeze(-1)
-                        frames.append(pixels_to_uint8(x).numpy())
-                    videos.append(frames)
-                    audios.append(output_batch.extra.get("audio"))
-                    audio_sample_rates.append(output_batch.extra.get("audio_sample_rate"))
-
-                return videos, captions, audios, audio_sample_rates
-
-            # Apply EMA contexts if available (nested context managers)
-            if ema_context is not None and ema_2_context is not None:
-                with ema_context, ema_2_context:
-                    (step_videos, step_captions, step_audios,
-                     step_audio_sample_rates) = run_validation_with_ema(num_inference_steps)
-            elif ema_context is not None:
-                with ema_context:
-                    (step_videos, step_captions, step_audios,
-                     step_audio_sample_rates) = run_validation_with_ema(num_inference_steps)
-            elif ema_2_context is not None:
-                with ema_2_context:
-                    (step_videos, step_captions, step_audios,
-                     step_audio_sample_rates) = run_validation_with_ema(num_inference_steps)
-            else:
-                (step_videos, step_captions, step_audios,
-                 step_audio_sample_rates) = run_validation_with_ema(num_inference_steps)
-
-            # Log validation results for this step
-            world_group = get_world_group()
-            num_sp_groups = world_group.world_size // self.sp_group.world_size
+            with ema_context, ema_2_context:
+                results = self._run_validation_prompts(validation_dataloader, sampling_param, training_args,
+                                                       num_inference_steps)
 
             # Only sp_group leaders (rank_in_sp_group == 0) need to send their
             # results to global rank 0
-            if self.rank_in_sp_group == 0:
-                if self.global_rank == 0:
-                    # Global rank 0 collects results from all sp_group leaders
-                    all_videos = step_videos  # Start with own results
-                    all_captions = step_captions
-                    all_audios = step_audios
-                    all_audio_sample_rates = step_audio_sample_rates
+            if self.rank_in_sp_group != 0:
+                continue
+            if self.global_rank != 0:
+                for items in results:
+                    world_group.send_object(items, dst=0)
+                continue
 
-                    # Receive from other sp_group leaders
-                    for sp_group_idx in range(1, num_sp_groups):
-                        src_rank = sp_group_idx * self.sp_world_size  # Global rank of other sp_group leaders
-                        recv_videos = world_group.recv_object(src=src_rank)
-                        recv_captions = world_group.recv_object(src=src_rank)
-                        recv_audios = world_group.recv_object(src=src_rank)
-                        recv_audio_sample_rates = world_group.recv_object(src=src_rank)
-                        all_videos.extend(recv_videos)
-                        all_captions.extend(recv_captions)
-                        all_audios.extend(recv_audios)
-                        all_audio_sample_rates.extend(recv_audio_sample_rates)
+            # Global rank 0 collects results from all sp_group leaders
+            for sp_group_idx in range(1, num_sp_groups):
+                src_rank = sp_group_idx * self.sp_world_size  # Global rank of other sp_group leaders
+                for items in results:
+                    items.extend(world_group.recv_object(src=src_rank))
+            videos, captions, audios, audio_sample_rates = results
 
-                    video_filenames = []
-                    for i, (video, caption, audio, audio_sample_rate) in enumerate(
-                            zip(all_videos, all_captions, all_audios, all_audio_sample_rates, strict=True)):
-                        os.makedirs(training_args.output_dir, exist_ok=True)
-                        filename = os.path.join(
-                            training_args.output_dir,
-                            f"validation_step_{global_step}_inference_steps_{num_inference_steps}_video_{i}.mp4")
-                        imageio.mimsave(filename, video, fps=sampling_param.fps)
-                        if (audio is not None and audio_sample_rate is not None
-                                and not self._mux_audio(filename, audio, audio_sample_rate)):
-                            logger.warning("Audio mux failed for validation video %s; saved video without audio.",
-                                           filename)
-                        video_filenames.append(filename)
+            video_filenames = []
+            for i, (video, audio, audio_sample_rate) in enumerate(zip(videos, audios, audio_sample_rates, strict=True)):
+                os.makedirs(training_args.output_dir, exist_ok=True)
+                filename = os.path.join(
+                    training_args.output_dir,
+                    f"validation_step_{global_step}_inference_steps_{num_inference_steps}_video_{i}.mp4")
+                imageio.mimsave(filename, video, fps=sampling_param.fps)
+                if (audio is not None and audio_sample_rate is not None
+                        and not self._mux_audio(filename, audio, audio_sample_rate)):
+                    logger.warning("Audio mux failed for validation video %s; saved video without audio.", filename)
+                video_filenames.append(filename)
 
-                    artifacts = []
-                    for filename, caption in zip(video_filenames, all_captions, strict=True):
-                        video_artifact = self.tracker.video(filename, caption=caption, fps=sampling_param.fps)
-                        if video_artifact is not None:
-                            artifacts.append(video_artifact)
-                    if artifacts:
-                        logs = {f"validation_videos_{num_inference_steps}_steps": artifacts}
-                        self.tracker.log_artifacts(logs, global_step)
-                else:
-                    # Other sp_group leaders send their results to global rank 0
-                    world_group.send_object(step_videos, dst=0)
-                    world_group.send_object(step_captions, dst=0)
-                    world_group.send_object(step_audios, dst=0)
-                    world_group.send_object(step_audio_sample_rates, dst=0)
+            artifacts = []
+            for filename, caption in zip(video_filenames, captions, strict=True):
+                video_artifact = self.tracker.video(filename, caption=caption, fps=sampling_param.fps)
+                if video_artifact is not None:
+                    artifacts.append(video_artifact)
+            if artifacts:
+                self.tracker.log_artifacts({f"validation_videos_{num_inference_steps}_steps": artifacts}, global_step)
 
-        # Re-enable gradients for training - set both transformers back to train mode
+        # Set both transformers back to train mode
         transformer.train()
-        if hasattr(self, 'transformer_2') and self.transformer_2 is not None:
-            self.transformer_2.train()
+        if transformer_2 is not None:
+            transformer_2.train()
         gc.collect()
         torch.cuda.empty_cache()
 
+    def _unscale_vae_latents(self, latents: torch.Tensor) -> torch.Tensor:
+        """Undo the VAE scaling and shift factors, for the factors this VAE has."""
+        scaling_factor = getattr(self.vae, "scaling_factor", None)
+        if isinstance(scaling_factor, torch.Tensor):
+            scaling_factor = scaling_factor.to(latents.device, latents.dtype)
+        if scaling_factor is not None:
+            latents = latents / scaling_factor
+
+        shift_factor = getattr(self.vae, "shift_factor", None)
+        if isinstance(shift_factor, torch.Tensor):
+            shift_factor = shift_factor.to(latents.device, latents.dtype)
+        if shift_factor is not None:
+            latents = latents + shift_factor
+        return latents
+
+    def _latents_to_video_artifact(self, latents: torch.Tensor) -> Any | None:
+        """Decode scaled VAE latents into a tracker video."""
+        latents = self._unscale_vae_latents(latents)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            video = self.vae.decode(latents)
+        video = (video / 2 + 0.5).clamp(0, 1).cpu().float().permute(0, 2, 1, 3, 4)
+        return self.tracker.video((video * 255).numpy().astype(np.uint8), fps=24,
+                                  format="mp4")  # change to 16 for Wan2.1
+
     def visualize_intermediate_latents(self, training_batch: TrainingBatch, training_args: TrainingArgs, step: int):
         """Add visualization data to tracker logging and save frames to disk."""
+        dmd_latents_vis_dict = training_batch.dmd_latent_vis_dict
+        latents_to_log = {}
+        # The generator video is only logged for VAEs with a shift factor.
+        if getattr(self.vae, "shift_factor", None) is not None:
+            latents_to_log["generator_pred_video"] = training_batch.fake_score_latent_vis_dict["generator_pred_video"]
+        if 'generator_pred_video' in dmd_latents_vis_dict:
+            for latent_key in ('faker_score_pred_video', 'real_score_pred_video'):
+                latents_to_log[latent_key] = dmd_latents_vis_dict[latent_key]
 
-        def _prepare_vae_latents(latents: torch.Tensor) -> torch.Tensor:
-            # Most training paths store latents as [B, C, T, H, W]. Older
-            # visualization code permuted to [B, T, C, H, W] for WAN-like VAEs.
-            # LTX2 VAE expects [B, C, T, H, W], so keep native layout there.
-            if hasattr(self.vae, "TIME_SCALE") and hasattr(self.vae, "SPATIAL_SCALE"):
-                return latents
-            return latents.permute(0, 2, 1, 3, 4)
-
-        def _apply_vae_scale(latents: torch.Tensor) -> torch.Tensor:
-            scaling_factor = getattr(self.vae, "scaling_factor", None)
-            if scaling_factor is None:
-                return latents
-            if isinstance(scaling_factor, torch.Tensor):
-                return latents / scaling_factor.to(latents.device, latents.dtype)
-            return latents / scaling_factor
+        # Most training paths store latents as [B, C, T, H, W]. Older
+        # visualization code permuted to [B, T, C, H, W] for WAN-like VAEs.
+        # LTX2 VAE expects [B, C, T, H, W], so keep native layout there.
+        keep_layout = hasattr(self.vae, "TIME_SCALE") and hasattr(self.vae, "SPATIAL_SCALE")
 
         tracker_loss_dict: dict[str, Any] = {}
-        dmd_latents_vis_dict = training_batch.dmd_latent_vis_dict
-        fake_score_latents_vis_dict = training_batch.fake_score_latent_vis_dict
-        fake_score_log_keys = ['generator_pred_video']
-        dmd_log_keys = ['faker_score_pred_video', 'real_score_pred_video']
+        for latent_key, latents in latents_to_log.items():
+            video_artifact = self._latents_to_video_artifact(latents if keep_layout else latents.permute(0, 2, 1, 3, 4))
+            if video_artifact is not None:
+                tracker_loss_dict[latent_key] = video_artifact
 
-        for latent_key in fake_score_log_keys:
-            latents = fake_score_latents_vis_dict[latent_key]
-            latents = _prepare_vae_latents(latents)
-            latents = _apply_vae_scale(latents)
-
-            # Apply shifting if needed
-            if (hasattr(self.vae, "shift_factor") and self.vae.shift_factor is not None):
-                if isinstance(self.vae.shift_factor, torch.Tensor):
-                    latents += self.vae.shift_factor.to(latents.device, latents.dtype)
-                else:
-                    latents += self.vae.shift_factor
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    video = self.vae.decode(latents)
-                video = (video / 2 + 0.5).clamp(0, 1)
-                video = video.cpu().float()
-                video = video.permute(0, 2, 1, 3, 4)
-                video = (video * 255).numpy().astype(np.uint8)
-                video_artifact = self.tracker.video(video, fps=24, format="mp4")  # change to 16 for Wan2.1
-                if video_artifact is not None:
-                    tracker_loss_dict[latent_key] = video_artifact
-                # Clean up references
-                del video, latents
-
-        # Process DMD training data if available - use decode_stage instead of self.vae.decode
-        if 'generator_pred_video' in dmd_latents_vis_dict:
-            for latent_key in dmd_log_keys:
-                latents = dmd_latents_vis_dict[latent_key]
-                latents = _prepare_vae_latents(latents)
-                # decoded_latent = decode_stage(ForwardBatch(data_type="video", latents=latents), training_args)
-                latents = _apply_vae_scale(latents)
-
-                # Apply shifting if needed
-                if (hasattr(self.vae, "shift_factor") and self.vae.shift_factor is not None):
-                    if isinstance(self.vae.shift_factor, torch.Tensor):
-                        latents += self.vae.shift_factor.to(latents.device, latents.dtype)
-                    else:
-                        latents += self.vae.shift_factor
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    video = self.vae.decode(latents)
-                video = (video / 2 + 0.5).clamp(0, 1)
-                video = video.cpu().float()
-                video = video.permute(0, 2, 1, 3, 4)
-                video = (video * 255).numpy().astype(np.uint8)
-                video_artifact = self.tracker.video(video, fps=24, format="mp4")  # change to 16 for Wan2.1
-                if video_artifact is not None:
-                    tracker_loss_dict[latent_key] = video_artifact
-                # Clean up references
-                del video, latents
-
-        # Log to tracker
         if self.global_rank == 0 and tracker_loss_dict:
             self.tracker.log_artifacts(tracker_loss_dict, step)
 
-    def train(self) -> None:
-        """Main training loop with distillation-specific logging."""
+    def _seed_training(self, generator_seed_offset: int, log_sp_group_seed: bool = False) -> None:
+        """Seed the global RNGs and create the noise and validation generators."""
         assert self.training_args.seed is not None, "seed must be set"
         seed = self.training_args.seed
 
         # Set the same seed within each SP group to ensure reproducibility
-        if self.sp_world_size > 1:
-            # Use the same seed for all processes within the same SP group
-            sp_group_seed = seed + (self.global_rank // self.sp_world_size)
-            set_random_seed(sp_group_seed)
-            logger.info("Rank %s: Using SP group seed %s", self.global_rank, sp_group_seed)
-        else:
-            set_random_seed(seed + self.global_rank)
+        rank_offset = self.global_rank // self.sp_world_size if self.sp_world_size > 1 else self.global_rank
+        set_random_seed(seed + rank_offset)
+        if log_sp_group_seed and self.sp_world_size > 1:
+            logger.info("Rank %s: Using SP group seed %s", self.global_rank, seed + rank_offset)
 
-        # Set random seeds for deterministic training
-        self.noise_random_generator = torch.Generator(device="cpu").manual_seed(self.seed + self.global_rank)
-        self.noise_gen_cuda = torch.Generator(device="cuda").manual_seed(self.seed + self.global_rank)
-        self.validation_random_generator = torch.Generator(device="cpu").manual_seed(self.seed + self.global_rank)
-        logger.info("Initialized random seeds with seed: %s", seed + self.global_rank)
+        generator_seed = self.seed + generator_seed_offset
+        self.noise_random_generator = torch.Generator(device="cpu").manual_seed(generator_seed)
+        self.noise_gen_cuda = torch.Generator(device="cuda").manual_seed(generator_seed)
+        self.validation_random_generator = torch.Generator(device="cpu").manual_seed(generator_seed)
+        logger.info("Initialized random seeds with seed: %s", seed + generator_seed_offset)
 
+    def train(self) -> None:
+        """Main training loop with distillation-specific logging."""
+        self._seed_training(generator_seed_offset=self.global_rank, log_sp_group_seed=True)
+        self._run_training_loop(generator_update_interval=self.generator_update_interval,
+                                periodic_gc=True,
+                                visualize_on_rank0_only=False)
+
+    def _run_training_loop(self, *, generator_update_interval: int, periodic_gc: bool,
+                           visualize_on_rank0_only: bool) -> None:
         # Initialize current_trainstep for EMA ready checks
         #TODO: check if needed
         self.current_trainstep = self.init_steps
@@ -1326,21 +1053,18 @@ class DistillationPipeline(TrainingPipeline):
 
         use_vsa = vsa_available and envs.FASTVIDEO_ATTENTION_BACKEND.get() == "VIDEO_SPARSE_ATTN"
         for step in range(self.init_steps + 1, self.training_args.max_train_steps + 1):
-            if step % 5 == 0:
+            if periodic_gc and step % 5 == 0:
                 gc.collect()
                 torch.cuda.empty_cache()
             start_time = time.perf_counter()
+            current_vsa_sparsity = 0.0
             if use_vsa:
-                vsa_sparsity = self.training_args.VSA_sparsity
+                current_vsa_sparsity = self.training_args.VSA_sparsity
                 vsa_decay_rate = self.training_args.VSA_decay_rate
                 vsa_decay_interval_steps = self.training_args.VSA_decay_interval_steps
                 if vsa_decay_interval_steps > 1:
-                    current_decay_times = min(step // vsa_decay_interval_steps, vsa_sparsity // vsa_decay_rate)
+                    current_decay_times = min(step // vsa_decay_interval_steps, current_vsa_sparsity // vsa_decay_rate)
                     current_vsa_sparsity = current_decay_times * vsa_decay_rate
-                else:
-                    current_vsa_sparsity = vsa_sparsity
-            else:
-                current_vsa_sparsity = 0.0
 
             training_batch = TrainingBatch()
             self.current_trainstep = step
@@ -1352,94 +1076,55 @@ class DistillationPipeline(TrainingPipeline):
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 training_batch = self.train_one_step(training_batch)
 
-            total_loss = training_batch.total_loss
-            generator_loss = training_batch.generator_loss
-            fake_score_loss = training_batch.fake_score_loss
-            grad_norm = training_batch.grad_norm
-
             step_time = time.perf_counter() - start_time
             step_times.append(step_time)
-            avg_step_time = sum(step_times) / len(step_times)
 
             progress_bar.set_postfix({
-                "total_loss": f"{total_loss:.4f}",
-                "generator_loss": f"{generator_loss:.4f}",
-                "fake_score_loss": f"{fake_score_loss:.4f}",
+                "total_loss": f"{training_batch.total_loss:.4f}",
+                "generator_loss": f"{training_batch.generator_loss:.4f}",
+                "fake_score_loss": f"{training_batch.fake_score_loss:.4f}",
                 "step_time": f"{step_time:.2f}s",
-                "grad_norm": grad_norm,
+                "grad_norm": training_batch.grad_norm,
                 "ema": "✓" if (self.generator_ema is not None and self.is_ema_ready()) else "✗",
                 "ema2": "✓" if (self.generator_ema_2 is not None and self.is_ema_ready()) else "✗",
             })
             progress_bar.update(1)
 
+            validate = self.training_args.log_validation and step % self.training_args.validation_steps == 0
+            visualize = validate and self.training_args.log_visualization
+
             if self.global_rank == 0:
-                # Prepare logging data
                 log_data = {
-                    "train_total_loss": total_loss,
-                    "train_fake_score_loss": fake_score_loss,
+                    "train_total_loss": training_batch.total_loss,
+                    "train_fake_score_loss": training_batch.fake_score_loss,
                     "learning_rate": self.lr_scheduler.get_last_lr()[0],
                     "fake_score_learning_rate": self.fake_score_lr_scheduler.get_last_lr()[0],
                     "step_time": step_time,
-                    "avg_step_time": avg_step_time,
-                    "grad_norm": grad_norm,
+                    "avg_step_time": sum(step_times) / len(step_times),
+                    "grad_norm": training_batch.grad_norm,
                 }
                 # Only log generator loss when generator is actually trained
-                if (step % self.generator_update_interval == 0):
-                    log_data["train_generator_loss"] = generator_loss
+                if (step % generator_update_interval == 0):
+                    log_data["train_generator_loss"] = training_batch.generator_loss
                 if use_vsa:
                     log_data["VSA_train_sparsity"] = current_vsa_sparsity
-
-                if self.generator_ema is not None or self.generator_ema_2 is not None:
-                    log_data["ema_enabled"] = self.generator_ema is not None
-                    log_data["ema_2_enabled"] = self.generator_ema_2 is not None
-                    log_data["ema_decay"] = self.training_args.ema_decay
-                else:
-                    log_data["ema_enabled"] = False
-                    log_data["ema_2_enabled"] = False
-
-                ema_stats = self.get_ema_stats()
-                log_data.update(ema_stats)
-
+                log_data.update(self.get_ema_stats())
                 if training_batch.dmd_latent_vis_dict:
-                    dmd_additional_logs = {
-                        "generator_timestep": training_batch.dmd_latent_vis_dict["generator_timestep"].item(),
-                        "dmd_timestep": training_batch.dmd_latent_vis_dict["dmd_timestep"].item(),
-                    }
-                    log_data.update(dmd_additional_logs)
-
-                faker_score_additional_logs = {
-                    "fake_score_timestep": training_batch.fake_score_latent_vis_dict["fake_score_timestep"].item(),
-                }
-                log_data.update(faker_score_additional_logs)
+                    for key in ("generator_timestep", "dmd_timestep"):
+                        log_data[key] = training_batch.dmd_latent_vis_dict[key].item()
+                log_data["fake_score_timestep"] = training_batch.fake_score_latent_vis_dict["fake_score_timestep"].item(
+                )
 
                 self.tracker.log(log_data, step)
+
+                if visualize and visualize_on_rank0_only:
+                    self.visualize_intermediate_latents(training_batch, self.training_args, step)
 
             # Save training state checkpoint (for resuming training)
             if (self.training_args.training_state_checkpointing_steps > 0
                     and step % self.training_args.training_state_checkpointing_steps == 0):
                 print("rank", self.global_rank, "save training state checkpoint at step", step)
-                save_distillation_checkpoint(
-                    self.transformer,
-                    self.fake_score_transformer,
-                    self.global_rank,
-                    self.training_args.output_dir,
-                    step,
-                    self.optimizer,
-                    self.fake_score_optimizer,
-                    self.train_dataloader,
-                    self.lr_scheduler,
-                    self.fake_score_lr_scheduler,
-                    self.noise_random_generator,
-                    self.generator_ema,
-                    # MoE support
-                    generator_transformer_2=getattr(self, 'transformer_2', None),
-                    real_score_transformer_2=getattr(self, 'real_score_transformer_2', None),
-                    fake_score_transformer_2=getattr(self, 'fake_score_transformer_2', None),
-                    generator_optimizer_2=getattr(self, 'optimizer_2', None),
-                    fake_score_optimizer_2=getattr(self, 'fake_score_optimizer_2', None),
-                    generator_scheduler_2=getattr(self, 'lr_scheduler_2', None),
-                    fake_score_scheduler_2=getattr(self, 'fake_score_lr_scheduler_2', None),
-                    generator_ema_2=getattr(self, 'generator_ema_2', None))
+                self._save_training_state(step)
 
                 if self.transformer:
                     self.transformer.train()
@@ -1449,29 +1134,20 @@ class DistillationPipeline(TrainingPipeline):
             if (self.training_args.weight_only_checkpointing_steps > 0
                     and step % self.training_args.weight_only_checkpointing_steps == 0):
                 print("rank", self.global_rank, "save weight-only checkpoint at step", step)
-                save_distillation_checkpoint(
-                    self.transformer,
-                    self.fake_score_transformer,
-                    self.global_rank,
-                    self.training_args.output_dir,
-                    f"{step}_weight_only",
-                    only_save_generator_weight=True,
-                    generator_ema=self.generator_ema,
-                    # MoE support
-                    generator_transformer_2=getattr(self, 'transformer_2', None),
-                    real_score_transformer_2=getattr(self, 'real_score_transformer_2', None),
-                    fake_score_transformer_2=getattr(self, 'fake_score_transformer_2', None),
-                    generator_optimizer_2=getattr(self, 'optimizer_2', None),
-                    fake_score_optimizer_2=getattr(self, 'fake_score_optimizer_2', None),
-                    generator_scheduler_2=getattr(self, 'lr_scheduler_2', None),
-                    fake_score_scheduler_2=getattr(self, 'fake_score_lr_scheduler_2', None),
-                    generator_ema_2=getattr(self, 'generator_ema_2', None))
+                save_distillation_checkpoint(self.transformer,
+                                             self.fake_score_transformer,
+                                             self.global_rank,
+                                             self.training_args.output_dir,
+                                             f"{step}_weight_only",
+                                             only_save_generator_weight=True,
+                                             generator_ema=self.generator_ema,
+                                             **self._moe_checkpoint_kwargs())
 
                 if self.training_args.use_ema and self.is_ema_ready():
                     self.save_ema_weights(self.training_args.output_dir, step)
 
-            if self.training_args.log_validation and step % self.training_args.validation_steps == 0:
-                if self.training_args.log_visualization:
+            if validate:
+                if visualize and not visualize_on_rank0_only:
                     self.visualize_intermediate_latents(training_batch, self.training_args, step)
                 self._log_validation(self.transformer, self.training_args, step)
 
@@ -1480,28 +1156,7 @@ class DistillationPipeline(TrainingPipeline):
         # Save final training state checkpoint
         print("rank", self.global_rank, "save final training state checkpoint at step",
               self.training_args.max_train_steps)
-        save_distillation_checkpoint(
-            self.transformer,
-            self.fake_score_transformer,
-            self.global_rank,
-            self.training_args.output_dir,
-            self.training_args.max_train_steps,
-            self.optimizer,
-            self.fake_score_optimizer,
-            self.train_dataloader,
-            self.lr_scheduler,
-            self.fake_score_lr_scheduler,
-            self.noise_random_generator,
-            self.generator_ema,
-            # MoE support
-            generator_transformer_2=getattr(self, 'transformer_2', None),
-            real_score_transformer_2=getattr(self, 'real_score_transformer_2', None),
-            fake_score_transformer_2=getattr(self, 'fake_score_transformer_2', None),
-            generator_optimizer_2=getattr(self, 'optimizer_2', None),
-            fake_score_optimizer_2=getattr(self, 'fake_score_optimizer_2', None),
-            generator_scheduler_2=getattr(self, 'lr_scheduler_2', None),
-            fake_score_scheduler_2=getattr(self, 'fake_score_lr_scheduler_2', None),
-            generator_ema_2=getattr(self, 'generator_ema_2', None))
+        self._save_training_state(self.training_args.max_train_steps)
 
         if self.training_args.use_ema and self.is_ema_ready():
             self.save_ema_weights(self.training_args.output_dir, self.training_args.max_train_steps)

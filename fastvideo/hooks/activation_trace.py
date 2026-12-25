@@ -1,24 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Zero-overhead-when-off activation trace mode for FastVideo pipelines.
 
-Enable by setting FASTVIDEO_TRACE_ACTIVATIONS=1. When off, this module
-adds zero overhead — no hooks are registered, no branches exist in the
-production forward path. When on, registers forward hooks on modules
-whose name matches FASTVIDEO_TRACE_LAYERS, computes the requested stats
-(FASTVIDEO_TRACE_STATS) on each output tensor, and writes JSONL records
-to FASTVIDEO_TRACE_OUTPUT.
-
-Useful for parity debugging across model ports — log on both the
-FastVideo path and the upstream reference, diff the two JSONL files
-to find the first divergent layer.
-
-Example:
-
-    FASTVIDEO_TRACE_ACTIVATIONS=1 \
-    FASTVIDEO_TRACE_LAYERS="^block\\.layers\\.[0-9]+$" \
-    FASTVIDEO_TRACE_STATS="abs_mean,max,shape" \
-    FASTVIDEO_TRACE_OUTPUT="/tmp/fv_trace.jsonl" \
-    python examples/inference/basic/basic_magi_human.py
+FASTVIDEO_TRACE_ACTIVATIONS=1 registers forward hooks on the modules whose name
+matches FASTVIDEO_TRACE_LAYERS and writes the FASTVIDEO_TRACE_STATS of each output
+tensor as JSONL records to FASTVIDEO_TRACE_OUTPUT. When off, no hooks are registered
+and no branches exist in the production forward path. For parity debugging, diff the
+files of two runs; usage is in docs/contributing/activation_trace.md.
 """
 from __future__ import annotations
 
@@ -58,13 +45,16 @@ def trace_step(step_idx: int) -> Iterator[None]:
         _TRACE_STATE.step_idx = prev
 
 
+def _float_stat(method: str) -> Callable[[torch.Tensor], float]:
+    return lambda t: float(getattr(t.detach().float(), method)().item())
+
+
 _STAT_FNS: dict[str, Callable[[torch.Tensor], Any]] = {
     "abs_mean": lambda t: float(t.detach().float().abs().mean().item()),
-    "sum": lambda t: float(t.detach().float().sum().item()),
-    "min": lambda t: float(t.detach().float().min().item()),
-    "max": lambda t: float(t.detach().float().max().item()),
-    "mean": lambda t: float(t.detach().float().mean().item()),
-    "std": lambda t: float(t.detach().float().std().item()),
+    **{
+        name: _float_stat(name)
+        for name in ("sum", "min", "max", "mean", "std")
+    },
     "shape": lambda t: list(t.shape),
     "dtype": lambda t: str(t.dtype),
 }
@@ -73,26 +63,11 @@ _STAT_FNS: dict[str, Callable[[torch.Tensor], Any]] = {
 def _resolve_stats(spec: str) -> list[tuple[str, Callable[[torch.Tensor], Any]]]:
     stats = []
     for name in [s.strip() for s in spec.split(",") if s.strip()]:
-        stat_fn = _STAT_FNS.get(name)
-        if stat_fn is None:
-            logger.warning(
-                "FASTVIDEO_TRACE_STATS contains unknown stat %r; valid: %s",
-                name,
-                sorted(_STAT_FNS),
-            )
-            continue
-        stats.append((name, stat_fn))
+        if name in _STAT_FNS:
+            stats.append((name, _STAT_FNS[name]))
+        else:
+            logger.warning("FASTVIDEO_TRACE_STATS contains unknown stat %r; valid: %s", name, sorted(_STAT_FNS))
     return stats
-
-
-def _resolve_output_path(template: str) -> Path:
-    return Path(template.replace("<pid>", str(os.getpid())))
-
-
-def _parse_step_filter(spec: str) -> set[int] | None:
-    if not spec.strip():
-        return None
-    return {int(s.strip()) for s in spec.split(",") if s.strip()}
 
 
 class JsonlSink:
@@ -138,12 +113,8 @@ class ActivationStatHook(ForwardHook):
         step_idx = current_step_idx()
         if self.step_filter is not None and step_idx not in self.step_filter:
             return output
-        for tensor_label, tensor in _flatten_tensors(output):
-            record: dict[str, Any] = {
-                "module": self.module_name,
-                "tensor": tensor_label,
-                "step": step_idx,
-            }
+        for tensor_label, tensor in list(_flatten_tensors(output)):
+            record: dict[str, Any] = {"module": self.module_name, "tensor": tensor_label, "step": step_idx}
             for stat_name, stat_fn in self.stats:
                 try:
                     record[stat_name] = stat_fn(tensor)
@@ -153,21 +124,16 @@ class ActivationStatHook(ForwardHook):
         return output
 
 
-def _flatten_tensors(obj: Any, prefix: str = "out") -> list[tuple[str, torch.Tensor]]:
+def _flatten_tensors(obj: Any, prefix: str = "out") -> Iterator[tuple[str, torch.Tensor]]:
     """Yield (label, tensor) pairs from arbitrarily-nested forward outputs."""
     if isinstance(obj, torch.Tensor):
-        return [(prefix, obj)]
-    if isinstance(obj, tuple | list):
-        out = []
+        yield prefix, obj
+    elif isinstance(obj, tuple | list):
         for idx, item in enumerate(obj):
-            out.extend(_flatten_tensors(item, f"{prefix}[{idx}]"))
-        return out
-    if isinstance(obj, dict):
-        out = []
+            yield from _flatten_tensors(item, f"{prefix}[{idx}]")
+    elif isinstance(obj, dict):
         for key, value in obj.items():
-            out.extend(_flatten_tensors(value, f"{prefix}.{key}"))
-        return out
-    return []
+            yield from _flatten_tensors(value, f"{prefix}.{key}")
 
 
 class ActivationTraceManager:
@@ -191,14 +157,16 @@ def attach_activation_trace(model: nn.Module | None) -> ActivationTraceManager |
         return None
 
     pattern_spec = envs.FASTVIDEO_TRACE_LAYERS.get()
-    pattern = re.compile(pattern_spec) if pattern_spec else re.compile(".*")
+    pattern = re.compile(pattern_spec)
     stats = _resolve_stats(envs.FASTVIDEO_TRACE_STATS.get())
     if not stats:
         logger.warning("FASTVIDEO_TRACE_STATS yielded no valid stats; trace disabled.")
         return None
 
-    sink = JsonlSink(_resolve_output_path(envs.FASTVIDEO_TRACE_OUTPUT.get()))
-    step_filter = _parse_step_filter(envs.FASTVIDEO_TRACE_STEPS.get())
+    sink = JsonlSink(Path(envs.FASTVIDEO_TRACE_OUTPUT.get().replace("<pid>", str(os.getpid()))))
+    # An empty or blank FASTVIDEO_TRACE_STEPS traces every step.
+    steps = envs.FASTVIDEO_TRACE_STEPS.get()
+    step_filter = {int(s.strip()) for s in steps.split(",") if s.strip()} if steps.strip() else None
     managers = []
     for name, module in model.named_modules():
         if not name or not pattern.search(name):

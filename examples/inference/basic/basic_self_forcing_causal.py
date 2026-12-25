@@ -6,7 +6,7 @@ def main() -> None:
     gen = VideoGenerator.from_pretrained(
         repo,
         num_gpus=1,
-        use_fsdp_inference=False,
+        use_fsdp_inference=False,  # set to True if GPU is out of memory
         text_encoder_cpu_offload=False,
         dit_cpu_offload=False,
     )

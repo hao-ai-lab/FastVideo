@@ -1,14 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
+
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING, Any
+from typing import Any, TYPE_CHECKING
 
 from fastvideo.distributed import get_world_group
-from fastvideo.training.trackers import Trackers, initialize_trackers
+from fastvideo.training.trackers import (
+    initialize_trackers,
+    Trackers,
+)
 
 if TYPE_CHECKING:
-    from fastvideo.train.utils.training_config import CheckpointConfig, TrackerConfig
+    from fastvideo.train.utils.training_config import (
+        CheckpointConfig,
+        TrackerConfig,
+    )
 
 
 def build_tracker(
@@ -17,19 +24,30 @@ def build_tracker(
     *,
     config: dict[str, Any] | None,
 ) -> Any:
-    active_trackers = list(tracker_config.trackers)
-    if not active_trackers and str(tracker_config.project_name):
-        active_trackers.append(Trackers.WANDB.value)
-    if get_world_group().rank != 0:
-        active_trackers = []
+    """Build a tracker instance for a distillation run."""
 
-    base_dir = checkpoint_config.output_dir or os.getcwd()
-    log_dir = os.path.join(base_dir, "tracker") if active_trackers else base_dir
+    world_group = get_world_group()
+
+    trackers = list(tracker_config.trackers)
+    if not trackers and str(tracker_config.project_name):
+        trackers.append(Trackers.WANDB.value)
+    if world_group.rank != 0:
+        trackers = []
+
+    tracker_log_dir = (checkpoint_config.output_dir or os.getcwd())
+    if trackers:
+        tracker_log_dir = os.path.join(tracker_log_dir, "tracker")
+
+    tracker_config_dict = config if trackers else None
+    tracker_entity = tracker_config.entity or None
+    tracker_run_name = tracker_config.run_name or None
+    project = (tracker_config.project_name or "fastvideo")
+
     return initialize_trackers(
-        active_trackers,
-        experiment_name=tracker_config.project_name or "fastvideo",
-        config=config if active_trackers else None,
-        log_dir=log_dir,
-        entity=tracker_config.entity or None,
-        run_name=tracker_config.run_name or None,
+        trackers,
+        experiment_name=project,
+        config=tracker_config_dict,
+        log_dir=tracker_log_dir,
+        entity=tracker_entity,
+        run_name=tracker_run_name,
     )

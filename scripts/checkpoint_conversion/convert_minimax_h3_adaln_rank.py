@@ -41,25 +41,20 @@ writing a checkpoint.
 
 from __future__ import annotations
 
-import argparse
-import json
-import math
-import shutil
+import argparse, json, math, shutil
+from collections import defaultdict
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 from safetensors import safe_open
 from safetensors.torch import save_file
 
 INDEX_NAME = "diffusion_pytorch_model.safetensors.index.json"
-ADALN_SUFFIX = "adaln_proj.linear.weight"
-NORM_OUT_WEIGHT = "norm_out.linear.weight"
-TIME_EMBEDDER_KEYS = (
-    "time_embedder.linear_1.weight",
-    "time_embedder.linear_1.bias",
-    "time_embedder.linear_2.weight",
-    "time_embedder.linear_2.bias",
-)
+
+
+def is_adaln_weight(key: str) -> bool:
+    return key.endswith("adaln_proj.linear.weight") or key == "norm_out.linear.weight"
 
 
 def parse_args() -> argparse.Namespace:
@@ -82,10 +77,10 @@ def timestep_embedding(t: torch.Tensor, dim: int) -> torch.Tensor:
 
 
 def load_keys(src: Path, index: dict[str, str], keys: list[str]) -> dict[str, torch.Tensor]:
-    by_shard: dict[str, list[str]] = {}
+    by_shard = defaultdict(list)
     for key in keys:
-        by_shard.setdefault(index[key], []).append(key)
-    out: dict[str, torch.Tensor] = {}
+        by_shard[index[key]].append(key)
+    out = {}
     for shard, shard_keys in by_shard.items():
         with safe_open(str(src / shard), framework="pt") as f:
             for key in shard_keys:
@@ -93,18 +88,16 @@ def load_keys(src: Path, index: dict[str, str], keys: list[str]) -> dict[str, to
     return out
 
 
-def fit_basis(src: Path, index: dict[str, str], rank: int, grid: int,
-              freq_dim: int) -> tuple[torch.Tensor, torch.Tensor]:
+def fit_basis(src: Path, index: dict[str, str], rank: int, grid: int, freq_dim: int):
     """Return (V [time_embed_dim, rank], U [grid, time_embed_dim]) in float64."""
-    embedder = load_keys(src, index, list(TIME_EMBEDDER_KEYS))
+    names = [f"time_embedder.linear_{i}.{part}" for i in (1, 2) for part in ("weight", "bias")]
+    embedder = load_keys(src, index, names)
+    w1, b1, w2, b2 = (embedder[name].double() for name in names)
     # t is the DiT's timestep input: scheduler.timesteps = 1 - sigmas, so t in [0, 1].
     # Condition rows pin t to 0.999 / 1.0, so the endpoint must be included.
     t = torch.linspace(0.0, 1.0, grid, dtype=torch.float64)
-    h = timestep_embedding(t, freq_dim)
-    h = h @ embedder["time_embedder.linear_1.weight"].double().T + embedder["time_embedder.linear_1.bias"].double()
-    h = torch.nn.functional.silu(h)
-    temb = h @ embedder["time_embedder.linear_2.weight"].double().T + embedder["time_embedder.linear_2.bias"].double()
-    u = torch.nn.functional.silu(temb)
+    h = F.silu(timestep_embedding(t, freq_dim) @ w1.T + b1)
+    u = F.silu(h @ w2.T + b2)
     _, s, vh = torch.linalg.svd(u, full_matrices=False)
     residual = ((s[rank:]**2).sum() / (s**2).sum()).sqrt()
     print(f"basis: U={tuple(u.shape)} rank={rank} relative residual ||U-U_r||/||U|| = {residual:.3e}")
@@ -117,15 +110,14 @@ def main() -> None:
     index_map = json.loads((src / INDEX_NAME).read_text())["weight_map"]
 
     basis, u = fit_basis(src, index_map, args.rank, args.grid, args.freq_dim)
+    u_basis = u @ basis
 
     # Worst-case induced error on the actual modulation outputs.
-    worst = 0.0
-    scale = 0.0
-    for key in sorted(k for k in index_map if k.endswith(ADALN_SUFFIX) or k == NORM_OUT_WEIGHT):
+    worst = scale = 0.0
+    for key in sorted(filter(is_adaln_weight, index_map)):
         w = load_keys(src, index_map, [key])[key].double()
         ref = u @ w.T
-        approx = (u @ basis) @ (w @ basis).T
-        worst = max(worst, (ref - approx).abs().max().item())
+        worst = max(worst, (ref - u_basis @ (w @ basis).T).abs().max().item())
         scale = max(scale, ref.abs().max().item())
     print(f"modulation error over all projections: max|err|={worst:.3e} "
           f"(|Wu|max={scale:.3f}, relative={worst / scale:.3e})")
@@ -133,16 +125,15 @@ def main() -> None:
         return
 
     dst.mkdir(parents=True, exist_ok=True)
-    new_index: dict[str, str] = {}
+    new_index = {}
     total_before = total_after = 0
     for shard in sorted(set(index_map.values())):
-        tensors: dict[str, torch.Tensor] = {}
+        tensors = {}
         with safe_open(str(src / shard), framework="pt") as f:
-            shard_keys = list(f.keys())
-            for key in shard_keys:
+            for key in f.keys():
                 tensor = f.get_tensor(key)
                 total_before += tensor.numel()
-                if key.endswith(ADALN_SUFFIX) or key == NORM_OUT_WEIGHT:
+                if is_adaln_weight(key):
                     # [out, time_embed_dim] @ [time_embed_dim, rank] -> [out, rank]
                     tensor = (tensor.double() @ basis).to(torch.float16)
                 tensors[key] = tensor
@@ -153,8 +144,7 @@ def main() -> None:
 
     # ReplicatedLinear stores [out_features, in_features], so the basis is V.T.
     basis_shard = "diffusion_pytorch_model-adaln-basis.safetensors"
-    save_file({"adaln_basis.weight": basis.T.to(torch.float16).contiguous()},
-              str(dst / basis_shard),
+    save_file({"adaln_basis.weight": basis.T.to(torch.float16).contiguous()}, str(dst / basis_shard),
               metadata={"format": "pt"})
     new_index["adaln_basis.weight"] = basis_shard
     total_after += basis.numel()

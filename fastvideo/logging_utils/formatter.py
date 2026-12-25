@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # adapted from vllm: https://github.com/vllm-project/vllm/blob/v0.7.3/vllm/logging_utils/formatter.py
+
 import logging
 
 
 class NewLineFormatter(logging.Formatter):
+    """Adds logging prefix to newlines to align multi-line messages."""
+
     def __init__(self, fmt, datefmt=None, style="%"):
-        super().__init__(fmt, datefmt, style)
+        logging.Formatter.__init__(self, fmt, datefmt, style)
 
     def format(self, record):
-        rendered = super().format(record)
-        if record.message:
-            prefix = rendered.split(record.message)[0]
-            rendered = rendered.replace("\n", f"\r\n{prefix}")
-        return rendered
+        msg = logging.Formatter.format(self, record)
+        if record.message != "":
+            parts = msg.split(record.message)
+            msg = msg.replace("\n", "\r\n" + parts[0])
+        return msg

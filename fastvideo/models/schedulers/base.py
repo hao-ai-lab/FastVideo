@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+
 from abc import ABC, abstractmethod
 
 import torch
@@ -10,21 +11,21 @@ class BaseScheduler(ABC):
     num_train_timesteps: int
 
     def __init__(self, *args, **kwargs) -> None:
-        missing = next(
-            (name for name in ("timesteps", "order", "num_train_timesteps") if not hasattr(self, name)),
-            None,
-        )
-        if missing is not None:
-            raise AttributeError(f"Subclasses of BaseScheduler must define '{missing}' property")
+        # Check if subclass has defined all required properties
+        required_attributes = ['timesteps', 'order', 'num_train_timesteps']
+
+        for attr in required_attributes:
+            if not hasattr(self, attr):
+                raise AttributeError(f"Subclasses of BaseScheduler must define '{attr}' property")
 
     @abstractmethod
     def set_shift(self, shift: float) -> None:
-        raise NotImplementedError
+        pass
 
     @abstractmethod
     def set_timesteps(self, *args, **kwargs) -> None:
-        raise NotImplementedError
+        pass
 
     @abstractmethod
     def scale_model_input(self, sample: torch.Tensor, timestep: int | None = None) -> torch.Tensor:
-        raise NotImplementedError
+        pass

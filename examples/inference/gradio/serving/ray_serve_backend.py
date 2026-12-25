@@ -90,11 +90,7 @@ def encode_video_to_base64(frames: List[np.ndarray], fps: int = DEFAULT_FPS) -> 
     try:
         buffer = io.BytesIO()
         imageio.mimsave(buffer, frames, fps=fps, format="mp4")
-        buffer.seek(0)
-
-        video_base64 = base64.b64encode(buffer.getvalue()).decode('utf-8')
-        return f"data:video/mp4;base64,{video_base64}"
-
+        return f"data:video/mp4;base64,{base64.b64encode(buffer.getvalue()).decode('utf-8')}"
     except Exception as e:
         print(f"Warning: Failed to encode video: {e}")
         return ""
@@ -106,31 +102,21 @@ def save_image_from_base64(image_data: str, output_dir: str) -> Optional[str]:
         return None
 
     try:
-        # Remove data URL prefix if present
         if image_data.startswith('data:image/'):
             image_data = image_data.split(',')[1]
-
         image_bytes = base64.b64decode(image_data)
 
-        # Save to temporary file
         os.makedirs(output_dir, exist_ok=True)
         temp_image_path = os.path.join(output_dir, f"temp_input_{int(time.time() * 1000)}.png")
-
         with open(temp_image_path, 'wb') as f:
             f.write(image_bytes)
-
         return temp_image_path
-
     except Exception as e:
         print(f"Warning: Failed to save image: {e}")
         return None
 
 
 def setup_model_environment(model_path: str) -> None:
-    # if "fullattn" in model_path.lower():
-    #     os.environ["FASTVIDEO_ATTENTION_BACKEND"] = "FLASH_ATTN"
-    # else:
-    #     os.environ["FASTVIDEO_ATTENTION_BACKEND"] = "VIDEO_SPARSE_ATTN"
     os.environ["FASTVIDEO_ATTENTION_BACKEND"] = "FLASH_ATTN"
     os.environ["FASTVIDEO_STAGE_LOGGING"] = "1"
 
@@ -140,15 +126,8 @@ def process_generation_result(result: Any) -> tuple[List[np.ndarray], float, Lis
     generation_time = result.get("generation_time", 0.0) if isinstance(result, dict) else 0.0
 
     logging_info = result.get("logging_info", None)
-    if logging_info:
-        stage_names = logging_info.get_execution_order()
-        stage_execution_times = [
-            logging_info.get_stage_info(stage_name).get("execution_time", 0.0) for stage_name in stage_names
-        ]
-    else:
-        stage_names = []
-        stage_execution_times = []
-
+    stage_names = logging_info.get_execution_order() if logging_info else []
+    stage_execution_times = [logging_info.get_stage_info(name).get("execution_time", 0.0) for name in stage_names]
     return frames, generation_time, stage_names, stage_execution_times
 
 
@@ -159,16 +138,13 @@ def prepare_sampling_params(video_request: VideoGenerationRequest, default_param
     if video_request.use_negative_prompt:
         params.negative_prompt = video_request.negative_prompt
 
-    params.seed = (video_request.seed if not video_request.randomize_seed else torch.randint(0, SEED_RANGE_MAX,
-                                                                                             (1, )).item())
-    params.randomize_seed = video_request.randomize_seed
-    params.guidance_scale = video_request.guidance_scale
-    params.num_frames = video_request.num_frames
-    params.height = video_request.height
-    params.width = video_request.width
+    params.seed = video_request.seed
+    if video_request.randomize_seed:
+        params.seed = torch.randint(0, SEED_RANGE_MAX, (1, )).item()
+    for name in ("randomize_seed", "guidance_scale", "num_frames", "height", "width"):
+        setattr(params, name, getattr(video_request, name))
     params.save_video = False
     params.return_frames = True
-
     return params
 
 
@@ -208,7 +184,6 @@ class BaseModelDeployment:
 
     def generate_video(self, video_request: VideoGenerationRequest) -> VideoGenerationResponse:
         total_start_time = time.time()
-
         params = prepare_sampling_params(video_request, self.default_params)
 
         # Save image if provided (for I2V)
@@ -238,10 +213,8 @@ class BaseModelDeployment:
         encoding_start_time = time.time()
         video_data = encode_video_to_base64(frames, fps=DEFAULT_FPS)
         encoding_time = time.time() - encoding_start_time
-
         total_time = time.time() - total_start_time
 
-        # Clean up temporary image file
         if image_path and os.path.exists(image_path):
             try:
                 os.remove(image_path)
@@ -261,7 +234,7 @@ class BaseModelDeployment:
         )
 
 
-@serve.deployment(ray_actor_options={"num_cpus": 2, "num_gpus": 1, "runtime_env": {"conda": "demo-fv"}}, )
+@serve.deployment(ray_actor_options={"num_cpus": 2, "num_gpus": 1, "runtime_env": {"conda": "demo-fv"}})
 class T2VModelDeployment(BaseModelDeployment):
 
     def __init__(self, t2v_model_path: str, output_path: str = "outputs"):
@@ -270,23 +243,21 @@ class T2VModelDeployment(BaseModelDeployment):
         print("✅ T2V model initialized successfully")
 
 
-@serve.deployment(ray_actor_options={"num_cpus": 16, "num_gpus": 1, "runtime_env": {"conda": "demo-fv"}}, )
+@serve.deployment(ray_actor_options={"num_cpus": 16, "num_gpus": 1, "runtime_env": {"conda": "demo-fv"}})
 class T2V14BModelDeployment(BaseModelDeployment):
 
     def __init__(self, t2v_14b_model_path: str, output_path: str = "outputs"):
         super().__init__(t2v_14b_model_path, output_path)
-        # Override environment for 14B model
         os.environ["FASTVIDEO_ATTENTION_BACKEND"] = "VIDEO_SPARSE_ATTN"
         self._initialize_generator(MODEL_CONFIGS["14B"])
         print("✅ T2V 14B model initialized successfully")
 
 
-@serve.deployment(ray_actor_options={"num_cpus": 15, "num_gpus": 1, "runtime_env": {"conda": "demo-fv"}}, )
+@serve.deployment(ray_actor_options={"num_cpus": 15, "num_gpus": 1, "runtime_env": {"conda": "demo-fv"}})
 class I2VModelDeployment(BaseModelDeployment):
 
     def __init__(self, i2v_model_path: str, output_path: str = "outputs"):
         super().__init__(i2v_model_path, output_path)
-        # Override environment for I2V model
         os.environ["FASTVIDEO_ATTENTION_BACKEND"] = "FLASH_ATTN"
         self._initialize_generator(MODEL_CONFIGS["I2V-A14B"])
         print("✅ I2V model initialized successfully")
@@ -309,7 +280,6 @@ class FastVideoAPI:
         self.i2v_deployments = i2v_deployments or {}
         self.all_deployments = {**self.t2v_deployments, **self.i2v_deployments}
 
-        # Initialize Prometheus metrics
         self.request_count = Counter('fastvideo_requests_total', 'Total FastVideo requests', ['model_type', 'status'])
         self.request_duration = Histogram('fastvideo_request_duration_seconds', 'FastVideo request duration',
                                           ['model_type'])
@@ -341,15 +311,12 @@ class FastVideoAPI:
             if video_request.model_path not in self.all_deployments:
                 raise ValueError(f"Model {video_request.model_path} not found")
 
-            response_ref = self.all_deployments[video_request.model_path].generate_video.remote(video_request)
-            response = await response_ref
-
+            response = await self.all_deployments[video_request.model_path].generate_video.remote(video_request)
             self._record_metrics(model_name, "success", time.time() - start_time, response)
             return response
 
         except Exception as e:
             self._record_metrics(model_name, "error", time.time() - start_time)
-
             return VideoGenerationResponse(
                 video_data=None,
                 seed=video_request.seed,
@@ -381,6 +348,12 @@ def validate_configuration(model_paths: List[str], replicas: List[int]) -> None:
         assert replica_count > 0, f"Replicas must be greater than 0"
 
 
+def parse_models(paths: str, replicas: str) -> tuple[List[str], List[int]]:
+    """Split the comma separated model paths and replica counts of the CLI."""
+    return ([p.strip() for p in paths.split(",") if p.strip()],
+            [int(r.strip()) for r in (replicas or "").split(",") if r.strip()])
+
+
 def start_ray_serve(
     *,
     t2v_model_paths: str = "",
@@ -394,39 +367,20 @@ def start_ray_serve(
     if not ray.is_initialized():
         ray.init()
 
-    # Parse T2V models
-    t2v_paths = [p.strip() for p in t2v_model_paths.split(",") if p.strip()]
-    t2v_reps = [int(r.strip()) for r in t2v_model_replicas.split(",") if r.strip()] if t2v_model_replicas else []
+    t2v_paths, t2v_reps = parse_models(t2v_model_paths, t2v_model_replicas)
+    i2v_paths, i2v_reps = parse_models(i2v_model_paths, i2v_model_replicas)
+    validate_configuration(t2v_paths + i2v_paths, t2v_reps + i2v_reps)
 
-    # Parse I2V models
-    i2v_paths = [p.strip() for p in i2v_model_paths.split(",") if p.strip()]
-    i2v_reps = [int(r.strip()) for r in i2v_model_replicas.split(",") if r.strip()] if i2v_model_replicas else []
+    def bind(deployment, paths, reps):
+        return {path: deployment.options(num_replicas=count).bind(path, output_path) for path, count in zip(paths, reps)}
 
-    # Validate configurations
-    all_paths = t2v_paths + i2v_paths
-    all_replicas = t2v_reps + i2v_reps
-    validate_configuration(all_paths, all_replicas)
-
-    # Create T2V deployments
-    t2v_deps = {}
-    for model_path, replica_count in zip(t2v_paths, t2v_reps):
-        t2v_dep = T2VModelDeployment.options(num_replicas=replica_count).bind(model_path, output_path)
-        t2v_deps[model_path] = t2v_dep
-
-    # Create I2V deployments
-    i2v_deps = {}
-    for model_path, replica_count in zip(i2v_paths, i2v_reps):
-        i2v_dep = I2VModelDeployment.options(num_replicas=replica_count).bind(model_path, output_path)
-        i2v_deps[model_path] = i2v_dep
-
-    api = FastVideoAPI.bind(t2v_deps, i2v_deps)
+    api = FastVideoAPI.bind(bind(T2VModelDeployment, t2v_paths, t2v_reps), bind(I2VModelDeployment, i2v_paths, i2v_reps))
     serve.run(api, route_prefix="/", name="fast_video")
 
     print(f"Ray Serve backend started at http://{host}:{port}")
-    for model_path, replica_count in zip(t2v_paths, t2v_reps):
-        print(f"T2V Model: {model_path} | Replicas: {replica_count}")
-    for model_path, replica_count in zip(i2v_paths, i2v_reps):
-        print(f"I2V Model: {model_path} | Replicas: {replica_count}")
+    for kind, paths, reps in (("T2V", t2v_paths, t2v_reps), ("I2V", i2v_paths, i2v_reps)):
+        for model_path, replica_count in zip(paths, reps):
+            print(f"{kind} Model: {model_path} | Replicas: {replica_count}")
     print(f"Health check: http://{host}:{port}/health")
     print(f"Video generation endpoint: http://{host}:{port}/generate_video")
 
@@ -462,27 +416,12 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
 
-    # Parse and validate all models
-    t2v_paths = [p.strip() for p in args.t2v_model_paths.split(",") if p.strip()]
-    t2v_reps = [int(r.strip()) for r in args.t2v_model_replicas.split(",")
-                if r.strip()] if args.t2v_model_replicas else []
-    i2v_paths = [p.strip() for p in args.i2v_model_paths.split(",") if p.strip()]
-    i2v_reps = [int(r.strip()) for r in args.i2v_model_replicas.split(",")
-                if r.strip()] if args.i2v_model_replicas else []
+    # Fail on a bad configuration before connecting to Ray.
+    t2v_paths, t2v_reps = parse_models(args.t2v_model_paths, args.t2v_model_replicas)
+    i2v_paths, i2v_reps = parse_models(args.i2v_model_paths, args.i2v_model_replicas)
+    validate_configuration(t2v_paths + i2v_paths, t2v_reps + i2v_reps)
 
-    all_paths = t2v_paths + i2v_paths
-    all_replicas = t2v_reps + i2v_reps
-    validate_configuration(all_paths, all_replicas)
-
-    start_ray_serve(
-        t2v_model_paths=args.t2v_model_paths,
-        t2v_model_replicas=args.t2v_model_replicas,
-        i2v_model_paths=args.i2v_model_paths,
-        i2v_model_replicas=args.i2v_model_replicas,
-        output_path=args.output_path,
-        host=args.host,
-        port=args.port,
-    )
+    start_ray_serve(**vars(args))
 
     setup_signal_handlers()
     print("✅ FastVideo backend is running. Press Ctrl-C to stop.")

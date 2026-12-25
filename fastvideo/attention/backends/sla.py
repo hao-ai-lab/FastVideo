@@ -34,9 +34,20 @@ from fastvideo.logger import init_logger
 
 logger = init_logger(__name__)
 
-# ============================================================================
-# SLA Utility functions (moved from sla_kernels/utils.py)
-# ============================================================================
+# Optional kernels for SageSLA
+SAGESLA_ENABLED = True
+try:
+    import spas_sage_attn._qattn as qattn
+    import spas_sage_attn._fused as fused
+    from spas_sage_attn.utils import get_vanilla_qk_quant, block_map_lut_triton
+except ImportError:
+    SAGESLA_ENABLED = False
+
+SAGE2PP_ENABLED = True
+try:
+    from spas_sage_attn._qattn import qk_int8_sv_f8_accum_f16_block_sparse_attn_inst_buf_fuse_v_scale_with_pv_threshold
+except ImportError:
+    SAGE2PP_ENABLED = False
 
 
 @triton.jit
@@ -69,9 +80,7 @@ def mean_pool(x: torch.Tensor, BLK: int) -> torch.Tensor:
     B, H, L, D = x.shape
     L_BLOCKS = (L + BLK - 1) // BLK
     x_mean = torch.empty((B, H, L_BLOCKS, D), device=x.device, dtype=x.dtype)
-
-    grid = (L_BLOCKS, B * H)
-    compress_kernel[grid](x, x_mean, L, D, BLK)
+    compress_kernel[(L_BLOCKS, B * H)](x, x_mean, L, D, BLK)
     return x_mean
 
 
@@ -82,24 +91,13 @@ def get_block_map(
     BLKQ: int = 64,
     BLKK: int = 64,
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
-    """Compute sparse block map for attention based on QK similarity.
-    
-    Args:
-        q: Query tensor of shape (B, H, L, D)
-        k: Key tensor of shape (B, H, L, D)
-        topk_ratio: Ratio of key blocks to attend to (0-1)
-        BLKQ: Query block size
-        BLKK: Key block size
-        
-    Returns:
-        sparse_map: Binary mask of shape (B, H, num_q_blocks, num_k_blocks)
-        lut: Top-k indices of shape (B, H, num_q_blocks, topk)
-        topk: Number of key blocks selected
+    """Sparse block map of ``[B, H, L, D]`` queries and keys, scored by pooled QK similarity.
+
+    Returns the binary mask ``[B, H, num_q_blocks, num_k_blocks]``, the top-k key block indices per query block and
+    the number of key blocks selected (``topk_ratio`` of them).
     """
     arg_k = k - torch.mean(k, dim=-2, keepdim=True)  # smooth-k technique from SageAttention
-    pooled_qblocks = mean_pool(q, BLKQ)
-    pooled_kblocks = mean_pool(arg_k, BLKK)
-    pooled_score = pooled_qblocks @ pooled_kblocks.transpose(-1, -2)
+    pooled_score = mean_pool(q, BLKQ) @ mean_pool(arg_k, BLKK).transpose(-1, -2)
 
     K = pooled_score.shape[-1]
     topk = min(K, int(topk_ratio * K))
@@ -110,14 +108,7 @@ def get_block_map(
     return sparse_map, lut, topk
 
 
-# ============================================================================
-# SLA Backend classes
-# ============================================================================
-
-
 class SLAAttentionBackend(AttentionBackend):
-    """Sparse-Linear Attention backend."""
-
     accept_output_buffer: bool = True
 
     @staticmethod
@@ -143,13 +134,11 @@ class SLAAttentionBackend(AttentionBackend):
 
 @dataclass
 class SLAAttentionMetadata(AttentionMetadata):
-    """Metadata for SLA attention."""
     current_timestep: int
     topk_ratio: float = 0.5  # Ratio of key blocks to attend to
 
 
 class SLAAttentionMetadataBuilder(AttentionMetadataBuilder):
-    """Builder for SLA attention metadata."""
 
     def __init__(self) -> None:
         pass
@@ -163,28 +152,57 @@ class SLAAttentionMetadataBuilder(AttentionMetadataBuilder):
         topk_ratio: float = 0.5,
         **kwargs: dict[str, Any],
     ) -> SLAAttentionMetadata:
-        return SLAAttentionMetadata(
-            current_timestep=current_timestep,
-            topk_ratio=topk_ratio,
-        )
+        return SLAAttentionMetadata(current_timestep=current_timestep, topk_ratio=topk_ratio)
 
 
-class SLAAttentionImpl(AttentionImpl, nn.Module):
-    """SLA attention implementation with learnable linear projection.
-    
-    This implementation combines sparse attention with linear attention,
-    using a learnable projection to blend the outputs. The sparse attention
-    uses a block-sparse pattern determined by QK similarity.
-    
-    Args:
-        num_heads: Number of attention heads
-        head_size: Dimension of each head
-        topk_ratio: Ratio of key blocks to attend to (0-1), default 0.5
-        feature_map: Feature map for linear attention ('softmax', 'elu', 'relu')
-        BLKQ: Query block size for sparse attention
-        BLKK: Key block size for sparse attention
-        use_bf16: Whether to use bfloat16 for computation
-    """
+class _SLAImplBase(AttentionImpl, nn.Module):
+    """State and linear-attention branch shared by the SLA impls: block-sparse attention (pattern chosen by QK
+    similarity) plus linear attention through a learnable projection ``proj_l``, which starts at zero."""
+
+    def _setup(self, num_heads: int, head_size: int, causal: bool, softmax_scale: float | None, prefix: str,
+               topk_ratio: float, feature_map: str, use_bf16: bool) -> None:
+        nn.Module.__init__(self)
+        self.num_heads = num_heads
+        self.head_size = head_size
+        self.softmax_scale = softmax_scale if softmax_scale else head_size**-0.5
+        self.causal = causal
+        self.prefix = prefix
+        self.topk_ratio = topk_ratio
+        self.dtype = torch.bfloat16 if use_bf16 else torch.float16
+        self.proj_l = nn.Linear(head_size, head_size, dtype=torch.float32)
+
+        feature_maps: dict[str, Callable[[torch.Tensor], torch.Tensor]] = {
+            "elu": lambda x: F.elu(x) + 1,
+            "relu": F.relu,
+            "softmax": lambda x: F.softmax(x, dim=-1),
+        }
+        if feature_map not in feature_maps:
+            raise ValueError(f"Unknown feature map: {feature_map}")
+        self.feature_map_q = self.feature_map_k = feature_maps[feature_map]
+
+    def _init_weights(self) -> None:
+        """Initialize projection weights to zero for residual-like behavior."""
+        with torch.no_grad():
+            nn.init.zeros_(self.proj_l.weight)
+            nn.init.zeros_(self.proj_l.bias)  # type: ignore[arg-type]
+
+    def _calc_linear_attention(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        """Linear attention (Q @ K^T @ V) / normalizer on ``[B, H, L, D]`` feature-mapped Q and K."""
+        kvsum = k.transpose(-1, -2) @ v
+        ksum = torch.sum(k, dim=-2, keepdim=True)
+        return (q @ kvsum) / (1e-5 + (q * ksum).sum(dim=-1, keepdim=True))
+
+    def _merge_linear(self, o_s: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+                      dtype: torch.dtype) -> torch.Tensor:
+        """Add the projected linear attention to the sparse output; ``[B, H, L, D]`` -> ``[B, L, H, D]``."""
+        o_l = self._calc_linear_attention(self.feature_map_q(q).to(self.dtype), self.feature_map_k(k).to(self.dtype), v)
+        with torch.amp.autocast('cuda', dtype=self.dtype):
+            o_l = self.proj_l(o_l)
+        return (o_s + o_l).to(dtype).transpose(1, 2)
+
+
+class SLAAttentionImpl(_SLAImplBase):
+    """SLA attention with learnable linear projection; the block size and top-k defaults match TurboDiffusion."""
 
     def __init__(
         self,
@@ -194,74 +212,17 @@ class SLAAttentionImpl(AttentionImpl, nn.Module):
         softmax_scale: float | None = None,
         num_kv_heads: int | None = None,
         prefix: str = "",
-        # SLA-specific parameters - matched to TurboDiffusion defaults
-        topk_ratio: float = 0.1,  # TurboDiffusion uses topk=0.1
+        topk_ratio: float = 0.1,
         feature_map: str = "softmax",
-        BLKQ: int = 128,  # TurboDiffusion uses BLKQ=128
-        BLKK: int = 64,  # TurboDiffusion uses BLKK=64
+        BLKQ: int = 128,
+        BLKK: int = 64,
         use_bf16: bool = True,
         **extra_impl_args,
     ) -> None:
-        nn.Module.__init__(self)
-
-        self.num_heads = num_heads
-        self.head_size = head_size
-        self.softmax_scale = softmax_scale if softmax_scale else head_size**-0.5
-        self.causal = causal
-        self.prefix = prefix
-
-        # SLA-specific config
-        self.topk_ratio = topk_ratio
+        self._setup(num_heads, head_size, causal, softmax_scale, prefix, topk_ratio, feature_map, use_bf16)
         self.BLKQ = BLKQ
         self.BLKK = BLKK
-        self.dtype = torch.bfloat16 if use_bf16 else torch.float16
-
-        # Learnable linear projection for combining sparse + linear attention
-        self.proj_l = nn.Linear(head_size, head_size, dtype=torch.float32)
-
-        # Feature map for linear attention
-        # Type annotation for callables
-        self.feature_map_q: Callable[[torch.Tensor], torch.Tensor]
-        self.feature_map_k: Callable[[torch.Tensor], torch.Tensor]
-        if feature_map == "elu":
-            self.feature_map_q = lambda x: F.elu(x) + 1
-            self.feature_map_k = lambda x: F.elu(x) + 1
-        elif feature_map == "relu":
-            self.feature_map_q = F.relu
-            self.feature_map_k = F.relu
-        elif feature_map == "softmax":
-            self.feature_map_q = lambda x: F.softmax(x, dim=-1)
-            self.feature_map_k = lambda x: F.softmax(x, dim=-1)
-        else:
-            raise ValueError(f"Unknown feature map: {feature_map}")
-
         self._init_weights()
-
-    def _init_weights(self) -> None:
-        """Initialize projection weights to zero for residual-like behavior."""
-        with torch.no_grad():
-            nn.init.zeros_(self.proj_l.weight)
-            nn.init.zeros_(self.proj_l.bias)  # type: ignore[arg-type]
-
-    def _calc_linear_attention(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-    ) -> torch.Tensor:
-        """Compute linear attention: (Q @ K^T @ V) / normalizer.
-        
-        Args:
-            q: Query tensor (B, H, L, D) after feature map
-            k: Key tensor (B, H, L, D) after feature map
-            v: Value tensor (B, H, L, D)
-            
-        Returns:
-            Linear attention output (B, H, L, D)
-        """
-        kvsum = k.transpose(-1, -2) @ v  # (B, H, D, D)
-        ksum = torch.sum(k, dim=-2, keepdim=True)  # (B, H, 1, D)
-        return (q @ kvsum) / (1e-5 + (q * ksum).sum(dim=-1, keepdim=True))
 
     def forward(
         self,
@@ -270,78 +231,14 @@ class SLAAttentionImpl(AttentionImpl, nn.Module):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata,
     ) -> torch.Tensor:
-        """Forward pass for SLA attention.
-        
-        Input tensors are in FastVideo format: (B, L, H, D)
-        Internally converted to SLA format: (B, H, L, D)
-        
-        Args:
-            query: Query tensor (B, L, H, D)
-            key: Key tensor (B, L, H, D)
-            value: Value tensor (B, L, H, D)
-            attn_metadata: Attention metadata
-            
-        Returns:
-            Output tensor (B, L, H, D)
-        """
-        original_dtype = query.dtype
-
-        # Convert from FastVideo format (B, L, H, D) to SLA format (B, H, L, D)
-        q = query.transpose(1, 2).contiguous()
-        k = key.transpose(1, 2).contiguous()
-        v = value.transpose(1, 2).contiguous()
-
-        # Get topk ratio from metadata if available
-        topk_ratio = self.topk_ratio
-        if hasattr(attn_metadata, 'topk_ratio'):
-            topk_ratio = attn_metadata.topk_ratio  # type: ignore[union-attr]
-
-        # Compute block-sparse attention pattern
+        # [B, L, H, D] -> [B, H, L, D]
+        q, k, v = (x.transpose(1, 2).contiguous() for x in (query, key, value))
+        topk_ratio = getattr(attn_metadata, 'topk_ratio', self.topk_ratio)
         sparse_map, lut, real_topk = get_block_map(q, k, topk_ratio=topk_ratio, BLKQ=self.BLKQ, BLKK=self.BLKK)
 
-        # Convert to compute dtype
-        q = q.to(self.dtype)
-        k = k.to(self.dtype)
-        v = v.to(self.dtype)
-
-        # Sparse attention
+        q, k, v = q.to(self.dtype), k.to(self.dtype), v.to(self.dtype)
         o_s = _attention.apply(q, k, v, sparse_map, lut, real_topk, self.BLKQ, self.BLKK)
-
-        # Linear attention with feature maps. Note: softmax / elu / relu
-        # are elementwise and preserve layout, so the inputs are already
-        # contiguous from the transpose-contiguous above — no need to
-        # call .contiguous() again here.
-        q_linear = self.feature_map_q(q).to(self.dtype)
-        k_linear = self.feature_map_k(k).to(self.dtype)
-        o_l = self._calc_linear_attention(q_linear, k_linear, v)
-
-        # Project linear attention output and combine
-        with torch.amp.autocast('cuda', dtype=self.dtype):
-            o_l = self.proj_l(o_l)
-
-        # Combine sparse and linear outputs
-        output = (o_s + o_l).to(original_dtype)
-
-        # Convert back to FastVideo format (B, L, H, D)
-        output = output.transpose(1, 2)
-
-        return output
-
-
-# Check if spas_sage_attn is available for SageSLA
-SAGESLA_ENABLED = True
-try:
-    import spas_sage_attn._qattn as qattn
-    import spas_sage_attn._fused as fused
-    from spas_sage_attn.utils import get_vanilla_qk_quant, block_map_lut_triton
-except ImportError:
-    SAGESLA_ENABLED = False
-
-SAGE2PP_ENABLED = True
-try:
-    from spas_sage_attn._qattn import qk_int8_sv_f8_accum_f16_block_sparse_attn_inst_buf_fuse_v_scale_with_pv_threshold
-except ImportError:
-    SAGE2PP_ENABLED = False
+        return self._merge_linear(o_s, q, k, v, query.dtype)
 
 
 class SageSLAAttentionBackend(AttentionBackend):
@@ -376,19 +273,8 @@ def _get_cuda_arch(device_index: int) -> str:
     return f"sm{major}{minor}"
 
 
-class SageSLAAttentionImpl(AttentionImpl, nn.Module):
-    """SageSLA attention implementation using quantized SageAttention kernels.
-    
-    This uses INT8 quantization for Q/K and FP8 for V to achieve better performance
-    while maintaining accuracy. Requires spas_sage_attn package.
-    
-    Args:
-        num_heads: Number of attention heads
-        head_size: Dimension of each head (must be 64 or 128)
-        topk_ratio: Ratio of key blocks to attend to (0-1), default 0.5
-        feature_map: Feature map for linear attention ('softmax', 'elu', 'relu')
-        use_bf16: Whether to use bfloat16 for computation
-    """
+class SageSLAAttentionImpl(_SLAImplBase):
+    """SageSLA attention using quantized SageAttention kernels: INT8 for Q/K and FP8 for V. Requires spas_sage_attn."""
 
     def __init__(
         self,
@@ -398,67 +284,17 @@ class SageSLAAttentionImpl(AttentionImpl, nn.Module):
         softmax_scale: float | None = None,
         num_kv_heads: int | None = None,
         prefix: str = "",
-        # SageSLA-specific parameters
         topk_ratio: float = 0.5,
         feature_map: str = "softmax",
         use_bf16: bool = True,
         **extra_impl_args,
     ) -> None:
-        nn.Module.__init__(self)
-
         if not SAGESLA_ENABLED:
             raise ImportError("SageSLA requires spas_sage_attn. "
                               "Install with: uv pip install git+https://github.com/thu-ml/SpargeAttn.git")
-
         assert head_size in [64, 128], f"SageSLA requires head_size in [64, 128], got {head_size}"
-
-        self.num_heads = num_heads
-        self.head_size = head_size
-        self.softmax_scale = softmax_scale if softmax_scale else head_size**-0.5
-        self.causal = causal
-        self.prefix = prefix
-
-        # SageSLA-specific config
-        self.topk_ratio = topk_ratio
-        self.dtype = torch.bfloat16 if use_bf16 else torch.float16
-
-        # Learnable linear projection for combining sparse + linear attention
-        self.proj_l = nn.Linear(head_size, head_size, dtype=torch.float32)
-
-        # Feature map for linear attention
-        # Type annotation for callables
-        self.feature_map_q: Callable[[torch.Tensor], torch.Tensor]
-        self.feature_map_k: Callable[[torch.Tensor], torch.Tensor]
-        if feature_map == "elu":
-            self.feature_map_q = lambda x: F.elu(x) + 1
-            self.feature_map_k = lambda x: F.elu(x) + 1
-        elif feature_map == "relu":
-            self.feature_map_q = F.relu
-            self.feature_map_k = F.relu
-        elif feature_map == "softmax":
-            self.feature_map_q = lambda x: F.softmax(x, dim=-1)
-            self.feature_map_k = lambda x: F.softmax(x, dim=-1)
-        else:
-            raise ValueError(f"Unknown feature map: {feature_map}")
-
+        self._setup(num_heads, head_size, causal, softmax_scale, prefix, topk_ratio, feature_map, use_bf16)
         self._init_weights()
-
-    def _init_weights(self) -> None:
-        """Initialize projection weights to zero for residual-like behavior."""
-        with torch.no_grad():
-            nn.init.zeros_(self.proj_l.weight)
-            nn.init.zeros_(self.proj_l.bias)  # type: ignore[arg-type]
-
-    def _calc_linear_attention(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-    ) -> torch.Tensor:
-        """Compute linear attention: (Q @ K^T @ V) / normalizer."""
-        kvsum = k.transpose(-1, -2) @ v
-        ksum = torch.sum(k, dim=-2, keepdim=True)
-        return (q @ kvsum) / (1e-5 + (q * ksum).sum(dim=-1, keepdim=True))
 
     def forward(
         self,
@@ -467,53 +303,20 @@ class SageSLAAttentionImpl(AttentionImpl, nn.Module):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata,
     ) -> torch.Tensor:
-        """Forward pass for SageSLA attention with quantized kernels.
-        
-        Input tensors are in FastVideo format: (B, L, H, D)
-        
-        Args:
-            query: Query tensor (B, L, H, D)
-            key: Key tensor (B, L, H, D)
-            value: Value tensor (B, L, H, D)
-            attn_metadata: Attention metadata
-            
-        Returns:
-            Output tensor (B, L, H, D)
-        """
-        original_dtype = query.dtype
+        # [B, L, H, D] -> [B, H, L, D]
+        q, k, v = (x.transpose(1, 2).contiguous() for x in (query, key, value))
+        topk_ratio = getattr(attn_metadata, 'topk_ratio', self.topk_ratio)
 
-        # Convert from FastVideo format (B, L, H, D) to SLA format (B, H, L, D)
-        q = query.transpose(1, 2).contiguous()
-        k = key.transpose(1, 2).contiguous()
-        v = value.transpose(1, 2).contiguous()
-
-        # Get topk ratio from metadata if available
-        topk_ratio = self.topk_ratio
-        if hasattr(attn_metadata, 'topk_ratio'):
-            topk_ratio = attn_metadata.topk_ratio  # type: ignore[union-attr]
-
-        # Determine block sizes based on GPU architecture
+        # Block sizes depend on the GPU architecture
         arch = _get_cuda_arch(q.device.index)
-        if arch == "sm90":
-            BLKQ, BLKK = 64, 128
-        else:
-            BLKQ, BLKK = 128, 64
+        BLKQ, BLKK = (64, 128) if arch == "sm90" else (128, 64)
+        sparse_map, _, _ = get_block_map(q, k, topk_ratio=topk_ratio, BLKQ=BLKQ, BLKK=BLKK)
 
-        # Compute block-sparse attention pattern
-        sparse_map, lut, real_topk = get_block_map(q, k, topk_ratio=topk_ratio, BLKQ=BLKQ, BLKK=BLKK)
-
-        # Convert to compute dtype
-        q = q.to(self.dtype)
-        k = k.to(self.dtype)
-        v = v.to(self.dtype)
-
-        # ========== SPARGE QUANTIZED ATTENTION ==========
-        km = k.mean(dim=-2, keepdim=True)
-        headdim = q.size(-1)
-        scale = 1.0 / (headdim**0.5)
+        q, k, v = q.to(self.dtype), k.to(self.dtype), v.to(self.dtype)
+        scale = 1.0 / (q.size(-1)**0.5)
 
         # Quantize Q, K to INT8
-        q_int8, q_scale, k_int8, k_scale = get_vanilla_qk_quant(q, k, km, BLKQ, BLKK)
+        q_int8, q_scale, k_int8, k_scale = get_vanilla_qk_quant(q, k, k.mean(dim=-2, keepdim=True), BLKQ, BLKK)
         lut_triton, valid_block_num = block_map_lut_triton(sparse_map)
 
         # Quantize V to FP8
@@ -532,30 +335,9 @@ class SageSLAAttentionImpl(AttentionImpl, nn.Module):
                 q_int8, k_int8, v_fp8, o_s, lut_triton, valid_block_num, q_scale, k_scale, v_scale, 1, False, 1, scale)
         else:
             pvthreshold = torch.full((q.shape[-3], ), 1e6, dtype=torch.float32, device=q.device)
-            if SAGE2PP_ENABLED:
-                qk_int8_sv_f8_accum_f16_block_sparse_attn_inst_buf_fuse_v_scale_with_pv_threshold(
-                    q_int8, k_int8, v_fp8, o_s, lut_triton, valid_block_num, pvthreshold, q_scale, k_scale, v_scale, 1,
-                    False, 1, scale, 0)
-            else:
-                qattn.qk_int8_sv_f8_accum_f32_block_sparse_attn_inst_buf_fuse_v_scale_with_pv_threshold(
-                    q_int8, k_int8, v_fp8, o_s, lut_triton, valid_block_num, pvthreshold, q_scale, k_scale, v_scale, 1,
-                    False, 1, scale, 0)
-        # ========== END SPARGE ==========
-
-        # Linear attention with feature maps (see SLAAttentionImpl.forward
-        # for why .contiguous() is unnecessary here).
-        q_linear = self.feature_map_q(q).to(self.dtype)
-        k_linear = self.feature_map_k(k).to(self.dtype)
-        o_l = self._calc_linear_attention(q_linear, k_linear, v)
-
-        # Project linear attention output and combine
-        with torch.amp.autocast('cuda', dtype=self.dtype):
-            o_l = self.proj_l(o_l)
-
-        # Combine sparse and linear outputs
-        output = (o_s + o_l).to(original_dtype)
-
-        # Convert back to FastVideo format (B, L, H, D)
-        output = output.transpose(1, 2)
-
-        return output
+            kernel = (qk_int8_sv_f8_accum_f16_block_sparse_attn_inst_buf_fuse_v_scale_with_pv_threshold
+                      if SAGE2PP_ENABLED else
+                      qattn.qk_int8_sv_f8_accum_f32_block_sparse_attn_inst_buf_fuse_v_scale_with_pv_threshold)
+            kernel(q_int8, k_int8, v_fp8, o_s, lut_triton, valid_block_num, pvthreshold, q_scale, k_scale, v_scale, 1,
+                   False, 1, scale, 0)
+        return self._merge_linear(o_s, q, k, v, query.dtype)

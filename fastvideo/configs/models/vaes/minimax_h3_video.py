@@ -30,23 +30,24 @@ class MiniMaxH3VideoVAEArchConfig(VAEArchConfig):
 
     clip_length: int = 17
     token_drop: int = 3
-    latents_mean: tuple[float, ...] = (0.0,) * 24
-    latents_std: tuple[float, ...] = (1.0,) * 24
+    latents_mean: tuple[float, ...] = (0.0, ) * 24
+    latents_std: tuple[float, ...] = (1.0, ) * 24
 
+    # MiniMax-H3 uses per-channel mean/std instead of a scalar latent scale.
     scaling_factor: float = 1.0
     temporal_compression_ratio: int = 4
     spatial_compression_ratio: int = 16
 
     def __post_init__(self) -> None:
         n_blocks = len(self.block_out_channels)
-        for attr, expected, msg in (
-            ("spatial_downsample_factors", n_blocks, "`spatial_downsample_factors` must have one entry per encoder block."),
-            ("temporal_downsample_factors", n_blocks, "`temporal_downsample_factors` must have one entry per encoder block."),
-            ("latents_mean", self.latent_channels, "`latents_mean` must have one entry per latent channel."),
-            ("latents_std", self.latent_channels, "`latents_std` must have one entry per latent channel."),
+        for attr, expected, unit in (
+            ("spatial_downsample_factors", n_blocks, "encoder block"),
+            ("temporal_downsample_factors", n_blocks, "encoder block"),
+            ("latents_mean", self.latent_channels, "latent channel"),
+            ("latents_std", self.latent_channels, "latent channel"),
         ):
             if len(getattr(self, attr)) != expected:
-                raise ValueError(msg)
+                raise ValueError(f"`{attr}` must have one entry per {unit}.")
 
         self.spatial_compression_ratio = math.prod(self.spatial_downsample_factors)
         self.temporal_compression_ratio = math.prod(self.temporal_downsample_factors)

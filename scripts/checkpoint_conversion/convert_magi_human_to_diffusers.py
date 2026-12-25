@@ -64,15 +64,11 @@ Example (self-contained snapshot with shared components bundled):
 
 from __future__ import annotations
 
-import argparse
-import json
-import os
-import shutil
-from collections import OrderedDict
+import argparse, json, os, shutil
 from pathlib import Path
 
 import torch
-from huggingface_hub import hf_hub_download, snapshot_download
+from huggingface_hub import snapshot_download
 from safetensors.torch import load_file, save_file
 
 # MagiHuman base arch — keys must be valid `MagiHumanArchConfig` fields.
@@ -81,7 +77,7 @@ from safetensors.torch import load_file, save_file
 # any key that isn't a declared field. Pipeline-level knobs (steps, CFG,
 # guidance scales, flow_shift) live on `MagiHumanBaseConfig` and do NOT
 # belong here — they'd silently shadow the ArchConfig loader otherwise.
-MAGI_HUMAN_BASE_ARCH: dict = {
+MAGI_HUMAN_BASE_ARCH = {
     "_class_name": "MagiHumanDiT",
     "_diffusers_version": "0.33.0",
     # Transformer shape (upstream `ModelConfig`, `inference/common/config.py`).
@@ -109,105 +105,79 @@ MAGI_HUMAN_BASE_ARCH: dict = {
     "tread_end_layer_idx": 25,
 }
 
-SCHEDULER_CONFIG: dict = {
-    "_class_name": "FlowUniPCMultistepScheduler",
-    "_diffusers_version": "0.33.0",
-    "num_train_timesteps": 1000,
-    "solver_order": 2,
-    "prediction_type": "flow_prediction",
-    "shift": 5.0,
-    "predict_x0": True,
-    "solver_type": "bh2",
-    "lower_order_final": True,
-    "disable_corrector": [],
-    "flow_shift": 5.0,
+SCHEDULER_CONFIG = {
+    "_class_name": "FlowUniPCMultistepScheduler", "_diffusers_version": "0.33.0", "num_train_timesteps": 1000,
+    "solver_order": 2, "prediction_type": "flow_prediction", "shift": 5.0, "predict_x0": True, "solver_type": "bh2",
+    "lower_order_final": True, "disable_corrector": [], "flow_shift": 5.0,
 }
 
 MAX_SHARD_BYTES = 5 * 1024 * 1024 * 1024  # 5 GB shards, matches HF defaults
 
+# Tensors that must stay in float32 regardless of --cast-bf16. These are
+# the dtypes that appear as fp32 in the BASE checkpoint, which is the
+# ground-truth shape of a "runtime-loadable" MagiHuman repo. The list
+# includes:
+#   - all RMSNorm weights (norms always run fp32 in upstream
+#     MultiModalityRMSNorm and FV's mirror)
+#   - the rope band buffer
+#   - the adapter embedders (video/text/audio: weight + bias) which
+#     upstream's Adapter declares as `dtype=torch.float32` and FV's
+#     MagiAdapter mirrors at `magi_human.py:519-527`
+#   - the final_linear_{video,audio} heads which upstream/FV both
+#     declare as `dtype=torch.float32` (`magi_human.py:645-648`,
+#     `dit_module.py:896-900`)
+# Forgetting any of these makes `--cast-bf16` lossy for the distill
+# checkpoint (which ships everything as fp32) and produces parity
+# drift vs upstream that base does not exhibit (because base already
+# ships with the right mixed-dtype layout).
+_FP32_KEEP_SUFFIXES = (
+    ".pre_norm.weight", ".q_norm.weight", ".k_norm.weight", ".attn_post_norm.weight", ".mlp_post_norm.weight",
+    "final_norm_video.weight", "final_norm_audio.weight", "final_linear_video.weight", "final_linear_audio.weight",
+    "adapter.video_embedder.weight", "adapter.video_embedder.bias", "adapter.text_embedder.weight",
+    "adapter.text_embedder.bias", "adapter.audio_embedder.weight", "adapter.audio_embedder.bias", "adapter.rope.bands",
+)
+_REQUIRED_PREFIXES = (
+    "adapter.video_embedder.", "adapter.text_embedder.", "adapter.audio_embedder.", "adapter.rope.bands",
+    "final_norm_video.", "final_norm_audio.", "final_linear_video.", "final_linear_audio.",
+)
+_TOKENIZER_FILES = {
+    "tokenizer.model", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "spiece.model"
+}
 
-def _download_dit_shards(source: Path | str, subfolder: str = "base") -> list[Path]:
+
+def _write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2) + "\n")
+
+
+def _download_dit_shards(source: str, subfolder: str) -> list[Path]:
     """Return local paths to all safetensors shards for the DiT."""
-    source = str(source)
     if os.path.isdir(source):
         shard_dir = Path(source) / subfolder
         shards = sorted(shard_dir.glob("*.safetensors"))
         if not shards:
             raise FileNotFoundError(f"No safetensors under {shard_dir}")
         return shards
-
-    # Remote HF repo — pull just the base subfolder.
-    local_dir = snapshot_download(
-        repo_id=source,
-        allow_patterns=[f"{subfolder}/*.safetensors", f"{subfolder}/*.json"],
-    )
-    shard_dir = Path(local_dir) / subfolder
-    return sorted(shard_dir.glob("*.safetensors"))
+    # Remote HF repo — pull just the requested subfolder.
+    local_dir = snapshot_download(repo_id=source,
+                                  allow_patterns=[f"{subfolder}/*.safetensors", f"{subfolder}/*.json"])
+    return sorted((Path(local_dir) / subfolder).glob("*.safetensors"))
 
 
-def _load_all_shards(
-    shards: list[Path],
-    cast_bf16: bool = False,
-) -> "OrderedDict[str, torch.Tensor]":
+def _load_all_shards(shards: list[Path], cast_bf16: bool = False) -> dict[str, torch.Tensor]:
     """Load all safetensors shards into a single state dict.
 
-    When `cast_bf16` is True, fp32 tensors whose names match the transformer
-    core (attention / mlp / final_linear_* / adapter.{video,text,audio}_embedder)
-    are cast to bfloat16. fp32 is preserved for norms, rope bands, and any
-    other tensor where precision matters. This is the right default for
-    the distill checkpoint, which upstream ships as fp32 master weights
-    (61 GB) — casting yields a 30 GB Diffusers artifact that matches the
-    base checkpoint format.
+    `cast_bf16` casts fp32 tensors to bfloat16 except those in `_FP32_KEEP_SUFFIXES`. This is the right
+    default for the distill checkpoint, which upstream ships as fp32 master weights (61 GB) — casting
+    yields a 30 GB Diffusers artifact that matches the base checkpoint format.
     """
-    # Tensors that must stay in float32 regardless of cast_bf16. These are
-    # the dtypes that appear as fp32 in the BASE checkpoint, which is the
-    # ground-truth shape of a "runtime-loadable" MagiHuman repo. The list
-    # includes:
-    #   - all RMSNorm weights (norms always run fp32 in upstream
-    #     MultiModalityRMSNorm and FV's mirror)
-    #   - the rope band buffer
-    #   - the adapter embedders (video/text/audio: weight + bias) which
-    #     upstream's Adapter declares as `dtype=torch.float32` and FV's
-    #     MagiAdapter mirrors at `magi_human.py:519-527`
-    #   - the final_linear_{video,audio} heads which upstream/FV both
-    #     declare as `dtype=torch.float32` (`magi_human.py:645-648`,
-    #     `dit_module.py:896-900`)
-    # Forgetting any of these makes `--cast-bf16` lossy for the distill
-    # checkpoint (which ships everything as fp32) and produces parity
-    # drift vs upstream that base does not exhibit (because base already
-    # ships with the right mixed-dtype layout).
-    _FP32_KEEP_SUFFIXES = (
-        ".pre_norm.weight",
-        ".q_norm.weight",
-        ".k_norm.weight",
-        ".attn_post_norm.weight",
-        ".mlp_post_norm.weight",
-        "final_norm_video.weight",
-        "final_norm_audio.weight",
-        "final_linear_video.weight",
-        "final_linear_audio.weight",
-        "adapter.video_embedder.weight",
-        "adapter.video_embedder.bias",
-        "adapter.text_embedder.weight",
-        "adapter.text_embedder.bias",
-        "adapter.audio_embedder.weight",
-        "adapter.audio_embedder.bias",
-        "adapter.rope.bands",
-    )
-    _FP32_KEEP_FULL = {"adapter.rope.bands"}
-
-    def _keep_fp32(k: str) -> bool:
-        if k in _FP32_KEEP_FULL:
-            return True
-        return any(k.endswith(s) for s in _FP32_KEEP_SUFFIXES)
-
-    state: OrderedDict[str, torch.Tensor] = OrderedDict()
+    state = {}
     for shard in shards:
         piece = load_file(str(shard))
         for k, v in piece.items():
             if k in state:
                 raise RuntimeError(f"Duplicate key across shards: {k}")
-            if cast_bf16 and v.dtype == torch.float32 and not _keep_fp32(k):
+            if cast_bf16 and v.dtype == torch.float32 and not k.endswith(_FP32_KEEP_SUFFIXES):
                 v = v.to(torch.bfloat16)
             state[k] = v
         print(f"  loaded {shard.name} ({len(piece)} tensors)")
@@ -216,168 +186,62 @@ def _load_all_shards(
 
 def _validate_state(state: dict[str, torch.Tensor]) -> None:
     """Sanity-check required top-level modules are present."""
-    required_prefixes = (
-        "adapter.video_embedder.",
-        "adapter.text_embedder.",
-        "adapter.audio_embedder.",
-        "adapter.rope.bands",
-        "final_norm_video.",
-        "final_norm_audio.",
-        "final_linear_video.",
-        "final_linear_audio.",
-    )
-    for pref in required_prefixes:
+    for pref in _REQUIRED_PREFIXES:
         if not any(k.startswith(pref) for k in state):
             raise RuntimeError(f"Missing expected key prefix: {pref}")
-    # Layer count
     layer_ids = {int(k.split(".")[2]) for k in state if k.startswith("block.layers.")}
     if layer_ids != set(range(40)):
         raise RuntimeError(f"Expected layers 0..39, got {sorted(layer_ids)}")
 
 
-def _shard_state_dict(
-    state: dict[str, torch.Tensor],
-    max_bytes: int = MAX_SHARD_BYTES,
-) -> tuple[list[dict[str, torch.Tensor]], dict[str, str]]:
-    """Greedy shard-packing: produce N shards of <= max_bytes, plus index."""
-    shards: list[dict[str, torch.Tensor]] = []
-    index: dict[str, str] = {}
-    cur: dict[str, torch.Tensor] = {}
-    cur_bytes = 0
-    shard_idx = 0
-    total = len(state)
-    for k, v in state.items():
-        t_bytes = v.numel() * v.element_size()
-        if cur and cur_bytes + t_bytes > max_bytes:
-            shards.append(cur)
-            cur = {}
-            cur_bytes = 0
-            shard_idx += 1
-        cur[k] = v
-        cur_bytes += t_bytes
-    if cur:
-        shards.append(cur)
-    n = len(shards)
-    for i, shard in enumerate(shards, start=1):
-        shard_name = f"diffusion_pytorch_model-{i:05d}-of-{n:05d}.safetensors"
-        for k in shard:
-            index[k] = shard_name
-    assert sum(len(s) for s in shards) == total
-    return shards, index
-
-
-def _write_transformer(
-    out_dir: Path,
-    state: dict[str, torch.Tensor],
-    arch: dict,
-    subdir: str = "transformer",
-) -> None:
+def _write_transformer(out_dir: Path, state: dict[str, torch.Tensor], subdir: str) -> None:
+    """Write greedily packed shards of <= MAX_SHARD_BYTES, plus index and config."""
     transformer_dir = out_dir / subdir
     transformer_dir.mkdir(parents=True, exist_ok=True)
-
-    shards, weight_map = _shard_state_dict(state)
-    n = len(shards)
-    total_bytes = sum(v.numel() * v.element_size() for v in state.values())
+    shards, shard_bytes, total_bytes = [], 0, 0
+    for k, v in state.items():
+        t_bytes = v.numel() * v.element_size()
+        if not shards or shard_bytes + t_bytes > MAX_SHARD_BYTES:
+            shards.append({})
+            shard_bytes = 0
+        shards[-1][k] = v
+        shard_bytes += t_bytes
+        total_bytes += t_bytes
+    weight_map = {}
     for i, shard in enumerate(shards, start=1):
-        shard_name = f"diffusion_pytorch_model-{i:05d}-of-{n:05d}.safetensors"
+        shard_name = f"diffusion_pytorch_model-{i:05d}-of-{len(shards):05d}.safetensors"
         save_file(shard, str(transformer_dir / shard_name))
+        weight_map.update(dict.fromkeys(shard, shard_name))
         print(f"  wrote {shard_name} ({len(shard)} tensors)")
-
-    index = {"metadata": {"total_size": total_bytes}, "weight_map": weight_map}
-    with (transformer_dir / "diffusion_pytorch_model.safetensors.index.json").open("w") as f:
-        json.dump(index, f, indent=2)
-        f.write("\n")
-
-    with (transformer_dir / "config.json").open("w") as f:
-        json.dump(arch, f, indent=2)
-        f.write("\n")
-    print(f"  wrote {subdir}/config.json ({len(arch)} keys)")
+    _write_json(transformer_dir / "diffusion_pytorch_model.safetensors.index.json",
+                {"metadata": {"total_size": total_bytes}, "weight_map": weight_map})
+    _write_json(transformer_dir / "config.json", MAGI_HUMAN_BASE_ARCH)
+    print(f"  wrote {subdir}/config.json ({len(MAGI_HUMAN_BASE_ARCH)} keys)")
 
 
-def _write_scheduler(out_dir: Path) -> None:
-    scheduler_dir = out_dir / "scheduler"
-    scheduler_dir.mkdir(parents=True, exist_ok=True)
-    with (scheduler_dir / "scheduler_config.json").open("w") as f:
-        json.dump(SCHEDULER_CONFIG, f, indent=2)
-        f.write("\n")
-    print(f"  wrote scheduler/scheduler_config.json")
+def _convert_dit(source: str, subfolder: str, out_dir: Path, subdir: str, cast_bf16: bool, tag: str = "") -> None:
+    print(f"-> {tag}DiT shards from {source}/{subfolder}")
+    shards = _download_dit_shards(source, subfolder)
+    print(f"  found {len(shards)} {tag}shard(s)")
+    print(f"-> loading {tag}DiT state dict (cast_bf16={cast_bf16})")
+    state = _load_all_shards(shards, cast_bf16)
+    print(f"  total {tag}keys: {len(state)}")
+    _validate_state(state)
+    print(f"  {tag}state dict validation passed")
+    print(f"-> writing {out_dir}/{subdir}/")
+    _write_transformer(out_dir, state, subdir)
 
 
-def _write_model_index(
-    out_dir: Path,
-    bundle_vae: bool,
-    bundle_text: bool,
-    bundle_audio_vae: bool = False,
-    include_sr_transformer: bool = False,
-    sr_subfolder: str = "540p_sr",
-) -> None:
-    pipeline_class = "MagiHumanPipeline"
-    if include_sr_transformer:
-        pipeline_class = ("MagiHumanSR1080pPipeline" if sr_subfolder == "1080p_sr" else "MagiHumanSRPipeline")
-    index = {
-        "_class_name": pipeline_class,
-        "_diffusers_version": "0.33.0",
-        "transformer": ["diffusers", "MagiHumanDiT"],
-        "scheduler": ["diffusers", "FlowUniPCMultistepScheduler"],
-    }
-    if include_sr_transformer:
-        index["sr_transformer"] = ["diffusers", "MagiHumanDiT"]
-    if bundle_vae:
-        index["vae"] = ["diffusers", "AutoencoderKLWan"]
-    if bundle_audio_vae:
-        index["audio_vae"] = ["diffusers", "AutoencoderOobleck"]
-    if bundle_text:
-        index["text_encoder"] = ["transformers", "T5GemmaEncoderModel"]
-        index["tokenizer"] = ["transformers", "GemmaTokenizer"]
-    with (out_dir / "model_index.json").open("w") as f:
-        json.dump(index, f, indent=2)
-        f.write("\n")
-    print(f"  wrote model_index.json")
+def _hf_token() -> str | None:
+    return os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN") or os.environ.get("HF_API_KEY")
 
 
-def _bundle_wan_vae(out_dir: Path, source_repo: str = "Wan-AI/Wan2.2-TI2V-5B-Diffusers") -> None:
-    """Download the Wan 2.2 TI2V 5B VAE component into <out_dir>/vae/.
-
-    The `-Diffusers` variant has the canonical `vae/config.json` +
-    `vae/diffusion_pytorch_model.safetensors` layout. The plain
-    `Wan-AI/Wan2.2-TI2V-5B` repo ships the VAE as a single `.pth` at the
-    root, which is not `from_pretrained`-friendly.
-    """
-    print(f"  fetching VAE from {source_repo} ...")
-    local = snapshot_download(
-        repo_id=source_repo,
-        allow_patterns=["vae/*"],
-    )
-    src_vae = Path(local) / "vae"
-    if not src_vae.exists():
-        raise FileNotFoundError(f"No vae/ subdir in {source_repo}")
-    dst_vae = out_dir / "vae"
-    if dst_vae.exists():
-        shutil.rmtree(dst_vae)
-    shutil.copytree(src_vae, dst_vae)
-    print(f"  copied {src_vae} -> {dst_vae}")
-
-
-def _bundle_sa_audio_vae(out_dir: Path, source_repo: str = "stabilityai/stable-audio-open-1.0") -> None:
-    """Download the Stable Audio Open 1.0 VAE component into <out_dir>/audio_vae/.
-
-    Stability ships the VAE at `vae/config.json` +
-    `vae/diffusion_pytorch_model.safetensors` inside the main repo, so
-    the bundle is just a copy of that subdir. The repo is gated — the
-    caller's HF token must have accepted terms on
-    https://huggingface.co/stabilityai/stable-audio-open-1.0.
-    """
-    print(f"  fetching audio VAE from {source_repo} (gated) ...")
-    token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN") or os.environ.get("HF_API_KEY"))
-    local = snapshot_download(
-        repo_id=source_repo,
-        token=token,
-        allow_patterns=["vae/*"],
-    )
-    src = Path(local) / "vae"
+def _bundle_vae(out_dir: Path, source_repo: str, subdir: str, **download_kwargs) -> None:
+    """Copy the `vae/` component of a Diffusers-layout repo into <out_dir>/<subdir>/."""
+    src = Path(snapshot_download(repo_id=source_repo, allow_patterns=["vae/*"], **download_kwargs)) / "vae"
     if not src.exists():
         raise FileNotFoundError(f"No vae/ subdir in {source_repo}")
-    dst = out_dir / "audio_vae"
+    dst = out_dir / subdir
     if dst.exists():
         shutil.rmtree(dst)
     shutil.copytree(src, dst)
@@ -391,155 +255,92 @@ def _bundle_text_encoder(out_dir: Path, source_repo: str = "google/t5gemma-9b-9b
     accepted terms of use for the repo.
     """
     print(f"  fetching text encoder from {source_repo} (gated) ...")
-    token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN") or os.environ.get("HF_API_KEY"))
-    local = snapshot_download(
-        repo_id=source_repo,
-        token=token,
-        allow_patterns=[
-            "*.json",
-            "*.model",
-            "*.safetensors",
-            "*.safetensors.index.json",
-        ],
-    )
-    # Encoder-only bundling: keep tokenizer at the root and encoder weights
-    # under text_encoder/. HF's T5GemmaEncoderModel.from_pretrained(<dir>) on
-    # the whole repo works, but we split to match Diffusers layout.
-    src = Path(local)
-    dst_encoder = out_dir / "text_encoder"
-    dst_tokenizer = out_dir / "tokenizer"
-    if dst_encoder.exists():
-        shutil.rmtree(dst_encoder)
-    if dst_tokenizer.exists():
-        shutil.rmtree(dst_tokenizer)
-    dst_encoder.mkdir(parents=True, exist_ok=True)
-    dst_tokenizer.mkdir(parents=True, exist_ok=True)
-
-    for fname in src.iterdir():
-        if fname.name in {
-                "tokenizer.model", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "spiece.model"
-        }:
-            shutil.copy(fname, dst_tokenizer / fname.name)
-        else:
-            shutil.copy(fname, dst_encoder / fname.name)
+    src = Path(snapshot_download(repo_id=source_repo, token=_hf_token(),
+                                 allow_patterns=["*.json", "*.model", "*.safetensors", "*.safetensors.index.json"]))
+    # Encoder-only bundling: HF's T5GemmaEncoderModel.from_pretrained(<dir>) on the whole
+    # repo works, but we split to match Diffusers layout.
+    dst_encoder, dst_tokenizer = out_dir / "text_encoder", out_dir / "tokenizer"
+    for dst in (dst_encoder, dst_tokenizer):
+        if dst.exists():
+            shutil.rmtree(dst)
+        dst.mkdir(parents=True)
+    for file in src.iterdir():
+        shutil.copy(file, (dst_tokenizer if file.name in _TOKENIZER_FILES else dst_encoder) / file.name)
     print(f"  staged text_encoder and tokenizer from {src}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument(
-        "--source",
-        default="GAIR/daVinci-MagiHuman",
-        help="HF repo id or local directory containing base/*.safetensors shards.",
-    )
-    parser.add_argument(
-        "--subfolder",
-        default="base",
-        choices=["base", "distill", "540p_sr", "1080p_sr"],
-        help="Which MagiHuman variant to convert (scope of this skill: base).",
-    )
-    parser.add_argument(
-        "--output",
-        required=True,
-        help="Destination directory for the Diffusers-format repo.",
-    )
-    parser.add_argument(
-        "--bundle-vae",
-        action="store_true",
-        help="Download Wan-AI/Wan2.2-TI2V-5B VAE into <output>/vae/.",
-    )
-    parser.add_argument(
-        "--cast-bf16",
-        action="store_true",
-        help=("Cast fp32 DiT weights to bfloat16 on save. Recommended for the "
-              "distill subfolder (61 GB fp32 upstream -> 30 GB bf16 artifact). "
-              "Keeps norms, RoPE bands, and other precision-sensitive tensors "
-              "in fp32."),
-    )
-    parser.add_argument(
-        "--bundle-text-encoder",
-        action="store_true",
-        help="Download google/t5gemma-9b-9b-ul2 into <output>/text_encoder/ and tokenizer/. "
-        "Requires a write-scoped HF token with accepted terms of use.",
-    )
-    parser.add_argument(
-        "--bundle-audio-vae",
-        action="store_true",
-        help="Download stabilityai/stable-audio-open-1.0 VAE into <output>/audio_vae/. "
-        "Requires HF terms accepted for the Stability AI gated repo.",
-    )
-    parser.add_argument(
-        "--sr-source",
-        default=None,
-        help=
-        "Optional HF repo id or local directory containing SR DiT shards. When set, writes <output>/sr_transformer/.",
-    )
-    parser.add_argument(
-        "--sr-subfolder",
-        default="540p_sr",
-        choices=["540p_sr", "1080p_sr"],
-        help="SR source subfolder to convert into <output>/sr_transformer/.",
-    )
+    parser.add_argument("--source", default="GAIR/daVinci-MagiHuman",
+                        help="HF repo id or local directory containing base/*.safetensors shards.")
+    parser.add_argument("--subfolder", default="base", choices=["base", "distill", "540p_sr", "1080p_sr"],
+                        help="Which MagiHuman variant to convert (scope of this skill: base).")
+    parser.add_argument("--output", required=True, help="Destination directory for the Diffusers-format repo.")
+    parser.add_argument("--bundle-vae", action="store_true",
+                        help="Download Wan-AI/Wan2.2-TI2V-5B VAE into <output>/vae/.")
+    parser.add_argument("--cast-bf16", action="store_true",
+                        help="Cast fp32 DiT weights to bfloat16 on save. Recommended for the "
+                        "distill subfolder (61 GB fp32 upstream -> 30 GB bf16 artifact). "
+                        "Keeps norms, RoPE bands, and other precision-sensitive tensors in fp32.")
+    parser.add_argument("--bundle-text-encoder", action="store_true",
+                        help="Download google/t5gemma-9b-9b-ul2 into <output>/text_encoder/ and tokenizer/. "
+                        "Requires a write-scoped HF token with accepted terms of use.")
+    parser.add_argument("--bundle-audio-vae", action="store_true",
+                        help="Download stabilityai/stable-audio-open-1.0 VAE into <output>/audio_vae/. "
+                        "Requires HF terms accepted for the Stability AI gated repo.")
+    parser.add_argument("--sr-source", help="Optional HF repo id or local directory containing SR DiT shards. "
+                        "When set, writes <output>/sr_transformer/.")
+    parser.add_argument("--sr-subfolder", default="540p_sr", choices=["540p_sr", "1080p_sr"],
+                        help="SR source subfolder to convert into <output>/sr_transformer/.")
     args = parser.parse_args()
 
     out_dir = Path(args.output)
     out_dir.mkdir(parents=True, exist_ok=True)
+    index = {
+        "_class_name": "MagiHumanPipeline",
+        "_diffusers_version": "0.33.0",
+        "transformer": ["diffusers", "MagiHumanDiT"],
+        "scheduler": ["diffusers", "FlowUniPCMultistepScheduler"],
+    }
 
-    print(f"-> DiT shards from {args.source}/{args.subfolder}")
-    shards = _download_dit_shards(args.source, subfolder=args.subfolder)
-    print(f"  found {len(shards)} shard(s)")
-
-    print(f"-> loading DiT state dict (cast_bf16={args.cast_bf16})")
-    state = _load_all_shards(shards, cast_bf16=args.cast_bf16)
-    print(f"  total keys: {len(state)}")
-    _validate_state(state)
-    print(f"  state dict validation passed")
-
-    print(f"-> writing {out_dir}/transformer/")
-    _write_transformer(out_dir, state, MAGI_HUMAN_BASE_ARCH)
-
-    include_sr_transformer = args.sr_source is not None
-    if include_sr_transformer:
-        print(f"-> SR DiT shards from {args.sr_source}/{args.sr_subfolder}")
-        sr_shards = _download_dit_shards(args.sr_source, subfolder=args.sr_subfolder)
-        print(f"  found {len(sr_shards)} SR shard(s)")
-        print(f"-> loading SR DiT state dict (cast_bf16={args.cast_bf16})")
-        sr_state = _load_all_shards(sr_shards, cast_bf16=args.cast_bf16)
-        print(f"  total SR keys: {len(sr_state)}")
-        _validate_state(sr_state)
-        print("  SR state dict validation passed")
-        print(f"-> writing {out_dir}/sr_transformer/")
-        _write_transformer(
-            out_dir,
-            sr_state,
-            MAGI_HUMAN_BASE_ARCH,
-            subdir="sr_transformer",
-        )
+    _convert_dit(args.source, args.subfolder, out_dir, "transformer", args.cast_bf16)
+    if args.sr_source is not None:
+        _convert_dit(args.sr_source, args.sr_subfolder, out_dir, "sr_transformer", args.cast_bf16, tag="SR ")
+        index["_class_name"] = ("MagiHumanSR1080pPipeline" if args.sr_subfolder == "1080p_sr" else
+                                "MagiHumanSRPipeline")
+        index["sr_transformer"] = ["diffusers", "MagiHumanDiT"]
 
     print(f"-> writing {out_dir}/scheduler/")
-    _write_scheduler(out_dir)
+    _write_json(out_dir / "scheduler" / "scheduler_config.json", SCHEDULER_CONFIG)
+    print("  wrote scheduler/scheduler_config.json")
 
     if args.bundle_vae:
-        print(f"-> bundling video VAE (Wan 2.2 TI2V-5B)")
-        _bundle_wan_vae(out_dir)
+        print("-> bundling video VAE (Wan 2.2 TI2V-5B)")
+        # The plain `Wan-AI/Wan2.2-TI2V-5B` repo ships the VAE as a single `.pth` at the
+        # root, which is not `from_pretrained`-friendly.
+        repo = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+        print(f"  fetching VAE from {repo} ...")
+        _bundle_vae(out_dir, repo, "vae")
+        index["vae"] = ["diffusers", "AutoencoderKLWan"]
 
     if args.bundle_audio_vae:
-        print(f"-> bundling audio VAE (Stable Audio Open 1.0)")
-        _bundle_sa_audio_vae(out_dir)
+        print("-> bundling audio VAE (Stable Audio Open 1.0)")
+        # The repo is gated — the caller's HF token must have accepted terms on
+        # https://huggingface.co/stabilityai/stable-audio-open-1.0.
+        repo = "stabilityai/stable-audio-open-1.0"
+        print(f"  fetching audio VAE from {repo} (gated) ...")
+        _bundle_vae(out_dir, repo, "audio_vae", token=_hf_token())
+        index["audio_vae"] = ["diffusers", "AutoencoderOobleck"]
 
     if args.bundle_text_encoder:
-        print(f"-> bundling text encoder")
+        print("-> bundling text encoder")
         _bundle_text_encoder(out_dir)
+        index["text_encoder"] = ["transformers", "T5GemmaEncoderModel"]
+        index["tokenizer"] = ["transformers", "GemmaTokenizer"]
 
-    print(f"-> writing model_index.json")
-    _write_model_index(
-        out_dir,
-        bundle_vae=args.bundle_vae,
-        bundle_text=args.bundle_text_encoder,
-        bundle_audio_vae=args.bundle_audio_vae,
-        include_sr_transformer=include_sr_transformer,
-        sr_subfolder=args.sr_subfolder,
-    )
+    print("-> writing model_index.json")
+    _write_json(out_dir / "model_index.json", index)
+    print("  wrote model_index.json")
 
     print(f"\nDone. Output at: {out_dir}")
     if not args.bundle_vae:

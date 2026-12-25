@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from vllm: https://github.com/vllm-project/vllm/blob/v0.7.3/vllm/model_executor/layers/utils.py
+"""Utility methods for model layers."""
+
 import torch
 
 
@@ -8,8 +10,11 @@ def get_token_bin_counts_and_mask(
     vocab_size: int,
     num_seqs: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    # Extra trailing column absorbs padding indices equal to vocab_size.
-    counts = tokens.new_zeros((num_seqs, vocab_size + 1), dtype=torch.long)
-    counts.scatter_add_(1, tokens, torch.ones_like(tokens))
-    valid_counts = counts[:, :vocab_size]
-    return valid_counts, valid_counts.gt(0)
+    # Compute the bin counts for the tokens.
+    # vocab_size + 1 for padding.
+    bin_counts = torch.zeros((num_seqs, vocab_size + 1), dtype=torch.long, device=tokens.device)
+    bin_counts.scatter_add_(1, tokens, torch.ones_like(tokens))
+    bin_counts = bin_counts[:, :vocab_size]
+    mask = bin_counts > 0
+
+    return bin_counts, mask

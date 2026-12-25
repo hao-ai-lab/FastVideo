@@ -61,10 +61,8 @@ def _resolve_model_paths(
     from huggingface_hub import snapshot_download
 
     if text_encoder_root is None:
-        text_encoder_root = Path(snapshot_download(
-            FASTWAN21_MODEL_ID,
-            allow_patterns=["tokenizer/*", "text_encoder/*"],
-        ))
+        text_encoder_root = Path(
+            snapshot_download(FASTWAN21_MODEL_ID, allow_patterns=["tokenizer/*", "text_encoder/*"]))
     if mlx_checkpoint is None and (dit_checkpoint is None or dit_config is None):
         patterns = []
         if dit_checkpoint is None:
@@ -75,8 +73,7 @@ def _resolve_model_paths(
         dit_checkpoint = dit_checkpoint or model_root / "transformer/diffusion_pytorch_model.safetensors"
         dit_config = dit_config or model_root / "transformer/config.json"
     if decode_backend == "wan-vae" and vae_root is None:
-        model_root = Path(snapshot_download(FASTWAN22_MODEL_ID, allow_patterns=["vae/*"]))
-        vae_root = model_root / "vae"
+        vae_root = Path(snapshot_download(FASTWAN22_MODEL_ID, allow_patterns=["vae/*"])) / "vae"
     return text_encoder_root, dit_checkpoint, dit_config, vae_root
 
 
@@ -115,133 +112,54 @@ def _default_prompt_cache_path(fingerprint: dict[str, object]) -> Path:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="MLX Wan2.2-5B T2V (encode → DiT DMD → TAEHV/VAE decode)"
-    )
-    parser.add_argument(
-        "--prompt",
-        default="A red fox trotting through a snowy pine forest at golden hour, cinematic",
-    )
-    parser.add_argument(
-        "--output-path",
-        type=Path,
-        default=Path("video_samples/demo_5b/fox_5b_mlx.mp4"),
-    )
-    parser.add_argument(
-        "--text-encoder-root",
-        type=Path,
-        default=None,
-        help="Root with text_encoder/ + tokenizer/",
-    )
-    parser.add_argument(
-        "--prompt-embeds-cache",
-        type=Path,
-        default=None,
-        help="Explicit .npy UMT5 embedding cache file. Overrides the automatic "
-        "content-addressed cache (--prompt-cache).",
-    )
-    parser.add_argument(
-        "--prompt-cache",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Cache prompt embeddings under ~/.cache/fastvideo/prompt_embeds so "
-        "repeat runs skip the text encoder entirely. Default: on.",
-    )
-    parser.add_argument(
-        "--text-encoder-device",
-        choices=("auto", "cpu", "mps"),
-        default="cpu",
-        help="Device for UMT5 encoding. CPU is safest beside the 5B MLX DiT.",
-    )
-    parser.add_argument(
-        "--enhance-prompt",
-        action="store_true",
-        help="Apply deterministic local cinematic prompt enrichment before UMT5.",
-    )
-    parser.add_argument(
-        "--enhance-prompt-backend",
-        choices=("template",),
-        default="template",
-        help="Prompt enrichment backend.",
-    )
-    parser.add_argument(
-        "--dit-checkpoint",
-        type=Path,
-        default=None,
-    )
-    parser.add_argument("--dit-config", type=Path, default=None)
-    parser.add_argument(
-        "--mlx-checkpoint",
-        type=Path,
-        default=None,
-        help="Packed FastMetal-5B-QAD MLX DiT directory (mlx_dit.json + mlx_dit.safetensors). "
-        "If omitted, a FastMetal directory passed as --text-encoder-root is used when it "
-        "already contains those files.",
-    )
-    parser.add_argument("--vae-root", type=Path, default=None)
-    parser.add_argument("--height", type=int, default=DEFAULT_HEIGHT)
-    parser.add_argument("--width", type=int, default=DEFAULT_WIDTH)
-    parser.add_argument(
-        "--num-frames",
-        type=int,
-        default=DEFAULT_NUM_FRAMES,
-        help="Pixel frames (121 at 24fps = 5.04 seconds)",
-    )
-    parser.add_argument("--seed", type=int, default=1234)
-    parser.add_argument("--renoise-seed", type=int, default=0)
-    parser.add_argument("--fps", type=int, default=24)
-    parser.add_argument("--flow-shift", type=float, default=5.0)
-    parser.add_argument("--dmd-denoising-steps", default="1000,757,522")
-    parser.add_argument(
-        "--no-warp",
-        action="store_true",
-        help="Disable schedule warping (debug only).",
-    )
-    parser.add_argument(
-        "--fast",
-        action="store_true",
-        help="Generate fewer frames then RIFE-interpolate to --num-frames.",
-    )
-    parser.add_argument("--fast-factor", type=int, default=2)
-    parser.add_argument("--fast-sharpen", type=float, default=0.6)
-    parser.add_argument(
-        "--fast-spatial",
-        action="store_true",
-        help="Denoise and decode at reduced spatial resolution, then resample "
-        "the decoded frames up to the target size.",
-    )
-    parser.add_argument("--fast-spatial-scale", type=int, default=2)
-    parser.add_argument(
-        "--fast-spatial-upsample-mode",
-        choices=PIXEL_UPSAMPLE_MODES,
-        default=DEFAULT_PIXEL_UPSAMPLE_MODE,
-    )
-    parser.add_argument("--fast-spatial-sharpen", type=float, default=DEFAULT_FAST_SPATIAL_SHARPEN)
-    parser.add_argument(
-        "--refine",
-        action="store_true",
-        help="Two-pass DMD: coarse denoise, upsample/re-noise, full-res denoise.",
-    )
-    parser.add_argument("--refine-scale", type=int, default=2)
-    parser.add_argument(
-        "--refine-upsample-mode",
-        choices=("bilinear", "nearest"),
-        default="bilinear",
-    )
-    parser.add_argument("--no-refine-add-noise", action="store_true")
-    parser.add_argument(
-        "--decode-backend",
-        choices=("taehv", "taehv-torch", "wan-vae"),
-        default="taehv",
-    )
-    parser.add_argument("--save-latents", type=Path, default=None)
-    parser.add_argument("--metrics-json", type=Path, default=None,
-                        help="Write measured run metadata as JSON for reports or galleries.")
-    parser.add_argument(
-        "--compile",
-        action="store_true",
-        help="Compile the DiT forward with mx.compile; fallback to eager on failure.",
-    )
+    parser = argparse.ArgumentParser(description="MLX Wan2.2-5B T2V (encode → DiT DMD → TAEHV/VAE decode)")
+    add, toggle = parser.add_argument, argparse.BooleanOptionalAction
+    add("--prompt", default="A red fox trotting through a snowy pine forest at golden hour, cinematic")
+    add("--output-path", type=Path, default=Path("video_samples/demo_5b/fox_5b_mlx.mp4"))
+    add("--text-encoder-root", type=Path, default=None, help="Root with text_encoder/ + tokenizer/")
+    add("--prompt-embeds-cache", type=Path, default=None,
+        help="Explicit .npy UMT5 embedding cache file. Overrides the automatic content-addressed cache "
+        "(--prompt-cache).")
+    add("--prompt-cache", action=toggle, default=True,
+        help="Cache prompt embeddings under ~/.cache/fastvideo/prompt_embeds so repeat runs skip the text encoder "
+        "entirely. Default: on.")
+    add("--text-encoder-device", choices=("auto", "cpu", "mps"), default="cpu",
+        help="Device for UMT5 encoding. CPU is safest beside the 5B MLX DiT.")
+    add("--enhance-prompt", action="store_true",
+        help="Apply deterministic local cinematic prompt enrichment before UMT5.")
+    add("--enhance-prompt-backend", choices=("template",), default="template", help="Prompt enrichment backend.")
+    add("--dit-checkpoint", type=Path, default=None)
+    add("--dit-config", type=Path, default=None)
+    add("--mlx-checkpoint", type=Path, default=None,
+        help="Packed FastMetal-5B-QAD MLX DiT directory (mlx_dit.json + mlx_dit.safetensors). If omitted, a FastMetal "
+        "directory passed as --text-encoder-root is used when it already contains those files.")
+    add("--vae-root", type=Path, default=None)
+    add("--height", type=int, default=DEFAULT_HEIGHT)
+    add("--width", type=int, default=DEFAULT_WIDTH)
+    add("--num-frames", type=int, default=DEFAULT_NUM_FRAMES, help="Pixel frames (121 at 24fps = 5.04 seconds)")
+    add("--seed", type=int, default=1234)
+    add("--renoise-seed", type=int, default=0)
+    add("--fps", type=int, default=24)
+    add("--flow-shift", type=float, default=5.0)
+    add("--dmd-denoising-steps", default="1000,757,522")
+    add("--no-warp", action="store_true", help="Disable schedule warping (debug only).")
+    add("--fast", action="store_true", help="Generate fewer frames then RIFE-interpolate to --num-frames.")
+    add("--fast-factor", type=int, default=2)
+    add("--fast-sharpen", type=float, default=0.6)
+    add("--fast-spatial", action="store_true",
+        help="Denoise and decode at reduced spatial resolution, then resample the decoded frames up to the target "
+        "size.")
+    add("--fast-spatial-scale", type=int, default=2)
+    add("--fast-spatial-upsample-mode", choices=PIXEL_UPSAMPLE_MODES, default=DEFAULT_PIXEL_UPSAMPLE_MODE)
+    add("--fast-spatial-sharpen", type=float, default=DEFAULT_FAST_SPATIAL_SHARPEN)
+    add("--refine", action="store_true", help="Two-pass DMD: coarse denoise, upsample/re-noise, full-res denoise.")
+    add("--refine-scale", type=int, default=2)
+    add("--refine-upsample-mode", choices=("bilinear", "nearest"), default="bilinear")
+    add("--no-refine-add-noise", action="store_true")
+    add("--decode-backend", choices=("taehv", "taehv-torch", "wan-vae"), default="taehv")
+    add("--save-latents", type=Path, default=None)
+    add("--metrics-json", type=Path, default=None, help="Write measured run metadata as JSON for reports or galleries.")
+    add("--compile", action="store_true", help="Compile the DiT forward with mx.compile; fallback to eager on failure.")
     args = parser.parse_args()
 
     if args.fast_factor < 2:
@@ -275,10 +193,7 @@ def main() -> None:
     target_frames = args.num_frames
     if args.fast:
         args.num_frames = aligned_keyframe_count(target_frames, args.fast_factor)
-        print(
-            f"[wan22 fast] generating {args.num_frames} frames, "
-            f"RIFE {args.fast_factor}x -> {target_frames}"
-        )
+        print(f"[wan22 fast] generating {args.num_frames} frames, RIFE {args.fast_factor}x -> {target_frames}")
 
     import mlx.core as mx
     import torch
@@ -306,30 +221,20 @@ def main() -> None:
     else:
         config = json.loads(args.dit_config.read_text())
     patch_size = tuple(config.get("patch_size", (1, 2, 2)))
+    geometry = dict(height=args.height, width=args.width, num_frames=args.num_frames, patch_size=patch_size,
+                    vae_spatial_compression=16, vae_temporal_compression=4)
     if args.refine:
-        active_plan = plan_refine_resolutions(
-            height=args.height, width=args.width, num_frames=args.num_frames,
-            spatial_scale=args.refine_scale, vae_spatial_compression=16,
-            vae_temporal_compression=4, patch_size=patch_size, enabled=True,
-        )
         spatial_mode = "refine"
+        active_plan = plan_refine_resolutions(spatial_scale=args.refine_scale, enabled=True, **geometry)
     elif args.fast_spatial:
-        fast_spatial_plan = plan_fast_spatial(
-            height=args.height, width=args.width, num_frames=args.num_frames,
-            spatial_scale=args.fast_spatial_scale, vae_spatial_compression=16,
-            vae_temporal_compression=4, patch_size=patch_size,
-            upsample_mode=args.fast_spatial_upsample_mode,
-            sharpen=args.fast_spatial_sharpen, enabled=True,
-        )
-        active_plan = fast_spatial_plan.plan
         spatial_mode = "fast_spatial"
+        fast_spatial_plan = plan_fast_spatial(spatial_scale=args.fast_spatial_scale, enabled=True,
+                                              upsample_mode=args.fast_spatial_upsample_mode,
+                                              sharpen=args.fast_spatial_sharpen, **geometry)
+        active_plan = fast_spatial_plan.plan
     else:
-        active_plan = plan_refine_resolutions(
-            height=args.height, width=args.width, num_frames=args.num_frames,
-            spatial_scale=1, vae_spatial_compression=16, vae_temporal_compression=4,
-            patch_size=patch_size, enabled=False,
-        )
         spatial_mode = "off"
+        active_plan = plan_refine_resolutions(spatial_scale=1, enabled=False, **geometry)
     lat_h, lat_w = active_plan.stage1_latent_height, active_plan.stage1_latent_width
     lat_t = active_plan.latent_frames
     in_ch = int(config["in_channels"])
@@ -362,10 +267,7 @@ def main() -> None:
     prompt_cache_path = args.prompt_embeds_cache
     if prompt_cache_path is None and args.prompt_cache:
         prompt_cache_path = _default_prompt_cache_path(prompt_cache_fingerprint)
-    cached_embeds = load_prompt_cache(
-        prompt_cache_path,
-        prompt_cache_fingerprint,
-    )
+    cached_embeds = load_prompt_cache(prompt_cache_path, prompt_cache_fingerprint)
     if cached_embeds is not None:
         embeds = torch.from_numpy(cached_embeds).contiguous()
     else:
@@ -376,28 +278,17 @@ def main() -> None:
             device_arg=args.text_encoder_device,
             dtype_arg="fp16",
         )
-        save_prompt_cache(
-            prompt_cache_path,
-            embeds.cpu().numpy(),
-            prompt_cache_fingerprint,
-        )
+        save_prompt_cache(prompt_cache_path, embeds.cpu().numpy(), prompt_cache_fingerprint)
     ehs = mx.array(embeds.numpy()).astype(mx.float16)
     prompt_encode_s = time.perf_counter() - t0
     print(f"[5B] prompt encoded {tuple(ehs.shape)} in {prompt_encode_s:.1f}s", flush=True)
 
     t1 = time.perf_counter()
     if args.mlx_checkpoint is not None:
-        dit = mlx_wan22_dit_from_mlx_checkpoint(
-            args.mlx_checkpoint,
-            compile=args.compile,
-        )
+        dit = mlx_wan22_dit_from_mlx_checkpoint(args.mlx_checkpoint, compile=args.compile)
     else:
-        dit = mlx_wan22_dit_from_diffusers_safetensors(
-            args.dit_checkpoint,
-            args.dit_config,
-            dtype="fp16",
-            compile=args.compile,
-        )
+        dit = mlx_wan22_dit_from_diffusers_safetensors(args.dit_checkpoint, args.dit_config, dtype="fp16",
+                                                       compile=args.compile)
     dit_load_s = time.perf_counter() - t1
     print(f"[5B] DiT loaded in {dit_load_s:.1f}s", flush=True)
 
@@ -407,22 +298,13 @@ def main() -> None:
         torch.randn(1, in_ch, lat_t, lat_h, lat_w, generator=gen, dtype=torch.float32).numpy()).astype(mx.float16)
 
     steps = [int(s) for s in args.dmd_denoising_steps.split(",") if s.strip()]
+    warp_options = {"flow_shift": args.flow_shift, "warp_denoising_step": not args.no_warp}
     t2 = time.perf_counter()
     mx.reset_peak_memory()
-    latents = sample_wan22_dmd(
-        dit,
-        ehs,
-        noise,
-        freqs,
-        dmd_denoising_steps=steps,
-        flow_shift=args.flow_shift,
-        warp_denoising_step=not args.no_warp,
-        seed=args.renoise_seed,
-    )
+    latents = sample_wan22_dmd(dit, ehs, noise, freqs, dmd_denoising_steps=steps, seed=args.renoise_seed,
+                               **warp_options)
     if spatial_mode == "refine":
-        schedule, warped_steps = build_wan22_dmd_schedule(
-            steps, flow_shift=args.flow_shift, warp_denoising_step=not args.no_warp,
-        )
+        schedule, warped_steps = build_wan22_dmd_schedule(steps, **warp_options)
         # The grid opens at sigma == 1, where the hand-off
         # `(1 - sigma) * upsampled + sigma * noise` weights stage 1 at zero and
         # refine silently becomes a plain full-res run. Drop the leading
@@ -442,11 +324,9 @@ def main() -> None:
             latent_height=active_plan.stage2_latent_height,
             latent_width=active_plan.stage2_latent_width,
         )
-        latents = sample_wan22_dmd(
-            dit, ehs, latents, freqs_stage2, dmd_denoising_steps=stage2_steps,
-            flow_shift=args.flow_shift, warp_denoising_step=not args.no_warp,
-            seed=args.renoise_seed + 2,
-        )
+        latents = sample_wan22_dmd(dit, ehs, latents, freqs_stage2, dmd_denoising_steps=stage2_steps,
+                                   seed=args.renoise_seed + 2, **warp_options)
+        del freqs_stage2
     # spatial_mode == "fast_spatial" leaves the latents on the stage-1 grid;
     # the resample happens after decode, in _postprocess_video.
     denoise_s = time.perf_counter() - t2
@@ -459,33 +339,20 @@ def main() -> None:
         np.savez(args.save_latents, latents=latents_np, prompt=args.prompt, seed=args.seed)
         print(f"[5B] wrote latents {args.save_latents}", flush=True)
 
-    if spatial_mode == "refine":
-        del freqs_stage2
     del dit, latents, ehs, noise, freqs
     cleanup_mlx()
 
-    metrics = decode_latents_to_video(
-        latents_np,
-        args.output_path,
-        fps=args.fps,
-        backend=args.decode_backend,
-        vae_dir=args.vae_root if args.decode_backend == "wan-vae" else None,
-        z_dim=in_ch,
-    )
+    metrics = decode_latents_to_video(latents_np, args.output_path, fps=args.fps, backend=args.decode_backend,
+                                      vae_dir=args.vae_root if args.decode_backend == "wan-vae" else None, z_dim=in_ch)
     # One h264 round-trip for both post-decode passes (see _postprocess_video).
     rife_s = 0.0
-    rife_request = ({
-        "factor": args.fast_factor,
-        "target_frames": target_frames,
-        "sharpen": args.fast_sharpen,
-    } if args.fast else None)
+    rife_request = None
+    if args.fast:
+        rife_request = {"factor": args.fast_factor, "target_frames": target_frames, "sharpen": args.fast_sharpen}
     spatial_request = fast_spatial_plan if spatial_mode == "fast_spatial" else None
     if rife_request is not None or spatial_request is not None:
         rife_start = time.perf_counter()
-        _postprocess_video(
-            video_path=args.output_path, fps=args.fps,
-            rife=rife_request, spatial=spatial_request,
-        )
+        _postprocess_video(video_path=args.output_path, fps=args.fps, rife=rife_request, spatial=spatial_request)
         rife_s = time.perf_counter() - rife_start
     print(f"[5B] decoded via {metrics['backend']} in {metrics['decode_s']:.1f}s → {args.output_path}", flush=True)
     summary = {

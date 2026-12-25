@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 
 
 class NVFP4QATTrainQuantizeMethod(QuantizeMethodBase):
+
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -39,6 +40,7 @@ class NVFP4QATTrainQuantizeMethod(QuantizeMethodBase):
 
 
 class NVFP4QATTrainConfig(QuantizationConfig):
+
     def __init__(self) -> None:
         super().__init__()
 
@@ -65,9 +67,6 @@ class NVFP4QATTrainConfig(QuantizationConfig):
 
         if not isinstance(layer, LinearBase):
             return None
-        matched = (
-            is_ltx2_nvfp4_linear_prefix(prefix)
-            if prefix.startswith("ltx2.")
-            else any(t in prefix for t in DEFAULT_FP4_LAYERS)
-        )
+        matched = (is_ltx2_nvfp4_linear_prefix(prefix) if prefix.startswith("ltx2.") else any(
+            t in prefix for t in DEFAULT_FP4_LAYERS))
         return NVFP4QATTrainQuantizeMethod() if matched else None

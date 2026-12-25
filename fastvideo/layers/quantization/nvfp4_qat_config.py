@@ -29,6 +29,7 @@ DEFAULT_FP4_LAYERS = (
 
 
 class NVFP4QATQuantizeMethod(QuantizeMethodBase):
+
     def __init__(self) -> None:
         super().__init__()
         self.weight_fp4 = None
@@ -81,6 +82,7 @@ class NVFP4QATQuantizeMethod(QuantizeMethodBase):
 
 
 class NVFP4QATConfig(QuantizationConfig):
+
     def __init__(self, target_layers: tuple[str, ...] | None = None) -> None:
         super().__init__()
         self.target_layers = tuple(target_layers) if target_layers else DEFAULT_FP4_LAYERS

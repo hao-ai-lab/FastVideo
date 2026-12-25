@@ -11,7 +11,7 @@ import torch
 @dataclass(slots=True)
 class RLValidationConfig:
     every_steps: int = 0
-    num_steps: int = 40
+    num_steps: int = 40  # Reference DiffusionNFT sampling num steps for best visual quality
     num_prompts: int = 16
     batch_size: int = 16
     log_samples: bool = True
@@ -28,13 +28,12 @@ class RLValidationConfig:
         sampling = raw.get("sampling")
         if sampling is not None and not isinstance(sampling, dict):
             raise ValueError(f"method.validation.sampling must be a mapping, got {type(sampling).__name__}")
-        ival = lambda k, d, lo: max(lo, int(raw.get(k, d) or d))
         path = raw.get("data_path")
         return cls(
-            every_steps=ival("every_steps", 0, 0),
-            num_steps=ival("num_steps", 40, 1),
-            num_prompts=ival("num_prompts", 16, 1),
-            batch_size=ival("batch_size", 16, 1),
+            every_steps=max(0, int(raw.get("every_steps", 0) or 0)),
+            num_steps=max(1, int(raw.get("num_steps", 40) or 40)),
+            num_prompts=max(1, int(raw.get("num_prompts", 16) or 16)),
+            batch_size=max(1, int(raw.get("batch_size", 16) or 16)),
             log_samples=bool(raw.get("log_samples", True)),
             seed=int(raw.get("seed", 42) or 42),
             data_path=None if path in (None, "") else str(path),
@@ -43,6 +42,7 @@ class RLValidationConfig:
 
 
 def validation_shard_indices(num_prompts: int, *, rank: int, world_size: int) -> list[tuple[int, bool]]:
+    """Return fixed validation prompt indices for one distributed rank."""
     np_, nw = max(1, int(num_prompts)), max(1, int(world_size))
     padded = math.ceil(np_ / nw) * nw
     return [(i % np_, i < np_) for i in range(rank, padded, nw)]
@@ -57,4 +57,5 @@ def media_to_video_array(media: torch.Tensor) -> Any:
     t = media.unsqueeze(1) if media.ndim == 3 else media
     if t.ndim != 4:
         raise ValueError(f"media must have shape [C, T, H, W] or [C, H, W], got {tuple(media.shape)}")
-    return (t.detach().float().clamp(0.0, 1.0) * 255.0).round().to(torch.uint8).permute(1, 0, 2, 3).contiguous().cpu().numpy()
+    return (t.detach().float().clamp(0.0, 1.0) * 255.0).round().to(torch.uint8).permute(1, 0, 2,
+                                                                                        3).contiguous().cpu().numpy()

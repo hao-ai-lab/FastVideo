@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+
 from fastvideo.models.upsamplers.ltx2_upsampler import (
     BlurDownsample,
     LTX2LatentUpsampler,

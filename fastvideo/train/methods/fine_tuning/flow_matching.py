@@ -22,21 +22,32 @@ _COND_KEYS = ("clip_features", "sync_features", "text_features")
 
 
 class FlowMatchingFineTuneMethod(FineTuneMethod):
+    """Fine-tune a model against a velocity target supplied by its adapter.
+
+    Unlike :class:`FineTuneMethod`, this method does not assume a five-
+    dimensional video latent layout. The model plugin owns sampling the flow
+    path and stores its target in ``TrainingBatch.training_target``.
+    """
+
     def __init__(self, *, cfg: Any, role_models: dict[str, ModelBase]) -> None:
         super().__init__(cfg=cfg, role_models=role_models)
         fwd = getattr(self.student, "flow_matching_forward", None)
         if not callable(fwd):
-            raise TypeError("FlowMatchingFineTuneMethod requires the student model to implement flow_matching_forward()")
+            raise TypeError(
+                "FlowMatchingFineTuneMethod requires the student model to implement flow_matching_forward()")
         self._flow_matching_forward: TensorTrainFn = fwd
         self._train_fn: TensorTrainFn = self._eager_train_fn
 
         if bool(self.training_config.model.compile_train_fn):
             if not is_ddp_strategy(self.training_config):
-                raise ValueError("training.model.compile_train_fn is currently supported only with training.distributed.strategy=ddp")
+                raise ValueError(
+                    "training.model.compile_train_fn is currently supported only with training.distributed.strategy=ddp"
+                )
+            ckwargs = dict(self.training_config.model.torch_compile_kwargs)
+            ckwargs.setdefault("fullgraph", True)
             compile_fn = getattr(self.student, "compile_training_forward", None)
             if not callable(compile_fn):
                 raise TypeError("compile_train_fn requires the student model to implement compile_training_forward()")
-            ckwargs = {"fullgraph": True, **self.training_config.model.torch_compile_kwargs}
             logger.info("Enabling fullgraph transformer compilation with kwargs=%s", ckwargs)
             compile_fn(ckwargs)
 
@@ -57,9 +68,12 @@ class FlowMatchingFineTuneMethod(FineTuneMethod):
         if self.cuda_generator is None:
             raise RuntimeError("on_train_start() must run before training")
 
+        # RNG, existence masks, and CFG masks stay eager so the explicit
+        # per-rank CUDA Generator advances exactly as in official MMAudio.
         tb = self.student.prepare_batch(batch, generator=self.cuda_generator, latents_source="data")
         noisy, timesteps, target = tb.noisy_model_input, tb.timesteps, tb.training_target
-        if not (isinstance(noisy, torch.Tensor) and isinstance(timesteps, torch.Tensor) and isinstance(target, torch.Tensor)):
+        if not (isinstance(noisy, torch.Tensor) and isinstance(timesteps, torch.Tensor)
+                and isinstance(target, torch.Tensor)):
             raise RuntimeError("prepare_batch() returned incomplete flow inputs")
         if target.shape != noisy.shape:
             raise RuntimeError(

@@ -49,20 +49,10 @@ import numpy as np
 from fastvideo.logger import init_logger
 from fastvideo.mlx_runtime.fastwan import MLXQuantizationSpec, ensure_quantization_supported
 from fastvideo.mlx_runtime.minimax_h3 import (
-    H3_MANIFEST_FILENAME,
-    H3_WEIGHTS_FILENAME,
-    MINIMAX_H3_AUDIO_SHIFT,
-    MINIMAX_H3_VIDEO_SHIFT,
-    MiniMaxH3SchedulerState,
-    adaln_timestep_union,
-    load_fasth3_inference_contract,
-    mlx_h3_checkpoint_vsa_capable,
-    mlx_h3_dit_from_diffusers_safetensors,
-    minimax_h3_sigmas,
-    pdd_adaln_timesteps,
-    pdd_plan_from_contract,
-    save_mlx_h3_checkpoint,
-)
+    H3_MANIFEST_FILENAME, H3_WEIGHTS_FILENAME, MINIMAX_H3_AUDIO_SHIFT, MINIMAX_H3_VIDEO_SHIFT,
+    MiniMaxH3SchedulerState, adaln_timestep_union, load_fasth3_inference_contract, mlx_h3_checkpoint_vsa_capable,
+    mlx_h3_dit_from_diffusers_safetensors, minimax_h3_sigmas, pdd_adaln_timesteps, pdd_plan_from_contract,
+    save_mlx_h3_checkpoint)
 
 logger = init_logger(__name__)
 
@@ -84,23 +74,19 @@ def _adaln_cache_timesteps(model_root: str | Path | None = None) -> np.ndarray:
         video = 1.0 - minimax_h3_sigmas(MINIMAX_H3_VIDEO_SHIFT, 4)[:-1]
         audio = 1.0 - minimax_h3_sigmas(MINIMAX_H3_AUDIO_SHIFT, 4)[:-1]
         return np.unique(np.concatenate([video, audio, [1.0]])).astype(np.float32)
+    video_shift, audio_shift = contract["video_scheduler_shift"], contract["audio_scheduler_shift"]
     if contract["kind"] == "pdd":
         plan = pdd_plan_from_contract(contract)
-        video_state = MiniMaxH3SchedulerState.from_pdd_node_sigmas(contract["video_scheduler_shift"],
-                                                                   plan.node_sigmas["video"])
-        audio_state = MiniMaxH3SchedulerState.from_pdd_node_sigmas(contract["audio_scheduler_shift"],
-                                                                   plan.node_sigmas["audio"])
+        video_state = MiniMaxH3SchedulerState.from_pdd_node_sigmas(video_shift, plan.node_sigmas["video"])
+        audio_state = MiniMaxH3SchedulerState.from_pdd_node_sigmas(audio_shift, plan.node_sigmas["audio"])
         logger.info("FastH3 PDD schedule contract: %d fused blocks of a %d-interval grid, video/audio shift=%g/%g",
-                    plan.num_steps, plan.pdd_steps, contract["video_scheduler_shift"],
-                    contract["audio_scheduler_shift"])
+                    plan.num_steps, plan.pdd_steps, video_shift, audio_shift)
         return pdd_adaln_timesteps(contract, video_state, audio_state)
-    video_state = MiniMaxH3SchedulerState.from_dmd_steps(contract["video_scheduler_shift"],
-                                                         contract["dmd_denoising_steps"])
-    audio_state = MiniMaxH3SchedulerState.from_dmd_steps(contract["audio_scheduler_shift"],
-                                                         contract["dmd_denoising_steps"])
-    logger.info("FastH3 shifted schedule contract: %d DMD forwards, video/audio shift=%g/%g",
-                len(contract["dmd_denoising_steps"]), contract["video_scheduler_shift"],
-                contract["audio_scheduler_shift"])
+    steps = contract["dmd_denoising_steps"]
+    video_state = MiniMaxH3SchedulerState.from_dmd_steps(video_shift, steps)
+    audio_state = MiniMaxH3SchedulerState.from_dmd_steps(audio_shift, steps)
+    logger.info("FastH3 shifted schedule contract: %d DMD forwards, video/audio shift=%g/%g", len(steps), video_shift,
+                audio_shift)
     return adaln_timestep_union(video_state, audio_state)
 
 
@@ -109,12 +95,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model-root", required=True, help="transformer/ dir of the diffusers snapshot")
     parser.add_argument("--out", required=True, help="base dir for the per-format MLX checkpoints")
     parser.add_argument("--formats", default=DEFAULT_FORMATS)
-    parser.add_argument(
-        "--include-vsa",
-        action="store_true",
-        help=("retain and quantize transformer_blocks.*.attn.to_gate_compress.weight "
-              "(required for MLX VSA inference; omitted by dense conversion)"),
-    )
+    parser.add_argument("--include-vsa", action="store_true",
+                        help="retain and quantize transformer_blocks.*.attn.to_gate_compress.weight "
+                        "(required for MLX VSA inference; omitted by dense conversion)")
     parser.add_argument("--nvfp4-conditioner-root", type=Path,
                         help="also cache the released packed encoder in native MLX layout, without requantization")
     parser.add_argument("--nvfp4-conditioner-out", type=Path,
@@ -139,31 +122,24 @@ def main() -> None:
         if spec is None and fmt != DENSE_FORMAT:
             raise ValueError(f"Expected a quantized H3 format, got {fmt}.")
         ensure_quantization_supported(spec)
-        dtype = "bf16"
         out_dir = out_base / fmt
-        already = (out_dir / H3_MANIFEST_FILENAME).exists() and (out_dir / H3_WEIGHTS_FILENAME).exists()
-        if already:
+        if (out_dir / H3_MANIFEST_FILENAME).exists() and (out_dir / H3_WEIGHTS_FILENAME).exists():
             capable = mlx_h3_checkpoint_vsa_capable(out_dir)
             if bool(capable) == bool(args.include_vsa):
                 print(f"[skip] {fmt} already converted at {out_dir} (vsa.capable={capable})", flush=True)
-                continue
-            logger.warning(
-                "Skipping %s: existing checkpoint has vsa.capable=%s, requested include_vsa=%s. "
-                "Use a new output directory to convert this format in the requested mode.",
-                out_dir, capable, args.include_vsa,
-            )
+            else:
+                logger.warning(
+                    "Skipping %s: existing checkpoint has vsa.capable=%s, requested include_vsa=%s. "
+                    "Use a new output directory to convert this format in the requested mode.", out_dir, capable,
+                    args.include_vsa)
             continue
-        print(f"[convert] {fmt} (dtype={dtype}, spec={spec}, include_vsa={args.include_vsa})", flush=True)
+        print(f"[convert] {fmt} (dtype=bf16, spec={spec}, include_vsa={args.include_vsa})", flush=True)
         if hasattr(mx, "reset_peak_memory"):
             mx.reset_peak_memory()
         t0 = time.perf_counter()
-        dit = mlx_h3_dit_from_diffusers_safetensors(
-            args.model_root,
-            quantization=spec,
-            dtype=dtype,
-            adaln_cache_timesteps=cache_timesteps,
-            include_vsa=args.include_vsa,
-        )
+        dit = mlx_h3_dit_from_diffusers_safetensors(args.model_root, quantization=spec, dtype="bf16",
+                                                    adaln_cache_timesteps=cache_timesteps,
+                                                    include_vsa=args.include_vsa)
         mx.eval()
         save_mlx_h3_checkpoint(dit, out_dir)
         peak_gib = float(getattr(mx, "get_peak_memory", lambda: 0)()) / 2**30
@@ -174,10 +150,7 @@ def main() -> None:
             mx.clear_cache()
 
     if args.nvfp4_conditioner_root is not None:
-        from fastvideo.mlx_runtime.minimax_h3_conditioner import (
-            MLX_NVFP4_ENCODER_MANIFEST,
-            export_mlx_h3_nvfp4_encoder,
-        )
+        from fastvideo.mlx_runtime.minimax_h3_conditioner import MLX_NVFP4_ENCODER_MANIFEST, export_mlx_h3_nvfp4_encoder
 
         encoder_out = args.nvfp4_conditioner_out or out_base / "nvfp4-encoder"
         if (encoder_out / MLX_NVFP4_ENCODER_MANIFEST).exists() and (encoder_out / "model.safetensors").exists():

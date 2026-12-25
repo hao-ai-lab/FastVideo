@@ -48,6 +48,7 @@ class CustomOp(nn.Module):
 
     @classmethod
     def register(cls, name: str) -> Callable:
+
         def _bind(op_cls: type["CustomOp"]) -> type["CustomOp"]:
             if name in cls.op_registry:
                 raise AssertionError(f"Duplicate op name: {name}")

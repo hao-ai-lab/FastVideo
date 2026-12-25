@@ -18,7 +18,7 @@ from fastvideo.logger import init_logger
 
 logger = init_logger(__name__)
 
-_project_root = Path(__file__).resolve().parent.parent.parent.parent
+_project_root = Path(__file__).resolve().parents[3]
 _kernel_root = _project_root / "fastvideo-kernel"
 _kernel_python_root = _kernel_root / "python"
 _attn_qat_infer: Callable[..., torch.Tensor] | None = None
@@ -26,28 +26,22 @@ _attn_qat_infer_import_attempted = False
 
 
 def _ensure_kernel_paths() -> None:
-    for path in (_project_root, _kernel_root, _kernel_python_root):
-        path_str = str(path)
-        if path_str not in sys.path:
-            sys.path.insert(0, path_str)
+    for path in map(str, (_project_root, _kernel_root, _kernel_python_root)):
+        if path not in sys.path:
+            sys.path.insert(0, path)
 
 
 def _get_attn_qat_infer() -> Callable[..., torch.Tensor] | None:
-    global _attn_qat_infer
-    global _attn_qat_infer_import_attempted
+    global _attn_qat_infer, _attn_qat_infer_import_attempted
 
-    if _attn_qat_infer_import_attempted:
-        return _attn_qat_infer
-
-    _attn_qat_infer_import_attempted = True
-    _ensure_kernel_paths()
-
-    try:
+    if not _attn_qat_infer_import_attempted:
+        _attn_qat_infer_import_attempted = True
         # Prefer the in-repo kernel implementation during local development.
-        _attn_qat_infer = importlib.import_module("attn_qat_infer").sageattn_blackwell
-    except ImportError:
-        _attn_qat_infer = None
-
+        _ensure_kernel_paths()
+        try:
+            _attn_qat_infer = importlib.import_module("attn_qat_infer").sageattn_blackwell
+        except ImportError:
+            _attn_qat_infer = None
     return _attn_qat_infer
 
 
@@ -64,12 +58,10 @@ _SUPPORTED_DEVICE_CAPABILITIES = frozenset({(12, 0), (12, 1)})
 _FA4_FP4_CAPABILITIES = frozenset({(10, 0), (10, 3)})
 
 # The fork is written against the cutlass-dsl 4.4 API surface; the validated
-# install set (GB200-proven) is nvidia-cutlass-dsl==4.4.2 +
-# nvidia-cutlass-dsl-libs-base==4.4.2 + quack-kernels==0.4.1 +
-# flashinfer-python==0.6.8, with the fork on PYTHONPATH,
-# CUTE_DSL_ENABLE_TVM_FFI=1, and FASTVIDEO_FA4=1 (the fork ships no compiled
-# FA2, so dense attention paths need the FA4 opt-in). dsl 4.6-era installs
-# fail at CuTe JIT trace (cute.make_fragment was removed at module level).
+# (GB200-proven) install set below also needs nvidia-cutlass-dsl-libs-base==4.4.2,
+# the fork on PYTHONPATH, CUTE_DSL_ENABLE_TVM_FFI=1, and FASTVIDEO_FA4=1 (the fork
+# ships no compiled FA2, so dense attention paths need the FA4 opt-in). dsl 4.6-era
+# installs fail at CuTe JIT trace (cute.make_fragment was removed at module level).
 _FA4_INSTALL_HINT = ("install flash-attention-fp4 (branch fp4) from "
                      "https://github.com/hao-ai-lab/flash-attention-fp4 with "
                      "nvidia-cutlass-dsl==4.4.2, quack-kernels==0.4.1, "
@@ -77,56 +69,40 @@ _FA4_INSTALL_HINT = ("install flash-attention-fp4 (branch fp4) from "
                      "see docs/inference/optimizations.md")
 
 # PV-mode knob for the FA4-FP4 path (the "fa4_pv_mode" extra_impl_args key,
-# consumed here and by FlashAttentionImpl). "bf16" keeps V in BF16 (default,
-# byte-identical to the pre-knob behavior); "fp8" casts V to e4m3 before the
-# kernel -- the fork's plain-fp8 PV contract: unscaled cast, no mSFV scale
-# factors and no v_descale, BF16 output.
+# consumed here and by FlashAttentionImpl). "bf16" keeps V in BF16 (default);
+# "fp8" casts V to e4m3 before the kernel -- the fork's plain-fp8 PV contract:
+# unscaled cast, no mSFV scale factors and no v_descale, BF16 output.
 _FA4_PV_MODES = ("bf16", "fp8")
 
 
 def _default_fa4_pv_mode() -> str:
-    """Env bridge, mirroring the sibling nvfp4_fa4 pattern: kwargs win, the
-    FASTVIDEO_FA4_PV_MODE env var is the user-reachable fallback (model code
-    constructs attention with fixed literals, so without this bridge the knob
-    has no user path). The registry field restricts the value to
-    _FA4_PV_MODES and defaults to "bf16"."""
+    """User-reachable fallback: model code constructs attention with fixed literals, so kwargs alone have no user path."""
     return envs.FASTVIDEO_FA4_PV_MODE.get()
 
 
-# The last configured pv mode; the receipt derives its pv_mode field from
-# this instead of declaring a literal. Impl construction records it. Until an
-# impl is constructed it is None and the receipt reads the env bridge, so the
-# resolution-time receipt is still correct for env-driven runs (the env is
-# read inside functions only, per docs/contributing/env_vars.md).
+# Process-wide pv mode recorded at impl construction, for the receipt. None until
+# an impl is constructed; the receipt then reads the env bridge (inside functions
+# only, per docs/contributing/env_vars.md), so it stays correct for env-driven runs.
 _configured_fa4_pv_mode: str | None = None
 
 
 def _current_fa4_pv_mode() -> str:
-    if _configured_fa4_pv_mode is not None:
-        return _configured_fa4_pv_mode
-    return _default_fa4_pv_mode()
+    return _default_fa4_pv_mode() if _configured_fa4_pv_mode is None else _configured_fa4_pv_mode
 
 
 def validate_fa4_pv_mode(mode: str) -> str:
-    # Fail fast at impl construction so a typo never survives to the first
-    # forward on a Blackwell box.
     if mode not in _FA4_PV_MODES:
         raise ValueError(f"fa4_pv_mode must be one of {_FA4_PV_MODES}, got {mode!r}")
     return mode
 
 
 def _resolve_fa4_pv_mode(extra_impl_args: dict) -> str:
-    """Resolve + validate the fa4_pv_mode knob for an attention impl, and
-    record the result as the process-wide last-configured mode (the receipt's
-    pv_mode field derives from it). Shared by both FA4-FP4 consumers so their
-    resolution cannot drift. Explicit kwargs win; only an *unset* knob falls
-    back to the env bridge, so an explicit falsy value is validated instead of
-    being silently ignored."""
-    mode = extra_impl_args.get("fa4_pv_mode")
-    if mode is None:
-        mode = _default_fa4_pv_mode()
+    """Resolve, validate (at construction, so a typo never survives to the first forward) and record the fa4_pv_mode
+    knob; shared by both FA4-FP4 consumers so their resolution cannot drift. Only an *unset* kwarg falls back to the
+    env bridge, so an explicit falsy value is validated instead of being silently ignored."""
     global _configured_fa4_pv_mode
-    _configured_fa4_pv_mode = validate_fa4_pv_mode(mode)
+    mode = extra_impl_args.get("fa4_pv_mode")
+    _configured_fa4_pv_mode = validate_fa4_pv_mode(_default_fa4_pv_mode() if mode is None else mode)
     return _configured_fa4_pv_mode
 
 
@@ -134,11 +110,9 @@ _fa4_fp4_import_ok: bool | None = None
 
 
 def _fa4_fp4_available() -> bool:
-    """FP4 FA4 kernel probe, cached. Reuses #1221's guarded import chain in
-    fastvideo.attention.utils.flash_attn_cute (which maps cutlass-dsl version
-    skew to ImportError with a loud warning) and requires the installed kernel
-    to accept the NVFP4 scale-factor kwargs: upstream flash-attn-4 imports but
-    rejects mSFQ/mSFK, so only the flash-attention-fp4 fork can serve this route."""
+    """FP4 FA4 kernel probe, cached. Reuses the guarded import chain in fastvideo.attention.utils.flash_attn_cute and
+    requires the installed kernel to accept the NVFP4 scale-factor kwargs: upstream flash-attn-4 imports but rejects
+    mSFQ/mSFK, so only the flash-attention-fp4 fork can serve this route."""
     global _fa4_fp4_import_ok
     if _fa4_fp4_import_ok is None:
         try:
@@ -161,12 +135,7 @@ def _active_capability() -> tuple[int, int] | None:
 def _resolved_kernel() -> str | None:
     """Which ATTN_QAT_INFER kernel serves the active device, or None.
 
-    Per-arch resolution (single source of truth -- extend the capability
-    sets above, do not add equality checks elsewhere):
-      * sm_12x consumer Blackwell -> fastvideo-kernel CUTLASS extension
-        (modified SageAttention3 FP4).
-      * sm_100a/sm_103a datacenter Blackwell -> FP4 FA4 (flash-attention-fp4)
-        via the merged #1221 plumbing.
+    Single source of truth: extend the capability sets above, do not add equality checks elsewhere.
     """
     cap = _active_capability()
     if cap in _SUPPORTED_DEVICE_CAPABILITIES and _get_attn_qat_infer() is not None:
@@ -177,13 +146,9 @@ def _resolved_kernel() -> str | None:
 
 
 def attn_qat_infer_receipt() -> str:
-    """One-line receipt of the resolution decision (arch + kernel + quant
-    knobs), for the selection log and for tooling. qk_mode=nvfp4 (per-16 E4M3
-    SFs) is the repo's tuned default passed through verbatim; pv_mode is the
-    *last configured* fa4_pv_mode (process-wide, recorded at impl
-    construction -- not a per-layer value), and the dtype actually fed to the
-    kernel is logged once on the first FA4 forward -- see
-    flash_attn/cute/README.md in the kernel repo."""
+    """One-line receipt of the resolution decision (arch + kernel + quant knobs). pv_mode is the *last configured*
+    fa4_pv_mode, process-wide rather than per layer; the dtype actually fed to the kernel is logged once on the first
+    FA4 forward."""
     cap = _active_capability()
     arch = f"sm_{cap[0]}{cap[1]}" if cap is not None else "no-cuda"
     kernel = _resolved_kernel()
@@ -192,22 +157,19 @@ def attn_qat_infer_receipt() -> str:
     if kernel == "fa4_fp4":
         return (f"arch={arch} kernel=flash-attention-fp4 qk_mode=nvfp4(per-16-e4m3-sf) "
                 f"pv_mode={_current_fa4_pv_mode()} train_sim_mismatch=measured")
-    supported = "sm_120a/sm_121a via fastvideo-kernel build.sh; sm_100a/sm_103a via flash-attention-fp4"
-    if cap is not None and cap in _FA4_FP4_CAPABILITIES:
+    if cap in _FA4_FP4_CAPABILITIES:
         return f"arch={arch} kernel=none (no NVFP4 flash_attn.cute forward -- {_FA4_INSTALL_HINT})"
-    return f"arch={arch} kernel=none (supported: {supported})"
+    return (f"arch={arch} kernel=none (supported: sm_120a/sm_121a via fastvideo-kernel build.sh; "
+            "sm_100a/sm_103a via flash-attention-fp4)")
 
 
 _FA4_ROUTE_OPS: tuple | None = None
 
 
 def _import_fa4_route_ops() -> tuple:
-    """Slow path (own function so tests pin it runs once per process):
-    resolves the FA4 quantize helper and kernel entry point."""
-    from fastvideo.attention.backends.flash_attn import (
-        _nvfp4_quantize_for_fa4, )
-    from fastvideo.attention.utils.flash_attn_cute import (
-        flash_attn_fp4_func, )
+    """Slow path (own function so tests pin it runs once per process)."""
+    from fastvideo.attention.backends.flash_attn import _nvfp4_quantize_for_fa4
+    from fastvideo.attention.utils.flash_attn_cute import flash_attn_fp4_func
     return (_nvfp4_quantize_for_fa4, flash_attn_fp4_func)
 
 
@@ -224,8 +186,7 @@ _receipt_logged = False
 
 
 def _log_receipt_once() -> None:
-    # One line per process, not per layer (the validation swap constructs
-    # one impl per attention layer).
+    # One line per process, not per layer.
     global _receipt_logged
     if not _receipt_logged:
         _receipt_logged = True
@@ -236,8 +197,6 @@ _pv_dtype_logged = False
 
 
 def _log_pv_dtype_once(dtype: torch.dtype) -> None:
-    # Derived-from-runtime companion to the receipt: the dtype actually fed
-    # to the FA4 kernel as V on the first forward, once per process.
     global _pv_dtype_logged
     if not _pv_dtype_logged:
         _pv_dtype_logged = True
@@ -246,25 +205,18 @@ def _log_pv_dtype_once(dtype: torch.dtype) -> None:
 
 
 # Dynamo cannot trace `logging.Logger` methods (Unsupported -> graph break,
-# which fullgraph=True rejects), so an is_compiling() guard would skip this
+# which fullgraph=True rejects), and an is_compiling() guard would skip this
 # line entirely on the compiled path -- the expected mode for this route.
-# Registering the helper as a reorderable logging function makes dynamo emit
-# it as a graph node instead: the line still runs (once, via the flag) and the
-# fullgraph boundary stays intact.
+# As a reorderable logging function the helper becomes a graph node instead.
 torch._dynamo.config.reorderable_logging_functions.add(_log_pv_dtype_once)
 
 
 def is_attn_qat_infer_available() -> bool:
     """True only when the active device has a built ATTN_QAT_INFER kernel.
 
-    The import check alone is not sufficient: CUDA 13 wheel builds can
-    carry the sm_12x extension on any host (e.g. H100, GB200), where the
-    import succeeds, backend selection picks this backend, and the first
-    kernel call then fails with an unsupported-capability error instead of
-    ever reaching the documented FlashAttention fallback in
-    fastvideo.platforms.cuda. Gating on the active device's capability
-    keeps that fallback working on every unsupported GPU, while
-    sm_100a/sm_103a now resolve to the FP4 FA4 kernel (#1221).
+    The import check alone is not sufficient: CUDA 13 wheel builds can carry the sm_12x extension on any host (e.g.
+    H100, GB200), where the import succeeds and the first kernel call then fails instead of ever reaching the
+    documented FlashAttention fallback in fastvideo.platforms.cuda.
     """
     return _resolved_kernel() is not None
 
@@ -313,11 +265,8 @@ class AttnQatInferImpl(AttentionImpl[AttentionMetadata]):
             raise NotImplementedError(f"attn_qat_infer does not support dropout (got dropout_p={dropout_p}). "
                                       "The QAT inference kernel applies no stochastic dropout.")
         self.fa4_pv_mode = _resolve_fa4_pv_mode(extra_impl_args)
-        # Kernel resolution is per-forward, not per-construction: callers
-        # (the validation swap, backend selection) gate on
-        # is_attn_qat_infer_available() first, and constructing an impl on a
-        # host without the kernel must stay legal (pre-existing contract the
-        # validation-swap test pins).
+        # Kernel resolution is per-forward: constructing an impl on a host
+        # without the kernel must stay legal (the validation-swap test pins it).
         _log_receipt_once()
 
     def forward(
@@ -327,9 +276,7 @@ class AttnQatInferImpl(AttentionImpl[AttentionMetadata]):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata,
     ) -> torch.Tensor:
-        # Dispatch on the single per-arch resolution: importability of the
-        # bundled sm_12x extension is NOT sufficient (CUDA 13 wheels carry it
-        # on unsupported hosts, where calling it is the wrong binary).
+        # Importability of the sm_12x extension is not enough: see is_attn_qat_infer_available.
         kernel = _resolved_kernel()
         if kernel == "fa4_fp4":
             return self._forward_fa4_fp4(query, key, value)
@@ -339,61 +286,37 @@ class AttnQatInferImpl(AttentionImpl[AttentionMetadata]):
 
         attn_qat_infer = _get_attn_qat_infer()
         assert attn_qat_infer is not None  # kernel == "cutlass_sm12x" implies the import succeeded
-
-        query = query.transpose(1, 2).contiguous()
-        key = key.transpose(1, 2).contiguous()
-        value = value.transpose(1, 2).contiguous()
-
         output = attn_qat_infer(
-            query,
-            key,
-            value,
+            query.transpose(1, 2).contiguous(),
+            key.transpose(1, 2).contiguous(),
+            value.transpose(1, 2).contiguous(),
             attn_mask=None,
             is_causal=self.causal,
             sm_scale=self.softmax_scale,
         )
         return output.transpose(1, 2).contiguous()
 
-    def _forward_fa4_fp4(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-    ) -> torch.Tensor:
-        """sm_100a/sm_103a path: FP4 FA4 (NVFP4 per-16 block-scaled Q/K; V in
-        BF16 by default or fp8 e4m3 per the fa4_pv_mode knob) -- mirrors
-        FlashAttentionImpl._forward_nvfp4 (#1221). Inputs/outputs are
+    def _forward_fa4_fp4(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
+        """sm_100a/sm_103a path, mirroring FlashAttentionImpl._forward_nvfp4 (#1221). Inputs/outputs are
         (batch, seqlen, nheads, headdim); no transpose."""
         _nvfp4_quantize_for_fa4, flash_attn_fp4_func = _resolve_fa4_route_ops()
-
-        orig_seqlen_q = query.shape[1]
-        orig_seqlen_k = key.shape[1]
-
         q_fp4, q_sf = _nvfp4_quantize_for_fa4(query)
         k_fp4, k_sf = _nvfp4_quantize_for_fa4(key)
 
         # fp8 PV: unscaled e4m3 cast (no mSFV/v_descale); output stays BF16.
         if self.fa4_pv_mode == "fp8":
             value = value.to(torch.float8_e4m3fn)
-        # The once-log runs on the compiled path too: dynamo cannot trace
-        # `logging.Logger` methods, so the helper is registered as a
-        # reorderable logging function (see _log_pv_dtype_once).
         _log_pv_dtype_once(value.dtype)
 
         # FP4/SF buffers are padded to a 128 multiple; FA4 masks to the
         # original lengths so padding never biases the softmax.
-        q_fp4 = q_fp4[:, :orig_seqlen_q]
-        k_fp4 = k_fp4[:, :orig_seqlen_k]
-
         output = flash_attn_fp4_func(
-            q_fp4,
-            k_fp4,
+            q_fp4[:, :query.shape[1]],
+            k_fp4[:, :key.shape[1]],
             value,
             q_sf,
             k_sf,
             softmax_scale=self.softmax_scale,
             causal=self.causal,
         )
-        if isinstance(output, tuple):
-            output = output[0]
-        return output
+        return output[0] if isinstance(output, tuple) else output

@@ -1,18 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-from fastvideo.mlx_runtime.checkpoint import load_mlx_dit_checkpoint, save_mlx_dit_checkpoint
-from fastvideo.mlx_runtime.checkpoint_compat import (
-    UnsupportedMLXCheckpointError,
-    discover_mlx_checkpoint,
-    raise_if_unsupported_mlx_checkpoint,
-    resolve_mlx_checkpoint,
-)
-from fastvideo.mlx_runtime.fast_spatial import (
-    DEFAULT_FAST_SPATIAL_SHARPEN,
-    FastSpatialPlan,
-    apply_fast_spatial_upsample,
-    plan_fast_spatial,
-    resolve_spatial_mode,
-)
+"""Apple Silicon MLX inference helpers."""
+
 from fastvideo.mlx_runtime.fastwan import (
     FastWanShape,
     MLXQuantizationSpec,
@@ -22,38 +10,26 @@ from fastvideo.mlx_runtime.fastwan import (
     ensure_quantization_supported,
     fastwan_shape,
     fastwan_shape_from_config,
-    mlx_block_weights_from_diffusers_safetensors,
-    mlx_block_weights_from_torch,
     mlx_dit_from_diffusers_safetensors,
+    mlx_block_weights_from_torch,
+    mlx_block_weights_from_diffusers_safetensors,
     quantization_support_error,
 )
-from fastvideo.mlx_runtime.frame_upsample import (
-    DEFAULT_PIXEL_UPSAMPLE_MODE,
-    PIXEL_UPSAMPLE_MODES,
-    unsharp,
-    upsample_frame,
-    upsample_frames,
+from fastvideo.mlx_runtime.checkpoint import (
+    load_mlx_dit_checkpoint,
+    save_mlx_dit_checkpoint,
+)
+from fastvideo.mlx_runtime.checkpoint_compat import (
+    UnsupportedMLXCheckpointError,
+    discover_mlx_checkpoint,
+    raise_if_unsupported_mlx_checkpoint,
+    resolve_mlx_checkpoint,
 )
 from fastvideo.mlx_runtime.memory import (
     AppliedMemoryLimits,
     add_memory_limit_args,
     apply_memory_limits,
     gib_to_bytes,
-)
-from fastvideo.mlx_runtime.minimax_h3_pipeline import (
-    FastTemporalPlan,
-    GenerationResult,
-    MiniMaxH3MLXPipeline,
-    plan_fast_temporal,
-)
-from fastvideo.mlx_runtime.prompt_enhance import (
-    DEFAULT_ENHANCE_SYSTEM_PROMPT,
-    DEFAULT_MLX_LM_MODEL,
-    EnhanceResult,
-    enhance_prompt,
-    enhance_prompt_template,
-    enhance_result_as_metrics,
-    load_or_enhance_prompt,
 )
 from fastvideo.mlx_runtime.refine import (
     DEFAULT_REFINE_SIGMA,
@@ -67,12 +43,41 @@ from fastvideo.mlx_runtime.refine import (
     run_two_pass_dmd,
     upsample_latents_spatial,
 )
+from fastvideo.mlx_runtime.frame_upsample import (
+    DEFAULT_PIXEL_UPSAMPLE_MODE,
+    PIXEL_UPSAMPLE_MODES,
+    unsharp,
+    upsample_frame,
+    upsample_frames,
+)
+from fastvideo.mlx_runtime.fast_spatial import (
+    DEFAULT_FAST_SPATIAL_SHARPEN,
+    FastSpatialPlan,
+    apply_fast_spatial_upsample,
+    plan_fast_spatial,
+    resolve_spatial_mode,
+)
+from fastvideo.mlx_runtime.prompt_enhance import (
+    DEFAULT_ENHANCE_SYSTEM_PROMPT,
+    DEFAULT_MLX_LM_MODEL,
+    EnhanceResult,
+    enhance_prompt,
+    enhance_prompt_template,
+    enhance_result_as_metrics,
+    load_or_enhance_prompt,
+)
+from fastvideo.mlx_runtime.minimax_h3_pipeline import (
+    FastTemporalPlan,
+    GenerationResult,
+    MiniMaxH3MLXPipeline,
+    plan_fast_temporal,
+)
 
 __all__ = [
     "AppliedMemoryLimits",
     "DEFAULT_ENHANCE_SYSTEM_PROMPT",
-    "DEFAULT_FAST_SPATIAL_SHARPEN",
     "DEFAULT_MLX_LM_MODEL",
+    "DEFAULT_FAST_SPATIAL_SHARPEN",
     "DEFAULT_PIXEL_UPSAMPLE_MODE",
     "DEFAULT_REFINE_SIGMA",
     "EnhanceResult",
@@ -84,7 +89,6 @@ __all__ = [
     "MLXWanDiT",
     "MLXWanTransformerBlock",
     "MiniMaxH3MLXPipeline",
-    "PIXEL_UPSAMPLE_MODES",
     "RefinePlan",
     "TwoPassResult",
     "UnsupportedMLXCheckpointError",
@@ -92,8 +96,6 @@ __all__ = [
     "add_memory_limit_args",
     "apply_fast_spatial_upsample",
     "apply_memory_limits",
-    "default_refine_timesteps",
-    "discover_mlx_checkpoint",
     "enhance_prompt",
     "enhance_prompt_template",
     "enhance_result_as_metrics",
@@ -101,19 +103,22 @@ __all__ = [
     "fastwan_shape",
     "fastwan_shape_from_config",
     "gib_to_bytes",
+    "discover_mlx_checkpoint",
     "load_mlx_dit_checkpoint",
     "load_or_enhance_prompt",
+    "raise_if_unsupported_mlx_checkpoint",
+    "resolve_mlx_checkpoint",
+    "mlx_dit_from_diffusers_safetensors",
     "mlx_block_weights_from_diffusers_safetensors",
     "mlx_block_weights_from_torch",
-    "mlx_dit_from_diffusers_safetensors",
+    "PIXEL_UPSAMPLE_MODES",
+    "default_refine_timesteps",
     "plan_fast_spatial",
     "plan_fast_temporal",
     "plan_refine_resolutions",
     "prepare_refine_latents",
     "quantization_support_error",
-    "raise_if_unsupported_mlx_checkpoint",
     "refine_sigma_from_schedule",
-    "resolve_mlx_checkpoint",
     "resolve_spatial_mode",
     "run_dmd_loop",
     "run_two_pass_dmd",

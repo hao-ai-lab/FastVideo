@@ -2,6 +2,7 @@
 # Adapted from vllm: https://github.com/vllm-project/vllm/blob/v0.7.3/vllm/model_executor/layers/linear.py
 
 from abc import abstractmethod
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -15,10 +16,7 @@ from fastvideo.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
-from fastvideo.layers.quantization.base_config import (
-    QuantizationConfig,
-    QuantizeMethodBase,
-)
+from fastvideo.layers.quantization.base_config import QuantizationConfig, QuantizeMethodBase
 from fastvideo.logger import init_logger
 
 # yapf: disable
@@ -52,19 +50,14 @@ WEIGHT_LOADER_V2_SUPPORTED = [
     "QuarkLinearMethod",
 ]
 
+_QKV_SHARD_INDEX = {"q": 0, "k": 1, "v": 2}
+
 
 def adjust_scalar_to_fused_array(param: torch.Tensor, loaded_weight: torch.Tensor,
                                  shard_id: str | int) -> tuple[torch.Tensor, torch.Tensor]:
-    """For fused modules (QKV and MLP) we have an array of length
-    N that holds 1 scale for each "logical" matrix. So the param
-    is an array of length N. The loaded_weight corresponds to
-    one of the shards on disk. Here, we slice the param based on
-    the shard_id for loading.
-    """
-    qkv_idxs = {"q": 0, "k": 1, "v": 2}
-
+    """Slice a fused (QKV or MLP) param, which holds one scale per logical matrix, at ``shard_id``."""
     if isinstance(shard_id, str):
-        shard_id = qkv_idxs[shard_id]
+        shard_id = _QKV_SHARD_INDEX[shard_id]
     elif not isinstance(shard_id, int):
         raise ValueError(f"Unknown Shard Id {shard_id}")
 
@@ -75,6 +68,54 @@ def adjust_scalar_to_fused_array(param: torch.Tensor, loaded_weight: torch.Tenso
         loaded_weight = loaded_weight[0]
 
     return param[shard_id], loaded_weight
+
+
+def _with_shape(loaded_weight: torch.Tensor) -> torch.Tensor:
+    # Scales on disk often do not have a shape (such as in the case of AutoFP8).
+    return loaded_weight.reshape(1) if len(loaded_weight.shape) == 0 else loaded_weight
+
+
+def _copy_weight(param_data: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+    assert param_data.shape == loaded_weight.shape
+    param_data.copy_(loaded_weight)
+
+
+def _load_tp_shard(param: Parameter, loaded_weight: torch.Tensor, dim: int | None) -> None:
+    """Copy this tensor-parallel rank's slice of ``loaded_weight`` along ``dim`` into ``param``."""
+    tp_rank = get_tp_rank()
+    # bitsandbytes loads the weights of the specific portion, no need to narrow
+    if dim is not None and not getattr(param, "is_sharded_weight", False):
+        shard_size = param.data.shape[dim]
+        loaded_weight = loaded_weight.narrow(dim, tp_rank * shard_size, shard_size)
+    _copy_weight(param.data, _with_shape(loaded_weight))
+
+
+def _load_fused_weight(layer: torch.nn.Module, param: Parameter, loaded_weight: torch.Tensor,
+                       shards: list[tuple[Any, int, int]]) -> None:
+    """Load a weight that is already fused on disk (e.g., Phi-3's gate_up_proj and qkv_proj) shard by shard."""
+    output_dim = getattr(param, "output_dim", None)
+    if output_dim is None:
+        param_data = param.data
+        if getattr(param, "needs_scalar_to_array", False):
+            param_data, loaded_weight = adjust_scalar_to_fused_array(param_data, loaded_weight, 0)
+        _copy_weight(param_data, loaded_weight)
+        return
+    for shard_id, shard_offset, shard_size in shards:
+        layer.weight_loader(param, loaded_weight.narrow(output_dim, shard_offset, shard_size), shard_id)
+
+
+def _load_fused_weight_v2(layer: torch.nn.Module, param: BasevLLMParameter, loaded_weight: torch.Tensor,
+                          shards: list[tuple[Any, int, int]]) -> None:
+    """Split a layer that is already fused on disk, which has no shard id, and load each shard with its id.
+
+    An example of a model with these fused layers: https://huggingface.co/microsoft/Phi-3-mini-4k-instruct
+    """
+    for shard_id, shard_offset, shard_size in shards:
+        # If quantized, we need to adjust the offset and size to account for the packing.
+        if isinstance(param, PackedColumnParameter | PackedvLLMParameter) and param.packed_dim == param.output_dim:
+            shard_size, shard_offset = param.adjust_shard_indexes_for_packing(shard_size=shard_size,
+                                                                              shard_offset=shard_offset)
+        layer.weight_loader_v2(param, loaded_weight.narrow(param.output_dim, shard_offset, shard_size), shard_id)
 
 
 class LinearMethodBase(QuantizeMethodBase):
@@ -91,8 +132,7 @@ class LinearMethodBase(QuantizeMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ) -> None:
-        """Create weights for a linear layer.
-           The weights will be set as attributes of the layer.
+        """Create the weights of a linear layer and set them as attributes of the layer.
 
         Args:
             layer: The layer that is using the LinearMethodBase factory.
@@ -113,8 +153,7 @@ class LinearMethodBase(QuantizeMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Apply the weights in layer to the input tensor.
-        Expects create_weights to have been called before on the layer."""
+        """Apply the weights in layer to the input tensor. Expects create_weights to have been called before."""
         raise NotImplementedError
 
 
@@ -132,11 +171,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
         **extra_weight_attrs,
     ) -> None:
         weight = Parameter(
-            torch.empty(
-                sum(output_partition_sizes),
-                input_size_per_partition,
-                dtype=params_dtype,
-            ),
+            torch.empty(sum(output_partition_sizes), input_size_per_partition, dtype=params_dtype),
             requires_grad=False,
         )
         set_weight_attrs(weight, {"input_dim": 1, "output_dim": 0})
@@ -149,11 +184,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        output = (
-            F.linear(x, layer.weight, bias) if torch.cuda.is_available() or bias is None else F.linear(
-                x, layer.weight, bias.to(x.dtype))
-        )  # NOTE: this line assumes that we are using amp when using cuda and is needed to account for the fact that amp isn't supported in mps
-        return output
+        # NOTE: this assumes that we are using amp when using cuda; amp isn't supported in mps, so cast the bias there
+        if bias is not None and not torch.cuda.is_available():
+            bias = bias.to(x.dtype)
+        return F.linear(x, layer.weight, bias)
 
 
 class LinearBase(torch.nn.Module):
@@ -163,9 +197,11 @@ class LinearBase(torch.nn.Module):
         input_size: input dimension of the linear layer.
         output_size: output dimension of the linear layer.
         bias: If true, add bias.
-        skip_bias_add: If true, skip adding bias but instead return it.
+        skip_bias_add: This was added to enable performance optimizations where bias can be fused with other
+                       element-wise operations. If true, skip adding bias but instead return it.
         params_dtype: Data type for the parameters.
         quant_config: Quantization configure.
+        prefix: The name of the layer in the state dict, including all parents (e.g. model.layers.0.qkv_proj)
     """
 
     def __init__(
@@ -178,53 +214,47 @@ class LinearBase(torch.nn.Module):
         prefix: str = "",
     ):
         super().__init__()
-
-        # Keep input parameters
         self.input_size = input_size
         self.output_size = output_size
         self.skip_bias_add = skip_bias_add
-        if params_dtype is None:
-            params_dtype = torch.get_default_dtype()
-        self.params_dtype = params_dtype
+        self.params_dtype = torch.get_default_dtype() if params_dtype is None else params_dtype
         self.quant_config = quant_config
         self.prefix = prefix
-        if quant_config is None:
-            self.quant_method: QuantizeMethodBase | None = (UnquantizedLinearMethod())
+        quant_method = None if quant_config is None else quant_config.get_quant_method(self, prefix=prefix)
+        # ``get_quant_method`` returns ``None`` for layers the config has decided not to quantize (e.g. ``NVFP4Config``
+        # only tags a curated subset of LTX-2 attention/FFN layers). These behave like a plain ``nn.Linear``.
+        self.quant_method: QuantizeMethodBase | None = (UnquantizedLinearMethod()
+                                                        if quant_method is None else quant_method)
+
+    def _create_partition_weights(self) -> None:
+        assert self.quant_method is not None
+        self.quant_method.create_weights(
+            layer=self,
+            input_size_per_partition=self.input_size_per_partition,
+            output_partition_sizes=self.output_partition_sizes,
+            input_size=self.input_size,
+            output_size=self.output_size,
+            params_dtype=self.params_dtype,
+            weight_loader=(self.weight_loader_v2 if self.quant_method.__class__.__name__ in WEIGHT_LOADER_V2_SUPPORTED
+                           else self.weight_loader),
+        )
+
+    def _create_bias(self, bias: bool, size: int, dtype: torch.dtype | None) -> None:
+        if bias:
+            self.bias = Parameter(torch.empty(size, dtype=dtype))
+            set_weight_attrs(self.bias, {"output_dim": 0, "weight_loader": self.weight_loader})
         else:
-            # ``get_quant_method`` returns ``None`` for layers the config
-            # has decided not to quantize (e.g. ``NVFP4Config`` only tags
-            # a curated subset of LTX-2 attention/FFN layers). Fall back
-            # to ``UnquantizedLinearMethod`` so untagged layers behave
-            # like a plain ``nn.Linear`` instead of breaking subclass
-            # asserts.
-            self.quant_method = quant_config.get_quant_method(self, prefix=prefix)
-            if self.quant_method is None:
-                self.quant_method = UnquantizedLinearMethod()
+            self.register_parameter("bias", None)
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, Parameter | None]:
         raise NotImplementedError
 
 
 class ReplicatedLinear(LinearBase):
-    """Replicated linear layer.
+    """Replicated linear layer. See ``LinearBase`` for the arguments."""
 
-    Args:
-        input_size: input dimension of the linear layer.
-        output_size: output dimension of the linear layer.
-        bias: If true, add bias.
-        skip_bias_add: If true, skip adding bias but instead return it.
-        params_dtype: Data type for the parameters.
-        quant_config: Quantization configure.
-        prefix: The name of the layer in the state dict, including all parents
-                        (e.g. model.layers.0.qkv_proj)
-    """
-
-    # Opt-in instrumentation: when ``enable_shape_tracking`` is set to True,
-    # ``forward`` records every unique ``(input_shape, output_shape)`` pair
-    # observed across all ``ReplicatedLinear`` instances, along with the
-    # subclass name that produced it. Used by upcoming QAT-aware backends
-    # to discover which GEMM shapes need quantized kernels. Defaults to
-    # False; default forward path is bit-identical to pre-slice behavior.
+    # Opt-in instrumentation: when True, ``forward`` records every unique ``(input_shape, output_shape)`` pair
+    # across all instances with the subclass that produced it, to show which GEMM shapes need quantized kernels.
     enable_shape_tracking = False
     _shape_to_layer_types: dict[tuple[torch.Size, torch.Size], set[str]] = {}
 
@@ -238,23 +268,8 @@ class ReplicatedLinear(LinearBase):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ):
-        super().__init__(
-            input_size,
-            output_size,
-            skip_bias_add,
-            params_dtype,
-            quant_config,
-            prefix=prefix,
-        )
-
-        # ``QuantizationConfig.get_quant_method`` may return ``None`` for
-        # layers it doesn't intend to quantize (e.g. ``NVFP4Config`` only
-        # tags a specific subset of LTX-2 attention/FFN layers). Fall
-        # back to ``UnquantizedLinearMethod`` so non-matched layers
-        # behave like a plain ``nn.Linear``.
-        if self.quant_method is None:
-            self.quant_method = UnquantizedLinearMethod()
-
+        super().__init__(input_size, output_size, skip_bias_add, params_dtype, quant_config, prefix=prefix)
+        assert self.quant_method is not None
         self.quant_method.create_weights(
             self,
             self.input_size,
@@ -264,46 +279,23 @@ class ReplicatedLinear(LinearBase):
             self.params_dtype,
             weight_loader=self.weight_loader,
         )
-
-        if bias:
-            self.bias = Parameter(torch.empty(
-                self.output_size,
-                dtype=self.params_dtype,
-            ))
-            set_weight_attrs(
-                self.bias,
-                {
-                    "output_dim": 0,
-                    "weight_loader": self.weight_loader,
-                },
-            )
-        else:
-            self.register_parameter("bias", None)
+        self._create_bias(bias, self.output_size, self.params_dtype)
 
     def weight_loader(self, param: Parameter, loaded_weight: torch.Tensor) -> None:
-        # If the weight on disk does not have a shape, give it one
-        # (such scales for AutoFp8).
-        if len(loaded_weight.shape) == 0:
-            loaded_weight = loaded_weight.reshape(1)
-
+        loaded_weight = _with_shape(loaded_weight)
         assert param.size() == loaded_weight.size(), (f"Tried to load weights of size {loaded_weight.size()}"
                                                       f"to a parameter of size {param.size()}")
         param.data.copy_(loaded_weight)
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, Parameter | None]:
-        bias = self.bias if not self.skip_bias_add else None
         assert self.quant_method is not None
-        output = self.quant_method.apply(self, x, bias)
+        output = self.quant_method.apply(self, x, None if self.skip_bias_add else self.bias)
         if self.enable_shape_tracking:
             self._track_shape(x.shape, output.shape)
-        output_bias = self.bias if self.skip_bias_add else None
-        return output, output_bias
+        return output, (self.bias if self.skip_bias_add else None)
 
     def extra_repr(self) -> str:
-        s = f"in_features={self.input_size}"
-        s += f", output_features={self.output_size}"
-        s += f", bias={self.bias is not None}"
-        return s
+        return f"in_features={self.input_size}, output_features={self.output_size}, bias={self.bias is not None}"
 
     @classmethod
     def get_shape_mapping(cls) -> dict:
@@ -334,8 +326,7 @@ class ReplicatedLinear(LinearBase):
             "=== Matrix Multiplication Shape Summary ===",
             f"Total unique shapes: {len(cls._shape_to_layer_types)}",
         ]
-        for i, (shape_key, layer_types) in enumerate(cls._shape_to_layer_types.items(), 1):
-            input_shape, output_shape = shape_key
+        for i, ((input_shape, output_shape), layer_types) in enumerate(cls._shape_to_layer_types.items(), 1):
             lines.append(f"{i}. Input: {input_shape} → Output: {output_shape}")
             lines.append(f"   Layer types: {', '.join(sorted(layer_types))}")
         logger.info("\n".join(lines))
@@ -347,22 +338,12 @@ class ColumnParallelLinear(LinearBase):
     The linear layer is defined as Y = XA + b. A is parallelized along
     its second dimension as A = [A_1, ..., A_p].
 
-    Args:
-        input_size: first dimension of matrix A.
-        output_size: second dimension of matrix A.
-        bias: If true, add bias.
+    Args (see ``LinearBase`` for the others):
         gather_output: If true, call all-gather on output and make Y available
                        to all GPUs, otherwise, every GPU will have its output
                        which is Y_i = XA_i
-        skip_bias_add: This was added to enable performance optimizations where
-                       bias can be fused with other element-wise operations. we
-                       skip adding bias but instead return it.
-        params_dtype: Data type for the parameters.
-        quant_config: Quantization configure.
         output_sizes: list of output sizes packed into one output, like for QKV
                        the list would be size 3.
-        prefix: The name of the layer in the state dict, including all parents
-                        (e.g. model.layers.0.qkv_proj)
     """
 
     def __init__(
@@ -381,98 +362,31 @@ class ColumnParallelLinear(LinearBase):
         self.tp_size = get_tp_world_size()
         self.input_size_per_partition = input_size
         self.output_size_per_partition = divide(output_size, self.tp_size)
-        self.output_partition_sizes = [self.output_size_per_partition]
         # If QKV or MergedColumn, use output size of each partition.
-        if hasattr(self, "output_sizes"):
-            self.output_partition_sizes = [divide(output_size, self.tp_size) for output_size in self.output_sizes]
+        partition_sizes = self.output_sizes if hasattr(self, "output_sizes") else [output_size]
+        self.output_partition_sizes = [divide(size, self.tp_size) for size in partition_sizes]
 
-        super().__init__(
-            input_size,
-            output_size,
-            skip_bias_add,
-            params_dtype,
-            quant_config,
-            prefix,
-        )
-
+        super().__init__(input_size, output_size, skip_bias_add, params_dtype, quant_config, prefix)
         self.gather_output = gather_output
-
-        if output_sizes is None:
-            output_sizes = [output_size]
-
-        assert self.quant_method is not None
-        self.quant_method.create_weights(
-            layer=self,
-            input_size_per_partition=self.input_size_per_partition,
-            output_partition_sizes=self.output_partition_sizes,
-            input_size=self.input_size,
-            output_size=self.output_size,
-            params_dtype=self.params_dtype,
-            weight_loader=(self.weight_loader_v2 if self.quant_method.__class__.__name__ in WEIGHT_LOADER_V2_SUPPORTED
-                           else self.weight_loader),
-        )
-        if bias:
-            self.bias = Parameter(torch.empty(
-                self.output_size_per_partition,
-                dtype=params_dtype,
-            ))
-            set_weight_attrs(
-                self.bias,
-                {
-                    "output_dim": 0,
-                    "weight_loader": self.weight_loader,
-                },
-            )
-        else:
-            self.register_parameter("bias", None)
+        self._create_partition_weights()
+        self._create_bias(bias, self.output_size_per_partition, params_dtype)
 
     def weight_loader(self, param: Parameter, loaded_weight: torch.Tensor) -> None:
-        tp_rank = get_tp_rank()
-        output_dim = getattr(param, "output_dim", None)
-
-        is_sharded_weight = getattr(param, "is_sharded_weight", False)
-        is_sharded_weight = is_sharded_weight
-
-        param_data = param.data
-        if output_dim is not None and not is_sharded_weight:
-            shard_size = param_data.shape[output_dim]
-            start_idx = tp_rank * shard_size
-            loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
-
-        # Special case for loading scales off disk, which often do not
-        # have a shape (such as in the case of AutoFP8).
-        if len(loaded_weight.shape) == 0:
-            loaded_weight = loaded_weight.reshape(1)
-
-        assert param_data.shape == loaded_weight.shape
-        param_data.copy_(loaded_weight)
+        _load_tp_shard(param, loaded_weight, getattr(param, "output_dim", None))
 
     def weight_loader_v2(self, param: Parameter, loaded_weight: torch.Tensor) -> None:
-        # Special case for loading scales off disk, which often do not
-        # have a shape (such as in the case of AutoFP8).
-        if len(loaded_weight.shape) == 0:
-            assert loaded_weight.numel() == 1
-            loaded_weight = loaded_weight.reshape(1)
-        param.load_column_parallel_weight(loaded_weight=loaded_weight)
+        param.load_column_parallel_weight(loaded_weight=_with_shape(loaded_weight))
 
     def forward(self, input_: torch.Tensor) -> tuple[torch.Tensor, Parameter | None]:
-        bias = self.bias if not self.skip_bias_add else None
-
-        # Matrix multiply.
         assert self.quant_method is not None
-        output_parallel = self.quant_method.apply(self, input_, bias)
-        # All-gather across the partitions if needed.
-        output = tensor_model_parallel_all_gather(output_parallel) if self.gather_output else output_parallel
-        output_bias = self.bias if self.skip_bias_add else None
-        return output, output_bias
+        output = self.quant_method.apply(self, input_, None if self.skip_bias_add else self.bias)
+        if self.gather_output:
+            output = tensor_model_parallel_all_gather(output)
+        return output, (self.bias if self.skip_bias_add else None)
 
     def extra_repr(self) -> str:
-        s = f"in_features={self.input_size}"
-        s += f", output_features={self.output_size_per_partition}"
-        s += f", bias={self.bias is not None}"
-        s += f", tp_size={get_tp_world_size()}"
-        s += f", gather_output={self.gather_output}"
-        return s
+        return (f"in_features={self.input_size}, output_features={self.output_size_per_partition}, "
+                f"bias={self.bias is not None}, tp_size={get_tp_world_size()}, gather_output={self.gather_output}")
 
 
 class MergedColumnParallelLinear(ColumnParallelLinear):
@@ -482,20 +396,8 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
     along the output dimension. When the weight matrix is loaded, the
     different partitions are sharded separately.
 
-    Args:
-        input_size: input dimension of the linear layer.
+    Args (see ``ColumnParallelLinear`` for the others):
         output_sizes: list of output dimensions of the linear layer.
-        bias: If true, add bias.
-        gather_output: If true, call all-gather on output and make the output
-                       available to all GPUs, otherwise, every GPU will have
-                       its own output.
-        skip_bias_add: This was added to enable performance optimizations where
-                       bias can be fused with other element-wise operations. we
-                       skip adding bias but instead return it.
-        params_dtype: Data type for the parameters.
-        quant_config: Quantization configure.
-        prefix: The name of the layer in the state dict, including all parents
-                        (e.g. model.layers.0.qkv_proj)
     """
 
     def __init__(
@@ -523,104 +425,46 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
             prefix=prefix,
         )
 
+    def _fused_shards(self) -> list[tuple[int, int, int]]:
+        """(shard_id, shard_offset, shard_size) of each output in a fused weight."""
+        return [(i, sum(self.output_sizes[:i]), size) for i, size in enumerate(self.output_sizes)]
+
     def weight_loader(
         self,
         param: Parameter,
         loaded_weight: torch.Tensor,
         loaded_shard_id: int | None = None,
     ) -> None:
-        param_data = param.data
-        output_dim = getattr(param, "output_dim", None)
-        # Special case for AQLM codebooks.
-        is_metadata = getattr(param, "is_metadata", False)
-        # Special case for per-tensor scale to load scalar into fused array.
-        needs_scalar_to_array = getattr(param, "needs_scalar_to_array", False)
-
         if loaded_shard_id is None:
-            # Loaded weight is already fused on disk (mlp).
-            # (e.g., Phi-3's gate_up_proj).
-            if output_dim is None:
-                if needs_scalar_to_array:
-                    param_data, loaded_weight = adjust_scalar_to_fused_array(param_data, loaded_weight, 0)
-
-                assert param_data.shape == loaded_weight.shape
-                param_data.copy_(loaded_weight)
-                return
-            current_shard_offset = 0
-            shard_offsets: list[tuple[int, int, int]] = []
-            for i, output_size in enumerate(self.output_sizes):
-                shard_offsets.append((i, current_shard_offset, output_size))
-                current_shard_offset += output_size
-            for shard_id, shard_offset, shard_size in shard_offsets:
-                loaded_weight_shard = loaded_weight.narrow(output_dim, shard_offset, shard_size)
-                self.weight_loader(param, loaded_weight_shard, shard_id)
+            _load_fused_weight(self, param, loaded_weight, self._fused_shards())
             return
 
         assert loaded_shard_id < len(self.output_sizes)
-        tp_rank = get_tp_rank()
-        tp_size = get_tp_world_size()
+        tp_rank, tp_size = get_tp_rank(), get_tp_world_size()
+        param_data = param.data
+        output_dim = getattr(param, "output_dim", None)
         if output_dim is not None:
             shard_offset = sum(self.output_sizes[:loaded_shard_id]) // tp_size
             shard_size = self.output_sizes[loaded_shard_id] // tp_size
-
-            is_sharded_weight = getattr(param, "is_sharded_weight", False)
-            # bitsandbytes loads the weights of the specific portion
-            # no need to narrow
-            is_sharded_weight = is_sharded_weight
-
             param_data = param_data.narrow(output_dim, shard_offset, shard_size)
-            start_idx = tp_rank * shard_size
-            if not is_sharded_weight:
-                loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
-        # Special case for AQLM codebooks.
-        elif is_metadata:
-            # metadata indicates fixed size concatenated along dim 0
+            # bitsandbytes loads the weights of the specific portion, no need to narrow
+            if not getattr(param, "is_sharded_weight", False):
+                loaded_weight = loaded_weight.narrow(output_dim, tp_rank * shard_size, shard_size)
+        elif getattr(param, "is_metadata", False):
+            # Special case for AQLM codebooks: metadata indicates fixed size concatenated along dim 0
             shard_size = loaded_weight.shape[0]
-            shard_offset = loaded_shard_id * shard_size
-            param_data = param_data.narrow(0, shard_offset, shard_size)
-
-        # Special case for per-tensor scales in fused case.
-        elif needs_scalar_to_array:
+            param_data = param_data.narrow(0, loaded_shard_id * shard_size, shard_size)
+        elif getattr(param, "needs_scalar_to_array", False):
+            # Special case for per-tensor scales in fused case.
             param_data, loaded_weight = adjust_scalar_to_fused_array(param_data, loaded_weight, loaded_shard_id)
-
-        else:
-            ignore_warning = getattr(param, "ignore_warning", False)
-            if not ignore_warning:
-                logger.warning("Loading a weight without `output_dim` attribute in "
-                               "MergedColumnParallelLinear, assume the weight is "
-                               "the same for all partitions.")
-
-        assert param_data.shape == loaded_weight.shape
-        param_data.copy_(loaded_weight)
+        elif not getattr(param, "ignore_warning", False):
+            logger.warning("Loading a weight without `output_dim` attribute in "
+                           "MergedColumnParallelLinear, assume the weight is "
+                           "the same for all partitions.")
+        _copy_weight(param_data, loaded_weight)
 
     def _load_fused_module_from_checkpoint(self, param: BasevLLMParameter, loaded_weight: torch.Tensor) -> None:
-        """
-        Handle special case for models where MLP layers are already
-        fused on disk. In this case, we have no shard id. This function
-        determmines the shard id by splitting these layers and then calls
-        the weight loader using the shard id.
-
-        An example of a model with these fused layers:
-        https://huggingface.co/microsoft/Phi-3-mini-4k-instruct
-        """
-
-        current_shard_offset = 0
-        shard_offsets: list[tuple[int, int, int]] = []
-        for i, output_size in enumerate(self.output_sizes):
-            shard_offsets.append((i, current_shard_offset, output_size))
-            current_shard_offset += output_size
-
-        for shard_id, shard_offset, shard_size in shard_offsets:
-            # Special case for Quantization.
-            # If quantized, we need to adjust the offset and size to account
-            # for the packing.
-            if (isinstance(param, PackedColumnParameter | PackedvLLMParameter)
-                    and param.packed_dim == param.output_dim):
-                shard_size, shard_offset = (param.adjust_shard_indexes_for_packing(shard_size=shard_size,
-                                                                                   shard_offset=shard_offset))
-
-            loaded_weight_shard = loaded_weight.narrow(param.output_dim, shard_offset, shard_size)
-            self.weight_loader_v2(param, loaded_weight_shard, shard_id)
+        _load_fused_weight_v2(self, param, loaded_weight, self._fused_shards())
 
     def weight_loader_v2(
         self,
@@ -631,43 +475,24 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         if loaded_shard_id is None:
             if isinstance(param, PerTensorScaleParameter):
                 param.load_merged_column_weight(loaded_weight=loaded_weight, shard_id=0)
-                return
             elif type(param) in (RowvLLMParameter, BasevLLMParameter):
                 param.load_merged_column_weight(loaded_weight=loaded_weight)
-                return
-            # TODO: @dsikka - move to parameter.py
-            self._load_fused_module_from_checkpoint(param, loaded_weight)
+            else:
+                # TODO: @dsikka - move to parameter.py
+                self._load_fused_module_from_checkpoint(param, loaded_weight)
             return
 
         assert loaded_shard_id < len(self.output_sizes)
-
         tp_size = get_tp_world_size()
-
         if isinstance(param, BlockQuantScaleParameter):
+            # FIXME(will): add fp8 support (offsets and sizes in units of the quant_config's weight_block_size)
             raise NotImplementedError("FP8 is not implemented yet")
-            # FIXME(will): add fp8 support
-            # from vllm.model_executor.layers.quantization.fp8 import (
-            #     Fp8LinearMethod, Fp8MoEMethod)
-            # assert self.quant_method is not None
-            # assert isinstance(self.quant_method,
-            #                   (Fp8LinearMethod, Fp8MoEMethod))
-            # weight_block_size = self.quant_method.quant_config.weight_block_size
-            # assert weight_block_size is not None
-            # block_n, _ = weight_block_size[0], weight_block_size[1]
-            # shard_offset = (
-            #     (sum(self.output_sizes[:loaded_shard_id]) + block_n - 1) //
-            #     block_n) // tp_size
-            # shard_size = ((self.output_sizes[loaded_shard_id] + block_n - 1) //
-            #               block_n // tp_size)
-        else:
-            shard_offset = sum(self.output_sizes[:loaded_shard_id]) // tp_size
-            shard_size = self.output_sizes[loaded_shard_id] // tp_size
 
         param.load_merged_column_weight(
             loaded_weight=loaded_weight,
             shard_id=loaded_shard_id,
-            shard_offset=shard_offset,
-            shard_size=shard_size,
+            shard_offset=sum(self.output_sizes[:loaded_shard_id]) // tp_size,
+            shard_size=self.output_sizes[loaded_shard_id] // tp_size,
         )
 
 
@@ -681,20 +506,12 @@ class QKVParallelLinear(ColumnParallelLinear):
     heads (e.g., multi-query/grouped-query attention), the key/value head may
     be replicated while the query heads are partitioned.
 
-    Args:
+    Args (see ``LinearBase`` for the others):
         hidden_size: input hidden state size of the transformer.
         head_size: size of each attention head.
         total_num_heads: total number of attention query heads.
         total_num_kv_heads: total number of attention key/value heads. If
                             None, assume total_num_kv_heads = total_num_heads.
-        bias: If true, add bias.
-        skip_bias_add: This was added to enable performance optimizations where
-                       bias can be fused with other element-wise operations. we
-                       skip adding bias but instead return it.
-        params_dtype: Data type for the parameters.
-        quant_config: Quantization configure.
-        prefix: The name of the layer in the state dict, including all parents
-                        (e.g. model.layers.0.qkv_proj)
     """
 
     def __init__(
@@ -712,9 +529,7 @@ class QKVParallelLinear(ColumnParallelLinear):
         self.hidden_size = hidden_size
         self.head_size = head_size
         self.total_num_heads = total_num_heads
-        if total_num_kv_heads is None:
-            total_num_kv_heads = total_num_heads
-        self.total_num_kv_heads = total_num_kv_heads
+        self.total_num_kv_heads = total_num_heads if total_num_kv_heads is None else total_num_kv_heads
         # Divide the weight matrix along the last dimension.
         tp_size = get_tp_world_size()
         self.num_heads = divide(self.total_num_heads, tp_size)
@@ -724,17 +539,13 @@ class QKVParallelLinear(ColumnParallelLinear):
         else:
             self.num_kv_heads = divide(self.total_num_kv_heads, tp_size)
             self.num_kv_head_replicas = 1
-        input_size = self.hidden_size
-        output_size = ((self.num_heads + 2 * self.num_kv_heads) * tp_size * self.head_size)
-        self.output_sizes = [
-            self.num_heads * self.head_size * tp_size,  # q_proj
-            self.num_kv_heads * self.head_size * tp_size,  # k_proj
-            self.num_kv_heads * self.head_size * tp_size,  # v_proj
-        ]
+        q_size = self.num_heads * self.head_size * tp_size
+        kv_size = self.num_kv_heads * self.head_size * tp_size
+        self.output_sizes = [q_size, kv_size, kv_size]
 
         super().__init__(
-            input_size=input_size,
-            output_size=output_size,
+            input_size=self.hidden_size,
+            output_size=q_size + 2 * kv_size,
             bias=bias,
             gather_output=False,
             skip_bias_add=skip_bias_add,
@@ -744,58 +555,28 @@ class QKVParallelLinear(ColumnParallelLinear):
         )
 
     def _get_shard_offset_mapping(self, loaded_shard_id: str) -> int | None:
-        shard_offset_mapping = {
+        return {
             "q": 0,
             "k": self.num_heads * self.head_size,
             "v": (self.num_heads + self.num_kv_heads) * self.head_size,
             "total": (self.num_heads + 2 * self.num_kv_heads) * self.head_size,
-        }
-        return shard_offset_mapping.get(loaded_shard_id)
+        }.get(loaded_shard_id)
 
     def _get_shard_size_mapping(self, loaded_shard_id: str) -> int | None:
-        shard_size_mapping = {
+        return {
             "q": self.num_heads * self.head_size,
             "k": self.num_kv_heads * self.head_size,
             "v": self.num_kv_heads * self.head_size,
-        }
-        return shard_size_mapping.get(loaded_shard_id)
+        }.get(loaded_shard_id)
+
+    def _fused_shards(self) -> list[tuple[str, int, int]]:
+        """(shard_id, shard_offset, shard_size) of Q, K and V in a fused weight."""
+        q_size = self.total_num_heads * self.head_size
+        kv_size = self.total_num_kv_heads * self.head_size
+        return [("q", 0, q_size), ("k", q_size, kv_size), ("v", q_size + kv_size, kv_size)]
 
     def _load_fused_module_from_checkpoint(self, param: BasevLLMParameter, loaded_weight: torch.Tensor):
-        """
-        Handle special case for models where QKV layers are already
-        fused on disk. In this case, we have no shard id. This function
-        determmines the shard id by splitting these layers and then calls
-        the weight loader using the shard id.
-
-        An example of a model with these fused layers:
-        https://huggingface.co/microsoft/Phi-3-mini-4k-instruct
-        """
-        shard_offsets = [
-            # (shard_id, shard_offset, shard_size)
-            ("q", 0, self.total_num_heads * self.head_size),
-            (
-                "k",
-                self.total_num_heads * self.head_size,
-                self.total_num_kv_heads * self.head_size,
-            ),
-            (
-                "v",
-                (self.total_num_heads + self.total_num_kv_heads) * self.head_size,
-                self.total_num_kv_heads * self.head_size,
-            ),
-        ]
-
-        for shard_id, shard_offset, shard_size in shard_offsets:
-            # Special case for Quantization.
-            # If quantized, we need to adjust the offset and size to account
-            # for the packing.
-            if (isinstance(param, PackedColumnParameter | PackedvLLMParameter)
-                    and param.packed_dim == param.output_dim):
-                shard_size, shard_offset = (param.adjust_shard_indexes_for_packing(shard_size=shard_size,
-                                                                                   shard_offset=shard_offset))
-
-            loaded_weight_shard = loaded_weight.narrow(param.output_dim, shard_offset, shard_size)
-            self.weight_loader_v2(param, loaded_weight_shard, shard_id)
+        _load_fused_weight_v2(self, param, loaded_weight, self._fused_shards())
 
     def weight_loader_v2(
         self,
@@ -806,25 +587,20 @@ class QKVParallelLinear(ColumnParallelLinear):
         if loaded_shard_id is None:  # special case for certain models
             if isinstance(param, PerTensorScaleParameter):
                 param.load_qkv_weight(loaded_weight=loaded_weight, shard_id=0)
-                return
             elif type(param) in (RowvLLMParameter, BasevLLMParameter):
                 param.load_qkv_weight(loaded_weight=loaded_weight)
-                return
-            # TODO: @dsikka - move to parameter.py
-            self._load_fused_module_from_checkpoint(param, loaded_weight)
+            else:
+                # TODO: @dsikka - move to parameter.py
+                self._load_fused_module_from_checkpoint(param, loaded_weight)
             return
 
         assert loaded_shard_id in ["q", "k", "v"]
-
-        shard_offset = self._get_shard_offset_mapping(loaded_shard_id)
-        shard_size = self._get_shard_size_mapping(loaded_shard_id)
-
         param.load_qkv_weight(
             loaded_weight=loaded_weight,
             num_heads=self.num_kv_head_replicas,
             shard_id=loaded_shard_id,
-            shard_offset=shard_offset,
-            shard_size=shard_size,
+            shard_offset=self._get_shard_offset_mapping(loaded_shard_id),
+            shard_size=self._get_shard_size_mapping(loaded_shard_id),
         )
 
     def weight_loader(
@@ -833,116 +609,48 @@ class QKVParallelLinear(ColumnParallelLinear):
         loaded_weight: torch.Tensor,
         loaded_shard_id: str | None = None,
     ):
-        param_data = param.data
-        output_dim = getattr(param, "output_dim", None)
-        # Special case for AQLM codebooks.
-        is_metadata = getattr(param, "is_metadata", False)
-
-        # Special case for per-tensor scales in fused case.
-        needs_scalar_to_array = getattr(param, "needs_scalar_to_array", False)
-
         if loaded_shard_id is None:
-            # Loaded weight is already fused on disk (qkv).
-            # (e.g., Phi-3's qkv_proj).
-            if output_dim is None:
-                if needs_scalar_to_array:
-                    param_data, loaded_weight = adjust_scalar_to_fused_array(param_data, loaded_weight, 0)
-
-                assert param_data.shape == loaded_weight.shape
-                param_data.copy_(loaded_weight)
-                return
-            shard_offsets = [
-                # (shard_id, shard_offset, shard_size)
-                ("q", 0, self.total_num_heads * self.head_size),
-                (
-                    "k",
-                    self.total_num_heads * self.head_size,
-                    self.total_num_kv_heads * self.head_size,
-                ),
-                (
-                    "v",
-                    (self.total_num_heads + self.total_num_kv_heads) * self.head_size,
-                    self.total_num_kv_heads * self.head_size,
-                ),
-            ]
-
-            for shard_id, shard_offset, shard_size in shard_offsets:
-                loaded_weight_shard = loaded_weight.narrow(output_dim, shard_offset, shard_size)
-                self.weight_loader(param, loaded_weight_shard, shard_id)
+            _load_fused_weight(self, param, loaded_weight, self._fused_shards())
             return
 
         tp_rank = get_tp_rank()
         assert loaded_shard_id in ["q", "k", "v"]
-
-        # If output dim is defined, use the default loading process.
+        param_data = param.data
+        output_dim = getattr(param, "output_dim", None)
         if output_dim is not None:
-            if loaded_shard_id == "q":
-                shard_offset = 0
-                shard_size = self.num_heads * self.head_size
-            elif loaded_shard_id == "k":
-                shard_offset = self.num_heads * self.head_size
-                shard_size = self.num_kv_heads * self.head_size
-            elif loaded_shard_id == "v":
-                shard_offset = (self.num_heads + self.num_kv_heads) * self.head_size
-                shard_size = self.num_kv_heads * self.head_size
-
-            is_sharded_weight = getattr(param, "is_sharded_weight", False)
-            # bitsandbytes loads the weights of the specific portion
-            # no need to narrow
-            is_sharded_weight = is_sharded_weight
-
-            shard_idx = 0
+            shard_offset = self._get_shard_offset_mapping(loaded_shard_id)
+            shard_size = self._get_shard_size_mapping(loaded_shard_id)
+            assert shard_offset is not None and shard_size is not None
             param_data = param_data.narrow(output_dim, shard_offset, shard_size)
-            shard_idx = tp_rank if loaded_shard_id == "q" else tp_rank // self.num_kv_head_replicas
-            start_idx = shard_idx * shard_size
-
-            if not is_sharded_weight:
-                loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
-
-        # Special case for for AQLM codebooks.
-        elif is_metadata:
-            # metadata indicates fixed size concatenated along dim 0
-            shard_size = loaded_weight.shape[0]
-            shard_index = ["q", "k", "v"].index(loaded_shard_id)
-            param_data = param_data.narrow(0, shard_index * shard_size, shard_size)
-        # Special case for per-tensor scales in fused case.
-        elif needs_scalar_to_array:
+            # bitsandbytes loads the weights of the specific portion, no need to narrow
+            if not getattr(param, "is_sharded_weight", False):
+                shard_idx = tp_rank if loaded_shard_id == "q" else tp_rank // self.num_kv_head_replicas
+                loaded_weight = loaded_weight.narrow(output_dim, shard_idx * shard_size, shard_size)
+        elif getattr(param, "is_metadata", False):
+            # Special case for AQLM codebooks: metadata indicates fixed size concatenated along dim 0
+            size = loaded_weight.shape[0]
+            param_data = param_data.narrow(0, _QKV_SHARD_INDEX[loaded_shard_id] * size, size)
+        elif getattr(param, "needs_scalar_to_array", False):
+            # Special case for per-tensor scales in fused case.
             param_data, loaded_weight = adjust_scalar_to_fused_array(param_data, loaded_weight, loaded_shard_id)
-        else:
-            ignore_warning = getattr(param, "ignore_warning", False)
-            if not ignore_warning:
-                logger.warning("Loading a weight without `output_dim` attribute in "
-                               "QKVParallelLinear, assume the weight is the same "
-                               "for all partitions.")
-
-        assert param_data.shape == loaded_weight.shape
-        param_data.copy_(loaded_weight)
+        elif not getattr(param, "ignore_warning", False):
+            logger.warning("Loading a weight without `output_dim` attribute in "
+                           "QKVParallelLinear, assume the weight is the same "
+                           "for all partitions.")
+        _copy_weight(param_data, loaded_weight)
 
 
 class RowParallelLinear(LinearBase):
     """Linear layer with row parallelism.
 
     The linear layer is defined as Y = XA + b. A is parallelized along
-    its first dimension and X along its second dimension as:
-               -   -
-              | A_1 |
-              | .   |
-          A = | .   |        X = [X_1, ..., X_p]
-              | .   |
-              | A_p |
-               -   -
-    Arguments:
-        input_size: first dimension of matrix A.
-        output_size: second dimension of matrix A.
-        bias: If true, add bias. Note that bias is not parallelized.
+    its first dimension as A = [A_1; ...; A_p] and X along its second
+    dimension as X = [X_1, ..., X_p]. Note that bias is not parallelized.
+
+    Args (see ``LinearBase`` for the others):
         input_is_parallel: If true, we assume that the input is already
                            split across the GPUs and we do not split
                            again.
-        skip_bias_add: This was added to enable performance optimization where
-                       bias can be fused with other element-wise operations.
-                       We skip adding bias but instead return it.
-        params_dtype: Data type for the parameters.
-        quant_config: Quantization configure.
     """
 
     def __init__(
@@ -964,103 +672,38 @@ class RowParallelLinear(LinearBase):
         self.output_size_per_partition = output_size
         self.output_partition_sizes = [output_size]
 
-        super().__init__(
-            input_size,
-            output_size,
-            skip_bias_add,
-            params_dtype,
-            quant_config,
-            prefix,
-        )
-
+        super().__init__(input_size, output_size, skip_bias_add, params_dtype, quant_config, prefix)
         self.input_is_parallel = input_is_parallel
         self.reduce_results = reduce_results
 
-        assert self.quant_method is not None
-        self.quant_method.create_weights(
-            layer=self,
-            input_size_per_partition=self.input_size_per_partition,
-            output_partition_sizes=self.output_partition_sizes,
-            input_size=self.input_size,
-            output_size=self.output_size,
-            params_dtype=self.params_dtype,
-            weight_loader=(self.weight_loader_v2 if self.quant_method.__class__.__name__ in WEIGHT_LOADER_V2_SUPPORTED
-                           else self.weight_loader),
-        )
+        self._create_partition_weights()
         if not reduce_results and (bias and not skip_bias_add):
             raise ValueError("When not reduce the results, adding bias to the "
                              "results can lead to incorrect results")
-
-        if bias:
-            self.bias = Parameter(torch.empty(self.output_size, dtype=params_dtype))
-            set_weight_attrs(
-                self.bias,
-                {
-                    "output_dim": 0,
-                    "weight_loader": self.weight_loader,
-                },
-            )
-        else:
-            self.register_parameter("bias", None)
+        self._create_bias(bias, self.output_size, params_dtype)
 
     def weight_loader(self, param: Parameter, loaded_weight: torch.Tensor):
-        tp_rank = get_tp_rank()
-        input_dim = getattr(param, "input_dim", None)
-        is_sharded_weight = getattr(param, "is_sharded_weight", False)
-        # bitsandbytes loads the weights of the specific portion
-        # no need to narrow
-        is_sharded_weight = is_sharded_weight
-
-        param_data = param.data
-        if input_dim is not None and not is_sharded_weight:
-            shard_size = param_data.shape[input_dim]
-            start_idx = tp_rank * shard_size
-            loaded_weight = loaded_weight.narrow(input_dim, start_idx, shard_size)
-
-        # Special case for loading scales off disk, which often do not
-        # have a shape (such as in the case of AutoFP8).
-        if len(loaded_weight.shape) == 0:
-            loaded_weight = loaded_weight.reshape(1)
-
-        assert param_data.shape == loaded_weight.shape
-        param_data.copy_(loaded_weight)
+        _load_tp_shard(param, loaded_weight, getattr(param, "input_dim", None))
 
     def weight_loader_v2(self, param: BasevLLMParameter, loaded_weight: torch.Tensor):
-        # Special case for loading scales off disk, which often do not
-        # have a shape (such as in the case of AutoFP8).
-        if len(loaded_weight.shape) == 0:
-            assert loaded_weight.numel() == 1
-            loaded_weight = loaded_weight.reshape(1)
-
-        param.load_row_parallel_weight(loaded_weight=loaded_weight)
+        param.load_row_parallel_weight(loaded_weight=_with_shape(loaded_weight))
 
     def forward(self, input_) -> tuple[torch.Tensor, Parameter | None]:
         if self.input_is_parallel:
             input_parallel = input_
         else:
-            tp_rank = get_tp_rank()
             splitted_input = split_tensor_along_last_dim(input_, num_partitions=self.tp_size)
-            input_parallel = splitted_input[tp_rank].contiguous()
+            input_parallel = splitted_input[get_tp_rank()].contiguous()
 
-        # Matrix multiply.
         assert self.quant_method is not None
         # Only fuse bias add into GEMM for rank 0 (this ensures that
         # bias will not get added more than once in TP>1 case)
         bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
-        output_parallel = self.quant_method.apply(self, input_parallel, bias=bias_)
+        output = self.quant_method.apply(self, input_parallel, bias=bias_)
         if self.reduce_results and self.tp_size > 1:
-            output = tensor_model_parallel_all_reduce(output_parallel)
-        else:
-            output = output_parallel
-
-        output_bias = self.bias if self.skip_bias_add else None
-
-        return output, output_bias
+            output = tensor_model_parallel_all_reduce(output)
+        return output, (self.bias if self.skip_bias_add else None)
 
     def extra_repr(self) -> str:
-        s = f"input_features={self.input_size_per_partition}"
-        s += f", output_features={self.output_size}"
-        s += f", bias={self.bias is not None}"
-        s += f", tp_size={self.tp_size}"
-        s += f", reduce_results={self.reduce_results}"
-        return s
+        return (f"input_features={self.input_size_per_partition}, output_features={self.output_size}, "
+                f"bias={self.bias is not None}, tp_size={self.tp_size}, reduce_results={self.reduce_results}")

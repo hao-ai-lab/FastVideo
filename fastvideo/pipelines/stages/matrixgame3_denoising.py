@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import numpy as np
-import torch
+import torch  # type: ignore
 
 from fastvideo.fastvideo_args import FastVideoArgs
 from fastvideo.forward_context import set_forward_context
@@ -23,162 +23,309 @@ from fastvideo.pipelines.stages.validators import VerificationResult
 
 logger = init_logger(__name__)
 
-_CLIP, _FIRST, _PAST = 56, 57, 16
-
-
-def _lat_idx(f: int) -> int:
-    return (f - 1) // 4 + 1
-
 
 class MatrixGame3DenoisingStage(DenoisingStage):
+
     def _infer_num_iterations(self, batch: ForwardBatch) -> int:
         if batch.num_iterations is not None:
             return batch.num_iterations
-        if isinstance(batch.num_frames, int) and batch.num_frames > _FIRST:
-            step = _CLIP - _PAST
-            return 1 + max(0, (batch.num_frames - _FIRST + step - 1) // step)
+        if isinstance(batch.num_frames, int) and batch.num_frames > 57:
+            return 1 + max(0, (batch.num_frames - 57 + 39) // 40)
         return 1
 
     def verify_input(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> VerificationResult:
-        del fastvideo_args
-        res = VerificationResult()
-        for k, v, rule in (
-            ("latents", batch.latents, [V.is_tensor, V.with_dims(5)]),
-            ("prompt_embeds", batch.prompt_embeds, V.list_not_empty),
-            ("image_embeds", batch.image_embeds, V.is_list),
-            ("image_latent", batch.image_latent, V.none_or_tensor_with_dims(5)),
-            ("num_inference_steps", batch.num_inference_steps, V.positive_int),
-            ("guidance_scale", batch.guidance_scale, V.positive_float),
-            ("eta", batch.eta, V.non_negative_float),
-            ("generator", batch.generator, V.generator_or_list_generators),
-            ("do_classifier_free_guidance", batch.do_classifier_free_guidance, V.bool_value),
-            ("negative_prompt_embeds", batch.negative_prompt_embeds, lambda x: not batch.do_classifier_free_guidance or V.list_not_empty(x)),
-        ):
-            res.add_check(k, v, rule)
-        return res
+        result = VerificationResult()
+        result.add_check("latents", batch.latents, [V.is_tensor, V.with_dims(5)])
+        result.add_check("prompt_embeds", batch.prompt_embeds, V.list_not_empty)
+        result.add_check("image_embeds", batch.image_embeds, V.is_list)
+        result.add_check("image_latent", batch.image_latent, V.none_or_tensor_with_dims(5))
+        result.add_check("num_inference_steps", batch.num_inference_steps, V.positive_int)
+        result.add_check("guidance_scale", batch.guidance_scale, V.positive_float)
+        result.add_check("eta", batch.eta, V.non_negative_float)
+        result.add_check("generator", batch.generator, V.generator_or_list_generators)
+        result.add_check("do_classifier_free_guidance", batch.do_classifier_free_guidance, V.bool_value)
+        result.add_check("negative_prompt_embeds", batch.negative_prompt_embeds,
+                         lambda x: not batch.do_classifier_free_guidance or V.list_not_empty(x))
+        return result
 
-    def _build_memory(self, clips, ext, sf, ef, kb, ms, plucker_clip, th, tw, lh, lw, dev, dt):
-        if not clips:
-            return None, None, None, None, None, plucker_clip
-        refs = [ef - off for off in range(1, 34, 8)]
-        sel = select_memory_idx_fov(ext, sf, refs, height=th, width=tw)
-        if sel:
-            sel[-1] = 4
-        pluckers, mem_idx = [], []
-        for mf, rf in zip(sel, refs, strict=False):
-            mem_idx.append(_lat_idx(mf))
-            bs = ((mf - 1) // 4) * 4 + 1 if mf > 0 else 1
-            blk = ext[bs : bs + 4]
-            mp = interpolate_camera_poses_handedness(
-                np.linspace(bs, bs + blk.shape[0] - 1, blk.shape[0]),
-                blk[:, :3, :3].detach().cpu().numpy(),
-                blk[:, :3, 3].detach().cpu().numpy(),
-                np.array([bs + 3], dtype=np.float32),
-            ).to(device=dev, dtype=dt)
-            rel = compute_relative_poses(torch.cat((ext[rf : rf + 1].to(dev, dt), mp), 0), framewise=False)[1:2]
-            pluckers.append(build_plucker_from_pose(rel, target_h=th, target_w=tw, latent_h=lh, latent_w=lw).to(dev, dt))
-        if not pluckers:
-            return None, None, None, None, mem_idx, plucker_clip
-        xm = torch.cat(clips, 2)[:, :, mem_idx]
-        b, nm = kb.shape[0], len(mem_idx)
-        return (
-            xm,
-            xm.new_zeros((xm.shape[0], xm.shape[2] * xm.shape[3] * xm.shape[4] // 4)),
-            torch.ones((b, nm, ms.shape[-1]), device=dev, dtype=dt),
-            -torch.ones((b, nm, kb.shape[-1]), device=dev, dtype=dt),
-            mem_idx,
-            torch.cat((*pluckers, plucker_clip), 2),
+    def forward(
+        self,
+        batch: ForwardBatch,
+        fastvideo_args: FastVideoArgs,
+    ) -> ForwardBatch:
+        assert batch.latents is not None, "latents must be prepared before MatrixGame3 denoising"
+        assert batch.image_latent is not None, "MatrixGame3 requires first-frame VAE latents"
+        assert batch.prompt_embeds, "MatrixGame3 requires text embeddings"
+
+        target_dtype = torch.bfloat16
+        autocast_enabled = (target_dtype != torch.float32) and not fastvideo_args.disable_autocast
+        device = batch.latents.device
+
+        extra_step_kwargs = self.prepare_extra_func_kwargs(
+            self.scheduler.step,
+            {
+                "generator": batch.generator,
+                "eta": batch.eta,
+            },
         )
 
-    def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
-        assert batch.latents is not None and batch.image_latent is not None and batch.prompt_embeds
-        dt, ac = torch.bfloat16, not fastvideo_args.disable_autocast
-        dev = batch.latents.device
-        step_kw = self.prepare_extra_func_kwargs(self.scheduler.step, {"generator": batch.generator, "eta": batch.eta})
+        prompt_embeds = batch.prompt_embeds
+        negative_prompt_embeds = batch.negative_prompt_embeds or []
+        use_base_model = batch.use_base_model
 
-        lat, img = batch.latents, batch.image_latent.to(dev, dt)
-        lh, lw = lat.shape[-2], lat.shape[-1]
-        ps = getattr(self.transformer, "patch_size", (1, 2, 2))
-        ph, pw = int(ps[1]), int(ps[2])
-        ah, aw = (lh // ph) * ph, (lw // pw) * pw
-        if (ah, aw) != (lh, lw):
-            logger.warning("Cropping MatrixGame3 latents to patch-aligned size: (%d, %d) -> (%d, %d), patch=(%d,%d)", lh, lw, ah, aw, ph, pw)
-            lat, img, lh, lw = lat[:, :, :, :ah, :aw], img[:, :, :, :ah, :aw], ah, aw
+        latents = batch.latents
+        img_cond = batch.image_latent.to(device=device, dtype=target_dtype)
+        latent_h = latents.shape[-2]
+        latent_w = latents.shape[-1]
+        patch_h = int(getattr(self.transformer, "patch_size", (1, 2, 2))[1])
+        patch_w = int(getattr(self.transformer, "patch_size", (1, 2, 2))[2])
+        latent_h_aligned = (latent_h // patch_h) * patch_h
+        latent_w_aligned = (latent_w // patch_w) * patch_w
+        if latent_h_aligned != latent_h or latent_w_aligned != latent_w:
+            logger.warning(
+                "Cropping MatrixGame3 latents to patch-aligned size: (%d, %d) -> (%d, %d), patch=(%d,%d)",
+                latent_h,
+                latent_w,
+                latent_h_aligned,
+                latent_w_aligned,
+                patch_h,
+                patch_w,
+            )
+            latents = latents[:, :, :, :latent_h_aligned, :latent_w_aligned]
+            img_cond = img_cond[:, :, :, :latent_h_aligned, :latent_w_aligned]
+            latent_h = latent_h_aligned
+            latent_w = latent_w_aligned
+        spatial_ratio = fastvideo_args.pipeline_config.vae_config.arch_config.spatial_compression_ratio
+        target_h = latent_h * spatial_ratio
+        target_w = latent_w * spatial_ratio
+        num_iterations = self._infer_num_iterations(batch)
+        clip_frame = 56  # hardcode for now
+        first_clip_frame = clip_frame + 1
+        past_frame = 16
 
-        sr = fastvideo_args.pipeline_config.vae_config.arch_config.spatial_compression_ratio
-        th, tw = lh * sr, lw * sr
-        n_it = self._infer_num_iterations(batch)
-        tot_f = _FIRST + max(0, n_it - 1) * (_CLIP - _PAST)
+        def align_frame_to_block(frame_idx: int) -> int:
+            return (frame_idx - 1) // 4 * 4 + 1 if frame_idx > 0 else 1
 
+        def get_latent_idx(frame_idx: int) -> int:
+            return (frame_idx - 1) // 4 + 1
+
+        total_video_frames = first_clip_frame + max(0, num_iterations - 1) * (clip_frame - past_frame)
         if batch.keyboard_cond is None or batch.mouse_cond is None:
-            kb, ms = build_matrixgame3_action_preset(tot_f, seed=batch.seed)
-            batch.keyboard_cond, batch.mouse_cond = kb.unsqueeze(0).to(dev, dt), ms.unsqueeze(0).to(dev, dt)
+            keyboard_cond, mouse_cond = build_matrixgame3_action_preset(total_video_frames, seed=batch.seed)
+            batch.keyboard_cond = keyboard_cond.unsqueeze(0).to(device=device, dtype=target_dtype)
+            batch.mouse_cond = mouse_cond.unsqueeze(0).to(device=device, dtype=target_dtype)
         else:
-            batch.keyboard_cond, batch.mouse_cond = batch.keyboard_cond.to(dev, dt), batch.mouse_cond.to(dev, dt)
-        assert batch.keyboard_cond.shape[0] == 1, f"MatrixGame3 denoising stage requires batch_size=1; got {batch.keyboard_cond.shape[0]}."
+            batch.keyboard_cond = batch.keyboard_cond.to(device=device, dtype=target_dtype)
+            batch.mouse_cond = batch.mouse_cond.to(device=device, dtype=target_dtype)
 
-        ext = build_extrinsics_from_actions(batch.keyboard_cond[0], batch.mouse_cond[0]).to(dev)
-        neg = batch.negative_prompt_embeds or []
-        use_cfg = bool(batch.use_base_model and batch.do_classifier_free_guidance and neg)
-        g = batch.generator[0] if isinstance(batch.generator, list) else batch.generator
-        gen = g if isinstance(g, torch.Generator) else None
+        # MG3 currently assumes batch_size=1 for camera-trajectory derivation. If a
+        # future caller batches multiple action streams, build_extrinsics_from_actions
+        # must be made per-batch-item; until then, fail loudly rather than silently
+        # using item-0's trajectory for the whole batch.
+        assert batch.keyboard_cond.shape[0] == 1, (
+            "MatrixGame3 denoising stage requires batch_size=1 for action conditioning; "
+            f"got batch.keyboard_cond.shape[0]={batch.keyboard_cond.shape[0]}. "
+            "If batched action streams are needed, update build_extrinsics_from_actions "
+            "to handle per-batch-item trajectories.")
+        extrinsics_all = build_extrinsics_from_actions(batch.keyboard_cond[0], batch.mouse_cond[0]).to(device)
+        all_latents: list[torch.Tensor] = []
 
-        clips: list[torch.Tensor] = []
-        for ci in range(n_it):
+        for clip_idx in range(num_iterations):
             try:
-                self.scheduler.set_timesteps(batch.num_inference_steps, device=dev, shift=fastvideo_args.pipeline_config.flow_shift)
+                self.scheduler.set_timesteps(
+                    batch.num_inference_steps,
+                    device=device,
+                    shift=fastvideo_args.pipeline_config.flow_shift,
+                )
             except TypeError:
-                self.scheduler.set_timesteps(batch.num_inference_steps, device=dev)
-            ts = self.scheduler.timesteps
-            first = ci == 0
-            ef = _FIRST if first else _FIRST + ci * (_CLIP - _PAST)
-            sf = 0 if first else ef - _CLIP
-            nlf = (_FIRST - 1) // 4 + 1 if first else _CLIP // 4
-            cn = min(1 if first else 4, img.shape[2])
-            ls, le = _lat_idx(sf), _lat_idx(ef)
+                self.scheduler.set_timesteps(batch.num_inference_steps, device=device)
+            timesteps = self.scheduler.timesteps
 
-            ckb, cms = batch.keyboard_cond[:, sf:ef], batch.mouse_cond[:, sf:ef]
-            cur = torch.randn((lat.shape[0], lat.shape[1], le - ls, lh, lw), generator=gen, dtype=dt).to(dev)
-            cur[:, :, :cn] = img[:, :, :cn]
+            first_clip = clip_idx == 0
+            current_end_frame_idx = first_clip_frame if first_clip else first_clip_frame + clip_idx * (clip_frame -
+                                                                                                       past_frame)
+            current_start_frame_idx = 0 if first_clip else current_end_frame_idx - clip_frame
+            # 15 for first clip, 14 for later clips
+            current_latent_frames = (first_clip_frame - 1) // 4 + 1 if first_clip else clip_frame // 4
+            cond_frames = 1 if first_clip else 4
+            latent_start_idx = get_latent_idx(current_start_frame_idx)
+            latent_end_idx = get_latent_idx(current_end_frame_idx)
+
+            clip_keyboard = batch.keyboard_cond[:, current_start_frame_idx:current_end_frame_idx]
+            clip_mouse = batch.mouse_cond[:, current_start_frame_idx:current_end_frame_idx]
+
+            cond_frames = min(cond_frames, img_cond.shape[2])
+            clip_generator = batch.generator[0] if isinstance(batch.generator, list) else batch.generator
+            current_latents = torch.randn(
+                (latents.shape[0], latents.shape[1], latent_end_idx - latent_start_idx, latent_h, latent_w),
+                generator=clip_generator if isinstance(clip_generator, torch.Generator) else None,
+                dtype=target_dtype).to(device)
+            current_latents[:, :, :cond_frames] = img_cond[:, :, :cond_frames]
+
+            c2ws_chunk = extrinsics_all[current_start_frame_idx:current_end_frame_idx]
+            src_indices = np.linspace(current_start_frame_idx, current_end_frame_idx - 1,
+                                      current_end_frame_idx - current_start_frame_idx)
+            tgt_indices = np.linspace(0 if first_clip else current_start_frame_idx + 3, current_end_frame_idx - 1,
+                                      current_latent_frames)
 
             if batch.c2ws_plucker_emb is not None:
-                p_nomem = batch.c2ws_plucker_emb[:, :, sf:ef].to(dev, dt)
+                plucker_no_mem = batch.c2ws_plucker_emb[:, :, current_start_frame_idx:current_end_frame_idx]
+                plucker_no_mem = plucker_no_mem.to(device=device, dtype=target_dtype)
             else:
-                p_nomem = build_plucker_from_c2ws(
-                    ext[sf:ef], np.linspace(sf, ef - 1, ef - sf), np.linspace(0 if first else sf + 3, ef - 1, nlf),
-                    target_h=th, target_w=tw, latent_h=lh, latent_w=lw, framewise=True,
-                ).to(dev, dt)
+                plucker_no_mem = build_plucker_from_c2ws(
+                    c2ws_chunk,
+                    src_indices,
+                    tgt_indices,
+                    target_h=target_h,
+                    target_w=target_w,
+                    latent_h=latent_h,
+                    latent_w=latent_w,
+                    framewise=True,
+                ).to(device=device, dtype=target_dtype)
 
-            xm, tm, msm, kbm, midx, plk = self._build_memory(clips, ext, sf, ef, ckb, cms, p_nomem, th, tw, lh, lw, dev, dt)
-            with self.progress_bar(total=len(ts)) as pbar:
-                for t in ts:
+            x_memory = None
+            timestep_memory = None
+            mouse_cond_memory = None
+            keyboard_cond_memory = None
+            memory_latent_idx = None
+            c2ws_plucker_emb = plucker_no_mem
+            if all_latents:
+                # t-1, t-9, t-17, t-25, t-33
+                selected_index_base = [current_end_frame_idx - offset for offset in range(1, 34, 8)]
+                selected_index = select_memory_idx_fov(
+                    extrinsics_all,
+                    current_start_frame_idx,
+                    selected_index_base,
+                    height=target_h,
+                    width=target_w,
+                )
+                if len(selected_index) > 0:
+                    selected_index[-1] = 4
+
+                memory_pluckers: list[torch.Tensor] = []
+                memory_latent_idx = []
+                for mem_idx, reference_idx in zip(selected_index, selected_index_base, strict=False):
+                    memory_latent_idx.append(get_latent_idx(mem_idx))
+
+                    mem_idx_aligned = align_frame_to_block(mem_idx)
+                    mem_block = extrinsics_all[mem_idx_aligned:mem_idx_aligned + 4]
+                    mem_src = np.linspace(mem_idx_aligned, mem_idx_aligned + mem_block.shape[0] - 1, mem_block.shape[0])
+                    mem_tgt = np.array([mem_idx_aligned + 3], dtype=np.float32)
+                    mem_pose = interpolate_camera_poses_handedness(
+                        src_indices=mem_src,
+                        src_rot_mat=mem_block[:, :3, :3].detach().cpu().numpy(),
+                        src_trans_vec=mem_block[:, :3, 3].detach().cpu().numpy(),
+                        tgt_indices=mem_tgt,
+                    ).to(device=device, dtype=target_dtype)
+                    reference_pose = extrinsics_all[reference_idx:reference_idx + 1].to(device=device,
+                                                                                        dtype=target_dtype)
+                    rel_pair = torch.cat([reference_pose, mem_pose], dim=0)
+                    rel_pose = compute_relative_poses(rel_pair, framewise=False)[1:2]
+                    memory_pluckers.append(
+                        build_plucker_from_pose(
+                            rel_pose,
+                            target_h=target_h,
+                            target_w=target_w,
+                            latent_h=latent_h,
+                            latent_w=latent_w,
+                        ).to(device=device, dtype=target_dtype))
+
+                if memory_pluckers:
+                    c2ws_plucker_emb = torch.cat(memory_pluckers + [plucker_no_mem], dim=2)
+                    history = torch.cat(all_latents, dim=2)
+                    x_memory = history[:, :, memory_latent_idx]
+                    mouse_cond_memory = torch.ones(
+                        (clip_keyboard.shape[0], len(memory_latent_idx), clip_mouse.shape[-1]),
+                        device=device,
+                        dtype=target_dtype)
+                    keyboard_cond_memory = -torch.ones(
+                        (clip_keyboard.shape[0], len(memory_latent_idx), clip_keyboard.shape[-1]),
+                        device=device,
+                        dtype=target_dtype)
+                    timestep_memory = x_memory.new_zeros(
+                        (x_memory.shape[0], x_memory.shape[2] * x_memory.shape[3] * x_memory.shape[4] // 4))
+            with self.progress_bar(total=len(timesteps)) as progress_bar:
+                for timestep in timesteps:
+                    # Stop if interrupted
                     if getattr(self, "interrupt", False):
                         break
-                    inp = self.scheduler.scale_model_input(cur, t) if hasattr(self.scheduler, "scale_model_input") else cur
-                    tt = inp.new_full((inp.shape[2], inp.shape[3] * inp.shape[4] // 4), t)
-                    tt[:cn].zero_()
-                    tt = tt.flatten().unsqueeze(0)
-                    with torch.autocast("cuda", dtype=dt, enabled=ac), set_forward_context(current_timestep=t, attn_metadata=None, forward_batch=batch):
-                        pred = self.transformer(
-                            inp, batch.prompt_embeds, tt, mouse_cond=cms, keyboard_cond=ckb,
-                            x_memory=xm, timestep_memory=tm, mouse_cond_memory=msm, keyboard_cond_memory=kbm,
-                            c2ws_plucker_emb=plk, memory_latent_idx=midx, predict_latent_idx=(ls, le),
+                    latent_model_input = current_latents
+                    if hasattr(self.scheduler, "scale_model_input"):
+                        latent_model_input = self.scheduler.scale_model_input(latent_model_input, timestep)
+
+                    timestep_tokens = latent_model_input.new_full(
+                        (
+                            latent_model_input.shape[2],
+                            latent_model_input.shape[3] * latent_model_input.shape[4] // 4,
+                        ),
+                        timestep,
+                    )
+                    timestep_tokens[:cond_frames].zero_()
+                    timestep_tokens = timestep_tokens.flatten().unsqueeze(0)
+                    with torch.autocast(device_type="cuda", dtype=target_dtype, enabled=autocast_enabled), \
+                        set_forward_context(current_timestep=timestep,
+                                            attn_metadata=None,
+                                            forward_batch=batch):
+                        noise_pred = self.transformer(
+                            latent_model_input,
+                            prompt_embeds,
+                            timestep_tokens,
+                            mouse_cond=clip_mouse,
+                            keyboard_cond=clip_keyboard,
+                            x_memory=x_memory,
+                            timestep_memory=timestep_memory,
+                            mouse_cond_memory=mouse_cond_memory,
+                            keyboard_cond_memory=keyboard_cond_memory,
+                            c2ws_plucker_emb=c2ws_plucker_emb,
+                            memory_latent_idx=memory_latent_idx,
+                            predict_latent_idx=(latent_start_idx, latent_end_idx),
                         )
-                        if use_cfg:
-                            pu = self.transformer(
-                                inp, neg, tt, mouse_cond=torch.ones_like(cms), keyboard_cond=-torch.ones_like(ckb),
-                                x_memory=None, timestep_memory=None, mouse_cond_memory=None, keyboard_cond_memory=None,
-                                c2ws_plucker_emb=p_nomem, memory_latent_idx=None, predict_latent_idx=(ls, le),
+
+                        if use_base_model and batch.do_classifier_free_guidance and negative_prompt_embeds:
+                            null_mouse_cond = torch.ones_like(clip_mouse)
+                            null_keyboard_cond = -torch.ones_like(clip_keyboard)
+                            noise_pred_uncond = self.transformer(
+                                latent_model_input,
+                                negative_prompt_embeds,
+                                timestep_tokens,
+                                mouse_cond=null_mouse_cond,
+                                keyboard_cond=null_keyboard_cond,
+                                x_memory=None,
+                                timestep_memory=None,
+                                mouse_cond_memory=None,
+                                keyboard_cond_memory=None,
+                                c2ws_plucker_emb=plucker_no_mem,
+                                memory_latent_idx=None,
+                                predict_latent_idx=(latent_start_idx, latent_end_idx),
                             )
-                            pred = pu + batch.guidance_scale * (pred - pu)
-                    if pred.shape != cur.shape:
-                        at, ah_, aw_ = min(pred.shape[2], cur.shape[2]), min(pred.shape[3], cur.shape[3]), min(pred.shape[4], cur.shape[4])
-                        logger.warning("Aligning noise/sample shapes before scheduler.step: noise=%s sample=%s -> (*,*,%d,%d,%d)", tuple(pred.shape), tuple(cur.shape), at, ah_, aw_)
-                        pred, cur = pred[:, :, :at, :ah_, :aw_], cur[:, :, :at, :ah_, :aw_]
-                    cur = self.scheduler.step(pred, t, cur, **step_kw, return_dict=False)[0]
-                    cur[:, :, :cn] = img[:, :, :cn]
-                    pbar.update()
-            img = cur[:, :, -4:].detach()
-            clips.append((cur if first else cur[:, :, -10:]).detach())
-        batch.latents = torch.cat(clips, 2)
+                            noise_pred = noise_pred_uncond + batch.guidance_scale * (noise_pred - noise_pred_uncond)
+
+                    if noise_pred.shape != current_latents.shape:
+                        aligned_t = min(noise_pred.shape[2], current_latents.shape[2])
+                        aligned_h = min(noise_pred.shape[3], current_latents.shape[3])
+                        aligned_w = min(noise_pred.shape[4], current_latents.shape[4])
+                        logger.warning(
+                            "Aligning noise/sample shapes before scheduler.step: noise=%s sample=%s -> (*,*,%d,%d,%d)",
+                            tuple(noise_pred.shape),
+                            tuple(current_latents.shape),
+                            aligned_t,
+                            aligned_h,
+                            aligned_w,
+                        )
+                        noise_pred = noise_pred[:, :, :aligned_t, :aligned_h, :aligned_w]
+                        current_latents = current_latents[:, :, :aligned_t, :aligned_h, :aligned_w]
+
+                    current_latents = self.scheduler.step(noise_pred,
+                                                          timestep,
+                                                          current_latents,
+                                                          **extra_step_kwargs,
+                                                          return_dict=False)[0]
+                    current_latents[:, :, :cond_frames] = img_cond[:, :, :cond_frames]
+                    progress_bar.update()
+
+            img_cond = current_latents[:, :, -4:].detach()
+            denoised_pred = current_latents if first_clip else current_latents[:, :, -10:]
+            all_latents.append(denoised_pred.detach())
+
+        batch.latents = torch.cat(all_latents, dim=2)
         return batch

@@ -1,24 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Session state store for the FastVideo streaming server.
 
-The streaming server keeps continuation state (decoded frames + audio
-latents from the previous segment) server-side so the client doesn't
-re-upload multi-megabyte tensors each WebSocket message. Two operations
-are needed:
-
-* ``snapshot(session_id) -> ContinuationState`` — serialize the current
-  state so it can be exported (e.g. over HTTP) or migrated to a
-  different server.
-* ``hydrate(state) -> session_id`` — load a previously serialized state
-  into a new session (for resume-after-disconnect flows).
-
-The store is an ABC with an :class:`InMemorySessionStore` default; Redis
-or other backends can drop in without touching the pipeline.
-
-Large tensor payloads (video frames, audio latents) are kept out of the
-JSON payload via an accompanying :class:`BlobStore`. Both stores share a
-process today; they are separate types so that a future implementation
-can put blobs on S3 while keeping session metadata in Redis.
+Continuation state (decoded frames + audio latents from the previous segment)
+stays server-side so the client doesn't re-upload multi-megabyte tensors with
+each WebSocket message. Large tensor payloads are kept out of the JSON payload
+via an accompanying :class:`BlobStore`; the two are separate types so blobs and
+session metadata can use different backends.
 """
 from __future__ import annotations
 
@@ -26,18 +13,12 @@ import threading
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
-from dataclasses import dataclass
 
 from fastvideo.api.schema import ContinuationState
 
 
 class BlobStore(ABC):
-    """Opaque byte-blob storage keyed by id.
-
-    A :class:`ContinuationState` payload can reference large tensors
-    stored in a :class:`BlobStore` rather than inlining them, so the
-    JSON payload stays small when the state travels over the wire.
-    """
+    """Opaque byte-blob storage keyed by id."""
 
     @abstractmethod
     def put(self, data: bytes, *, mime: str = "application/octet-stream") -> str:
@@ -56,30 +37,21 @@ class BlobStore(ABC):
         ...
 
 
-@dataclass(frozen=True)
-class _BlobRecord:
-    data: bytes
-    mime: str
-
-
 class InMemoryBlobStore(BlobStore):
     """Thread-safe in-memory :class:`BlobStore` for single-process servers.
 
-    No eviction policy — callers are responsible for calling
-    :meth:`drop` when a blob's owning state is replaced or a session
-    ends. A redis- or filesystem-backed :class:`BlobStore` should
-    replace this when the streaming server lands as a real service
-    (PR 7.5+).
+    No eviction: callers must :meth:`drop` a blob when its owning state is
+    replaced or the session ends.
     """
 
     def __init__(self) -> None:
-        self._blobs: dict[str, _BlobRecord] = {}
+        self._blobs: dict[str, tuple[bytes, str]] = {}
         self._lock = threading.Lock()
 
     def put(self, data: bytes, *, mime: str = "application/octet-stream") -> str:
         blob_id = uuid.uuid4().hex
         with self._lock:
-            self._blobs[blob_id] = _BlobRecord(data=data, mime=mime)
+            self._blobs[blob_id] = data, mime
         return blob_id
 
     def get(self, blob_id: str) -> bytes:
@@ -87,7 +59,7 @@ class InMemoryBlobStore(BlobStore):
             record = self._blobs.get(blob_id)
         if record is None:
             raise KeyError(f"Unknown blob id: {blob_id}")
-        return record.data
+        return record[0]
 
     def drop(self, blob_id: str) -> None:
         with self._lock:
@@ -105,9 +77,8 @@ class InMemoryBlobStore(BlobStore):
 class SessionStore(ABC):
     """Keyed store for per-session continuation state.
 
-    Implementations own the session-id → state mapping. The streaming
-    server calls :meth:`store` after each segment and :meth:`snapshot`
-    when a client explicitly asks for an exportable state handle.
+    The streaming server calls :meth:`store` after each segment and
+    :meth:`snapshot` when a client asks for an exportable state.
     """
 
     @abstractmethod
@@ -119,18 +90,8 @@ class SessionStore(ABC):
         """Return the current state for ``session_id`` (or ``None``)."""
 
     @abstractmethod
-    def hydrate(
-        self,
-        state: ContinuationState,
-        *,
-        session_id: str | None = None,
-    ) -> str:
-        """Install ``state`` as the starting point for a session.
-
-        When ``session_id`` is ``None`` the store allocates a fresh id
-        (UUID4); when provided the store uses it verbatim, overwriting
-        any prior state at that id.
-        """
+    def hydrate(self, state: ContinuationState, *, session_id: str | None = None) -> str:
+        """Install ``state`` at ``session_id``, overwriting any prior state, or at a fresh id when ``None``."""
 
     @abstractmethod
     def drop(self, session_id: str) -> None:
@@ -146,16 +107,11 @@ class SessionStore(ABC):
 
 
 class InMemorySessionStore(SessionStore):
-    """Thread-safe in-memory :class:`SessionStore`.
+    """Thread-safe in-memory :class:`SessionStore` for single-process servers.
 
-    Default implementation used by single-process deployments; a future
-    Redis-backed store can be dropped in without changes to the server.
-
-    No eviction / TTL / bounded capacity — sessions only leave via
-    :meth:`drop`. The live streaming server (PR 7.5+) is responsible
-    for bounding growth and for dropping any :class:`BlobStore` blobs
-    referenced by a state when that state is replaced or a session
-    ends; this class does not know about blobs.
+    No eviction / TTL / bounded capacity: sessions only leave via :meth:`drop`.
+    The server must bound growth and drop any :class:`BlobStore` blobs a state
+    references; this class does not know about blobs.
     """
 
     def __init__(self) -> None:
@@ -170,12 +126,7 @@ class InMemorySessionStore(SessionStore):
         with self._lock:
             return self._sessions.get(session_id)
 
-    def hydrate(
-        self,
-        state: ContinuationState,
-        *,
-        session_id: str | None = None,
-    ) -> str:
+    def hydrate(self, state: ContinuationState, *, session_id: str | None = None) -> str:
         sid = session_id or uuid.uuid4().hex
         with self._lock:
             self._sessions[sid] = state
@@ -198,9 +149,4 @@ class InMemorySessionStore(SessionStore):
             return len(self._sessions)
 
 
-__all__ = [
-    "BlobStore",
-    "InMemoryBlobStore",
-    "InMemorySessionStore",
-    "SessionStore",
-]
+__all__ = ["BlobStore", "InMemoryBlobStore", "InMemorySessionStore", "SessionStore"]

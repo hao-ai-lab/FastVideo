@@ -12,12 +12,13 @@ from fastvideo.registry import get_preset_selection
 
 ASSETS = Path(__file__).with_name("static")
 HEADERS = {
-    "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff",
-    "Content-Security-Policy": (
-        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
-        "media-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-    ),
+    "Cache-Control":
+    "no-store",
+    "X-Content-Type-Options":
+    "nosniff",
+    "Content-Security-Policy":
+    ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+     "media-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
 }
 
 
@@ -44,7 +45,10 @@ async def playground_config(raw_request: Request) -> dict:
     return {
         "model": get_served_model_name(),
         "runtime": raw_request.app.state.runtime,
-        "defaults": {k: vals.get(k) for k in ("width", "height", "num_frames", "fps", "seed")},
+        "defaults": {
+            k: vals.get(k)
+            for k in ("width", "height", "num_frames", "fps", "seed")
+        },
     }
 
 

@@ -25,10 +25,10 @@ from fastvideo.pipelines.stages.validators import StageValidators as V
 from fastvideo.pipelines.stages.validators import VerificationResult
 from fastvideo.utils import PRECISION_TO_TYPE
 
-_CHAT_USER_PREFIX = "<|im_start|>user\n"
+_USER_HEADER = "<|im_start|>user\n"
 
 
-def _fill_default_negative_prompt(batch: ForwardBatch) -> None:
+def _set_default_negative_prompt(batch: ForwardBatch) -> None:
     if not getattr(batch, "do_classifier_free_guidance", False):
         return
     if getattr(batch, "negative_prompt", None):
@@ -39,10 +39,12 @@ def _fill_default_negative_prompt(batch: ForwardBatch) -> None:
 
 
 class PAN2InputValidationStage(InputValidationStage):
+
     def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
-        _fill_default_negative_prompt(batch)
+        _set_default_negative_prompt(batch)
         orig_path = batch.image_path
-        # Load raw pixel orientation without EXIF rotation to match the reference sampler.
+        # Loaded as the reference sampler does: the stored pixels, without the
+        # rotation of an EXIF orientation tag.
         if orig_path is not None and not orig_path.endswith(".mp4"):
             batch.pil_image = load_image(orig_path, exif_transpose=False)
             batch.image_path = None
@@ -56,8 +58,7 @@ class PAN2InputValidationStage(InputValidationStage):
         spatial_step = vae_arch.spatial_compression_ratio * pcfg.dit_config.arch_config.patch_size[1]
         if batch.height % spatial_step != 0 or batch.width % spatial_step != 0:
             raise ValueError(
-                f"PAN2 height and width must be divisible by {spatial_step}, got {batch.height} and {batch.width}."
-            )
+                f"PAN2 height and width must be divisible by {spatial_step}, got {batch.height} and {batch.width}.")
         t_step = vae_arch.temporal_compression_ratio
         if (batch.num_frames - 1) % t_step != 0:
             raise ValueError(f"PAN2 num_frames - 1 must be divisible by {t_step}, got {batch.num_frames}.")
@@ -67,34 +68,46 @@ class PAN2InputValidationStage(InputValidationStage):
 
 
 class PAN2TextEncodingStage(TextEncodingStage):
+    """Encodes a prompt with PAN2's chat template.
+
+    PAN2 conditions on the tokens after the ``<|im_start|>user\\n`` header (the prompt and the assistant header),
+    read from the text encoder's hidden states with its last ``text_encoder_skip_layers`` layers skipped.
+
+    An empty or missing negative prompt is replaced by the release's default one, its time ranges set to the clip's
+    duration, as in the reference sampler. A single space encodes the empty unconditional prompt PAN2 trained with.
+    """
+
     def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
-        _fill_default_negative_prompt(batch)
+        _set_default_negative_prompt(batch)
         return super().forward(batch, fastvideo_args)
 
     @staticmethod
     def tokenize(tokenizer: Any, prompt: str, system_prompt: str, max_length: int) -> tuple[torch.Tensor, int]:
+        """Token ids truncated to ``max_length`` tokens after the user header, and where that header ends."""
+        # An empty prompt is encoded as a single space, as in training.
         convo = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": prompt or " "},
+            {
+                "role": "system",
+                "content": system_prompt
+            },
+            {
+                "role": "user",
+                "content": prompt or " "
+            },
         ]
-        tok_ids = tokenizer.apply_chat_template(
-            convo, add_generation_prompt=True, tokenize=True, return_dict=True
-        )["input_ids"]
+        tok_ids = tokenizer.apply_chat_template(convo, add_generation_prompt=True, tokenize=True,
+                                                return_dict=True)["input_ids"]
         if isinstance(tok_ids, torch.Tensor):
             tok_ids = tok_ids.tolist()
         if tok_ids and isinstance(tok_ids[0], list):
             tok_ids = tok_ids[0]
 
-        prefix_ids = tokenizer(_CHAT_USER_PREFIX, add_special_tokens=False)["input_ids"]
+        prefix_ids = tokenizer(_USER_HEADER, add_special_tokens=False)["input_ids"]
         plen = len(prefix_ids)
-        start = -1
-        for idx in range(len(tok_ids) - plen + 1):
-            if tok_ids[idx : idx + plen] == prefix_ids:
-                start = idx + plen
-                break
-        if start < 0:
-            raise ValueError(f"The PAN2 tokenizer's chat template has no {_CHAT_USER_PREFIX!r} header.")
-        return torch.tensor([tok_ids[: start + max_length]], dtype=torch.long), start
+        start = next((i + plen for i in range(len(tok_ids)) if tok_ids[i:i + plen] == prefix_ids), None)
+        if start is None:
+            raise ValueError(f"The PAN2 tokenizer's chat template has no {_USER_HEADER!r} header.")
+        return torch.tensor([tok_ids[:start + max_length]], dtype=torch.long), start
 
     @torch.no_grad()
     def encode_text(
@@ -122,6 +135,8 @@ class PAN2TextEncodingStage(TextEncodingStage):
         encoder = self.text_encoders[0]
         target_dev = torch.device(device) if device is not None else get_local_torch_device()
 
+        # A module parked on CPU by text_encoder_cpu_offload computes on the target device and goes back afterwards;
+        # FSDP-wrapped (DTensor) encoders move their own shards.
         sample_param = next(encoder.parameters(), None)
         run_dev = sample_param.device if sample_param is not None else target_dev
         relocated = False
@@ -134,9 +149,10 @@ class PAN2TextEncodingStage(TextEncodingStage):
         with set_forward_context(current_timestep=0, attn_metadata=None):
             out = encoder(input_ids=token_ids.to(run_dev), output_hidden_states=True)
         layer_idx = -(pcfg.text_encoder_skip_layers + 1)
-        embeds = out.hidden_states[layer_idx][:, crop_idx:].to(
-            device=target_dev, dtype=dtype or torch.float32, copy=True
-        )
+        # fp32 is exact for the bf16 encoder output; the denoiser casts the embeddings to the DiT dtype.
+        embeds = out.hidden_states[layer_idx][:, crop_idx:].to(device=target_dev,
+                                                               dtype=dtype or torch.float32,
+                                                               copy=True)
         mask = torch.ones(embeds.shape[:2], dtype=torch.long, device=target_dev)
         if relocated and fastvideo_args.text_encoder_cpu_offload:
             encoder.to("cpu")
@@ -144,6 +160,8 @@ class PAN2TextEncodingStage(TextEncodingStage):
 
 
 class PAN2TimestepPreparationStage(TimestepPreparationStage):
+    """PAN2 samples on uniformly spaced sigmas from 1 down to (excluding) 0; the scheduler applies the shift."""
+
     def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
         if batch.timesteps is None and batch.sigmas is None:
             batch.sigmas = np.linspace(1.0, 0.0, batch.num_inference_steps + 1)[:-1].tolist()
@@ -151,6 +169,12 @@ class PAN2TimestepPreparationStage(TimestepPreparationStage):
 
 
 class PAN2ConditioningStage(PipelineStage):
+    """Builds the conditioning latents and mask that PAN2 stacks after the noisy latents along channels.
+
+    Text-to-video conditions on zeros. Image-to-video fills the first latent frame with the normalized VAE latents
+    of the first frame, scaled to cover the output and center cropped, and sets that frame's mask channel to one.
+    """
+
     def __init__(self, vae) -> None:
         super().__init__()
         self.vae = vae
@@ -166,9 +190,8 @@ class PAN2ConditioningStage(PipelineStage):
         cropped = resized.crop((x0, y0, x0 + width, y0 + height))
         return (TF.to_tensor(cropped) * 2.0 - 1.0).unsqueeze(0).unsqueeze(2)
 
-    def _encode_first_frame(
-        self, image: PIL.Image.Image, batch: ForwardBatch, fastvideo_args: FastVideoArgs
-    ) -> torch.Tensor:
+    def _encode_first_frame(self, image: PIL.Image.Image, batch: ForwardBatch,
+                            fastvideo_args: FastVideoArgs) -> torch.Tensor:
         dev = get_local_torch_device()
         vae_dt = PRECISION_TO_TYPE[fastvideo_args.pipeline_config.vae_precision]
         self.vae = self.vae.to(dev)
@@ -208,6 +231,12 @@ class PAN2ConditioningStage(PipelineStage):
 
 
 class PAN2DenoisingStage(DenoisingStage):
+    """Keeps the latents in fp32 across the loop; they are cast to the DiT dtype for each forward.
+
+    Image-to-video leaves the conditioning image's latent frame out of classifier-free guidance: that frame takes the
+    positive prediction, as in the reference sampler.
+    """
+
     def finish_guidance(self, noise_pred, noise_pred_text, batch, fastvideo_args) -> torch.Tensor:
         if batch.pil_image is not None and fastvideo_args.pipeline_config.i2v_skip_first_latent_cfg:
             noise_pred[:, :, :1] = noise_pred_text[:, :, :1]

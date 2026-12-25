@@ -36,42 +36,23 @@ def main() -> None:
 
     mode = "COMPILE" if args.compile else "BASELINE"
     print(f"Mode: {mode}  (enable_torch_compile={args.compile})")
-
     os.makedirs("video_samples", exist_ok=True)
+    generator = VideoGenerator.from_pretrained(args.model, num_gpus=args.num_gpus, enable_torch_compile=args.compile)
 
-    generator = VideoGenerator.from_pretrained(
-        args.model,
-        num_gpus=args.num_gpus,
-        enable_torch_compile=args.compile,
-    )
-
-    def _run(tag: str) -> float:
-        save = tag == "measured"
+    def _run(**output) -> float:
         # Modern typed-request API (generate_video is deprecated). Same
         # prompt/seed/shapes both runs so the compiled graph is reused.
-        request: dict = {
-            "prompt": PROMPT,
-            "sampling": {
-                "seed": 1024
-            },
-            "output": {
-                "save_video": save
-            },
-        }
-        if save:
-            request["output"]["output_path"] = (f"video_samples/torch_compile_{tag}.mp4")
         t0 = time.perf_counter()
-        generator.generate(request)
+        generator.generate({"prompt": PROMPT, "sampling": {"seed": 1024}, "output": output})
         return time.perf_counter() - t0
 
     try:
         # Warmup: pays the one-time graph build when --compile. Discarded.
-        w = _run("warmup")
-        print(f"warmup: {w:.2f}s "
-              f"({'incl. graph build' if args.compile else 'cold start'})")
+        w = _run(save_video=False)
+        print(f"warmup: {w:.2f}s ({'incl. graph build' if args.compile else 'cold start'})")
 
-        # Measured: steady state, compiled graph reused (same shapes/seed).
-        m = _run("measured")
+        # Measured: steady state, compiled graph reused.
+        m = _run(save_video=True, output_path="video_samples/torch_compile_measured.mp4")
         print(f"=== {mode} steady-state e2e: {m:.2f}s ===")
     finally:
         generator.shutdown()

@@ -1,21 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Provider-agnostic prompt orchestration for the streaming server.
 
-Three operations the streaming server needs:
-
-* ``enhance`` — polish a user prompt (add cinematic detail, fix syntax)
-* ``auto_extend`` — generate a follow-on prompt for loop generation
-* ``rewrite`` — rewrite a seed prompt for a user-directed rewrite flow
-
-All three share the same orchestration: pick a provider in priority
-order, submit an ``LLMRequest``, fall back to the next provider on
-retryable errors, and surface a structured :class:`LLMResponse` back
-to the caller.
-
-System prompts are loaded from ``system_prompt_dir`` on construction
-and can be hot-reloaded via :meth:`PromptEnhancer.reload_system_prompts`.
-The streaming server's management endpoint calls that method in
-response to a ``rewrite_seed_prompts_started`` frame.
+``enhance`` polishes a user prompt, ``auto_extend`` generates a follow-on
+prompt for loop generation, and ``rewrite`` rewrites a seed prompt. Each tries
+the providers in priority order, falling back to the next on retryable errors.
 """
 from __future__ import annotations
 
@@ -64,18 +52,6 @@ _DEFAULT_SYSTEM_PROMPTS = _SystemPrompts(
 
 
 class PromptEnhancer:
-    """Orchestrates prompt operations across a priority-ordered provider
-    list with structured fallback + hot-reloadable system prompts.
-
-    Usage::
-
-        enhancer = PromptEnhancer(
-            providers=[CerebrasProvider(), GroqProvider()],
-            model="gpt-oss-120b",
-            system_prompt_dir="/etc/fastvideo/prompts",
-        )
-        response = await enhancer.enhance("a fox running through snow")
-    """
 
     def __init__(
         self,
@@ -110,47 +86,23 @@ class PromptEnhancer:
             self._providers.insert(priority, provider)
 
     def reload_system_prompts(self) -> None:
-        """Re-read the system prompt files from ``system_prompt_dir``.
-
-        The streaming server exposes this via a management endpoint so
-        operators can iterate on prompt templates without restarting
-        workers.
-        """
+        """Re-read the system prompt files, so templates can change without restarting workers."""
         self._system_prompts = self._load_system_prompts()
         logger.info("prompt enhancer: reloaded system prompts from %s", self._system_prompt_dir or "defaults")
 
     async def enhance(self, prompt: str) -> LLMResponse:
-        return await self._run(
-            PromptOperation.ENHANCE,
-            system=self._system_prompts.enhance,
-            user=prompt,
-        )
+        return await self._run(PromptOperation.ENHANCE, prompt)
 
     async def auto_extend(self, prior_prompts: Sequence[str]) -> LLMResponse:
-        user = "\n".join(prior_prompts)
-        return await self._run(
-            PromptOperation.AUTO_EXTEND,
-            system=self._system_prompts.auto_extend,
-            user=user,
-        )
+        return await self._run(PromptOperation.AUTO_EXTEND, "\n".join(prior_prompts))
 
     async def rewrite(self, seed_prompt: str) -> LLMResponse:
-        return await self._run(
-            PromptOperation.REWRITE,
-            system=self._system_prompts.rewrite,
-            user=seed_prompt,
-        )
+        return await self._run(PromptOperation.REWRITE, seed_prompt)
 
-    async def _run(
-        self,
-        operation: PromptOperation,
-        *,
-        system: str,
-        user: str,
-    ) -> LLMResponse:
+    async def _run(self, operation: PromptOperation, user: str) -> LLMResponse:
         request = LLMRequest(
             messages=[
-                LLMMessage(role="system", content=system),
+                LLMMessage(role="system", content=getattr(self._system_prompts, operation.value)),
                 LLMMessage(role="user", content=user),
             ],
             model=self._model,
@@ -162,11 +114,7 @@ class PromptEnhancer:
         for idx, provider in enumerate(self._providers):
             try:
                 response = await provider.complete(request)
-                if idx > 0:
-                    # Mark the fallback flag without losing any other
-                    # response fields the provider populated.
-                    response = replace(response, fallback_used=True)
-                return response
+                return replace(response, fallback_used=True) if idx > 0 else response
             except LLMProviderError as exc:
                 logger.warning("prompt %s: provider %s failed: %s; trying next", operation.value, provider.name, exc)
                 last_error = exc
@@ -179,10 +127,11 @@ class PromptEnhancer:
         if not self._system_prompt_dir:
             return _DEFAULT_SYSTEM_PROMPTS
         return _SystemPrompts(
-            enhance=_read_prompt(self._system_prompt_dir, "enhance.txt", _DEFAULT_SYSTEM_PROMPTS.enhance),
-            auto_extend=_read_prompt(self._system_prompt_dir, "auto_extend.txt", _DEFAULT_SYSTEM_PROMPTS.auto_extend),
-            rewrite=_read_prompt(self._system_prompt_dir, "rewrite.txt", _DEFAULT_SYSTEM_PROMPTS.rewrite),
-        )
+            **{
+                op.value:
+                _read_prompt(self._system_prompt_dir, f"{op.value}.txt", getattr(_DEFAULT_SYSTEM_PROMPTS, op.value))
+                for op in PromptOperation
+            })
 
 
 def _read_prompt(dirname: str, filename: str, default: str) -> str:

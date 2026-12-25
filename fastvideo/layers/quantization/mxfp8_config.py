@@ -18,6 +18,7 @@ _H3_ATTN_RE = re.compile(r"(?:^|\.)transformer_blocks\.\d+\.attn\.(?:to_q|to_k|t
 
 
 class MXFP8QuantizeMethod(QuantizeMethodBase):
+
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -100,6 +101,7 @@ class MXFP8QuantizeMethod(QuantizeMethodBase):
 
 
 class MXFP8Config(QuantizationConfig):
+
     def get_name(self) -> str:
         return "MXFP8"
 

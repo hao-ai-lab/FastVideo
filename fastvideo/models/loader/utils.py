@@ -15,45 +15,32 @@ logger = init_logger(__name__)
 
 @contextlib.contextmanager
 def set_default_torch_dtype(dtype: torch.dtype):
-    """Sets the default torch dtype to the given dtype."""
-    old_dtype = torch.get_default_dtype()
+    prev = torch.get_default_dtype()
     torch.set_default_dtype(dtype)
     try:
         yield
     finally:
-        torch.set_default_dtype(old_dtype)
+        torch.set_default_dtype(prev)
 
 
 def get_param_names_mapping(mapping_dict: dict[str, str]) -> Callable[[str], tuple[str, Any, Any]]:
-    """
-    Creates a mapping function that transforms parameter names using regex patterns.
-    
-    Args:
-        mapping_dict (Dict[str, str]): Dictionary mapping regex patterns to replacement patterns
-        param_name (str): The parameter name to be transformed
-        
-    Returns:
-        Callable[[str], str]: A function that maps parameter names from source to target format
+    """Build a function mapping a source name to ``(target name, merge index, tensors to merge)``.
+
+    ``mapping_dict`` maps regex patterns to a replacement or a ``(replacement, merge index, count)`` tuple; the first
+    matching pattern wins and unmatched names pass through.
     """
 
-    def mapping_fn(name: str) -> tuple[str, Any, Any]:
-        # Try to match and transform the name using the regex patterns in mapping_dict
-        for pattern, replacement in mapping_dict.items():
-            match = re.match(pattern, name)
-            if match:
-                merge_index = None
-                total_splitted_params = None
-                if isinstance(replacement, tuple):
-                    merge_index = replacement[1]
-                    total_splitted_params = replacement[2]
-                    replacement = replacement[0]
-                name = re.sub(pattern, replacement, name)
-                return name, merge_index, total_splitted_params
-
-        # If no pattern matches, return the original name
+    def _map(name: str) -> tuple[str, Any, Any]:
+        for pat, target in mapping_dict.items():
+            if re.match(pat, name):
+                if isinstance(target, tuple):
+                    repl, merge_idx, total = target[0], target[1], target[2]
+                else:
+                    repl, merge_idx, total = target, None, None
+                return re.sub(pat, repl, name), merge_idx, total
         return name, None, None
 
-    return mapping_fn
+    return _map
 
 
 def hf_to_custom_state_dict(
@@ -61,37 +48,25 @@ def hf_to_custom_state_dict(
     param_names_mapping: Callable[[str], tuple[str, Any, Any]],
     skip_names: set[str] | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, tuple[str, Any, Any]]]:
-    """
-    Converts a Hugging Face parameter state dictionary to a custom parameter state dictionary.
-    
-    Args:
-        hf_param_sd (Dict[str, torch.Tensor]): The Hugging Face parameter state dictionary
-        param_names_mapping (Callable[[str], tuple[str, Any, Any]]): A function that maps parameter names from source to target format
-        
-    Returns:
-        custom_param_sd (Dict[str, torch.Tensor]): The custom formatted parameter state dict
-        reverse_param_names_mapping (Dict[str, Tuple[str, Any, Any]]): Maps back from custom to hf
-    """
-    custom_param_sd = {}
-    to_merge_params = defaultdict(dict)  # type: ignore
-    reverse_param_names_mapping = {}
-    if isinstance(hf_param_sd, dict):
-        hf_param_sd = hf_param_sd.items()  # type: ignore
-    for source_param_name, full_tensor in hf_param_sd:  # type: ignore
-        target_param_name, merge_index, num_params_to_merge = param_names_mapping(source_param_name)
-        if skip_names and target_param_name in skip_names:
+    """Convert a Hugging Face state dict; also returns the custom -> ``(HF name, merge index, count)`` mapping."""
+    mapped_sd: dict[str, torch.Tensor] = {}
+    pending_merges: dict[str, dict[int, torch.Tensor]] = defaultdict(dict)
+    reverse_map: dict[str, tuple[str, Any, Any]] = {}
+
+    entries = hf_param_sd.items() if isinstance(hf_param_sd, dict) else hf_param_sd
+    for src_name, tensor in entries:
+        dst_name, merge_idx, total = param_names_mapping(src_name)
+        if skip_names and dst_name in skip_names:
             # Release the source tensor immediately instead of retaining every
             # skipped AdaLN projection in the drained dict (24 GiB on OmniRef).
             continue
-        reverse_param_names_mapping[target_param_name] = (source_param_name, merge_index, num_params_to_merge)
-        if merge_index is not None:
-            to_merge_params[target_param_name][merge_index] = full_tensor
-            if len(to_merge_params[target_param_name]) == num_params_to_merge:
-                # cat at output dim according to the merge_index order
-                sorted_tensors = [to_merge_params[target_param_name][i] for i in range(num_params_to_merge)]
-                full_tensor = torch.cat(sorted_tensors, dim=0)
-                del to_merge_params[target_param_name]
-            else:
+        reverse_map[dst_name] = (src_name, merge_idx, total)
+        if merge_idx is not None:
+            bucket = pending_merges[dst_name]
+            bucket[merge_idx] = tensor
+            if len(bucket) != total:
                 continue
-        custom_param_sd[target_param_name] = full_tensor
-    return custom_param_sd, reverse_param_names_mapping
+            tensor = torch.cat([bucket[i] for i in range(total)], dim=0)
+            del pending_merges[dst_name]
+        mapped_sd[dst_name] = tensor
+    return mapped_sd, reverse_map
