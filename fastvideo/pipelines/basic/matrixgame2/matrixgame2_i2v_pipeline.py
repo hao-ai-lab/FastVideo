@@ -1,16 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Matrix-Game I2V pipeline implementation."""
-
 from fastvideo.fastvideo_args import FastVideoArgs
 from fastvideo.logger import init_logger
+from fastvideo.models.schedulers.scheduling_flow_unipc_multistep import FlowUniPCMultistepScheduler
 from fastvideo.pipelines.composed_pipeline_base import ComposedPipelineBase
 from fastvideo.pipelines.lora_pipeline import LoRAPipeline
-
-from fastvideo.pipelines.stages import (MatrixGame2ImageEncodingStage, ConditioningStage, DecodingStage, DenoisingStage,
-                                        InputValidationStage, LatentPreparationStage, TextEncodingStage,
-                                        TimestepPreparationStage)
-from fastvideo.pipelines.stages.image_encoding import (MatrixGame2ImageVAEEncodingStage)
-from fastvideo.models.schedulers.scheduling_flow_unipc_multistep import (FlowUniPCMultistepScheduler)
+from fastvideo.pipelines.stages import (
+    ConditioningStage,
+    DecodingStage,
+    DenoisingStage,
+    InputValidationStage,
+    LatentPreparationStage,
+    MatrixGame2ImageEncodingStage,
+    TextEncodingStage,
+    TimestepPreparationStage,
+)
+from fastvideo.pipelines.stages.image_encoding import MatrixGame2ImageVAEEncodingStage
 
 logger = init_logger(__name__)
 
@@ -22,45 +26,42 @@ class MatrixGame2I2VPipeline(LoRAPipeline, ComposedPipelineBase):
         self.modules["scheduler"] = FlowUniPCMultistepScheduler(shift=fastvideo_args.pipeline_config.flow_shift)
 
     def create_pipeline_stages(self, fastvideo_args: FastVideoArgs):
-        self.add_stage(stage_name="input_validation_stage", stage=InputValidationStage())
+        del fastvideo_args
+        self.add_stage("input_validation_stage", InputValidationStage())
 
-        if (self.get_module("text_encoder", None) is not None and self.get_module("tokenizer", None) is not None):
-            self.add_stage(stage_name="prompt_encoding_stage",
-                           stage=TextEncodingStage(
-                               text_encoders=[self.get_module("text_encoder")],
-                               tokenizers=[self.get_module("tokenizer")],
-                           ))
+        text_enc = self.get_module("text_encoder", None)
+        tokenizer = self.get_module("tokenizer", None)
+        if text_enc is not None and tokenizer is not None:
+            self.add_stage("prompt_encoding_stage", TextEncodingStage(text_encoders=[text_enc], tokenizers=[tokenizer]))
 
-        if (self.get_module("image_encoder", None) is not None
-                and self.get_module("image_processor", None) is not None):
-            self.add_stage(stage_name="image_encoding_stage",
-                           stage=MatrixGame2ImageEncodingStage(
-                               image_encoder=self.get_module("image_encoder"),
-                               image_processor=self.get_module("image_processor"),
-                           ))
+        img_enc = self.get_module("image_encoder", None)
+        img_proc = self.get_module("image_processor", None)
+        if img_enc is not None and img_proc is not None:
+            self.add_stage(
+                "image_encoding_stage",
+                MatrixGame2ImageEncodingStage(image_encoder=img_enc, image_processor=img_proc),
+            )
 
-        self.add_stage(stage_name="conditioning_stage", stage=ConditioningStage())
+        scheduler = self.get_module("scheduler")
+        transformer = self.get_module("transformer")
+        vae = self.get_module("vae")
 
-        self.add_stage(stage_name="timestep_preparation_stage",
-                       stage=TimestepPreparationStage(scheduler=self.get_module("scheduler")))
-
-        self.add_stage(stage_name="latent_preparation_stage",
-                       stage=LatentPreparationStage(scheduler=self.get_module("scheduler"),
-                                                    transformer=self.get_module("transformer")))
-
-        self.add_stage(stage_name="image_latent_preparation_stage",
-                       stage=MatrixGame2ImageVAEEncodingStage(vae=self.get_module("vae")))
-
-        self.add_stage(stage_name="denoising_stage",
-                       stage=DenoisingStage(transformer=self.get_module("transformer"),
-                                            transformer_2=self.get_module("transformer_2", None),
-                                            scheduler=self.get_module("scheduler")))
-
-        self.add_stage(stage_name="decoding_stage", stage=DecodingStage(vae=self.get_module("vae")))
+        self.add_stage("conditioning_stage", ConditioningStage())
+        self.add_stage("timestep_preparation_stage", TimestepPreparationStage(scheduler=scheduler))
+        self.add_stage("latent_preparation_stage", LatentPreparationStage(scheduler=scheduler, transformer=transformer))
+        self.add_stage("image_latent_preparation_stage", MatrixGame2ImageVAEEncodingStage(vae=vae))
+        self.add_stage(
+            "denoising_stage",
+            DenoisingStage(
+                transformer=transformer,
+                transformer_2=self.get_module("transformer_2", None),
+                scheduler=scheduler,
+            ),
+        )
+        self.add_stage("decoding_stage", DecodingStage(vae=vae))
 
 
-# Legacy alias for HF model_index.json files that still declare
-# ``"_class_name": "MatrixGamePipeline"``.
+# Legacy alias for HF model_index.json declarations using MatrixGamePipeline.
 class MatrixGamePipeline(MatrixGame2I2VPipeline):
     pass
 

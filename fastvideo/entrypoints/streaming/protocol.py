@@ -1,28 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""JSON WebSocket protocol schemas for the streaming server.
-
-Every control message shares the envelope ``{"type": <str>, ...}``.
-Pydantic models live here so the server can parse / validate incoming
-frames and emit well-typed outgoing frames without hand-rolled dicts.
-
-The message catalogue matches the contract in
-``docs/design/server_contracts/streaming.md``; additions must land in
-both places in the same PR.
-"""
 from __future__ import annotations
 
 from typing import Annotated, Any, Literal, Union
 
-from pydantic import BaseModel, ConfigDict, Field
-
-# ---------------------------------------------------------------------------
-# Client → server
-# ---------------------------------------------------------------------------
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 
 class SessionInitV2(BaseModel):
-    """Opening frame the client sends after the WebSocket handshake."""
-
     model_config = ConfigDict(extra="allow")
 
     type: Literal["session_init_v2"]
@@ -37,13 +21,9 @@ class SessionInitV2(BaseModel):
     single_clip_mode: bool = False
     stream_mode: Literal["av_fmp4", "legacy_jpeg"] = "av_fmp4"
     continuation_state: dict[str, Any] | None = None
-    """Optional ``{kind, payload}`` dict; hydrated into
-    :class:`fastvideo.api.ContinuationState` server-side."""
 
 
 class SegmentPromptSource(BaseModel):
-    """Request a new segment using a specific prompt."""
-
     type: Literal["segment_prompt_source"]
     prompt: str
     negative_prompt: str | None = None
@@ -79,13 +59,11 @@ class GenerationPausedUpdated(BaseModel):
 
 
 class SnapshotState(BaseModel):
-    """Request the current ``ContinuationState`` for export."""
-
     type: Literal["snapshot_state"]
 
 
 ClientMessage = Annotated[
-    Union[  # noqa: UP007 - Annotated requires Union for discriminator
+    Union[
         SessionInitV2,
         SegmentPromptSource,
         SeedPromptsUpdated,
@@ -97,10 +75,6 @@ ClientMessage = Annotated[
     ],
     Field(discriminator="type"),
 ]
-
-# ---------------------------------------------------------------------------
-# Server → client
-# ---------------------------------------------------------------------------
 
 
 class QueueStatus(BaseModel):
@@ -140,11 +114,9 @@ class StepComplete(BaseModel):
 
 
 class MediaInit(BaseModel):
-    """Descriptor for the fMP4 initialization segment that follows."""
-
     type: Literal["media_init"] = "media_init"
     segment_idx: int
-    mime: str = "video/mp4; codecs=\"avc1.64001f, mp4a.40.2\""
+    mime: str = 'video/mp4; codecs="avc1.64001f, mp4a.40.2"'
     stream_id: str
     mode: Literal["av_fmp4"] = "av_fmp4"
 
@@ -178,8 +150,6 @@ class SessionTimeout(BaseModel):
 class ContinuationStateSnapshot(BaseModel):
     type: Literal["continuation_state_snapshot"] = "continuation_state_snapshot"
     state: dict[str, Any]
-    """``{kind, payload}`` dict matching
-    :class:`fastvideo.api.ContinuationState`."""
 
 
 class ErrorMessage(BaseModel):
@@ -197,7 +167,7 @@ class ErrorMessage(BaseModel):
     retryable: bool = False
 
 
-ServerMessage = Union[  # noqa: UP007 - pydantic Union handling
+ServerMessage = Union[
     QueueStatus,
     GpuAssigned,
     Ltx2StreamStart,
@@ -212,17 +182,11 @@ ServerMessage = Union[  # noqa: UP007 - pydantic Union handling
     ErrorMessage,
 ]
 
+_CLIENT_ADAPTER: TypeAdapter[ClientMessage] = TypeAdapter(ClientMessage)
+
 
 def parse_client_message(raw: dict[str, Any]) -> ClientMessage:
-    """Parse an incoming WebSocket dict into a typed client message.
-
-    Unknown ``type`` values raise :class:`pydantic.ValidationError`; the
-    server handler turns that into an ``error`` frame with
-    ``code="invalid_message"``.
-    """
-    from pydantic import TypeAdapter
-
-    return TypeAdapter(ClientMessage).validate_python(raw)
+    return _CLIENT_ADAPTER.validate_python(raw)
 
 
 __all__ = [

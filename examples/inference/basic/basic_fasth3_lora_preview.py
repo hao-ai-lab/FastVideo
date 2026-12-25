@@ -22,59 +22,41 @@ from collections.abc import Sequence
 try:
     from . import basic_fasth3
 except ImportError:
-    # Direct script execution puts this directory, rather than ``examples``, on
-    # sys.path. Keep both ``python file.py`` and module/importlib use working.
     import basic_fasth3  # type: ignore[no-redef]
 
 BASE_MODEL = "MiniMaxAI/MiniMax-H3"
 
 
-def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    parser = basic_fasth3.build_parser(description=__doc__)
-    parser.set_defaults(model_path=BASE_MODEL, output="outputs/fasth3_lora_preview")
-    parser.add_argument(
-        "--lora-path",
-        required=True,
-        help="FastH3 adapter safetensors file or local adapter directory",
-    )
-    parser.add_argument(
-        "--lora-strength",
-        type=float,
-        default=1.0,
-        help="adapter strength; 0 zeros its weights but keeps its backend, and 1 applies its published scale",
-    )
-    parser.add_argument(
-        "--vsa",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="select VSA explicitly; by default it is inferred from the adapter's compression-gate payload",
-    )
-    args = basic_fasth3.validate_args(parser, parser.parse_args(argv))
-    if not math.isfinite(args.lora_strength):
-        parser.error("--lora-strength must be finite")
-    return _resolve_attention_backend(parser, args)
-
-
-def _resolve_attention_backend(parser: argparse.ArgumentParser, args: argparse.Namespace) -> argparse.Namespace:
-    # Header-only inspection keeps the payload on disk. A replacement compression
-    # gate is an unambiguous VSA requirement; adapters without one default to dense.
+def _infer_vsa_setting(ap: argparse.ArgumentParser, cli: argparse.Namespace) -> argparse.Namespace:
     from fastvideo.models.loader.lora_patch import DenseLoRAPatch
 
-    patch = DenseLoRAPatch.from_adapter(args.lora_path, strength=args.lora_strength)
-    needs_vsa = bool(patch and any("gate_compress" in name for name in patch.replacement_parameters))
-    if args.vsa is None:
-        args.vsa = needs_vsa
-    elif needs_vsa and not args.vsa:
-        parser.error(f"{args.lora_path} provides to_gate_compress and must run with VSA; drop --no-vsa")
-    return args
+    patch = DenseLoRAPatch.from_adapter(cli.lora_path, strength=cli.lora_strength)
+    has_gate = bool(patch and any("gate_compress" in k for k in patch.replacement_parameters))
+    if cli.vsa is None:
+        cli.vsa = has_gate
+    elif has_gate and not cli.vsa:
+        ap.error(f"{cli.lora_path} provides to_gate_compress and must run with VSA; drop --no-vsa")
+    return cli
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    ap = basic_fasth3.build_parser(description=__doc__)
+    ap.set_defaults(model_path=BASE_MODEL, output="outputs/fasth3_lora_preview")
+    ap.add_argument("--lora-path", required=True)
+    ap.add_argument("--lora-strength", type=float, default=1.0)
+    ap.add_argument("--vsa", action=argparse.BooleanOptionalAction, default=None)
+    cli = basic_fasth3.validate_args(ap, ap.parse_args(argv))
+    if not math.isfinite(cli.lora_strength):
+        ap.error("--lora-strength must be finite")
+    return _infer_vsa_setting(ap, cli)
 
 
 def main() -> None:
-    args = parse_args()
-    print(f"FastH3 adapter: {args.lora_path}")
-    print(f"LoRA strength: {args.lora_strength:g}")
-    print(f"Attention: {'VSA-H3' if args.vsa else 'dense FA4'}")
-    basic_fasth3.run(args)
+    cli = parse_args()
+    print(f"FastH3 adapter: {cli.lora_path}")
+    print(f"LoRA strength: {cli.lora_strength:g}")
+    print(f"Attention: {'VSA-H3' if cli.vsa else 'dense FA4'}")
+    basic_fasth3.run(cli)
 
 
 if __name__ == "__main__":

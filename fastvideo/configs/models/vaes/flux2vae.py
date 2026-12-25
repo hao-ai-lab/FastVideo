@@ -7,9 +7,6 @@ from fastvideo.configs.models.vaes.base import VAEArchConfig, VAEConfig
 
 @dataclass
 class Flux2VAEArchConfig(VAEArchConfig):
-    """Architecture configuration for Flux2 VAE model."""
-
-    # Flux2 VAE-specific architecture parameters
     in_channels: int = 3
     out_channels: int = 3
     down_block_types: tuple[str, ...] = (
@@ -37,22 +34,14 @@ class Flux2VAEArchConfig(VAEArchConfig):
     batch_norm_eps: float = 1e-5
     batch_norm_momentum: float = 0.1
     patch_size: tuple[int, int] = (1, 1)
-
-    # Latent scaling for decode: avoid division-by-zero; match Flux/Flux2 convention (e.g. 0.13025)
     scaling_factor: float = 0.13025
-
-    # Spatial compression (for images, this is typically 8)
     spatial_compression_ratio: int = 8
-    temporal_compression_ratio: int = 1  # Images don't have temporal dimension
+    temporal_compression_ratio: int = 1
 
 
 @dataclass
 class Flux2VAEConfig(VAEConfig):
-    """Configuration for Flux2 VAE model."""
-
     arch_config: Flux2VAEArchConfig = field(default_factory=Flux2VAEArchConfig)
-
-    # Flux2 is an image model, so disable temporal tiling
     use_tiling: bool = False
     use_temporal_tiling: bool = False
     use_parallel_tiling: bool = False

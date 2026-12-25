@@ -1,5 +1,6 @@
 # Adapted from SGLang
 # (https://github.com/sgl-project/sglang/blob/main/python/sglang/multimodal_gen/runtime/entrypoints/openai/protocol.py)
+from __future__ import annotations
 
 import time
 import uuid
@@ -7,6 +8,22 @@ from enum import Enum
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+
+_I64_MIN, _I64_MAX = -(1 << 63), (1 << 63) - 1
+DEFAULT_FPS = 24
+
+SizeStr = Annotated[str, StringConstraints(pattern=r"^\d+x\d+$")]
+SecondStr = Annotated[str, StringConstraints(pattern=r"^[1-9]\d*$")]
+_PosI64 = Annotated[int, Field(ge=1, le=_I64_MAX)]
+_OptPosI64 = _PosI64 | None
+_OptCfg = Annotated[float, Field(ge=0.0, le=20.0)] | None
+_OptPosF = Annotated[float, Field(gt=0.0)] | None
+_OptNonNegF = Annotated[float, Field(ge=0.0)] | None
+_NonEmpty = Annotated[str, Field(min_length=1)]
+
+
+class _StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
 
 
 class ImageResponseData(BaseModel):
@@ -29,23 +46,18 @@ class ImageGenerationsRequest(BaseModel):
     model: str | None = None
     n: int | None = 1
     quality: str | None = "auto"
-    response_format: str | None = "url"  # url | b64_json
+    response_format: str | None = "url"
     size: str | None = "1024x1024"
     style: str | None = "vivid"
-    background: str | None = "auto"  # transparent | opaque | auto
-    output_format: str | None = None  # png | jpeg | webp
+    background: str | None = "auto"
+    output_format: str | None = None
     user: str | None = None
-    # FastVideo extensions (SGLang-compatible)
     num_inference_steps: int | None = None
     guidance_scale: float | None = None
     true_cfg_scale: float | None = None
     seed: int | None = 1024
     negative_prompt: str | None = None
     enable_teacache: bool | None = False
-
-
-_INT64_MIN = -(2**63)
-_INT64_MAX = 2**63 - 1
 
 
 class VideoGenerationStatus(str, Enum):
@@ -55,125 +67,92 @@ class VideoGenerationStatus(str, Enum):
     FAILED = "failed"
 
 
-SizeStr = Annotated[str, StringConstraints(pattern=r"^\d+x\d+$")]
-SecondStr = Annotated[str, StringConstraints(pattern=r"^[1-9]\d*$")]
-DEFAULT_FPS = 24
-
-
 class VideoParams(BaseModel):
-    """Optional vLLM-Omni-compatible video parameter block."""
-
-    width: int | None = Field(default=None, ge=1, le=_INT64_MAX)
-    height: int | None = Field(default=None, ge=1, le=_INT64_MAX)
-    num_frames: int | None = Field(default=None, ge=1, le=_INT64_MAX)
-    fps: int | None = Field(default=None, ge=1, le=_INT64_MAX)
+    width: _OptPosI64 = None
+    height: _OptPosI64 = None
+    num_frames: _OptPosI64 = None
+    fps: _OptPosI64 = None
 
     @property
     def size(self) -> str | None:
-        if self.width is not None and self.height is not None:
-            return f"{self.width}x{self.height}"
-        return None
+        return f"{self.width}x{self.height}" if self.width is not None and self.height is not None else None
 
 
-class FileImageReference(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class FileImageReference(_StrictModel):
     file_id: str
 
 
-class UrlImageReference(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    image_url: str = Field(min_length=1)
+class UrlImageReference(_StrictModel):
+    image_url: _NonEmpty
 
 
 ImageReference = UrlImageReference | FileImageReference
 
 
-class FileVideoReference(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class FileVideoReference(_StrictModel):
     file_id: str
 
 
-class UrlVideoReference(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    video_url: str = Field(min_length=1)
+class UrlVideoReference(_StrictModel):
+    video_url: _NonEmpty
 
 
 VideoReference = UrlVideoReference | FileVideoReference
 
 
-class UrlAudioReference(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    audio_url: str = Field(min_length=1)
+class UrlAudioReference(_StrictModel):
+    audio_url: _NonEmpty
 
 
 AudioReference = UrlAudioReference
 
 
-class VideoGenerationRequest(BaseModel):
-    """OpenAI/vLLM-Omni-compatible video generation request.
-
-    Model-specific parameters belong in ``extra_params``. FastVideo keeps the
-    legacy ``input_reference`` and ``reference_url`` fields for clients that
-    predate vLLM-Omni's typed reference objects.
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    prompt: str = Field(min_length=1)
+class VideoGenerationRequest(_StrictModel):
+    prompt: _NonEmpty
     model: str | None = None
-    seconds: Annotated[int, Field(ge=1, le=_INT64_MAX)] | SecondStr | None = None
+    seconds: _PosI64 | SecondStr | None = None
     size: SizeStr | None = None
     image_reference: ImageReference | list[ImageReference] | None = None
     video_reference: VideoReference | list[VideoReference] | None = None
     audio_reference: AudioReference | list[AudioReference] | None = None
     input_reference: str | None = None
     reference_url: str | None = None
-    # SGLang's legacy direct-video spellings.
     video_path: str | None = None
     video_url: str | None = None
-    # MiniMax-H3 Ref2VA: the last 5, 22 or 39 frames of an earlier video (URL or local path) that this request
-    # continues; see MiniMaxH3Reference(media_type="continuation").
     continuation_video: str | None = None
     video_params: VideoParams | None = None
     user: str | None = None
     task: str | None = None
-
-    width: int | None = Field(default=None, ge=1, le=_INT64_MAX)
-    height: int | None = Field(default=None, ge=1, le=_INT64_MAX)
-    fps: int | None = Field(default=None, ge=1, le=_INT64_MAX)
-    num_frames: int | None = Field(default=None, ge=1, le=_INT64_MAX)
+    width: _OptPosI64 = None
+    height: _OptPosI64 = None
+    fps: _OptPosI64 = None
+    num_frames: _OptPosI64 = None
     aspect_ratio: str | None = None
-    short_edge: int | None = Field(default=None, ge=1, le=_INT64_MAX)
-    num_outputs_per_prompt: int = Field(default=1, ge=1, le=10)
-    # SGLang spelling retained as an alias-like input field.
-    n: int | None = Field(default=None, ge=1, le=10)
-    start_time_seconds: float | None = Field(default=None, ge=0.0)
-    audio_start_in_s: float | None = Field(default=None, ge=0.0)
-    audio_end_in_s: float | None = Field(default=None, gt=0.0)
+    short_edge: _OptPosI64 = None
+    num_outputs_per_prompt: Annotated[int, Field(ge=1, le=10)] = 1
+    n: Annotated[int, Field(ge=1, le=10)] | None = None
+    start_time_seconds: _OptNonNegF = None
+    audio_start_in_s: _OptNonNegF = None
+    audio_end_in_s: _OptPosF = None
     quality: Literal["auto", "default", "standard", "hd"] | None = None
     negative_prompt: str | None = None
-    num_inference_steps: int | None = Field(default=None, ge=1, le=200)
-    guidance_scale: float | None = Field(default=None, ge=0.0, le=20.0)
-    guidance_scale_2: float | None = Field(default=None, ge=0.0, le=20.0)
-    boundary_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
+    num_inference_steps: Annotated[int, Field(ge=1, le=200)] | None = None
+    guidance_scale: _OptCfg = None
+    guidance_scale_2: _OptCfg = None
+    boundary_ratio: Annotated[float, Field(ge=0.0, le=1.0)] | None = None
     flow_shift: float | None = None
-    true_cfg_scale: float | None = Field(default=None, ge=0.0, le=20.0)
-    seed: int | None = Field(default=None, ge=_INT64_MIN, le=_INT64_MAX)
+    true_cfg_scale: _OptCfg = None
+    seed: Annotated[int, Field(ge=_I64_MIN, le=_I64_MAX)] | None = None
     generate_sound: bool = False
-    sound_duration: float | None = Field(default=None, gt=0.0)
+    sound_duration: _OptPosF = None
     enable_teacache: bool = False
-    max_sequence_length: int | None = Field(default=None, ge=1)
-
+    max_sequence_length: Annotated[int, Field(ge=1)] | None = None
     enable_frame_interpolation: bool = False
-    frame_interpolation_exp: int = Field(default=1, ge=1, le=_INT64_MAX)
-    frame_interpolation_scale: float = Field(default=1.0, gt=0.0)
+    frame_interpolation_exp: _PosI64 = 1
+    frame_interpolation_scale: Annotated[float, Field(gt=0.0)] = 1.0
     frame_interpolation_model_path: str | None = None
-
     lora: dict[str, Any] | None = None
     extra_params: dict[str, Any] | None = None
-    # MiniMax-H3 draft handoff (see fastvideo/pipelines/basic/minimax_h3/draft_bundle.py): a generator keeps the
-    # finished draft's latent + conditioning (GET /v1/videos/{id}/draft_bundle); Open-H3-Regenerate-2K takes one as its
-    # draft (an http(s) URL, a local path under server.media_roots, or a data:application/x-fastvideo-h3-draft URL).
     return_draft_bundle: bool = False
     draft_bundle: str | None = None
 
@@ -185,33 +164,22 @@ class VideoGenerationRequest(BaseModel):
         return value
 
     def resolve_video_params(self) -> VideoParams:
-        """Resolve top-level, nested, and ``size`` dimensions like vLLM-Omni."""
-        params = VideoParams(
-            width=self.width,
-            height=self.height,
-            fps=self.fps,
-            num_frames=self.num_frames,
-        )
-        if self.video_params is not None:
-            params.width = params.width or self.video_params.width
-            params.height = params.height or self.video_params.height
-            params.fps = params.fps or self.video_params.fps
-            params.num_frames = params.num_frames or self.video_params.num_frames
+        vp = self.video_params
+        w = self.width or (vp.width if vp else None)
+        h = self.height or (vp.height if vp else None)
+        fps = self.fps or (vp.fps if vp else None) or DEFAULT_FPS
+        frames = self.num_frames or (vp.num_frames if vp else None)
         if self.size is not None:
-            width, height = self.size.split("x", 1)
-            params.width, params.height = int(width), int(height)
-        if params.fps is None:
-            params.fps = DEFAULT_FPS
-        if params.num_frames is None and self.seconds is not None:
-            params.num_frames = int(self.seconds) * params.fps
-        return params
+            w, h = (int(x) for x in self.size.split("x", 1))
+        if frames is None and self.seconds is not None:
+            frames = int(self.seconds) * fps
+        return VideoParams(width=w, height=h, fps=fps, num_frames=frames)
 
     @property
     def resolved_num_outputs(self) -> int:
-        return self.n if self.n is not None else self.num_outputs_per_prompt
+        return self.num_outputs_per_prompt if self.n is None else self.n
 
 
-# Backward-compatible spelling used by the original FastVideo/SGLang surface.
 VideoGenerationsRequest = VideoGenerationRequest
 
 
@@ -259,5 +227,4 @@ class VideoListResponse(BaseModel):
 
 
 def generate_request_id() -> str:
-    """Generate a unique request ID"""
     return uuid.uuid4().hex

@@ -1,9 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Generate with a local FastVideo server through the OpenAI Python client.
-
-Install the tested client with: python -m pip install openai==3.6.0
-Start the server first. No OpenAI account or cloud API key is needed.
-"""
+from __future__ import annotations
 
 import os
 import time
@@ -13,39 +9,37 @@ from openai import OpenAI
 
 
 def main() -> None:
+    env = os.environ
     with OpenAI(
-            base_url=os.environ.get("FASTVIDEO_BASE_URL", "http://127.0.0.1:8000/v1"),
-            api_key=os.environ.get("FASTVIDEO_API_KEY", "local"),
-            timeout=60.0,
-            max_retries=0,
-    ) as client:
-        video = client.videos.create(
-            model=os.environ.get("FASTVIDEO_MODEL", "fasth3"),
+        base_url=env.get("FASTVIDEO_BASE_URL", "http://127.0.0.1:8000/v1"),
+        api_key=env.get("FASTVIDEO_API_KEY", "local"),
+        timeout=60.0,
+        max_retries=0,
+    ) as api:
+        job = api.videos.create(
+            model=env.get("FASTVIDEO_MODEL", "fasth3"),
             prompt="A fox runs through fresh snow.",
         )
-        print(f"Submitted {video.id}")
+        print(f"Submitted {job.id}")
 
-        # This deadline limits polling, not GPU execution. Increase it for
-        # longer jobs. On timeout, use the printed ID to retrieve the job.
-        deadline = time.monotonic() + 1800
-        while video.status in {"queued", "in_progress"}:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(f"Polling timed out; job {video.id} may still be running")
-            time.sleep(min(2, remaining))
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(f"Polling timed out; job {video.id} may still be running")
-            video = client.videos.retrieve(video.id, timeout=min(60, remaining))
+        end_at = time.monotonic() + 1800
+        while job.status in ("queued", "in_progress"):
+            left = end_at - time.monotonic()
+            if left <= 0:
+                raise TimeoutError(f"Polling timed out; job {job.id} may still be running")
+            time.sleep(min(2.0, left))
+            left = end_at - time.monotonic()
+            if left <= 0:
+                raise TimeoutError(f"Polling timed out; job {job.id} may still be running")
+            job = api.videos.retrieve(job.id, timeout=min(60.0, left))
 
-        if video.status != "completed":
-            message = video.error.message if video.error else video.status
-            raise RuntimeError(f"Video {video.id} failed: {message}")
+        if job.status != "completed":
+            reason = job.error.message if job.error else job.status
+            raise RuntimeError(f"Video {job.id} failed: {reason}")
 
-        output = Path(f"{video.id}.mp4")
-        content = client.videos.download_content(video.id)
-        content.write_to_file(output)
-        print(f"Saved {output}")
+        dest = Path(f"{job.id}.mp4")
+        api.videos.download_content(job.id).write_to_file(dest)
+        print(f"Saved {dest}")
 
 
 if __name__ == "__main__":

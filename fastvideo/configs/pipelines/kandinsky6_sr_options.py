@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Per-request options owned by Kandinsky6 SR, carried in ``ForwardBatch.extra``."""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -17,9 +16,8 @@ class Kandinsky6SROptions:
 
     @classmethod
     def from_extra(cls, extra: Mapping[str, Any]) -> Kandinsky6SROptions:
-        """Keep omitted options at their defaults; preserve explicit values, including None."""
-        return cls(**{key: extra[key] for key in SR_OPTION_FIELDS if key in extra})
+        return cls(**{name: extra[name] for name in SR_OPTION_FIELDS if name in extra})
 
 
-SR_OPTION_FIELDS = tuple(field.name for field in fields(Kandinsky6SROptions))
+SR_OPTION_FIELDS = tuple(f.name for f in fields(Kandinsky6SROptions))
 SR_REQUEST_FIELDS = (*SR_OPTION_FIELDS, "sr_lr_latent", "sr_audio", "sr_audio_sample_rate")

@@ -1,30 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Cerebras LLM provider (OpenAI-compatible chat endpoint)."""
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
 
-from fastvideo.entrypoints.streaming.prompt.providers._openai_compat import (
-    complete_openai_compatible, )
-from fastvideo.entrypoints.streaming.prompt.providers.base import (
-    LLMRequest,
-    LLMResponse,
-)
+from fastvideo.entrypoints.streaming.prompt.providers._openai_compat import complete_openai_compatible
+from fastvideo.entrypoints.streaming.prompt.providers.base import LLMRequest, LLMResponse
 
-_DEFAULT_BASE_URL = "https://api.cerebras.ai/v1"
 _API_KEY_ENV = "CEREBRAS_API_KEY"
 
 
 @dataclass
 class CerebrasProvider:
-    """Cerebras inference adapter.
-
-    ``api_key`` falls back to ``CEREBRAS_API_KEY`` when unset.
-    """
-
     api_key: str | None = None
-    base_url: str = _DEFAULT_BASE_URL
+    base_url: str = "https://api.cerebras.ai/v1"
     name: str = "cerebras"
 
     def __post_init__(self) -> None:

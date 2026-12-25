@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Inference preset for the official Helios-Distilled checkpoint."""
-
 from fastvideo.api.presets import InferencePreset, PresetStageSpec
 
-HELIOS_DISTILLED_NEGATIVE_PROMPT = ("Bright tones, overexposed, static, blurred details, subtitles, style, works, "
-                                    "paintings, images, static, overall gray, worst quality, low quality, JPEG "
-                                    "compression residue, ugly, incomplete, extra fingers, poorly drawn hands, "
-                                    "poorly drawn faces, deformed, disfigured, misshapen limbs, fused fingers, "
-                                    "still picture, messy background, three legs, many people in the background, "
-                                    "walking backwards")
+HELIOS_DISTILLED_NEGATIVE_PROMPT = (
+    "Bright tones, overexposed, static, blurred details, subtitles, style, works, "
+    "paintings, images, static, overall gray, worst quality, low quality, JPEG "
+    "compression residue, ugly, incomplete, extra fingers, poorly drawn hands, "
+    "poorly drawn faces, deformed, disfigured, misshapen limbs, fused fingers, "
+    "still picture, messy background, three legs, many people in the background, "
+    "walking backwards"
+)
 
 _PYRAMID_STAGE = PresetStageSpec(
     name="pyramid_denoise",
@@ -27,7 +27,7 @@ HELIOS_DISTILLED_T2V = InferencePreset(
     model_family="helios",
     description="Helios-Distilled autoregressive text-to-video",
     workload_type="t2v",
-    stage_schemas=(_PYRAMID_STAGE, ),
+    stage_schemas=(_PYRAMID_STAGE,),
     defaults={
         "height": 384,
         "width": 640,
@@ -48,4 +48,4 @@ HELIOS_DISTILLED_T2V = InferencePreset(
     },
 )
 
-ALL_PRESETS = (HELIOS_DISTILLED_T2V, )
+ALL_PRESETS = (HELIOS_DISTILLED_T2V,)

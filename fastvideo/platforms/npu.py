@@ -7,17 +7,16 @@ from torch.distributed.distributed_c10d import PrefixStore
 
 import fastvideo.envs as envs
 from fastvideo.logger import init_logger
-from fastvideo.platforms.interface import (AttentionBackendEnum, Platform, PlatformEnum)
+from fastvideo.platforms.interface import AttentionBackendEnum, Platform, PlatformEnum
 
 logger = init_logger(__name__)
 
 
 class NPUPlatform(Platform):
-
     _enum = PlatformEnum.NPU
     device_name: str = "npu"
     device_type: str = "npu"
-    simple_compile_backend: str = "eager"  # Disable torch.compile()
+    simple_compile_backend: str = "eager"
     ray_device_key: str = "NPU"
     device_control_env_var: str = "ASCEND_RT_VISIBLE_DEVICES"
     dispatch_key: str = "PrivateUse1"
@@ -64,13 +63,18 @@ class NPUPlatform(Platform):
         torch.npu.reset_peak_memory_stats()
 
     @classmethod
-    def get_attn_backend_cls(cls, selected_backend: AttentionBackendEnum | None, head_size: int,
-                             dtype: torch.dtype) -> str:
-        logger.info("Trying FASTVIDEO_ATTENTION_BACKEND=%s", envs.FASTVIDEO_ATTENTION_BACKEND.get())
-        if envs.FASTVIDEO_ATTENTION_BACKEND.get() != "TORCH_SDPA":
-            logger.info("Ascend NPU only supports the Torch SDPA backend.")
-        else:
+    def get_attn_backend_cls(
+        cls,
+        selected_backend: AttentionBackendEnum | None,
+        head_size: int,
+        dtype: torch.dtype,
+    ) -> str:
+        env_val = envs.FASTVIDEO_ATTENTION_BACKEND.get()
+        logger.info("Trying FASTVIDEO_ATTENTION_BACKEND=%s", env_val)
+        if env_val == "TORCH_SDPA":
             logger.info("Using Torch SDPA backend.")
+        else:
+            logger.info("Ascend NPU only supports the Torch SDPA backend.")
         return "fastvideo.attention.backends.sdpa.SDPABackend"
 
     @classmethod
@@ -88,9 +92,6 @@ class NPUPlatform(Platform):
 
     @classmethod
     def get_torch_device(cls):
-        """
-        Return torch.npu
-        """
         return torch.npu
 
     @classmethod
@@ -106,21 +107,10 @@ class NPUPlatform(Platform):
         from torch_npu._C._distributed_c10d import ProcessGroupHCCL
 
         assert is_hccl_available()
-        options = ProcessGroup.Options(backend=backend)
-        pg: ProcessGroup = ProcessGroup(
-            prefix_store,
-            group_rank,
-            group_size,
-            options,
-        )
-
-        backend_options = ProcessGroupHCCL.Options()
-        backend_options._timeout = timeout
-
-        backend_class = ProcessGroupHCCL(prefix_store, group_rank, group_size, backend_options)
-        device = torch.device("npu")
-        backend_class._set_sequence_number_for_group()
-        backend_type = ProcessGroup.BackendType.CUSTOM
-
-        pg._register_backend(device, backend_type, backend_class)
+        pg = ProcessGroup(prefix_store, group_rank, group_size, ProcessGroup.Options(backend=backend))
+        hccl_opts = ProcessGroupHCCL.Options()
+        hccl_opts._timeout = timeout
+        hccl_pg = ProcessGroupHCCL(prefix_store, group_rank, group_size, hccl_opts)
+        hccl_pg._set_sequence_number_for_group()
+        pg._register_backend(torch.device("npu"), ProcessGroup.BackendType.CUSTOM, hccl_pg)
         return pg

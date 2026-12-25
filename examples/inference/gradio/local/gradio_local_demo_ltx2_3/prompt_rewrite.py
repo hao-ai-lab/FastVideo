@@ -8,29 +8,25 @@ def get_prompt_enhancer() -> PromptEnhancer:
     return PromptEnhancer()
 
 
-def maybe_enhance_prompt(
-    prompt: str,
-    curated_prompts: set[str],
-) -> str:
-    normalized_prompt = prompt.strip()
-    if not normalized_prompt:
-        return normalized_prompt
-
-    if normalized_prompt in curated_prompts:
+def maybe_enhance_prompt(prompt: str, curated_prompts: set[str]) -> str:
+    clean = prompt.strip()
+    if not clean:
+        return clean
+    if clean in curated_prompts:
         print("[ENHANCE][INFO] Skipping prompt enhancement for curated prompt.")
-        return normalized_prompt
+        return clean
 
-    enhancer = get_prompt_enhancer()
-    if not enhancer.api_key:
-        raise RuntimeError("Prompt enhancement is enabled for custom prompts, but "
-                           "FASTVIDEO_PROMPT_API_KEY or CEREBRAS_API_KEY is not set.")
+    enh = get_prompt_enhancer()
+    if not enh.api_key:
+        raise RuntimeError(
+            "Prompt enhancement is enabled for custom prompts, but "
+            "FASTVIDEO_PROMPT_API_KEY or CEREBRAS_API_KEY is not set."
+        )
 
-    result = enhancer.enhance_prompt(normalized_prompt)
-    if result.fallback_used or not result.prompt.strip():
-        print("[ENHANCE][WARN] Falling back to raw prompt "
-              f"error={result.error}")
-        return normalized_prompt
+    res = enh.enhance_prompt(clean)
+    if res.fallback_used or not res.prompt.strip():
+        print(f"[ENHANCE][WARN] Falling back to raw prompt error={res.error}")
+        return clean
 
-    print("[ENHANCE][INFO] Prompt enhanced "
-          f"latency={result.latency_ms:.2f}ms model={result.model}")
-    return result.prompt.strip()
+    print(f"[ENHANCE][INFO] Prompt enhanced latency={res.latency_ms:.2f}ms model={res.model}")
+    return res.prompt.strip()

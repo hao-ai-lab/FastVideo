@@ -1,10 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from dataclasses import dataclass, field
 
-from fastvideo.configs.models.encoders.base import (
-    TextEncoderArchConfig,
-    TextEncoderConfig,
-)
+from fastvideo.configs.models.encoders.base import TextEncoderArchConfig, TextEncoderConfig
 
 
 @dataclass
@@ -36,5 +33,4 @@ class LingBotWorld2UMT5ArchConfig(TextEncoderArchConfig):
 @dataclass
 class LingBotWorld2UMT5Config(TextEncoderConfig):
     arch_config: TextEncoderArchConfig = field(default_factory=LingBotWorld2UMT5ArchConfig)
-
     prefix: str = "text_encoder"

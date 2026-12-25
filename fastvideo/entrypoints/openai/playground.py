@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Same-origin prompt UI for the H3 text-to-video/audio server."""
+from __future__ import annotations
 
 from pathlib import Path
 
@@ -12,22 +12,21 @@ from fastvideo.registry import get_preset_selection
 
 ASSETS = Path(__file__).with_name("static")
 HEADERS = {
-    "Cache-Control":
-    "no-store",
-    "X-Content-Type-Options":
-    "nosniff",
-    "Content-Security-Policy":
-    ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
-     "media-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": (
+        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+        "media-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    ),
 }
 
 
 def require_h3() -> None:
     args = get_server_args()
     _, family = get_preset_selection(args.model_path)
-    override = getattr(args, "override_pipeline_cls_name", None)
-    if family != "minimax_h3" or (override and override != "MiniMaxH3ModularPipeline"):
-        raise HTTPException(status_code=404, detail="The playground requires an H3 text-to-video/audio server.")
+    ov = getattr(args, "override_pipeline_cls_name", None)
+    if family != "minimax_h3" or (ov and ov != "MiniMaxH3ModularPipeline"):
+        raise HTTPException(404, "The playground requires an H3 text-to-video/audio server.")
 
 
 router = APIRouter(prefix="/playground", dependencies=[Depends(require_h3)], include_in_schema=False)
@@ -40,22 +39,17 @@ async def playground() -> FileResponse:
 
 @router.get("/config")
 async def playground_config(raw_request: Request) -> dict:
-    request = get_default_request()
-    # Report operator defaults only; do not guess model presets or hardware.
-    sampling = explicit_request_updates(request) if request is not None else {}
-    fields = ("width", "height", "num_frames", "fps", "seed")
+    req = get_default_request()
+    vals = explicit_request_updates(req) if req is not None else {}
     return {
         "model": get_served_model_name(),
         "runtime": raw_request.app.state.runtime,
-        "defaults": {
-            field: sampling.get(field)
-            for field in fields
-        },
+        "defaults": {k: vals.get(k) for k in ("width", "height", "num_frames", "fps", "seed")},
     }
 
 
 @router.get("/{asset}")
 async def playground_asset(asset: str) -> FileResponse:
     if asset not in {"playground.css", "playground.js"}:
-        raise HTTPException(status_code=404, detail="Playground asset not found.")
+        raise HTTPException(404, "Playground asset not found.")
     return FileResponse(ASSETS / asset, headers=HEADERS)

@@ -1,8 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""
-LTX-2 audio VAE and vocoder configuration.
-"""
-
 from dataclasses import dataclass, field
 
 from fastvideo.configs.models.base import ArchConfig, ModelConfig

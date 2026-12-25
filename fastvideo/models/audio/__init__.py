@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-
 from fastvideo.models.audio.ltx2_audio_vae import (
     LTX2AudioDecoder,
     LTX2AudioEncoder,

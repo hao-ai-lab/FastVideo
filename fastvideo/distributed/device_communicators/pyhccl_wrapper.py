@@ -11,18 +11,20 @@ from fastvideo.utils import find_hccl_library
 
 logger = init_logger(__name__)
 
-hcclResult_t = ctypes.c_int
+_P = ctypes.POINTER
+_c_int = ctypes.c_int
+_c_size = ctypes.c_size_t
+
+hcclResult_t = _c_int
 hcclComm_t = ctypes.c_void_p
+aclrtStream_t = ctypes.c_void_p
+buffer_type = ctypes.c_void_p
+hcclDataType_t = _c_int
+hcclRedOp_t = _c_int
 
 
 class hcclUniqueId(ctypes.Structure):
     _fields_ = [("internal", ctypes.c_byte * 4108)]
-
-
-aclrtStream_t = ctypes.c_void_p
-buffer_type = ctypes.c_void_p
-
-hcclDataType_t = ctypes.c_int
 
 
 class hcclDataTypeEnum:
@@ -40,28 +42,22 @@ class hcclDataTypeEnum:
     hcclBfloat16 = 11
     hcclInt128 = 12
 
+    _MAP = {
+        torch.int8: hcclInt8,
+        torch.uint8: hcclUint8,
+        torch.int32: hcclInt32,
+        torch.int64: hcclInt64,
+        torch.float16: hcclFloat16,
+        torch.float32: hcclFloat32,
+        torch.float64: hcclFloat64,
+        torch.bfloat16: hcclBfloat16,
+    }
+
     @classmethod
     def from_torch(cls, dtype: torch.dtype) -> int:
-        if dtype == torch.int8:
-            return cls.hcclInt8
-        if dtype == torch.uint8:
-            return cls.hcclUint8
-        if dtype == torch.int32:
-            return cls.hcclInt32
-        if dtype == torch.int64:
-            return cls.hcclInt64
-        if dtype == torch.float16:
-            return cls.hcclFloat16
-        if dtype == torch.float32:
-            return cls.hcclFloat32
-        if dtype == torch.float64:
-            return cls.hcclFloat64
-        if dtype == torch.bfloat16:
-            return cls.hcclBfloat16
-        raise ValueError(f"Unsupported dtype: {dtype}")
-
-
-hcclRedOp_t = ctypes.c_int
+        if dtype not in cls._MAP:
+            raise ValueError(f"Unsupported dtype: {dtype}")
+        return cls._MAP[dtype]
 
 
 class hcclRedOpTypeEnum:
@@ -70,17 +66,13 @@ class hcclRedOpTypeEnum:
     hcclMax = 2
     hcclMin = 3
 
+    _MAP = {ReduceOp.SUM: hcclSum, ReduceOp.PRODUCT: hcclProd, ReduceOp.MAX: hcclMax, ReduceOp.MIN: hcclMin}
+
     @classmethod
     def from_torch(cls, op: ReduceOp) -> int:
-        if op == ReduceOp.SUM:
-            return cls.hcclSum
-        if op == ReduceOp.PRODUCT:
-            return cls.hcclProd
-        if op == ReduceOp.MAX:
-            return cls.hcclMax
-        if op == ReduceOp.MIN:
-            return cls.hcclMin
-        raise ValueError(f"Unsupported op: {op}")
+        if op not in cls._MAP:
+            raise ValueError(f"Unsupported op: {op}")
+        return cls._MAP[op]
 
 
 @dataclass
@@ -93,51 +85,23 @@ class Function:
 class HCCLLibrary:
     exported_functions = [
         Function("HcclGetErrorString", ctypes.c_char_p, [hcclResult_t]),
-        Function("HcclGetRootInfo", hcclResult_t, [ctypes.POINTER(hcclUniqueId)]),
-        Function("HcclCommInitRootInfo", hcclResult_t, [
-            ctypes.c_int,
-            ctypes.POINTER(hcclUniqueId),
-            ctypes.c_int,
-            ctypes.POINTER(hcclComm_t),
-        ]),
-        Function("HcclAllReduce", hcclResult_t, [
-            buffer_type,
-            buffer_type,
-            ctypes.c_size_t,
-            hcclDataType_t,
-            hcclRedOp_t,
-            hcclComm_t,
-            aclrtStream_t,
-        ]),
-        Function("HcclBroadcast", hcclResult_t, [
-            buffer_type,
-            ctypes.c_size_t,
-            hcclDataType_t,
-            ctypes.c_int,
-            hcclComm_t,
-            aclrtStream_t,
-        ]),
+        Function("HcclGetRootInfo", hcclResult_t, [_P(hcclUniqueId)]),
+        Function("HcclCommInitRootInfo", hcclResult_t, [_c_int, _P(hcclUniqueId), _c_int, _P(hcclComm_t)]),
+        Function("HcclAllReduce", hcclResult_t, [buffer_type, buffer_type, _c_size, hcclDataType_t, hcclRedOp_t, hcclComm_t, aclrtStream_t]),
+        Function("HcclBroadcast", hcclResult_t, [buffer_type, _c_size, hcclDataType_t, _c_int, hcclComm_t, aclrtStream_t]),
         Function("HcclCommDestroy", hcclResult_t, [hcclComm_t]),
     ]
 
-    # class attribute to store the mapping from the path to the library
-    # to avoid loading the same library multiple times
     path_to_library_cache: dict[str, Any] = {}
-
-    # class attribute to store the mapping from library path
-    # to the correspongding directory
     path_to_dict_mapping: dict[str, dict[str, Any]] = {}
 
     def __init__(self, so_file: str | None = None):
-
-        so_file = so_file or find_hccl_library()
-
+        path = so_file or find_hccl_library()
         try:
-            if so_file not in HCCLLibrary.path_to_dict_mapping:
-                lib = ctypes.CDLL(so_file)
-                HCCLLibrary.path_to_library_cache[so_file] = lib
-            self.lib = HCCLLibrary.path_to_library_cache[so_file]
-        except Exception as e:
+            if path not in HCCLLibrary.path_to_dict_mapping:
+                HCCLLibrary.path_to_library_cache[path] = ctypes.CDLL(path)
+            self.lib = HCCLLibrary.path_to_library_cache[path]
+        except Exception:
             logger.error(
                 "Failed to load HCCL library from %s. "
                 "It is expected if you are not running on Ascend NPUs."
@@ -145,56 +109,46 @@ class HCCLLibrary:
                 "or it does not support the current platform %s. "
                 "If you already have the library, please set the "
                 "environment variable FASTVIDEO_HCCL_SO_PATH"
-                " to point to the correct hccl library path.", so_file, platform.platform())
-            raise e
+                " to point to the correct hccl library path.",
+                path,
+                platform.platform(),
+            )
+            raise
 
-        if so_file not in HCCLLibrary.path_to_dict_mapping:
-            _funcs: dict[str, Any] = {}
-            for func in HCCLLibrary.exported_functions:
-                f = getattr(self.lib, func.name)
-                f.restype = func.restype
-                f.argtypes = func.argtypes
-                _funcs[func.name] = f
-            HCCLLibrary.path_to_dict_mapping[so_file] = _funcs
-        self._funcs = HCCLLibrary.path_to_dict_mapping[so_file]
+        if path not in HCCLLibrary.path_to_dict_mapping:
+            bound: dict[str, Any] = {}
+            for spec in HCCLLibrary.exported_functions:
+                sym = getattr(self.lib, spec.name)
+                sym.restype, sym.argtypes = spec.restype, spec.argtypes
+                bound[spec.name] = sym
+            HCCLLibrary.path_to_dict_mapping[path] = bound
+        self._funcs = HCCLLibrary.path_to_dict_mapping[path]
 
     def hcclGetErrorString(self, result: hcclResult_t) -> str:
         return self._funcs["HcclGetErrorString"](result).decode("utf-8")
 
     def HCCL_CHECK(self, result: hcclResult_t) -> None:
         if result != 0:
-            error_str = self.hcclGetErrorString(result)
-            raise RuntimeError(f"HCCL error: {error_str}")
+            raise RuntimeError(f"HCCL error: {self.hcclGetErrorString(result)}")
 
     def hcclGetUniqueId(self) -> hcclUniqueId:
-        unique_id = hcclUniqueId()
-        self.HCCL_CHECK(self._funcs["HcclGetRootInfo"](ctypes.byref(unique_id)))
-        return unique_id
+        uid = hcclUniqueId()
+        self.HCCL_CHECK(self._funcs["HcclGetRootInfo"](ctypes.byref(uid)))
+        return uid
 
     def hcclCommInitRank(self, world_size: int, unique_id: hcclUniqueId, rank: int) -> hcclComm_t:
         comm = hcclComm_t()
-        self.HCCL_CHECK(self._funcs["HcclCommInitRootInfo"](world_size, ctypes.byref(unique_id), rank,
-                                                            ctypes.byref(comm)))
+        self.HCCL_CHECK(self._funcs["HcclCommInitRootInfo"](world_size, ctypes.byref(unique_id), rank, ctypes.byref(comm)))
         return comm
 
-    def hcclAllReduce(self, sendbuff: buffer_type, recvbuff: buffer_type, count: int, datatype: int, op: int,
-                      comm: hcclComm_t, stream: aclrtStream_t) -> None:
+    def hcclAllReduce(self, sendbuff: buffer_type, recvbuff: buffer_type, count: int, datatype: int, op: int, comm: hcclComm_t, stream: aclrtStream_t) -> None:
         self.HCCL_CHECK(self._funcs["HcclAllReduce"](sendbuff, recvbuff, count, datatype, op, comm, stream))
 
-    def hcclBroadcast(self, buf: buffer_type, count: int, datatype: int, root: int, comm: hcclComm_t,
-                      stream: aclrtStream_t) -> None:
+    def hcclBroadcast(self, buf: buffer_type, count: int, datatype: int, root: int, comm: hcclComm_t, stream: aclrtStream_t) -> None:
         self.HCCL_CHECK(self._funcs["HcclBroadcast"](buf, count, datatype, root, comm, stream))
 
     def hcclCommDestroy(self, comm: hcclComm_t) -> None:
         self.HCCL_CHECK(self._funcs["HcclCommDestroy"](comm))
 
 
-__all__ = [
-    "HCCLLibrary",
-    "hcclDataTypeEnum",
-    "hcclRedOpTypeEnum",
-    "hcclUniqueId",
-    "hcclComm_t",
-    "aclrtStream_t",
-    "buffer_type",
-]
+__all__ = ["HCCLLibrary", "hcclDataTypeEnum", "hcclRedOpTypeEnum", "hcclUniqueId", "hcclComm_t", "aclrtStream_t", "buffer_type"]

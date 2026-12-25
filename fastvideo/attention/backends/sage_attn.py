@@ -1,17 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-
 import torch
 from sageattention import sageattn
 
-from fastvideo.attention.backends.abstract import (  # FlashAttentionMetadata,
-    AttentionBackend, AttentionImpl, AttentionMetadata)
+from fastvideo.attention.backends.abstract import (
+    AttentionBackend,
+    AttentionImpl,
+    AttentionMetadata,
+)
 from fastvideo.logger import init_logger
 
 logger = init_logger(__name__)
 
 
 class SageAttentionBackend(AttentionBackend):
-
     accept_output_buffer: bool = True
 
     @staticmethod
@@ -26,13 +27,8 @@ class SageAttentionBackend(AttentionBackend):
     def get_impl_cls() -> type["SageAttentionImpl"]:
         return SageAttentionImpl
 
-    # @staticmethod
-    # def get_metadata_cls() -> Type["AttentionMetadata"]:
-    #     return FlashAttentionMetadata
-
 
 class SageAttentionImpl(AttentionImpl):
-
     def __init__(
         self,
         num_heads: int,
@@ -54,11 +50,4 @@ class SageAttentionImpl(AttentionImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata,
     ) -> torch.Tensor:
-        output = sageattn(
-            query,
-            key,
-            value,
-            # since input is (batch_size, seq_len, head_num, head_dim)
-            tensor_layout="NHD",
-            is_causal=self.causal)
-        return output
+        return sageattn(query, key, value, tensor_layout="NHD", is_causal=self.causal)

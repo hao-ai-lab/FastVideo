@@ -1,6 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Reusable BigVGAN-v2 vocoder configuration."""
-
 from dataclasses import dataclass, field
 
 from fastvideo.configs.models.base import ArchConfig, ModelConfig

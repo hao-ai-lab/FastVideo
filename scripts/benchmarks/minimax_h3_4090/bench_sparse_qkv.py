@@ -1,56 +1,62 @@
-"""Validate and time candidate kernels on captured real H3 Q/K/V.
+from __future__ import annotations
 
-Run on an idle sm89 GPU, separately from clip benchmarks. Captures come from
-FASTVIDEO_H3_CAPTURE_QKV on the tile-first path; they retain two full heads.
-"""
 import argparse
 import json
 import pathlib
 
 import torch
-import triton
-
-from fastvideo.attention.backends.minimax_h3_sparse_int8 import sparse_sm89_attention
-from fastvideo_kernel.block_sparse_attn import block_sparse_attn
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("captures", type=pathlib.Path)
-    parser.add_argument("--output", type=pathlib.Path, required=True)
-    args = parser.parse_args()
-    records = []
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("captures", type=pathlib.Path)
+    ap.add_argument("--output", type=pathlib.Path, required=True)
+    ns = ap.parse_args()
+
+    import triton
+    from fastvideo.attention.backends.minimax_h3_sparse_int8 import sparse_sm89_attention
+    from fastvideo_kernel.block_sparse_attn import block_sparse_attn
+
+    rows = []
     with torch.inference_mode():
-        for capture in sorted(args.captures.glob("layer-*.pt")):
-            state = torch.load(capture, map_location="cuda", weights_only=True)
-            q, k, v, mask, vbs = (state[key] for key in ("q", "k", "v", "mask", "vbs"))
-            def baseline():
-                return block_sparse_attn(q, k, v, mask, vbs)[0]
-            expected = baseline()
-            for int8_qk in (True, False):
-                def candidate():
-                    return sparse_sm89_attention(q, k, v, mask, vbs, int8_qk=int8_qk)
-                output = candidate()
-                valid_rows = state["untile"]
-                ref = expected.index_select(2, valid_rows).float()
-                actual = output.index_select(2, valid_rows).float()
-                delta = actual - ref
-                reference_ms = triton.testing.do_bench(baseline)
-                candidate_ms = triton.testing.do_bench(candidate)
-                record = {"capture": capture.name, "shape": list(q.shape), "int8_qk": int8_qk,
-                          "mask_density": float(mask.float().mean()),
-                          "finite": bool(torch.isfinite(actual).all()),
-                          "relative_l2": float(delta.norm() / ref.norm()),
-                          "max_abs": float(delta.abs().max()),
-                          "cosine": float(torch.nn.functional.cosine_similarity(actual.flatten(), ref.flatten(), dim=0)),
-                          "bf16_ms": reference_ms, "int8_fp8_ms": candidate_ms,
-                          "speedup": reference_ms / candidate_ms}
-                print(json.dumps(record), flush=True)
-                records.append(record)
-    if not records:
+        for pt in sorted(ns.captures.glob("layer-*.pt")):
+            blob = torch.load(pt, map_location="cuda", weights_only=True)
+            q, k, v, mask, vbs, keep = blob["q"], blob["k"], blob["v"], blob["mask"], blob["vbs"], blob["untile"]
+            run_ref = lambda: block_sparse_attn(q, k, v, mask, vbs)[0]
+            ref_full = run_ref()
+            ref_rows = ref_full.index_select(2, keep).float()
+            density = float(mask.float().mean())
+            for use_int8 in (True, False):
+                run_cand = lambda u=use_int8: sparse_sm89_attention(q, k, v, mask, vbs, int8_qk=u)
+                cand_rows = run_cand().index_select(2, keep).float()
+                err = cand_rows - ref_rows
+                t_ref = triton.testing.do_bench(run_ref)
+                t_cand = triton.testing.do_bench(run_cand)
+                item = {
+                    "capture": pt.name,
+                    "shape": list(q.shape),
+                    "int8_qk": use_int8,
+                    "mask_density": density,
+                    "finite": bool(torch.isfinite(cand_rows).all()),
+                    "relative_l2": float(err.norm() / ref_rows.norm()),
+                    "max_abs": float(err.abs().max()),
+                    "cosine": float(torch.nn.functional.cosine_similarity(cand_rows.flatten(), ref_rows.flatten(), dim=0)),
+                    "bf16_ms": t_ref,
+                    "int8_fp8_ms": t_cand,
+                    "speedup": t_ref / t_cand,
+                }
+                print(json.dumps(item), flush=True)
+                rows.append(item)
+
+    if not rows:
         raise RuntimeError("No real Q/K/V captures found")
-    args.output.write_text(json.dumps({"gpu": torch.cuda.get_device_name(), "torch": torch.__version__,
-                                       "triton": triton.__version__, "records": records}, indent=2) + "\n")
+    payload = {
+        "gpu": torch.cuda.get_device_name(),
+        "torch": torch.__version__,
+        "triton": triton.__version__,
+        "records": rows,
+    }
+    ns.output.write_text(json.dumps(payload, indent=2) + "\n")
 
 
 if __name__ == "__main__":

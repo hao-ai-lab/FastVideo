@@ -1,12 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Gradient sanitation and norm clipping callback.
-
-Sanitizes gradients on modules returned by
-``method.get_grad_sanitize_targets()`` and clips modules returned by
-``method.get_grad_clip_targets()`` before the optimizer step.
-Optionally logs per-module grad norms to the tracker.
-"""
-
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
@@ -27,12 +19,6 @@ logger = init_logger(__name__)
 
 
 class GradNormClipCallback(Callback):
-    """Clip gradient norms before the optimizer step.
-
-    ``max_grad_norm`` must be set explicitly in the callback
-    config (``callbacks.grad_clip.max_grad_norm``).
-    """
-
     def __init__(
         self,
         *,
@@ -48,42 +34,31 @@ class GradNormClipCallback(Callback):
         self.last_grad_norms: dict[str, float] = {}
         self.last_non_finite_grad_counts: dict[str, int] = {}
 
-    def on_before_optimizer_step(
-        self,
-        method: TrainingMethod,
-        iteration: int = 0,
-    ) -> None:
-        max_norm = self._max_grad_norm
+    def on_before_optimizer_step(self, method: TrainingMethod, iteration: int = 0) -> None:
         tracker = getattr(method, "tracker", None)
         self.last_grad_norms = {}
         self.last_non_finite_grad_counts = {}
 
-        sanitize_getter = getattr(method, "get_grad_sanitize_targets", method.get_grad_clip_targets)
-        sanitize_targets = sanitize_getter(iteration)
-        for name, module in sanitize_targets.items():
-            sync_replicated_lora_gradients(module)
-            count = sanitize_non_finite_gradients(module) if self._sanitize_non_finite else 0
-            self.last_non_finite_grad_counts[name] = count
-            if count > 0:
-                logger.warning("Sanitized %d non-finite gradient values in %s", count, name)
+        get_sanitize = getattr(method, "get_grad_sanitize_targets", method.get_grad_clip_targets)
+        sanitize_targets = get_sanitize(iteration)
+        for role, mod in sanitize_targets.items():
+            sync_replicated_lora_gradients(mod)
+            bad = sanitize_non_finite_gradients(mod) if self._sanitize_non_finite else 0
+            self.last_non_finite_grad_counts[role] = bad
+            if bad > 0:
+                logger.warning("Sanitized %d non-finite gradient values in %s", bad, role)
                 if tracker is not None:
-                    tracker.log(
-                        {f"non_finite_gradients/{name}": count},
-                        iteration,
-                    )
+                    tracker.log({f"non_finite_gradients/{role}": bad}, iteration)
 
+        max_norm = self._max_grad_norm
         clip_targets = method.get_grad_clip_targets(iteration) if max_norm > 0.0 else {}
-        norm_targets = dict(clip_targets)
+        eval_targets = dict(clip_targets)
         if self._measure_unclipped_grad_norms:
-            for name, module in sanitize_targets.items():
-                norm_targets.setdefault(name, module)
+            for role, mod in sanitize_targets.items():
+                eval_targets.setdefault(role, mod)
 
-        for name, module in norm_targets.items():
-            grad_norm = (clip_grad_norm_if_needed(module, max_norm)
-                         if name in clip_targets else measure_grad_norm(module))
-            self.last_grad_norms[name] = float(grad_norm)
-            if (self._log_grad_norms and tracker is not None and grad_norm > 0.0):
-                tracker.log(
-                    {f"grad_norm/{name}": grad_norm},
-                    iteration,
-                )
+        for role, mod in eval_targets.items():
+            norm = clip_grad_norm_if_needed(mod, max_norm) if role in clip_targets else measure_grad_norm(mod)
+            self.last_grad_norms[role] = float(norm)
+            if self._log_grad_norms and tracker is not None and norm > 0.0:
+                tracker.log({f"grad_norm/{role}": norm}, iteration)

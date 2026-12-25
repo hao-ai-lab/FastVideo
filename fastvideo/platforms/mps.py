@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
+import random
 
+import numpy as np
 import torch
 
 from fastvideo.logger import init_logger
-from fastvideo.platforms import AttentionBackendEnum
-from fastvideo.platforms.interface import (DeviceCapability, Platform, PlatformEnum)
+from fastvideo.platforms.interface import AttentionBackendEnum, DeviceCapability, Platform, PlatformEnum
 
 logger = init_logger(__name__)
 
@@ -18,7 +19,6 @@ class MpsPlatform(Platform):
 
     @classmethod
     def has_unified_memory(cls, device_id: int = 0) -> bool:
-        # Apple silicon shares one pool between CPU and GPU.
         return True
 
     @classmethod
@@ -40,9 +40,10 @@ class MpsPlatform(Platform):
     @classmethod
     def is_async_output_supported(cls, enforce_eager: bool | None) -> bool:
         if enforce_eager:
-            logger.warning("To see benefits of async output processing, enable MPS "
-                           "graph. Since, enforce-eager is enabled, async output "
-                           "processor cannot be used")
+            logger.warning(
+                "To see benefits of async output processing, enable MPS graph. "
+                "Since, enforce-eager is enabled, async output processor cannot be used"
+            )
             return False
         return True
 
@@ -51,29 +52,28 @@ class MpsPlatform(Platform):
         return 0.0
 
     @classmethod
-    def get_attn_backend_cls(cls, selected_backend: AttentionBackendEnum | None, head_size: int,
-                             dtype: torch.dtype) -> str:
+    def get_attn_backend_cls(
+        cls,
+        selected_backend: AttentionBackendEnum | None,
+        head_size: int,
+        dtype: torch.dtype,
+    ) -> str:
         if selected_backend == AttentionBackendEnum.VIDEO_SPARSE_ATTN:
-            raise NotImplementedError("VIDEO_SPARSE_ATTN is not supported on MPS. Unset "
-                                      "FASTVIDEO_ATTENTION_BACKEND or set it to TORCH_SDPA.")
-        # MPS supports SDPA (Scaled Dot-Product Attention) which is the most compatible.
+            raise NotImplementedError(
+                "VIDEO_SPARSE_ATTN is not supported on MPS. "
+                "Unset FASTVIDEO_ATTENTION_BACKEND or set it to TORCH_SDPA."
+            )
         logger.info("Using Torch SDPA backend for MPS.")
         return "fastvideo.attention.backends.sdpa.SDPABackend"
 
     @classmethod
     def get_device_communicator_cls(cls) -> str:
-        # Use base communicator for MPS
         return "fastvideo.distributed.device_communicators.base_device_communicator.DeviceCommunicatorBase"
 
     @classmethod
     def seed_everything(cls, seed: int | None = None) -> None:
-        """Set the seed for MPS device."""
-        if seed is not None:
-            import random
-
-            import numpy as np
-            random.seed(seed)
-            np.random.seed(seed)
-            torch.manual_seed(seed)
-            # MPS doesn't have manual_seed_all like CUDA
-            # The manual_seed above should be sufficient
+        if seed is None:
+            return
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)

@@ -1,6 +1,5 @@
 # Copyright 2025 MiniMax authors and HuggingFace Team
 # SPDX-License-Identifier: Apache-2.0
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -10,8 +9,6 @@ from fastvideo.configs.models.vaes.base import VAEArchConfig, VAEConfig
 
 @dataclass
 class MiniMaxH3AudioVAEArchConfig(VAEArchConfig):
-    """Architecture of the MiniMax H3 waveform autoencoder."""
-
     _class_name: str = "AutoencoderKLMiniMaxH3Audio"
     architectures: list[str] = field(default_factory=lambda: ["AutoencoderKLMiniMaxH3Audio"])
 
@@ -25,11 +22,7 @@ class MiniMaxH3AudioVAEArchConfig(VAEArchConfig):
     decoder_rates: tuple[int, ...] | list[int] = (5, 5, 2, 2, 2, 2, 2)
     decoder_kernel_sizes: tuple[int, ...] | list[int] = (9, 9, 4, 4, 4, 4, 4)
     resblock_kernel_sizes: tuple[int, ...] | list[int] = (3, 7, 11)
-    resblock_dilation_sizes: tuple[tuple[int, ...], ...] | list[list[int]] = (
-        (1, 3, 5),
-        (1, 3, 5),
-        (1, 3, 5),
-    )
+    resblock_dilation_sizes: tuple[tuple[int, ...], ...] | list[list[int]] = ((1, 3, 5),) * 3
 
     sampling_rate: int = 32000
     latents_mean: tuple[float, ...] | list[float] | None = None
@@ -42,10 +35,7 @@ class MiniMaxH3AudioVAEArchConfig(VAEArchConfig):
 
 @dataclass
 class MiniMaxH3AudioVAEConfig(VAEConfig):
-    """FastVideo loader configuration for the full H3 audio VAE."""
-
     arch_config: MiniMaxH3AudioVAEArchConfig = field(default_factory=MiniMaxH3AudioVAEArchConfig)
-
     use_tiling: bool = False
     use_temporal_tiling: bool = False
     use_parallel_tiling: bool = False

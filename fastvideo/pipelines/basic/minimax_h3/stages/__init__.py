@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-
 from fastvideo.pipelines.basic.minimax_h3.stages.minimax_h3_conditioning import MiniMaxH3ConditioningStage
 from fastvideo.pipelines.basic.minimax_h3.stages.minimax_h3_decoding import (
     MiniMaxH3AudioDecodingStage,

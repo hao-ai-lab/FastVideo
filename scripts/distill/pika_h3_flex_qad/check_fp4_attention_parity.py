@@ -17,8 +17,8 @@ import argparse
 import torch
 
 
-def rel(a: torch.Tensor, b: torch.Tensor) -> float:
-    return float((a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-12))
+def _rel_l2(x: torch.Tensor, ref: torch.Tensor) -> float:
+    return float((x.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-12))
 
 
 def main() -> None:
@@ -37,32 +37,38 @@ def main() -> None:
     from fastvideo.attention.utils.nvfp4_qk_precondition import parse_qk_transform
 
     torch.manual_seed(0)
-    shape = (1, args.seq_len, args.heads, args.dim)
-    q, k, v = (torch.randn(shape, device="cuda", dtype=torch.bfloat16) for _ in range(3))
+    q, k, v = (torch.randn((1, args.seq_len, args.heads, args.dim), device="cuda", dtype=torch.bfloat16) for _ in range(3))
     k[..., :4] *= args.outlier_scale
-    k += args.k_bias * torch.randn(1, 1, args.heads, args.dim, device="cuda", dtype=torch.bfloat16)
-    transform = parse_qk_transform(args.qk_transform)
+    k += args.k_bias * torch.randn((1, 1, args.heads, args.dim), device="cuda", dtype=torch.bfloat16)
+
     scale = args.dim**-0.5
+    fa_impl = fa.FlashAttentionImpl(
+        num_heads=args.heads,
+        head_size=args.dim,
+        causal=False,
+        softmax_scale=scale,
+        num_kv_heads=args.heads,
+        nvfp4_fa4=True,
+        nvfp4_qk_transform=args.qk_transform,
+    )
+    out_fa4 = fa_impl._forward_nvfp4(q, k, v)
+    out_bf16 = torch.nn.functional.scaled_dot_product_attention(
+        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), scale=scale
+    ).transpose(1, 2)
+    out_emu = FP4DenseAttention(
+        FP4AttentionNumerics(quantize=True, quantize_pv=False),
+        qk_transform=parse_qk_transform(args.qk_transform),
+    )(q, k, v, None)
 
-    impl = fa.FlashAttentionImpl(num_heads=args.heads, head_size=args.dim, causal=False, softmax_scale=scale,
-                                 num_kv_heads=args.heads, nvfp4_fa4=True, nvfp4_qk_transform=args.qk_transform)
-    fa4_fp4 = impl._forward_nvfp4(q, k, v)
-    bf16 = torch.nn.functional.scaled_dot_product_attention(*(t.transpose(1, 2) for t in (q, k, v)),
-                                                           scale=scale).transpose(1, 2)
-    numerics = FP4AttentionNumerics(quantize=True, quantize_pv=False)
-    emulator = FP4DenseAttention(numerics, qk_transform=transform)(q, k, v, None)
-
+    d_fp4 = _rel_l2(out_fa4, out_bf16)
+    d_emu = _rel_l2(out_emu, out_fa4)
+    passed = d_emu <= 0.1 * d_fp4
     print(f"qk_transform={args.qk_transform} k_bias={args.k_bias} outlier_scale={args.outlier_scale}")
-    fp4_vs_bf16 = rel(fa4_fp4, bf16)
-    emu_vs_fa4 = rel(emulator, fa4_fp4)
-    print(f"FA4 NVFP4 vs BF16 attention: rel L2 {fp4_vs_bf16:.5f}")
-    print(f"emulator  vs BF16 attention: rel L2 {rel(emulator, bf16):.5f}")
-    print(f"emulator  vs FA4 NVFP4:      rel L2 {emu_vs_fa4:.5f}  max |diff| "
-          f"{float((emulator.float() - fa4_fp4.float()).abs().max()):.4e}")
-    ok = emu_vs_fa4 <= 0.1 * fp4_vs_bf16
-    print(f"PARITY {'OK' if ok else 'MISMATCH'}: emulator-to-kernel distance is "
-          f"{emu_vs_fa4 / max(fp4_vs_bf16, 1e-12):.1%} of the FP4 quantization error")
-    raise SystemExit(0 if ok else 1)
+    print(f"FA4 NVFP4 vs BF16 attention: rel L2 {d_fp4:.5f}")
+    print(f"emulator  vs BF16 attention: rel L2 {_rel_l2(out_emu, out_bf16):.5f}")
+    print(f"emulator  vs FA4 NVFP4:      rel L2 {d_emu:.5f}  max |diff| {float((out_emu.float() - out_fa4.float()).abs().max()):.4e}")
+    print(f"PARITY {'OK' if passed else 'MISMATCH'}: emulator-to-kernel distance is {d_emu / max(d_fp4, 1e-12):.1%} of the FP4 quantization error")
+    raise SystemExit(0 if passed else 1)
 
 
 if __name__ == "__main__":

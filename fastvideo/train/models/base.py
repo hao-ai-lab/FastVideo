@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any, Literal, TYPE_CHECKING, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 import torch
 
@@ -13,31 +12,32 @@ from fastvideo.models.utils import pred_noise_to_pred_video
 from fastvideo.platforms import AttentionBackendEnum
 
 if TYPE_CHECKING:
-    from fastvideo.train.utils.training_config import (
-        TrainingConfig, )
-    from fastvideo.train.utils.lora import LoraConfig
     from fastvideo.pipelines import TrainingBatch
+    from fastvideo.train.utils.lora import LoraConfig
+    from fastvideo.train.utils.training_config import TrainingConfig
 
-# Video models return one flow tensor. Joint video/audio models return an
-# ordered pair so training methods can apply each modality's scheduler target.
 NoisePrediction: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 
 
+def _flow_to_x0(
+    pred_noise: torch.Tensor,
+    noisy_latents: torch.Tensor,
+    timestep: torch.Tensor,
+    scheduler: Any,
+) -> torch.Tensor:
+    return pred_noise_to_pred_video(
+        pred_noise=pred_noise.flatten(0, 1),
+        noise_input_latent=noisy_latents.flatten(0, 1),
+        timestep=timestep,
+        scheduler=scheduler,
+    ).unflatten(0, pred_noise.shape[:2])
+
+
 class ModelBase(ABC):
-    """Per-role model instance.
-
-    Every role (student, teacher, critic, …) gets its own ``ModelBase``
-    instance.  Each instance owns its own ``transformer`` and
-    ``noise_scheduler``.  Heavyweight resources (VAE, dataloader, RNG
-    seeds) are loaded lazily via :meth:`init_preprocessors`, which the
-    method calls **only on the student**.
-    """
-
     transformer: torch.nn.Module
     noise_scheduler: Any
     _trainable: bool
     _transformer_module_type = "transformer"
-    # Full-weight plugins cannot retain all unsharded accumulation gradients.
     supports_gradient_accumulation_no_sync = False
 
     def __init__(
@@ -56,20 +56,19 @@ class ModelBase(ABC):
 
     @property
     def attention_backend_name(self) -> str | None:
-        """Explicit per-role backend name, or ``None`` for global/default."""
-        if self.attention_backend is None:
-            return None
-        return self.attention_backend.name
+        return None if self.attention_backend is None else self.attention_backend.name
 
     @property
     def transformer_module_type(self) -> str:
-        """Physical checkpoint component that owns this role's transformer."""
         return str(self._transformer_module_type)
 
     @property
     def device(self) -> torch.device:
-        """The local CUDA device for this rank."""
         return get_local_torch_device()
+
+    @property
+    def num_train_timesteps(self) -> int:
+        return int(self.noise_scheduler.num_train_timesteps)
 
     def _enable_lora_if_configured(
         self,
@@ -78,11 +77,6 @@ class ModelBase(ABC):
         prepare_for_fsdp: bool = False,
         initialization_seed: int = 0,
     ) -> bool:
-        """Enable LoRA training for model plugins that request it.
-
-        Concrete models still own transformer loading because class names and
-        checkpoint setup are model-specific. The LoRA activation path is shared.
-        """
         cfg = self._lora_config
         if cfg is None or not cfg.enable:
             return False
@@ -91,7 +85,7 @@ class ModelBase(ABC):
 
         from fastvideo.train.utils.lora import enable_lora_training
 
-        assert cfg.rank is not None  # guaranteed by LoraConfig validation
+        assert cfg.rank is not None
         self._num_lora_layers = enable_lora_training(
             transformer,
             lora_rank=cfg.rank,
@@ -102,59 +96,20 @@ class ModelBase(ABC):
         )
         return True
 
-    # ------------------------------------------------------------------
-    # Lifecycle
-    # ------------------------------------------------------------------
+    def init_preprocessors(self, training_config: TrainingConfig) -> None:
+        pass
 
-    def init_preprocessors(  # noqa: B027
-            self,
-            training_config: TrainingConfig,
-    ) -> None:
-        """Load VAE, build dataloader, seed RNGs.
+    def on_train_start(self) -> None:
+        pass
 
-        Called only on the student by the method's ``__init__``.
-        Default is a no-op so teacher/critic instances skip this.
-        """
-
-    def on_train_start(self) -> None:  # noqa: B027
-        """Called once before the training loop begins."""
-
-    def eager_optimizer_state_parameters(self, ) -> tuple[torch.nn.Parameter, ...]:
-        """Parameters whose optimizer state must exist before their first grad.
-
-        Most models return an empty tuple. Models with intermittently used
-        trainable parameters can override this so strict distributed
-        checkpoints retain a stable optimizer-state schema across steps.
-        """
+    def eager_optimizer_state_parameters(self) -> tuple[torch.nn.Parameter, ...]:
         return ()
 
-    def decode_latents(
-        self,
-        latents_b_t_c_h_w: torch.Tensor,
-    ) -> torch.Tensor:
-        """Decode ``[B, T, C, H, W]`` latents to ``[B, C, T, H, W]`` media.
-
-        RL reward methods call this hook instead of reaching into
-        model-specific VAE normalization details.
-        """
+    def decode_latents(self, latents_b_t_c_h_w: torch.Tensor) -> torch.Tensor:
         raise NotImplementedError(f"{type(self).__name__} does not implement decode_latents()")
 
-    # ------------------------------------------------------------------
-    # Timestep helpers
-    # ------------------------------------------------------------------
-
-    @property
-    def num_train_timesteps(self) -> int:
-        """Return the scheduler's training timestep horizon."""
-        return int(self.noise_scheduler.num_train_timesteps)
-
     def shift_and_clamp_timestep(self, timestep: torch.Tensor) -> torch.Tensor:
-        """Apply model/pipeline timestep shifting and clamp."""
         return timestep
-
-    # ------------------------------------------------------------------
-    # Runtime primitives
-    # ------------------------------------------------------------------
 
     @abstractmethod
     def prepare_batch(
@@ -164,7 +119,7 @@ class ModelBase(ABC):
         generator: torch.Generator,
         latents_source: Literal["data", "zeros"] = "data",
     ) -> TrainingBatch:
-        """Convert a dataloader batch into forward primitives."""
+        ...
 
     @abstractmethod
     def add_noise(
@@ -173,7 +128,7 @@ class ModelBase(ABC):
         noise: torch.Tensor,
         timestep: torch.Tensor,
     ) -> torch.Tensor:
-        """Apply forward-process noise at *timestep*."""
+        ...
 
     def add_noise_for_batch(
         self,
@@ -182,13 +137,6 @@ class ModelBase(ABC):
         timestep: torch.Tensor,
         batch: TrainingBatch,
     ) -> torch.Tensor:
-        """Apply noise with optional immutable geometry carried by ``batch``.
-
-        Video-only and fixed-shape models keep their existing behavior. Joint
-        packed models override this hook when splitting the tensor requires
-        batch-local shape context.
-        """
-        del batch
         return self.add_noise(clean_latents, noise, timestep)
 
     @abstractmethod
@@ -202,7 +150,7 @@ class ModelBase(ABC):
         cfg_uncond: dict[str, Any] | None = None,
         attn_kind: Literal["dense", "vsa"] = "dense",
     ) -> NoisePrediction:
-        """Predict video flow or an ordered ``(video, audio)`` flow pair."""
+        ...
 
     def predict_x0(
         self,
@@ -214,13 +162,7 @@ class ModelBase(ABC):
         cfg_uncond: dict[str, Any] | None = None,
         attn_kind: Literal["dense", "vsa"] = "dense",
     ) -> torch.Tensor:
-        """Convert a video-only flow prediction to clean video latents.
-
-        This helper owns one noisy video tensor and one video scheduler. Joint
-        video/audio callers apply their modality-specific conversions where
-        both noisy tensors and both schedulers are available.
-        """
-        pred_noise = self.predict_noise(
+        pred = self.predict_noise(
             noisy_latents,
             timestep,
             batch,
@@ -228,14 +170,9 @@ class ModelBase(ABC):
             cfg_uncond=cfg_uncond,
             attn_kind=attn_kind,
         )
-        if isinstance(pred_noise, tuple):
+        if isinstance(pred, tuple):
             raise TypeError("predict_x0 requires one video prediction tensor")
-        return pred_noise_to_pred_video(
-            pred_noise=pred_noise.flatten(0, 1),
-            noise_input_latent=noisy_latents.flatten(0, 1),
-            timestep=timestep,
-            scheduler=self.noise_scheduler,
-        ).unflatten(0, pred_noise.shape[:2])
+        return _flow_to_x0(pred, noisy_latents, timestep, self.noise_scheduler)
 
     @abstractmethod
     def backward(
@@ -245,19 +182,13 @@ class ModelBase(ABC):
         *,
         grad_accum_rounds: int,
     ) -> None:
-        """Backward that may restore forward-context."""
+        ...
 
 
 class CausalModelBase(ModelBase):
-    """Extension for causal / streaming model plugins.
-
-    Cache state is internal to the model instance and keyed by
-    *cache_tag* (no role handle needed).
-    """
-
     @abstractmethod
     def clear_caches(self, *, cache_tag: str = "pos") -> None:
-        """Clear internal caches before starting a new rollout."""
+        ...
 
     @abstractmethod
     def predict_noise_streaming(
@@ -273,7 +204,7 @@ class CausalModelBase(ModelBase):
         cfg_uncond: dict[str, Any] | None = None,
         attn_kind: Literal["dense", "vsa"] = "dense",
     ) -> torch.Tensor | None:
-        """Streaming predict-noise that may update internal caches."""
+        ...
 
     def predict_x0_streaming(
         self,
@@ -288,9 +219,7 @@ class CausalModelBase(ModelBase):
         cfg_uncond: dict[str, Any] | None = None,
         attn_kind: Literal["dense", "vsa"] = "dense",
     ) -> torch.Tensor | None:
-        """Predict x0 streaming via
-        ``predict_noise_streaming`` + conversion."""
-        pred_noise = self.predict_noise_streaming(
+        pred = self.predict_noise_streaming(
             noisy_latents,
             timestep,
             batch,
@@ -301,11 +230,6 @@ class CausalModelBase(ModelBase):
             cfg_uncond=cfg_uncond,
             attn_kind=attn_kind,
         )
-        if pred_noise is None:
+        if pred is None:
             return None
-        return pred_noise_to_pred_video(
-            pred_noise=pred_noise.flatten(0, 1),
-            noise_input_latent=noisy_latents.flatten(0, 1),
-            timestep=timestep,
-            scheduler=self.noise_scheduler,
-        ).unflatten(0, pred_noise.shape[:2])
+        return _flow_to_x0(pred, noisy_latents, timestep, self.noise_scheduler)
