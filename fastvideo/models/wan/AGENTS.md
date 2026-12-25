@@ -15,6 +15,10 @@ The Wan files left under `models/dits/`, `models/vaes/`, `configs/models/`, and
   manifests and explicit pipeline overrides still choose the pipeline.
 - Registry architecture names, state-dict keys, layer names, and mappings are
   compatibility contracts. Each `EntryClass` stays in exactly one module.
+- `vace_transformer.py`: VACE arch and checkpoint mappings live in
+  `vace_config.py`; do not copy them into `transformer.py` or add a `models/dits/`
+  shim. VACE is dense-only and rejects a sparse backend request before it builds
+  weight-bearing layers.
 - `causal_transformer.py`: preserve the cache layout, sink eviction,
   absolute/relativistic RoPE, and the global-attention window limit.
 - `vae.py`: preserve latent normalization, first-frame handling, cache reset,
@@ -32,6 +36,7 @@ from the repo root on a GPU; it stops at the first failed boundary. Without one:
 
 ```bash
 pytest fastvideo/tests/api/test_wan_definitions.py -q
+pytest fastvideo/tests/api/test_wan_vace_definitions.py -q
 pytest fastvideo/tests/loader/test_wan_family_imports.py -q
 pytest fastvideo/tests/contract/test_merge_ci_plan.py -q
 pytest fastvideo/tests/vaes/test_wan_vae_compile.py -q

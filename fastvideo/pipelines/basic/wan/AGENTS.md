@@ -14,6 +14,11 @@
 - `stages/causal_denoising.py`: the standard and DMD causal samplers share cache
   allocation, not a sampling loop. Reset UniPC per block and caches per request;
   preserve clean-context writes and RNG ordering.
+- `stages/vace_*.py`: the control signal travels as `control_hidden_states`, not
+  as channels concatenated in denoising. `vace_latent_preparation.py` adds one
+  leading latent frame per reference image without mutating the request, and runs
+  after the VACE context stage to match Diffusers `WanVACEPipeline`.
+  `vace_decoding.py` strips those frames from final and trajectory latents.
 
 Do not change scheduler arithmetic, autocast placement, step counts, offload, or
 model math as incidental cleanup. `CausalDMDDenosingStage` keeps its historical
