@@ -68,7 +68,7 @@ class KandinskyS2VDistilledConfig(PipelineConfig):
     vae_precision: str = "bf16"
     text_encoder_precisions: tuple[str, ...] = field(default_factory=lambda: ("bf16", "bf16"))
 
-    # Matches the checkpoints' scheduler_config.json; SchedulerLoader applies it via set_shift().
+    # Mirrors scheduler_config.json for reporting. Pi-Flow loads the shift from the checkpoint and skips set_shift().
     flow_shift: float | None = 10.0
     # The decode of a chunk at 512x768 peaks near 33 GiB untiled; tiling cuts that but
     # shifts pixels at tile seams, so it is off by default and on in the HD config.

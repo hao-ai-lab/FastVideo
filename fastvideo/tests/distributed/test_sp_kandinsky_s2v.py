@@ -154,7 +154,7 @@ def _run_torchrun(script_path: Path, sp_size: int, output_path: Path) -> None:
         "--nproc_per_node",
         str(sp_size),
         "--master_port",
-        str(_free_port()),
+        os.environ.get("MASTER_PORT") or str(_free_port()),
         str(script_path),
         "--sp-worker",
         "--sp-size",

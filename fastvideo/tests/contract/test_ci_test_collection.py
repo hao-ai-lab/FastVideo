@@ -60,7 +60,6 @@ SLURM_LANES = [
 # State as found on 2026-07-05 — these SHOULD shrink over time, not grow.
 ALLOWLIST = {
     "audio": "no lane yet — audio encoder tests, run manually",
-    "distributed": "no lane yet — multi-GPU torchrun tests, run manually",
     "hooks": "no lane yet — run manually",
     "layers": "no lane yet — torchrun FSDP dispatch tests, run manually",
     "nightly": "by design: nightly cadence, not per-PR",
@@ -482,6 +481,7 @@ def test_ssim_lane_uses_the_local_four_gpu_scheduler():
     scheduler = (TESTS_ROOT / "ssim/ci_runner.py").read_text()
     dockerfile = (REPO_ROOT / "docker/Dockerfile").read_text()
 
+    assert "fastvideo/tests/distributed/test_sp_kandinsky_s2v.py" in lane_script
     assert "fastvideo/tests/ssim/ci_runner.py" in lane_script
     assert "libx11-dev" in lane_script
     assert "libx11-dev" in dockerfile

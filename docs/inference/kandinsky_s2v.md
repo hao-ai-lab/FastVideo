@@ -60,6 +60,20 @@ Decoding the speech needs `librosa` (`uv pip install librosa`).
   transposes) with a spatially tiled VAE decode; it is meant for Pro-distill, which the native code runs at these sizes
   with the 512-trained weights.
 
+Pro uses the 512 grid by default. To generate HD video with the same weights, pass the HD config when creating the
+generator, then call `generate_video` as above.
+
+```python
+from fastvideo import VideoGenerator
+from fastvideo.configs.pipelines import KandinskyS2VDistilledHDConfig
+
+generator = VideoGenerator.from_pretrained(
+    "kandinskylab/Kandinsky-S2V-1.0-Pro-distill-Diffusers",
+    pipeline_config=KandinskyS2VDistilledHDConfig(),
+    text_encoder_cpu_offload=True,
+)
+```
+
 A local copy of a repo works the same way when its directory name contains both `kandinsky-s2v` (or `kandinsky_s2v`)
 and `distill`.
 

@@ -140,6 +140,10 @@
         "href": "/inference/pan2"
       },
       {
+        "label": "Kandinsky S2V 1.0 speech to video",
+        "href": "/inference/kandinsky_s2v"
+      },
+      {
         "label": "Examples",
         "href": "/inference/examples/examples_inference_index"
       }

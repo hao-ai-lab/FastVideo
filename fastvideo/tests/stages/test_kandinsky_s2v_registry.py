@@ -12,12 +12,10 @@ import pytest
 
 from fastvideo import registry
 from fastvideo.api.presets import get_preset
-from fastvideo.configs.pipelines.base import PipelineConfig
+from fastvideo.configs.pipelines import KandinskyS2VDistilledConfig, KandinskyS2VDistilledHDConfig, PipelineConfig
 from fastvideo.configs.pipelines.kandinsky_s2v import (
     KANDINSKY_S2V_HD_RESOLUTIONS,
     KANDINSKY_S2V_RESOLUTIONS,
-    KandinskyS2VDistilledConfig,
-    KandinskyS2VDistilledHDConfig,
 )
 from fastvideo.pipelines.basic.kandinsky_s2v.stages import select_resolution
 
@@ -68,7 +66,10 @@ def test_preset_matches_the_distilled_sampler():
 
 
 def test_vae_decodes_framewise_and_tiles_spatially_only_in_hd():
-    sd, hd = KandinskyS2VDistilledConfig(), KandinskyS2VDistilledHDConfig()
+    sd = PipelineConfig.from_kwargs({"model_path": PRO_ID})
+    hd = PipelineConfig.from_kwargs({"model_path": PRO_ID, "pipeline_config": KandinskyS2VDistilledHDConfig()})
+    assert isinstance(sd, KandinskyS2VDistilledConfig)
+    assert isinstance(hd, KandinskyS2VDistilledHDConfig)
     for config in (sd, hd):
         assert config.vae_config.use_tiling and config.vae_config.use_temporal_tiling
         assert not config.vae_sp
