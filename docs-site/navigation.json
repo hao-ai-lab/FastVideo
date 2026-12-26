@@ -132,16 +132,16 @@
         "display": "group"
       },
       {
+        "label": "Kandinsky S2V 1.0 speech to video",
+        "href": "/inference/kandinsky_s2v"
+      },
+      {
         "label": "FastKandinsky 6.0 NVFP4",
         "href": "/inference/fastkandinsky6"
       },
       {
         "label": "PAN 2 text/image to video",
         "href": "/inference/pan2"
-      },
-      {
-        "label": "Kandinsky S2V 1.0 speech to video",
-        "href": "/inference/kandinsky_s2v"
       },
       {
         "label": "Examples",
