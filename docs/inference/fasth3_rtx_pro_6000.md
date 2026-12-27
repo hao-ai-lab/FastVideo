@@ -1,4 +1,4 @@
-# FastH3 NVFP4 on RTX PRO 6000 (sm_120)
+# FastH3 on RTX PRO 6000
 
 This page covers serving the FastH3 NVFP4 checkpoints on one RTX PRO 6000
 Blackwell (sm_120, 96 GB) with every component resident: the NVFP4 text

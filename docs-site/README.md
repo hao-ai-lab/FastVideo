@@ -4,8 +4,6 @@ Blume builds the documentation and React cookbook at
 [haoailab.com/FastVideo](https://haoailab.com/FastVideo/). This PR replaces the
 previous MkDocs site using the existing GitHub Pages publishing workflow.
 
-![Documentation homepage](docs-preview.jpg)
-
 ![Fast Models catalog](fast-models-preview.jpg)
 
 ## Develop and validate
@@ -16,7 +14,7 @@ Python 3.12. `npm run dev --prefix docs-site` serves under `/FastVideo`.
 `npm run build --prefix docs-site` prepares the content and writes `dist/`.
 `npm run preview --prefix docs-site` serves that static build.
 
-Edit canonical guides under `docs/`, the welcome page under `content/`, the model
+Edit canonical guides under `docs/`, the home page and blog index under `pages/`, the model
 catalog in `lib/fast-models.ts`, and sidebar grouping in `navigation.json`.
 Preparation regenerates `.generated/` and `public/`; neither is an editable copy.
 
@@ -45,26 +43,45 @@ readers a single starting point for CUDA, MLX and ROCm.
   the existing Pages actions. Deployment runs only on `main`. The domain,
   environment and `/FastVideo` prefix are unchanged.
 
-## Homepage and catalog
+## Home page, blog and catalog
 
-The welcome page uses Blume frame mode for its centered logo and accessible
-heading. News comes from the first two dated entries under `NEWS` in the root
-README; projects come from its Awesome work section. The original introduction
-and key features come from canonical `docs/index.md`.
+`pages/index.astro` is the home page, `pages/blog/index.astro` the blog index and
+`pages/design.astro` the brand guide. The home page's repositories, install commands and
+sponsors are in `lib/home.ts`, and its models in `lib/fast-models.ts`, which also feeds Fast
+Models. `pages/impact.astro` reads `lib/figures.ts`, where every number links to its source;
+update the download count and its date together. `pages/used-by.astro` reads `lib/used-by.ts`
+and `pages/about.astro` reads `lib/community.ts`. Name a sponsor only
+if `README.md` or a post thanks it, and a project only if its own README or docs credit FastVideo. `content/overview.mdx` opens the docs, with key features from `docs/index.md`.
+
+Posts live in `docs/blog/`; [Write a blog post](../docs/contributing/blog.md) is the guide.
+`npm run post` starts one and `npm run write` previews it as you save. `scripts/blog.mjs`
+checks each post and adds its references, cover and citation. `components/blog/PageShell.astro`
+wraps every documentation page and gives posts the layout in `Post.astro`. `components.ts` lists the
+extra tags a post can use, and the draft in `docs/blog/example/` shows them all. `lib/posts.ts` lists the posts published on the Hao AI Lab blog, whose
+covers are in `components/blog/covers/`. A post without a cover gets one drawn from its slug.
 
 The star button fetches GitHub's public repository count on load and every five
 minutes while visible. Failed initial requests show "Star"; failed refreshes
-retain the previous count. No credentials are used. The Trendshift badge loads
-from Trendshift. The lab mark in `assets/hao-ai-lab.png` is the supplied image.
+retain the previous count. No credentials are used.
 
 Fast Models uses family cards, setup links, family filters, search, and consistent
 checkpoint rows. The curated links were checked against the public Hugging Face
-API on October 16, 2026. Published weights do not establish runtime or hardware
+API on December 23, 2026. Published weights do not establish runtime or hardware
 compatibility. Check the support matrix and matching setup guide.
+
+## Design
+
+The rules are in [DESIGN.md](../DESIGN.md), which the site also serves at `/design.md`. In this folder:
+
+- `theme.css` has the `--fv-*` values, and `components/Page.astro` the frame and type rules shared by our own pages.
+- `lib/dots.ts` holds the dot palette and grid. The hero (`components/home/Hero.astro`), logo tiles (class `dotted`)
+  and drawn covers (`lib/dot-images.ts`) use it.
+- `components/Logo.astro` shows a file from `components/home/logos/` in the text colour; that folder's `SOURCES.md`
+  says where each came from. `components/ProjectMark.astro` draws our own.
 
 ## Extend the cookbook
 
-`islands/Cookbook.tsx` owns the React UI and its loading/edit state. Shared
+`islands/CookbookDirectory.tsx` is the catalog, and `islands/Cookbook.tsx` owns a recipe page's React UI and its loading/edit state. Shared
 configuration behavior stays in `docs/js/cookbook-config.mjs`. The typed adapter
 in `lib/cookbook.ts` describes the part of that existing contract used by this UI.
 Read [the API contract](../docs/cookbook/design.md) and

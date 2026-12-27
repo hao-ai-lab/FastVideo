@@ -273,7 +273,7 @@ class PostHocEMACallback(Callback):
             "calls": self._calls,
             "initted": self._initted,
             "profiles": {
-                str(index): ema.state_dict()
+                str(index): ema.dcp_state_dict()
                 for index, ema in enumerate(self._ema_models)
             },
         }

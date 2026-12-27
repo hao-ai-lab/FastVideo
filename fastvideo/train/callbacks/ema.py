@@ -140,7 +140,7 @@ class EMACallback(Callback):
         if self.student_ema is None:
             return {}
         return {
-            "student_ema": self.student_ema.state_dict(),
+            "student_ema": self.student_ema.dcp_state_dict(),
             "ema_started": self._ema_started,
         }
 

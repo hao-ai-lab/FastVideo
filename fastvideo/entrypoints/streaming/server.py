@@ -39,6 +39,7 @@ from fastvideo.entrypoints.streaming.protocol import (
     SeedPromptsUpdated,
     SegmentPromptSource,
     SessionInitV2,
+    SessionTimeout,
     SnapshotState,
     StepComplete,
     parse_client_message,
@@ -68,8 +69,11 @@ from fastvideo.logger import init_logger
 logger = init_logger(__name__)
 
 # RFC 6455 WebSocket close codes used by the server.
+_WS_CLOSE_NORMAL = 1000
 _WS_CLOSE_UNSUPPORTED_DATA = 1003
+_WS_CLOSE_INTERNAL_ERROR = 1011
 _WS_CLOSE_TRY_AGAIN_LATER = 1013
+_SessionEnd = Literal["segment_cap", "idle_timeout", "disconnected"]
 _ErrorCode = Literal[
     "session_rejected",
     "invalid_message",
@@ -214,7 +218,8 @@ async def _handle_session(
     if init is None:
         return
 
-    await _apply_session_init(session, init, state)
+    if not await _apply_session_init(websocket, session, init, state):
+        return
     await _send_json(websocket, QueueStatus(position=0, queue_depth=0))
     session.transition(SessionState.GPU_BINDING)
     try:
@@ -237,10 +242,25 @@ async def _handle_session(
     await _send_json(websocket, _build_stream_start(session, state))
 
     try:
-        await _run_segment_loop(websocket, session, state)
-    finally:
-        with contextlib.suppress(RuntimeError):
-            await _send_json(websocket, Ltx2StreamComplete(reason="stop_requested"))
+        end = await _run_segment_loop(websocket, session, state)
+    except WebSocketDisconnect:
+        raise
+    except Exception as exc:
+        await _send_final_frame(
+            websocket,
+            ErrorMessage(code="internal_error",
+                         message=f"unexpected server error ({type(exc).__name__})",
+                         retryable=False),
+            _WS_CLOSE_INTERNAL_ERROR,
+            "internal_error",
+        )
+        raise
+    if end == "segment_cap":
+        with contextlib.suppress(InvalidSessionTransition):
+            session.transition(SessionState.COMPLETE)
+        await _send_final_frame(websocket, Ltx2StreamComplete(reason="segment_cap"), _WS_CLOSE_NORMAL, "segment_cap")
+    elif end == "idle_timeout":
+        await _send_session_timeout(websocket, state)
 
 
 async def _read_init_message(
@@ -257,6 +277,7 @@ async def _read_init_message(
         logger.info("session %s: init timeout", session.id[:8])
         with contextlib.suppress(InvalidSessionTransition):
             session.transition(SessionState.TIMEOUT)
+        await _send_session_timeout(websocket, state)
         return None
     except WebSocketDisconnect:
         return None
@@ -287,10 +308,11 @@ async def _reject_init(
 
 
 async def _apply_session_init(
+    websocket: WebSocket,
     session: Session,
     init: SessionInitV2,
     state: ServerState,
-) -> None:
+) -> bool:
     session.client_id = init.client_id
     session.preset = init.preset
     session.preset_label = init.preset_label
@@ -303,7 +325,11 @@ async def _apply_session_init(
 
     if init.initial_image is not None:
         # Decode + disk write off the event loop; payload is up to 32 MiB.
-        image = await asyncio.to_thread(persist_session_init_image, init.initial_image)
+        try:
+            image = await asyncio.to_thread(persist_session_init_image, init.initial_image)
+        except ValueError as exc:
+            await _reject_init(websocket, session, f"initial_image rejected: {exc}", "invalid_init")
+            return False
         if image is not None:
             session.metadata["session_init_image"] = image.path
 
@@ -311,18 +337,19 @@ async def _apply_session_init(
         session.continuation_state = _coerce_state(init.continuation_state)
         if session.continuation_state is not None:
             state.session_store.store(session.id, session.continuation_state)
+    return True
 
 
 async def _run_segment_loop(
     websocket: WebSocket,
     session: Session,
     state: ServerState,
-) -> None:
+) -> _SessionEnd:
     cap = state.sessions.segment_cap
     while True:
         if session.segment_cap_reached(cap):
             logger.info("session %s: segment cap (%d) reached", session.id[:8], cap)
-            return
+            return "segment_cap"
 
         try:
             raw = await asyncio.wait_for(
@@ -333,9 +360,9 @@ async def _run_segment_loop(
             logger.info("session %s: idle timeout", session.id[:8])
             with contextlib.suppress(InvalidSessionTransition):
                 session.transition(SessionState.TIMEOUT)
-            return
+            return "idle_timeout"
         except WebSocketDisconnect:
-            return
+            return "disconnected"
         except _MalformedClientFrame as exc:
             session.touch()
             await _send_error(websocket, "invalid_message", str(exc), retryable=True)
@@ -592,6 +619,22 @@ async def _send_error(
     await _send_json(
         websocket,
         ErrorMessage(code=code, message=message, retryable=retryable),
+    )
+
+
+async def _send_final_frame(websocket: WebSocket, message: Any, close_code: int, close_reason: str) -> None:
+    """Send the session's last frame and close; the client may already be gone."""
+    with contextlib.suppress(RuntimeError, WebSocketDisconnect):
+        await _send_json(websocket, message)
+        await websocket.close(code=close_code, reason=close_reason)
+
+
+async def _send_session_timeout(websocket: WebSocket, state: ServerState) -> None:
+    await _send_final_frame(
+        websocket,
+        SessionTimeout(timeout_seconds=state.sessions.session_timeout_seconds),
+        _WS_CLOSE_NORMAL,
+        "session_timeout",
     )
 
 

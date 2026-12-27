@@ -1,9 +1,11 @@
-# Kandinsky 6 Text/Image to Video with Audio (T2IVA)
+# Kandinsky 6 generation
 
 `Kandinsky6TI2VAPipeline` generates a video and a synchronized audio track from a text prompt, optionally conditioned
 on an image: one pipeline serves both, so pass `image_path` to condition on an image and leave it out for text only.
 The audio is decoded by the checkpoint's audio VAE (mel decoder plus vocoder in one component) and muxed into the saved
 mp4 automatically. To upscale a generated clip, see [Kandinsky 6 Video SR](kandinsky6_sr.md).
+
+For packed NVFP4 generation, see [FastKandinsky 6.0 inference](fastkandinsky6.md).
 
 ## Models
 

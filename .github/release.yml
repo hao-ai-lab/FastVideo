@@ -1,0 +1,31 @@
+changelog:
+  categories:
+    - title: New models
+      labels:
+        - "type: new-model"
+    - title: Features
+      labels:
+        - "type: feat"
+    - title: Fixes
+      labels:
+        - "type: bugfix"
+    - title: Performance
+      labels:
+        - "type: perf"
+    - title: Refactoring
+      labels:
+        - "type: refactor"
+    - title: Documentation
+      labels:
+        - "type: docs"
+    - title: Infrastructure and CI
+      labels:
+        - "type: infra"
+        - "type: ci"
+    - title: Skills
+      labels:
+        - "type: skill"
+    - title: Other changes
+      labels:
+        - "type: misc"
+        - "*"

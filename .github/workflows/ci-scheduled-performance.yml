@@ -12,7 +12,8 @@ permissions:
 
 jobs:
   trigger:
-    if: github.repository == 'hao-ai-lab/FastVideo' && github.ref == 'refs/heads/main'
+    # Skip forks; the canonical repository is never a fork.
+    if: github.event.repository.fork == false && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Select the Pacific-time schedule

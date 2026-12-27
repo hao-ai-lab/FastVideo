@@ -267,7 +267,8 @@ def _get_config_info(
     elif allow_remote:
         config = maybe_download_model_index(model_path, revision=revision)
     else:
-        return None
+        # Offline resolution still matches the path-name detectors; only the model index is unavailable.
+        config = {}
 
     pipeline_name = (_resolve_class_name(config) or "").lower()
     scheduler = config.get("scheduler")
@@ -1229,16 +1230,17 @@ def _register_configs() -> None:
         pipeline_cls_name="MiniMaxH3ModularPipeline",
     )
 
-    # PAN2: one pipeline runs text-to-video, and image-to-video when the request carries a first frame.
+    # PAN2: one pipeline runs text-to-video, and image-to-video when the request carries a first frame. FastPAN2, its
+    # 8-call distilled student, is the same pipeline; its fastvideo_inference.json selects the PDD sampler.
     def _is_pan2(name: str) -> bool:
         name = name.lower()
-        return "pan2modularpipeline" in name or re.search(r"(^|[/_-])pan-?2([/_.-]|$)", name) is not None
+        return "pan2modularpipeline" in name or re.search(r"(^|[/_-])(fast)?pan-?2([/_.-]|$)", name) is not None
 
     register_configs(
         sampling_param_cls=None,
         pipeline_config_cls=PAN2PipelineConfig,
         workload_types=(WorkloadType.T2V, WorkloadType.I2V),
-        hf_model_paths=["IFM/PAN2"],
+        hf_model_paths=["IFM/PAN2", "IFM/FastPAN2"],
         model_detectors=[_is_pan2],
         model_family="pan2",
         default_preset="pan2_t2v",
@@ -1488,14 +1490,17 @@ def get_default_preset(model_path: str) -> str | None:
     return config_info.default_preset
 
 
-def get_preset_selection(model_path: str) -> tuple[str | None, str | None]:
+def get_preset_selection(model_path: str, *, allow_remote: bool = True) -> tuple[str | None, str | None]:
     """Return ``(default_preset, model_family)`` for a model path.
 
     Single-lookup variant of :func:`get_default_preset` +
     :func:`get_model_family`; callers that need both should prefer this
-    to avoid walking the registry twice.
+    to avoid walking the registry twice. With ``allow_remote=False`` the
+    family comes only from the registry and local directories, so an
+    unresolved path returns ``(None, None)`` instead of downloading a Hub
+    manifest.
     """
-    config_info = _get_config_info(model_path, raise_on_missing=False)
+    config_info = _get_config_info(model_path, raise_on_missing=False, allow_remote=allow_remote)
     if config_info is None:
         return None, None
     return config_info.default_preset, config_info.model_family

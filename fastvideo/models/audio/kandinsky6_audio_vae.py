@@ -54,8 +54,7 @@ class MelConverter(nn.Module):
             mel_basis = torch.from_numpy(
                 librosa_mel_fn(sr=sampling_rate, n_fft=n_fft, n_mels=num_mels, fmin=fmin, fmax=fmax)).float()
         except Exception:
-            # librosa is an optional eval-only dependency here (see
-            # pyproject.toml's eval-audio extra), not a core one, and this
+            # librosa is an optional dependency here, not a core one, and this
             # buffer is only ever populated by the checkpoint's own loaded
             # weights for the (currently unused, decode-only) encode path --
             # a zero filterbank still gives the loader a correctly-shaped

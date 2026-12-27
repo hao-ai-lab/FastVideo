@@ -95,8 +95,7 @@ fi
 # The vendored headers only feed the compiled extension, so a Python-only build
 # neither initializes nor checks them.
 if ! (( PYTHON_ONLY )); then
-    # Ensure only the kernel's required headers are initialized. A repository-wide
-    # update also clones the unrelated VBench evaluation submodule. Skip outside a
+    # Ensure only the kernel's required headers are initialized. Skip outside a
     # git checkout (e.g. Docker contexts that exclude .git), where the submodule
     # contents must already be present.
     if git rev-parse --git-dir >/dev/null 2>&1; then

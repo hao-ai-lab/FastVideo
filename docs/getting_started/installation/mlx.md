@@ -1,4 +1,4 @@
-# Install FastVideo with MLX
+# Apple silicon
 
 Install FastVideo on a Mac, then generate from the cookbook. Local video uses
 the native MLX runtime, not CUDA, and not the old PyTorch MPS demo at

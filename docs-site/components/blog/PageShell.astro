@@ -1,0 +1,29 @@
+---
+/** Wraps every documentation page. A blog post gets its own layout; the rest keep Blume's. */
+import { getEntry } from "astro:content";
+import data from "blume:data";
+import RootLayout from "blume/components/layout/RootLayout.astro";
+import SiteFooter from "blume/components/layout/SiteFooter.astro";
+import Post from "./Post.astro";
+
+const { pageType, page, headings, locale } = Astro.props;
+const route = pageType === "blog" && data.routes.find(({ path }) => path === page.route);
+const entry = route && (await getEntry("docs", route.entryId));
+---
+
+<RootLayout {...Astro.props}>
+  {
+    entry ? (
+      <>
+        <Post entry={entry} slug={page.route.split("/").at(-1)} headings={headings}>
+          <slot />
+        </Post>
+        <div class="not-prose">
+          <SiteFooter locale={locale} />
+        </div>
+      </>
+    ) : (
+      <slot />
+    )
+  }
+</RootLayout>

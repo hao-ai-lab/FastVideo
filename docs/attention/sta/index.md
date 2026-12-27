@@ -1,4 +1,4 @@
-# Sliding Tile Attention (STA)
+# Sliding Tile Attention (archived)
 
 STA inference integration is archived from `main`.
 

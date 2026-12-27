@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Code adapted from SGLang https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/lora/layers.py
 
+from dataclasses import dataclass
 import math
 
 import torch
@@ -9,6 +10,7 @@ from torch.distributed._composable.fsdp import (CPUOffloadPolicy, OffloadPolicy,
 from torch.distributed.tensor import DTensor
 
 import fastvideo.envs as envs
+from fastvideo.hooks.layerwise_offload import OffloadableBufferList
 from fastvideo.distributed import (get_local_torch_device, get_tp_rank, split_tensor_along_last_dim,
                                    tensor_model_parallel_all_gather, tensor_model_parallel_all_reduce)
 from fastvideo.layers.linear import (ColumnParallelLinear, LinearBase, MergedColumnParallelLinear, QKVParallelLinear,
@@ -50,6 +52,36 @@ def _add_low_rank_inplace_fake(out: torch.Tensor, x: torch.Tensor, lora_a: torch
     return None
 
 
+def _unified_memory_weight(weight: torch.Tensor) -> bool:
+    """Whether ``weight`` lives in a unified CPU/GPU pool (DGX Spark, GB10).
+
+    On those parts a host copy is a second allocation from the *same* physical memory as the device
+    weights, so the per-layer unmerge snapshot is not the cheap insurance it is on a discrete GPU: the
+    six H3 projections per block total about 38 GiB at 2K and are what push the dense refine over the
+    112 GiB cgroup cap. Inference there applies one constructor-time adapter and never unmerges it.
+    """
+    if weight.device.type != "cuda":
+        return False
+    try:
+        from fastvideo.platforms import current_platform
+        return bool(current_platform.has_unified_memory(weight.device.index or 0))
+    except Exception:  # pragma: no cover - a platform probe must never break weight loading
+        return False
+
+
+def _skips_unmerge_snapshot(base_layer: nn.Module) -> bool:
+    """Whether a unified-memory layer merges without a CPU snapshot.
+
+    NVFP4 layers keep it: they drop their dense weight after packing and rebuild it exactly from the snapshot when
+    an adapter changes, which reversing the delta cannot reproduce.
+    """
+    from fastvideo.layers.quantization.nvfp4_config import NVFP4QuantizeMethod
+
+    if isinstance(getattr(base_layer, "quant_method", None), NVFP4QuantizeMethod):
+        return False
+    return _unified_memory_weight(base_layer.weight)
+
+
 def requires_side_branch(layer: nn.Module) -> bool:
     """Return whether an adapter must run beside ``layer`` instead of being merged into it.
 
@@ -63,6 +95,15 @@ def requires_side_branch(layer: nn.Module) -> bool:
     if envs.FASTVIDEO_LORA_SIDE_BRANCH.get():
         return True
     return getattr(layer, "weight", None) is None
+
+
+@dataclass(frozen=True, eq=False)
+class LoRAContribution:
+    """A scaled low-rank update for one layer."""
+
+    lora_A: torch.Tensor
+    lora_B: torch.Tensor
+    scale: float
 
 
 class BaseLayerWithLoRA(nn.Module):
@@ -83,8 +124,20 @@ class BaseLayerWithLoRA(nn.Module):
         self.side_branch: bool = (self.supports_side_branch and not training_mode and requires_side_branch(base_layer))
         # A frozen CPU snapshot is needed only to undo inference-time merging.
         # Training never merges adapters; retaining every H3 projection here
-        # otherwise adds several GiB of host memory per HSDP rank.
-        self.cpu_weight = (None if training_mode or self.side_branch else base_layer.weight.detach().to("cpu").clone())
+        # otherwise adds several GiB of host memory per HSDP rank. On unified
+        # memory that host copy is a second allocation in the same physical
+        # pool, so reverse the saved adapter contributions instead of retaining it.
+        keep_snapshot = not training_mode and not self.side_branch and not _skips_unmerge_snapshot(base_layer)
+        self.cpu_weight = base_layer.weight.detach().to("cpu", copy=True) if keep_snapshot else None
+        # Immutable CPU replay history must not retain GPU storage in merged mode.
+        # Unmerged inference stages earlier adapters as non-persistent buffers
+        # so module moves and layerwise offloading manage their storage.
+        self._active_loras: list[LoRAContribution] = []
+        # NVFP4 replay aliases the active stack rather than keeping its own history.
+        self._merged_loras: list[LoRAContribution] | None = (self._active_loras
+                                                             if self._should_save_merged_loras() else None)
+        self._unmerged_lora_A = OffloadableBufferList()
+        self._unmerged_lora_B = OffloadableBufferList()
         # indicates adapter weights don't contain this layer
         # (which shouldn't normally happen, but we want to separate it from the case of erroneous merging)
         self.disable_lora: bool = False
@@ -121,6 +174,16 @@ class BaseLayerWithLoRA(nn.Module):
         else:
             self.lora_A = None
             self.lora_B = None
+
+    def _should_save_merged_loras(self) -> bool:
+        if self.cpu_weight is None or isinstance(self.cpu_weight, DTensor):
+            return False
+        from fastvideo.layers.quantization.nvfp4_config import NVFP4QuantizeMethod
+
+        method = getattr(self.base_layer, "quant_method", None)
+        return (isinstance(method, NVFP4QuantizeMethod)
+                and getattr(method, "_retain_original_weights", None) is not True
+                and not getattr(method, "_is_refine_only_layer", False))
 
     @property
     def lora_strength(self) -> float:
@@ -173,25 +236,32 @@ class BaseLayerWithLoRA(nn.Module):
 
     @torch.compile()
     def _add_adapter(self, out: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-        lora_A = self.lora_A
-        lora_B = self.lora_B
-        if isinstance(lora_B, DTensor):
-            lora_B = lora_B.to_local()
-            lora_A = lora_A.to_local()
-        lora_A_sliced = self.slice_lora_a_weights(lora_A.to(x, non_blocking=True))
-        lora_B_sliced = self.slice_lora_b_weights(lora_B.to(x, non_blocking=True))
         alpha_over_rank = 1.0
         if self.lora_alpha != self.lora_rank:
             alpha_over_rank = float(self.lora_alpha) / float(self.lora_rank)  # type: ignore[arg-type]
-        if self.side_branch:
-            # Keep chunk temporaries opaque to Inductor so fullgraph capture cannot retain a full-size delta.
-            _add_low_rank_inplace(out, x, lora_A_sliced, lora_B_sliced, self._side_branch_strength, alpha_over_rank)
-            return out
-        scale = float(self.lora_strength) * alpha_over_rank
-        delta = x @ lora_A_sliced.transpose(0, 1) @ lora_B_sliced.transpose(0, 1)
-        if scale != 1.0:
-            delta = delta * scale
-        return out + delta
+        # Use live parameters for the current adapter so training retains gradients.
+        scale = alpha_over_rank if self.side_branch else float(self.lora_strength) * alpha_over_rank
+        current = LoRAContribution(lora_A=self.lora_A, lora_B=self.lora_B, scale=scale)
+        previous = [
+            LoRAContribution(lora_A=adapter_a, lora_B=adapter_b, scale=saved.scale) for adapter_a, adapter_b, saved in
+            zip(self._unmerged_lora_A, self._unmerged_lora_B, self._active_loras[:-1], strict=True)
+        ]
+        contributions = [*previous, current]
+        for contribution in contributions:
+            adapter_a, adapter_b = contribution.lora_A, contribution.lora_B
+            if isinstance(adapter_b, DTensor):
+                adapter_a, adapter_b = adapter_a.to_local(), adapter_b.to_local()
+            adapter_a = self.slice_lora_a_weights(adapter_a.to(x, non_blocking=True))
+            adapter_b = self.slice_lora_b_weights(adapter_b.to(x, non_blocking=True))
+            if self.side_branch:
+                # Keep chunk temporaries opaque to Inductor so fullgraph capture cannot retain a full-size delta.
+                _add_low_rank_inplace(out, x, adapter_a, adapter_b, self._side_branch_strength, contribution.scale)
+            else:
+                delta = x @ adapter_a.transpose(0, 1) @ adapter_b.transpose(0, 1)
+                if contribution.scale != 1.0:
+                    delta = delta * contribution.scale
+                out = out + delta
+        return out
 
     def slice_lora_a_weights(self, A: torch.Tensor) -> torch.Tensor:
         return A
@@ -207,6 +277,26 @@ class BaseLayerWithLoRA(nn.Module):
                          lora_path: str | None = None,
                          strength: float = 1.0,
                          accumulate: bool = False) -> None:
+        if not math.isfinite(strength) or (lora_alpha is not None and not math.isfinite(lora_alpha)):
+            raise ValueError("LoRA alpha and strength must be finite")
+        if (isinstance(self.base_layer, LinearBase | nn.Linear)
+                and not isinstance(self.base_layer, MergedColumnParallelLinear | QKVParallelLinear)):
+            if A.ndim != 2 or B.ndim != 2 or A.shape[0] == 0 or B.shape[1] != A.shape[0]:
+                raise ValueError("LoRA factors must be matrices with matching nonzero rank")
+            if isinstance(self.base_layer, nn.Linear):
+                input_size, output_size = self.base_layer.in_features, self.base_layer.out_features
+            else:
+                input_size, output_size = self.base_layer.input_size, self.base_layer.output_size
+            if A.shape[1] != input_size or B.shape[0] != output_size:
+                raise ValueError("LoRA factor dimensions do not match the base weight")
+        if not training_mode and not self.side_branch:
+            if accumulate and self._active_loras:
+                if not self.merged:
+                    self.merge_lora_weights()
+                elif self.base_layer.weight is None:
+                    self._restore_merged_weight()
+            else:
+                self._reset_to_base_weight()
         if self.side_branch:
             if accumulate and self.lora_A is not None:
                 raise ValueError("Accumulating adapters is unsupported on a side-branch LoRA layer (packed or "
@@ -228,17 +318,60 @@ class BaseLayerWithLoRA(nn.Module):
             self.lora_path = lora_path
             return
         if not training_mode:
-            self.merge_lora_weights(accumulate=accumulate)
+            contribution = self._current_lora_contribution()
+            self._merge_lora_contribution(contribution)
+            self._active_loras.append(contribution)
+            if self._merged_loras is not None:
+                self._merged_loras = self._active_loras
         self.lora_path = lora_path
+
+    def _current_lora_contribution(self) -> LoRAContribution:
+        assert self.lora_A is not None and self.lora_B is not None, "LoRA weights not set. Please set them first."
+        scale = ((self.lora_alpha / self.lora_rank) if (self.lora_alpha and self.lora_rank) else 1.0)
+        lora_A, lora_B = self.lora_A.detach(), self.lora_B.detach()
+        # On unified memory a CPU copy is a second allocation from the same pool as the device factors.
+        if not _unified_memory_weight(self.lora_A):
+            lora_A, lora_B = lora_A.to("cpu", copy=True), lora_B.to("cpu", copy=True)
+        return LoRAContribution(lora_A=lora_A, lora_B=lora_B, scale=scale * self.lora_strength)
 
     @torch.no_grad()
     def merge_lora_weights(self, accumulate: bool = False) -> None:
         if self.disable_lora or self.side_branch:
             return
 
-        if self.merged and not accumulate:
-            self.unmerge_lora_weights()
-        assert self.lora_A is not None and self.lora_B is not None, "LoRA weights not set. Please set them first."
+        current = self._current_lora_contribution()
+        # A normal merge replays the stack once. Explicit accumulation adds another
+        # copy of the current adapter, matching set_lora_weights(accumulate=True).
+        previous = self._active_loras if accumulate else self._active_loras[:-1]
+        self._replay_lora_contributions([*previous, current])
+
+    @torch.no_grad()
+    def _replay_lora_contributions(self, contributions: list[LoRAContribution]) -> None:
+        """Merge ``contributions`` onto the base weight, keeping the previous state until all of them succeed.
+
+        A failure part-way (e.g. CUDA OOM) must not lose the history: a retry would replay only the current
+        adapter, and a layer without a base snapshot could no longer reverse its partially merged weight.
+        """
+        base_layer, weight = self.base_layer, self.base_layer.weight
+        data = None if weight is None else weight.data
+        state = (self.merged, self._active_loras, self._merged_loras, self._unmerged_lora_A, self._unmerged_lora_B)
+        try:
+            self._reset_to_base_weight()
+            for contribution in contributions:
+                self._merge_lora_contribution(contribution)
+        except BaseException:
+            self.base_layer = base_layer
+            base_layer.weight = weight
+            if weight is not None:
+                weight.data = data
+            (self.merged, self._active_loras, self._merged_loras, self._unmerged_lora_A, self._unmerged_lora_B) = state
+            raise
+        self._active_loras = contributions
+        if self._merged_loras is not None:
+            self._merged_loras = self._active_loras
+
+    @torch.no_grad()
+    def _merge_lora_contribution(self, contribution: LoRAContribution) -> None:
         if isinstance(self.base_layer.weight, DTensor):
             mesh = self.base_layer.weight.data.device_mesh
             unsharded_base_layer = ReplicatedLinear(
@@ -254,7 +387,7 @@ class BaseLayerWithLoRA(nn.Module):
             current_device = self.base_layer.weight.data.device
             data = self.base_layer.weight.data.to(get_local_torch_device()).full_tensor()
 
-            unsharded_base_layer.weight = nn.Parameter(self._merged_weight(data).to(current_device))
+            unsharded_base_layer.weight = nn.Parameter(self._merged_weight(data, contribution).to(current_device))
             if isinstance(getattr(self.base_layer, "bias", None), DTensor):
                 unsharded_base_layer.bias = nn.Parameter(
                     self.base_layer.bias.to(get_local_torch_device(),
@@ -271,21 +404,58 @@ class BaseLayerWithLoRA(nn.Module):
             current_device = self.base_layer.weight.data.device
             data = self.base_layer.weight.data.to(get_local_torch_device())
 
-            self.base_layer.weight.data = self._merged_weight(data).to(current_device, non_blocking=True)
+            self.base_layer.weight.data = self._merged_weight(data, contribution).to(current_device, non_blocking=True)
 
         self.merged = True
 
-    def _merged_weight(self, weight: torch.Tensor) -> torch.Tensor:
+    def _merged_weight(self, weight: torch.Tensor, contribution: LoRAContribution | None = None) -> torch.Tensor:
         """``weight`` plus the scaled adapter delta, in ``weight``'s dtype.
 
         An adapter stored wider than the base (an FP32 adapter on a BF16 DiT) is multiplied and added at its own
         precision and rounded once, as a merge-then-cast reference does; with FSDP or without.
         """
-        accumulate_dtype = torch.promote_types(weight.dtype, self.lora_A.dtype)
-        lora_B = self.slice_lora_b_weights(self.lora_B.to(device=weight.device, dtype=accumulate_dtype))
-        lora_A = self.slice_lora_a_weights(self.lora_A.to(device=weight.device, dtype=accumulate_dtype))
-        scale = ((self.lora_alpha / self.lora_rank) if (self.lora_alpha and self.lora_rank) else 1.0)
-        return (weight.to(accumulate_dtype) + (lora_B @ lora_A) * (scale * self.lora_strength)).to(weight.dtype)
+        if contribution is None:
+            scale = ((self.lora_alpha / self.lora_rank) if (self.lora_alpha and self.lora_rank) else 1.0)
+            adapter_a, adapter_b, scale = self.lora_A, self.lora_B, scale * self.lora_strength
+        else:
+            adapter_a, adapter_b, scale = contribution.lora_A, contribution.lora_B, contribution.scale
+        accumulate_dtype = torch.promote_types(weight.dtype, adapter_a.dtype)
+        lora_B = self.slice_lora_b_weights(adapter_b.to(device=weight.device, dtype=accumulate_dtype))
+        lora_A = self.slice_lora_a_weights(adapter_a.to(device=weight.device, dtype=accumulate_dtype))
+        return (weight.to(accumulate_dtype) + (lora_B @ lora_A) * scale).to(weight.dtype)
+
+    @torch.no_grad()
+    def _restore_merged_weight(self) -> None:
+        """Rebuild the current merged weight from immutable CPU contributions."""
+        contributions = self._merged_loras
+        if not contributions:
+            raise RuntimeError("Restoring accumulated LoRA requires saved CPU contributions")
+        previous_weight = self.base_layer.weight
+        try:
+            self._restore_base_weight()
+            current_device = self.base_layer.weight.device
+            data = self.base_layer.weight.data.to(get_local_torch_device())
+            for contribution in contributions:
+                data = self._merged_weight(data, contribution)
+            self.base_layer.weight.data = data.to(current_device)
+        except Exception:
+            self.base_layer.weight = previous_weight
+            raise
+        self.merged = True
+
+    def _unmerged_weight(self, weight: torch.Tensor) -> torch.Tensor:
+        """Reverse saved merges in order for a layer without a base snapshot.
+
+        Use the factors and scales that were actually merged, even if the live
+        current adapter has since changed. As with any snapshot-free unmerge,
+        subtraction cannot recover precision lost when the merges were rounded.
+        """
+        for contribution in reversed(self._active_loras):
+            inverse = LoRAContribution(lora_A=contribution.lora_A,
+                                       lora_B=contribution.lora_B,
+                                       scale=-contribution.scale)
+            weight = self._merged_weight(weight, inverse)
+        return weight
 
     @torch.no_grad()
     # @torch.compile(dynamic=True)
@@ -298,17 +468,64 @@ class BaseLayerWithLoRA(nn.Module):
                 return
             raise ValueError("unmerge_lora_weights called but no LoRA is currently merged")
 
-        # avoid precision loss
+        self._reset_to_base_weight(preserve_adapters=True)
+        device = self.base_layer.weight.device
+        self._unmerged_lora_A = OffloadableBufferList(
+            [contribution.lora_A.to(device=device, copy=True) for contribution in self._active_loras[:-1]])
+        self._unmerged_lora_B = OffloadableBufferList(
+            [contribution.lora_B.to(device=device, copy=True) for contribution in self._active_loras[:-1]])
+
+    def _clear_lora_history(self) -> None:
+        self._active_loras = []
+        if self._merged_loras is not None:
+            self._merged_loras = self._active_loras
+        self._unmerged_lora_A = OffloadableBufferList()
+        self._unmerged_lora_B = OffloadableBufferList()
+
+    @torch.no_grad()
+    def _reset_to_base_weight(self, *, preserve_adapters: bool = False) -> None:
+        self._restore_base_weight()
+        self.merged = False
+        if self._merged_loras is not None:
+            self._merged_loras = []
+        self._unmerged_lora_A = OffloadableBufferList()
+        self._unmerged_lora_B = OffloadableBufferList()
+        if not preserve_adapters:
+            self._active_loras = []
+
+    @torch.no_grad()
+    def _restore_base_weight(self) -> None:
+        """Restore the base tensor from the immutable CPU snapshot.
+
+        The pipeline calls this inside the block's offload mutation scope; the placement buffer follows its weights.
+        """
         if self.cpu_weight is None:
-            raise RuntimeError("Training-mode LoRA layers do not retain an inference unmerge snapshot")
-        if isinstance(self.base_layer.weight, DTensor):
+            if self.training_mode:
+                raise RuntimeError("Training-mode LoRA layers do not retain an inference unmerge snapshot")
+            if self.base_layer.weight is not None:
+                if not self.merged:
+                    return
+                if self._active_loras and not isinstance(self.base_layer.weight, DTensor):
+                    device = self.base_layer.weight.data.device
+                    data = self.base_layer.weight.data.to(get_local_torch_device())
+                    self.base_layer.weight.data = self._unmerged_weight(data).to(device, non_blocking=True)
+                    return
+            raise RuntimeError("LoRA layer has no unmerge snapshot and no adapter factors to reverse the merge")
+        if self.base_layer.weight is None:
+            if isinstance(self.cpu_weight, DTensor):
+                raise RuntimeError("Restoring a removed LoRA weight requires an unsharded CPU base snapshot.")
+            weight_device = getattr(self.base_layer, "weight_device", None)
+            if weight_device is None:
+                raise RuntimeError("Restoring a removed LoRA weight requires its weight_device placement buffer.")
+            restored_weight = self.cpu_weight.to(weight_device.device, non_blocking=True, copy=True)
+            self.base_layer.weight = nn.Parameter(restored_weight, requires_grad=False)
+        elif isinstance(self.base_layer.weight, DTensor):
             device = self.base_layer.weight.data.device
-            self.base_layer.weight = nn.Parameter(self.cpu_weight.to(device, non_blocking=True, copy=True))
+            self.base_layer.weight = nn.Parameter(self.cpu_weight.to(device, non_blocking=True, copy=True),
+                                                  requires_grad=self.base_layer.weight.requires_grad)
         else:
             # copy=True: on the snapshot's own device .to() would alias it, and the next merge would write into it.
             self.base_layer.weight.data = self.cpu_weight.data.to(self.base_layer.weight, non_blocking=True, copy=True)
-
-        self.merged = False
 
 
 class VocabParallelEmbeddingWithLoRA(BaseLayerWithLoRA):

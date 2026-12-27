@@ -58,9 +58,6 @@ image = (modal.Image.from_registry(image_ref, add_python="3.12").run_commands("r
              "HF_REPO_ID": "FastVideo/performance-tracking",
          }))
 
-dreamverse_image = (image.run_commands("curl -fsSL https://deb.nodesource.com/setup_22.x | bash -").apt_install(
-    "nodejs").run_commands("node --version && npm --version"))
-
 # Per-job/per-invocation values are injected into the container environment at
 # RUNTIME via this secret (attached to every function below), so the image
 # stays identical across jobs. Consumers (run_test_command's checkout,
@@ -359,42 +356,6 @@ def run_unit_test():
     run_test("bash .buildkite/scripts/unit_test.sh")
 
 
-# TODO: David: GPU only used to resolve import time requirement (not needed for this test). Maybe make those imports lazy?
-@app.function(gpu="L40S:1", image=dreamverse_image, timeout=1800, secrets=[ci_env_secret])
-def run_dreamverse_app_tests():
-    run_test_command(install_command="",
-                     build_kernel=False,
-                     test_command="""
-        uv pip install -e ".[test,dreamverse]" &&
-        export PYTHONPATH=/FastVideo/apps/dreamverse:$PYTHONPATH &&
-        pytest apps/dreamverse/dreamverse/tests -q &&
-        cd apps/dreamverse/web &&
-        npm ci &&
-        npm run typecheck &&
-        npm test &&
-        npx playwright install --with-deps chromium webkit firefox &&
-        bash -c '
-            set -e
-            BACKEND_PORT="${BACKEND_PORT:-8009}"
-            python -m uvicorn dreamverse.mock_server:app --host 127.0.0.1 --port "$BACKEND_PORT" &
-            MOCK_SERVER_PID=$!
-            trap "kill $MOCK_SERVER_PID 2>/dev/null || true" EXIT
-            for i in {1..30}; do
-                curl -fsS "http://127.0.0.1:$BACKEND_PORT/healthz" && break
-                sleep 1
-            done
-            curl -fsS "http://127.0.0.1:$BACKEND_PORT/healthz"
-            BACKEND_HOST=127.0.0.1 BACKEND_PORT="$BACKEND_PORT" CI=1 \
-                npm run e2e -- \
-                    --project=chromium \
-                    --project=webkit \
-                    --project=firefox \
-                    --project=mobile-safari \
-                    --project=mobile-chromium
-        '
-        """)
-
-
 @app.function(gpu="L40S:1",
               cpu=8.0,
               memory=32768,
@@ -430,29 +391,6 @@ def seed_grad_norm_references():
     """
     run_test("export HF_HOME='/root/data/.cache' && hf auth login --token $HF_API_KEY && "
              "FASTVIDEO_FA4=0 FASTVIDEO_TEST_GRADNORM_UPDATE=1 pytest ./fastvideo/tests/train/methods -vs -rs")
-
-
-@app.function(gpu="L40S:1",
-              image=image,
-              timeout=3600,
-              secrets=[hf_secret, ci_env_secret],
-              volumes={"/root/data": model_vol})
-def run_eval_tests():
-    # Eval metric regression: drives the high-level fastvideo.eval API on a
-    # fixed asset and asserts each score matches the upstream reference number
-    # checked into fastvideo/tests/eval/reference_scores/. Pulls several scorer
-    # checkpoints (VideoScore2 VLM, VBench nets, audio models) on first run;
-    # they cache on the hf-model-weights volume thereafter.
-    #
-    # Installs [eval-full] (eval + vbench + audio extras) on top of [test]:
-    # the dev image only ships [dev], and without the extras skip_missing_deps
-    # in conftest would silently drop nearly every metric and the lane would
-    # pass vacuously. detectron2-backed vbench metrics remain skipped by
-    # design (not pip-installable; see fastvideo/eval/README.md).
-    run_test_command(
-        "export HF_HOME='/root/data/.cache' && hf auth login --token $HF_API_KEY && bash .buildkite/scripts/lanes/eval.sh",
-        build_kernel=True,
-        install_command='uv pip install -e ".[test,eval-full]"')
 
 
 @app.function(gpu="L40S:1", image=image, timeout=3600, secrets=[hf_secret, ci_env_secret])

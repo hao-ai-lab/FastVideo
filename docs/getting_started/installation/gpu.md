@@ -1,4 +1,4 @@
-# NVIDIA GPU
+# NVIDIA GPUs
 
 Instructions to install FastVideo for NVIDIA CUDA GPUs.
 

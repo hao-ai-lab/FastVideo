@@ -6,10 +6,12 @@ weights). Skips the fMP4 assertions when ``ffmpeg`` is missing.
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import shutil
 import signal
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -51,7 +53,7 @@ class _MockGenerator:
         }
 
 
-def _build_serve_config() -> ServeConfig:
+def _build_serve_config(session_timeout_seconds: int = 60) -> ServeConfig:
     return ServeConfig(
         generator=GeneratorConfig(model_path="/models/fake"),
         default_request=GenerationRequest(sampling=SamplingConfig(
@@ -62,15 +64,15 @@ def _build_serve_config() -> ServeConfig:
             num_inference_steps=1,
         ), ),
         streaming=StreamingConfig(
-            session_timeout_seconds=60,
+            session_timeout_seconds=session_timeout_seconds,
             generation_segment_cap=2,
         ),
     )
 
 
-def _build_client() -> tuple[TestClient, _MockGenerator]:
+def _build_client(session_timeout_seconds: int = 60) -> tuple[TestClient, _MockGenerator]:
     generator = _MockGenerator()
-    app = build_app(_build_serve_config(), generator)
+    app = build_app(_build_serve_config(session_timeout_seconds), generator)
     return TestClient(app), generator
 
 
@@ -122,6 +124,31 @@ class TestSessionHandshake:
             assert err["code"] == "invalid_message"
             assert ws.receive() == {"type": "websocket.close", "code": 1003, "reason": "invalid_init"}
 
+    @pytest.mark.parametrize("image", [
+        {"mime": "image/gif", "data": "R0lGODlh"},
+        {"mime": "image/png", "data": "not base64 !!"},
+        {"mime": "image/png", "data": ""},
+        {"mime": [], "data": "eA=="},
+        {"mime": {}, "data": "eA=="},
+    ],
+                             ids=["unsupported_mime", "invalid_base64", "empty_data", "mime_array", "mime_object"])
+    def test_rejects_invalid_initial_image_and_releases_slot(self, image):
+        client, _ = _build_client()
+        with _deadline(), client.websocket_connect("/v1/stream") as ws:
+            ws.send_json({"type": "session_init_v2", "initial_image": image})
+            err = ws.receive_json()
+            assert err["type"] == "error"
+            assert err["code"] == "invalid_message"
+            assert err["message"].startswith("initial_image rejected:")
+            assert err["retryable"] is False
+            assert ws.receive() == {"type": "websocket.close", "code": 1003, "reason": "invalid_init"}
+
+        with _deadline(), client.websocket_connect("/v1/stream") as ws:
+            ws.send_json({"type": "session_init_v2"})
+            assert ws.receive_json()["type"] == "queue_status"
+            assert ws.receive_json()["type"] == "gpu_assigned"
+            assert ws.receive_json()["type"] == "ltx2_stream_start"
+
     def test_emits_queue_and_gpu_assigned_on_valid_init(self):
         client, _ = _build_client()
         with client.websocket_connect("/v1/stream") as ws:
@@ -133,6 +160,20 @@ class TestSessionHandshake:
             assert ws.receive_json()["type"] == "queue_status"
             assert ws.receive_json()["type"] == "gpu_assigned"
             assert ws.receive_json()["type"] == "ltx2_stream_start"
+
+    def test_accepts_valid_initial_image(self):
+        client, _ = _build_client()
+        png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg=="
+        with _deadline(), client.websocket_connect("/v1/stream") as ws:
+            ws.send_json({
+                "type": "session_init_v2",
+                "initial_image": {"mime": "image/png", "data": png_b64},
+            })
+            assert ws.receive_json()["type"] == "queue_status"
+            assert ws.receive_json()["type"] == "gpu_assigned"
+            assert ws.receive_json()["type"] == "ltx2_stream_start"
+            (session,) = client.app.state.server_state.sessions.active_sessions()
+            assert Path(session.metadata["session_init_image"]).read_bytes() == base64.b64decode(png_b64)
 
     def test_init_hydrates_continuation_state(self):
         client, _ = _build_client()
@@ -234,6 +275,61 @@ class TestSegmentFlow:
             final = ws.receive_json()
             assert final["type"] == "ltx2_segment_complete"
             assert final["segment_idx"] == 0
+
+
+class TestSessionEnd:
+    """The session's last frame says why it ended (docs/design/server_contracts/streaming.md)."""
+
+    def test_segment_cap_ends_with_segment_cap_reason(self):
+        if not _FFMPEG_AVAILABLE:
+            pytest.skip("ffmpeg not installed")
+        client, _ = _build_client()
+        with _deadline(), client.websocket_connect("/v1/stream") as ws:
+            ws.send_json({"type": "session_init_v2", "preset": "ltx2_two_stage"})
+            for _ in range(3):
+                ws.receive_json()
+            for i in range(2):
+                ws.send_json({"type": "segment_prompt_source", "prompt": f"segment {i}", "num_inference_steps": 1})
+                _drain_until(ws, "ltx2_segment_complete")
+            final = ws.receive_json()
+            assert final == {"type": "ltx2_stream_complete", "reason": "segment_cap"}
+            assert ws.receive() == {"type": "websocket.close", "code": 1000, "reason": "segment_cap"}
+
+    def test_idle_session_is_told_it_timed_out(self):
+        client, _ = _build_client(session_timeout_seconds=1)
+        with _deadline(), client.websocket_connect("/v1/stream") as ws:
+            ws.send_json({"type": "session_init_v2", "preset": "ltx2_two_stage"})
+            for _ in range(3):
+                ws.receive_json()
+            assert ws.receive_json() == {"type": "session_timeout", "timeout_seconds": 1}
+            assert ws.receive() == {"type": "websocket.close", "code": 1000, "reason": "session_timeout"}
+
+    def test_missing_opening_frame_is_told_it_timed_out(self):
+        client, _ = _build_client(session_timeout_seconds=1)
+        with _deadline(), client.websocket_connect("/v1/stream") as ws:
+            assert ws.receive_json() == {"type": "session_timeout", "timeout_seconds": 1}
+            assert ws.receive() == {"type": "websocket.close", "code": 1000, "reason": "session_timeout"}
+
+    def test_unexpected_failure_sends_a_fatal_error_frame(self, monkeypatch):
+        import fastvideo.entrypoints.streaming.server as server
+
+        async def _fail(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(server, "_run_segment", _fail)
+        client, _ = _build_client()
+        with _deadline(), client.websocket_connect("/v1/stream") as ws:
+            ws.send_json({"type": "session_init_v2", "preset": "ltx2_two_stage"})
+            for _ in range(3):
+                ws.receive_json()
+            ws.send_json({"type": "segment_prompt_source", "prompt": "x", "num_inference_steps": 1})
+            assert ws.receive_json() == {
+                "type": "error",
+                "code": "internal_error",
+                "message": "unexpected server error (RuntimeError)",
+                "retryable": False,
+            }
+            assert ws.receive() == {"type": "websocket.close", "code": 1011, "reason": "internal_error"}
 
 
 class TestContinuationStatePersistence:
