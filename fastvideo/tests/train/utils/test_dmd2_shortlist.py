@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU regressions for uniform-layout filtering and benchmark selection."""
+import importlib.util
 import json
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -7,7 +8,11 @@ import sys
 
 import pytest
 
-from examples.train.activation_memory import select_joint_plan as selector
+_path = Path(__file__).resolve().parents[4] / 'examples/train/activation_memory/select_joint_plan.py'
+_spec = importlib.util.spec_from_file_location('select_joint_plan', _path)
+assert _spec is not None and _spec.loader is not None
+selector = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(selector)
 
 
 def profile():
