@@ -7,7 +7,7 @@ export const channels = [
   {
     name: "Slack",
     what: "Get help, share results and talk to the team.",
-    href: "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOkgpvJRoceuZjNP7pXxJA",
+    href: "https://join.slack.com/t/fastvideo/shared_invite/zt-4m601plfq-HPkoAJQ_EYpcdVmeEzhCVg",
   },
   { name: "Weekly meeting", what: "Join the public developer meeting.", href: `${repo}/discussions/982` },
   { name: "GitHub Discussions", what: "Propose ideas and follow design decisions.", href: `${repo}/discussions` },
