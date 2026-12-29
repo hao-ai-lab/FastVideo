@@ -208,12 +208,13 @@ def mlx_dit_from_torch_model(
     return MLXWanDiT(weights, blocks, dict(hf_config))
 
 
-def mlx_rotary_embeddings(hidden_states: torch.Tensor):
+def mlx_rotary_embeddings(hidden_states: torch.Tensor, start_frame: int = 0):
     """
     Generate MLX rotary-position embedding tables matching the tiny Wan model.
 
     Parameters:
         hidden_states (torch.Tensor): Input latent tensor whose spatial and temporal dimensions determine the embedding grid.
+        start_frame (int): Absolute latent frame of the first input frame, for causal chunks.
 
     Returns:
         Tuple of MLX arrays containing the cosine and sine rotary-position embeddings.
@@ -232,6 +233,7 @@ def mlx_rotary_embeddings(hidden_states: torch.Tensor):
         rope_dim_list,
         dtype=torch.float64,
         rope_theta=10000,
+        start_frame=start_frame,
     )
     return (
         mx.array(freqs_cos.float().numpy()).astype(mx.float32),

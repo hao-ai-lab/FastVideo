@@ -20,6 +20,8 @@ if TYPE_CHECKING:
     import mlx.core as mx
     import torch
 
+    from fastvideo.mlx_runtime.causal_kv_cache import WanCausalKVCache
+
 logger = init_logger(__name__)
 
 
@@ -639,7 +641,13 @@ class MLXWanTransformerBlock:
         self.eps = eps
         self.attn2 = MLXWanT2VCrossAttention(weights, dim=dim, num_heads=num_heads, eps=eps)
 
-    def __call__(self, hidden_states, encoder_hidden_states, temb, freqs_cis=None):
+    def __call__(self,
+                 hidden_states,
+                 encoder_hidden_states,
+                 temb,
+                 freqs_cis=None,
+                 kv_cache: WanCausalKVCache | None = None,
+                 current_start: int = 0):
         import mlx.core as mx
 
         orig_dtype = hidden_states.dtype
@@ -663,6 +671,9 @@ class MLXWanTransformerBlock:
             cos, sin = freqs_cis
             query = apply_rotary_emb(query, cos, sin, is_neox_style=False)
             key = apply_rotary_emb(key, cos, sin, is_neox_style=False)
+
+        if kv_cache is not None:
+            key, value = kv_cache.update(key, value, current_start)
 
         # Self-attention only. FASTVIDEO_MLX_WINDOW=0/unset → full SDPA (byte-identical
         # to the historical path). When >0, use chunked symmetric sliding-window
@@ -817,7 +828,7 @@ class MLXWanDiT:
         hidden_states = hidden_states.transpose(0, 7, 1, 4, 2, 5, 3, 6)
         return hidden_states.reshape(batch, self.out_channels, frames, height, width)
 
-    def _forward(self, hidden_states, encoder_hidden_states, timestep, cos, sin):
+    def _forward(self, hidden_states, encoder_hidden_states, timestep, cos, sin, kv_caches=None, current_start=0):
         """Pure forward used both eagerly and as the mx.compile target.
 
         ``cos``/``sin`` are passed as separate array args (rather than a tuple)
@@ -827,12 +838,36 @@ class MLXWanDiT:
         freqs_cis = (cos, sin) if cos is not None else None
         hidden_states = self.patch_embed(hidden_states)
         temb, timestep_proj, encoder_hidden_states = self.condition(timestep, encoder_hidden_states)
-        for block in self.blocks:
-            hidden_states = block(hidden_states, encoder_hidden_states, timestep_proj, freqs_cis=freqs_cis)
+        for index, block in enumerate(self.blocks):
+            hidden_states = block(hidden_states,
+                                  encoder_hidden_states,
+                                  timestep_proj,
+                                  freqs_cis=freqs_cis,
+                                  kv_cache=None if kv_caches is None else kv_caches[index],
+                                  current_start=current_start)
         return self.output(hidden_states, temb, batch=batch, frames=frames, height=height, width=width)
 
-    def __call__(self, hidden_states, encoder_hidden_states, timestep, freqs_cis):
+    def __call__(self,
+                 hidden_states,
+                 encoder_hidden_states,
+                 timestep,
+                 freqs_cis,
+                 *,
+                 kv_caches: list[WanCausalKVCache] | None = None,
+                 current_start: int = 0):
+        """Run the DiT on a full clip, or on one causal chunk when ``kv_caches`` is given.
+
+        For a causal chunk, ``current_start`` is its first token's index in the whole
+        video and ``freqs_cis`` must cover the same absolute latent frames.
+        """
         cos, sin = freqs_cis if freqs_cis is not None else (None, None)
+        if kv_caches is not None:
+            if len(kv_caches) != len(self.blocks):
+                raise ValueError(f"expected {len(self.blocks)} K/V caches, got {len(kv_caches)}.")
+            if envs.FASTVIDEO_MLX_WINDOW.get() > 0:
+                raise ValueError("FASTVIDEO_MLX_WINDOW does not support causal K/V caches.")
+            # The caches mutate and grow, so this path stays out of mx.compile.
+            return self._forward(hidden_states, encoder_hidden_states, timestep, cos, sin, kv_caches, current_start)
         if self._enable_compile and cos is not None:
             import mlx.core as mx
 
