@@ -132,6 +132,37 @@ placement also requires capacity for all components and peak activations;
 wiring cannot make an oversized stack fit. Inspect `mx.device_info()` before
 choosing a limit on another Mac.
 
+## Causal Wan (Python API)
+
+Causal Wan checkpoints generate a video in chunks, and each chunk attends to the
+ones before it. `MLXWanDiT` supports this through an optional KV cache per
+transformer block. There is no command or cookbook recipe for it yet.
+
+In this loop, `rotary_for` and `denoise` stand for your own RoPE and sampling
+code:
+
+```python
+import mlx.core as mx
+from fastvideo.mlx_runtime.causal_kv_cache import WanCausalKVCache
+
+caches = [WanCausalKVCache(total_frames * frame_tokens) for _ in dit.blocks]
+for start_frame in range(0, total_frames, chunk_frames):
+    freqs = rotary_for(start_frame)
+    cache_args = {"kv_caches": caches, "current_start": start_frame * frame_tokens}
+    latents = denoise(start_frame, freqs, cache_args)
+    # Rerun the finished chunk at timestep 0 so later chunks attend to clean frames.
+    dit(latents, text, mx.array([0.0]), freqs, **cache_args)
+    mx.eval([cache.state for cache in caches])
+```
+
+- Frames are latent frames. `frame_tokens` is the number of tokens in one latent
+  frame: 1,560 at 832x480 for Wan2.1.
+- `freqs` must cover the same latent frames as `current_start`. A mismatch is not
+  detected and gives a wrong video.
+- Every chunk stays in the cache, so memory and attention time grow with video
+  length.
+- `FASTVIDEO_MLX_WINDOW` must be unset, and `mx.compile` is not used on this path.
+
 ## Hardware
 
 - FastMetal 1.3B and 5B: 16 GB unified memory and up
