@@ -10,7 +10,7 @@ from fastvideo.train.models.cosmos import CosmosModel
 @pytest.mark.parametrize("batch", [1, 3])
 def test_cosmos_padding_mask_matches_the_latent_batch(batch: int) -> None:
     model = CosmosModel.__new__(CosmosModel)
-    latents = torch.randn(batch, 16, 3, 8, 12, dtype=torch.bfloat16)
+    latents = torch.ones(batch, 16, 3, 8, 12, dtype=torch.bfloat16)
     kwargs = model._build_distill_input_kwargs(
         latents,
         torch.ones(batch),
