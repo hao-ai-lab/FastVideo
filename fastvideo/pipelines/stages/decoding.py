@@ -84,7 +84,7 @@ class DecodingStage(PipelineStage):
         latents_std_value = getattr(cfg, "latents_std", None) if cfg is not None else None
         if latents_mean_value is not None and latents_std_value is not None:
             # Preserve the released LingBot reciprocal arithmetic and its float32 rounding for numeric alignment
-            if type(fastvideo_args.pipeline_config).__name__.startswith("LingBotVideo"):
+            if getattr(fastvideo_args.pipeline_config, "vae_decode_reciprocal_std_fp32", False) is True:
                 latents_mean = torch.tensor(latents_mean_value, device=latents.device,
                                             dtype=torch.float32).view(1, -1, 1, 1, 1)
                 latents_std_inv = 1.0 / torch.tensor(latents_std_value, device=latents.device,
@@ -173,7 +173,7 @@ class DecodingStage(PipelineStage):
 
         # The released LingBot decoder enters Wan VAE in channels-last-3d
         # layout; matching that boundary avoids selecting a different Conv3d path.
-        if (type(fastvideo_args.pipeline_config).__name__.startswith("LingBotVideo") and latents.ndim == 5):
+        if latents.ndim == 5 and getattr(fastvideo_args.pipeline_config, "vae_decode_channels_last_3d", False) is True:
             latents = latents.contiguous(memory_format=torch.channels_last_3d)
 
         # Decode latents

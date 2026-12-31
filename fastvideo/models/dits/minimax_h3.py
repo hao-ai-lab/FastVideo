@@ -1031,6 +1031,8 @@ class MiniMaxH3Transformer3DModel(BaseDiT):
 
     _fsdp_shard_conditions = _CFG._fsdp_shard_conditions
     _compile_conditions = _CFG._compile_conditions
+    supports_prequantized_fp8 = True
+    load_on_cpu_for_layerwise_offload = True
     _supported_attention_backends = _CFG._supported_attention_backends
     param_names_mapping = _CFG.param_names_mapping
     reverse_param_names_mapping = _CFG.reverse_param_names_mapping

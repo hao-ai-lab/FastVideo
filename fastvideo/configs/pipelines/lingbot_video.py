@@ -3,6 +3,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 import torch
 
@@ -61,6 +62,8 @@ class LingBotVideoT2VConfig(PipelineConfig):
     dit_precision: str = "bf16"
     vae_precision: str = "fp32"
     vae_decode_precision: str | None = "fp32"
+    vae_decode_reciprocal_std_fp32: ClassVar[bool] = True
+    vae_decode_channels_last_3d: ClassVar[bool] = True
     vae_tiling: bool = False
     vae_sp: bool = False
     flow_shift: float | None = 3.0

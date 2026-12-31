@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 import torch
 
@@ -38,6 +39,8 @@ def reason1_postprocess_text(outputs: BaseEncoderOutput) -> torch.Tensor:
 @dataclass
 class Cosmos25Config(PipelineConfig):
     """Configuration for Cosmos 2.5 (Predict2.5) video generation pipeline."""
+
+    load_wan_vae_from_tokenizer_safetensors: ClassVar[bool] = True
 
     dit_config: DiTConfig = field(default_factory=lambda: Cosmos25VideoConfig(arch_config=Cosmos25ArchConfig(
         num_attention_heads=16,
@@ -88,6 +91,8 @@ class Cosmos25Config(PipelineConfig):
 @dataclass
 class Cosmos25_14BConfig(Cosmos25Config):
     """Configuration for Cosmos 2.5 14B pipeline."""
+
+    load_wan_vae_from_tokenizer_safetensors: ClassVar[bool] = False
 
     dit_config: DiTConfig = field(default_factory=lambda: Cosmos25_14BVideoConfig(arch_config=Cosmos25_14BArchConfig(
         num_attention_heads=40,
