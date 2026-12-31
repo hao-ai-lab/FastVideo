@@ -54,7 +54,7 @@ export default defineConfig({
     socials: {
       x: "https://x.com/haoailab",
       github: "https://github.com/hao-ai-lab/FastVideo",
-      slack: "https://join.slack.com/t/fastvideo/shared_invite/zt-4heayzk81-lOkgpvJRoceuZjNP7pXxJA",
+      slack: "https://join.slack.com/t/fastvideo/shared_invite/zt-4m601plfq-HPkoAJQ_EYpcdVmeEzhCVg",
     },
   },
   // Blume's own pair has an orange and a grey that are too pale to read. theme.css darkens one more grey.
