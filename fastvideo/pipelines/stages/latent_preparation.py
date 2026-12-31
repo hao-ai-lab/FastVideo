@@ -16,6 +16,7 @@ from fastvideo.image_processor import ImageProcessor
 from fastvideo.logger import init_logger
 from fastvideo.pipelines.pipeline_batch_info import ForwardBatch
 from fastvideo.pipelines.stages.base import PipelineStage
+from fastvideo.pipelines.stages.input_checks import verify_latent_preparation_input
 from fastvideo.pipelines.stages.validators import StageValidators as V
 from fastvideo.pipelines.stages.validators import VerificationResult
 
@@ -154,19 +155,7 @@ class LatentPreparationStage(PipelineStage):
 
     def verify_input(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> VerificationResult:
         """Verify latent preparation stage inputs."""
-        result = VerificationResult()
-        result.add_check(
-            "prompt_or_embeds", None, lambda _: V.string_or_list_strings(batch.prompt) or not batch.prompt_embeds or V.
-            list_not_empty(batch.prompt_embeds))
-        if batch.prompt_embeds:
-            result.add_check("prompt_embeds", batch.prompt_embeds, V.list_of_tensors)
-        result.add_check("num_videos_per_prompt", batch.num_videos_per_prompt, V.positive_int)
-        result.add_check("generator", batch.generator, V.generator_or_list_generators)
-        result.add_check("num_frames", batch.num_frames, V.positive_int)
-        result.add_check("height", batch.height, V.positive_int)
-        result.add_check("width", batch.width, V.positive_int)
-        result.add_check("latents", batch.latents, V.none_or_tensor)
-        return result
+        return verify_latent_preparation_input(batch)
 
     def verify_output(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> VerificationResult:
         """Verify latent preparation stage outputs."""
