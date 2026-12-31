@@ -45,6 +45,7 @@ from fastvideo.configs.pipelines.matrixgame3 import MatrixGame3I2V720PConfig
 from fastvideo.configs.pipelines.minimax_h3 import MiniMaxH3PipelineConfig
 from fastvideo.configs.pipelines.pika_h3_flex import PikaH3FlexPipelineConfig
 from fastvideo.configs.pipelines.open_h3_regenerate_2k import OpenH3Regenerate2KPipelineConfig
+from fastvideo.configs.pipelines.moss_image import MossImagePipelineConfig
 from fastvideo.configs.pipelines.pan2 import PAN2PipelineConfig
 from fastvideo.configs.pipelines.mmaudio import (
     MMAudioLarge44kV2PipelineConfig,
@@ -1247,6 +1248,17 @@ def _register_configs() -> None:
         pipeline_cls_name="PAN2ModularPipeline",
     )
 
+    register_configs(
+        sampling_param_cls=None,
+        pipeline_config_cls=MossImagePipelineConfig,
+        workload_types=(WorkloadType.T2I, ),
+        hf_model_paths=["OpenMOSS-Team/MOSS-Image-SFT", "OpenMOSS-Team/MOSS-Image-Base"],
+        model_detectors=[lambda path: path == "mossimagepipeline" or "moss-image-" in path],
+        model_family="moss_image",
+        default_preset="moss_image",
+        pipeline_cls_name="MossImagePipeline",
+    )
+
     # SD3.5
     register_configs(
         sampling_param_cls=None,
@@ -1424,6 +1436,8 @@ def _register_presets() -> None:
         ALL_PRESETS as OPEN_H3_REGENERATE_2K_PRESETS, )
     from fastvideo.pipelines.basic.mmaudio.presets import (
         ALL_PRESETS as MMAUDIO_PRESETS, )
+    from fastvideo.pipelines.basic.moss_image.presets import (
+        ALL_PRESETS as MOSS_IMAGE_PRESETS, )
     from fastvideo.pipelines.basic.pan2.presets import (
         ALL_PRESETS as PAN2_PRESETS, )
     from fastvideo.pipelines.basic.sd35.presets import (
@@ -1460,6 +1474,7 @@ def _register_presets() -> None:
         PIKA_H3_FLEX_PRESETS,
         OPEN_H3_REGENERATE_2K_PRESETS,
         MMAUDIO_PRESETS,
+        MOSS_IMAGE_PRESETS,
         PAN2_PRESETS,
         SD35_PRESETS,
         STABLE_AUDIO_PRESETS,
