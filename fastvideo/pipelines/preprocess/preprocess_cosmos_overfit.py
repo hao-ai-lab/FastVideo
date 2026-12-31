@@ -12,8 +12,6 @@ Usage:
 import json
 import os
 
-import cv2
-import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
@@ -22,6 +20,7 @@ from fastvideo.configs.models.encoders import T5LargeConfig
 from fastvideo.configs.models.encoders.base import BaseEncoderOutput
 from fastvideo.configs.pipelines.cosmos import t5_large_postprocess_text
 from fastvideo.dataset.dataloader.schema import pyarrow_schema_t2v
+from fastvideo.pipelines.preprocess.overfit_utils import load_video
 from fastvideo.utils import maybe_download_model
 
 # --- Config ---
@@ -33,31 +32,6 @@ TRAIN_FPS = 16.0
 DATA_DIR = "data/cosmos_overfit"
 OUTPUT_DIR = "data/cosmos_overfit_preprocessed"
 MODEL_REPO = "nvidia/Cosmos-Predict2-2B-Video2World"
-
-
-def load_video(path: str, num_frames: int) -> torch.Tensor:
-    """Load video as [1, C, T, H, W] in [-1, 1]."""
-    cap = cv2.VideoCapture(path)
-    frames: list[np.ndarray] = []
-    while len(frames) < num_frames:
-        ret, frame = cap.read()
-        if not ret:
-            break
-        frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        frames.append(frame)
-    cap.release()
-
-    if len(frames) < num_frames:
-        # Repeat last frame to fill
-        while len(frames) < num_frames:
-            frames.append(frames[-1])
-
-    frames = frames[:num_frames]
-    video = np.stack(frames, axis=0)
-    video = torch.from_numpy(video).float()
-    video = video / 127.5 - 1.0  # [0,255] -> [-1,1]
-    video = video.permute(3, 0, 1, 2).unsqueeze(0)  # [1,C,T,H,W]
-    return video
 
 
 def main() -> None:

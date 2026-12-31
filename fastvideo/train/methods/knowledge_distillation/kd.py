@@ -33,7 +33,6 @@ Typical YAML::
 from __future__ import annotations
 
 import json
-import logging
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +51,7 @@ from fastvideo.distributed import (
     get_world_size,
     get_sp_group,
 )
+from fastvideo.logger import init_logger
 from fastvideo.models.schedulers.scheduling_self_forcing_flow_match import (
     SelfForcingFlowMatchScheduler, )
 from fastvideo.models.utils import pred_noise_to_pred_video
@@ -59,7 +59,7 @@ from fastvideo.train.methods.base import LogScalar, TrainingMethod
 from fastvideo.train.models.base import ModelBase
 from fastvideo.train.utils.optimizer import build_optimizer_and_scheduler
 
-logger = logging.getLogger(__name__)
+logger = init_logger(__name__)
 
 # ---------------------------------------------------------------------------
 # Cache helpers
