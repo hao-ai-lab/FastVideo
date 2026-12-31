@@ -87,7 +87,7 @@ class PikaH3FlexPipelineConfig(MiniMaxH3PipelineConfig):
             raise ValueError("Pika H3 Flex `height` and `width` must be passed together, or neither; the request "
                              f"sets height={height}, width={width}.")
         if height is None:
-            from fastvideo.pipelines.basic.pika_h3_flex.buckets import DEFAULT_ASPECT, canvas_for_aspect
+            from fastvideo.configs.pipelines.pika_h3_flex_buckets import DEFAULT_ASPECT, canvas_for_aspect
 
             sampling_param.height, sampling_param.width = canvas_for_aspect(DEFAULT_ASPECT, self.pika_resolution_tier)
         return sampling_param
