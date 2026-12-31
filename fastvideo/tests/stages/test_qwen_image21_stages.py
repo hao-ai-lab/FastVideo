@@ -195,6 +195,49 @@ def test_request_validation_accepts_real_forward_batch(stage_args):
             stages.QwenImage21InputStage().forward(_batch(), stage_args)
 
 
+def test_single_image_path_loads_as_rgba(tmp_path):
+    path = tmp_path / "input.png"
+    Image.new("RGB", (32, 32), "red").save(path)
+    for image_path in (str(path), path):
+        references = stages.collect_references(None, image_path, None)
+        assert len(references) == 1
+        assert references[0].mode == "RGBA"
+        assert references[0].getpixel((0, 0)) == (255, 0, 0, 255)
+
+
+@pytest.mark.parametrize("container", [list, tuple])
+def test_input_stage_preserves_image_path_order(stage_args, tmp_path, container):
+    paths = [tmp_path / "z.png", tmp_path / "a.png"]
+    colors = [(255, 0, 0, 255), (0, 0, 255, 128)]
+    for path, color in zip(paths, colors, strict=True):
+        Image.new("RGBA", (32, 32), color).save(path)
+
+    batch = _batch(image_path=container(str(path) for path in paths))
+    stages.QwenImage21InputStage().forward(batch, stage_args)
+    references = batch.extra[STATE_KEY].references
+    assert all(image.mode == "RGBA" for image in references)
+    assert [image.getpixel((0, 0)) for image in references] == colors
+
+
+def test_image_path_reference_limit(tmp_path):
+    path = tmp_path / "input.png"
+    Image.new("RGB", (32, 32)).save(path)
+    assert len(stages.collect_references(None, [str(path)] * 10, None)) == 10
+    with pytest.raises(ValueError, match="at most 10"):
+        stages.collect_references(None, ["missing.png"] * 11, None)
+
+
+def test_image_path_source_validation():
+    image = Image.new("RGB", (32, 32))
+    assert stages.collect_references(None, [], None) == []
+    assert len(stages.collect_references(None, None, image)) == 1
+    for paths in ([], ["a.png", "b.png"]):
+        with pytest.raises(ValueError, match="single source"):
+            stages.collect_references([image], paths, None)
+        with pytest.raises(ValueError, match="single source"):
+            stages.collect_references(None, paths, image)
+
+
 def test_ordered_references_preserve_rgba_for_vae_and_composite_for_encoder(stage_args):
     references = [Image.new("RGBA", (32, 32), color) for color in [(0, 0, 0, 128), (128, 0, 0, 64)]]
     batch, transformer, vae, processor = _run(_batch(references=references), stage_args)
