@@ -135,14 +135,29 @@ def test_audio_reference_resample_tracks_upstream() -> None:
     assert np.corrcoef(actual.waveform.ravel(), reference_waveform.ravel())[0, 1] > 0.2
 
 
-def test_sample_reference_video_frames_matches_upstream() -> None:
-    frames = _frame_bytes(31, 30, 8, 8)
-    expected_frames, expected_timestamps = torch_reference.sample_reference_video_frames(frames)
-    actual_frames, actual_timestamps = mlx_reference.sample_reference_video_frames(frames)
-    assert actual_timestamps == expected_timestamps
-    assert len(actual_frames) == len(expected_frames)
-    for actual, expected in zip(actual_frames, expected_frames, strict=True):
-        np.testing.assert_array_equal(actual, expected)
+@pytest.mark.parametrize(("num_frames", "expected_timestamps"), [
+    (1, [0.0]),
+    (12, [0.0]),
+    (13, [0.25]),
+    (24, [0.25]),
+    (25, [0.25, 1.0]),
+    (37, [0.25, 1.25]),
+    (360, [second + 0.25 for second in range(15)]),
+])
+def test_sample_reference_video_frames_matches_upstream(num_frames: int, expected_timestamps: list[float]) -> None:
+    """Qwen takes every twelfth frame. Only timestamps are padded for an unpaired sample."""
+    frames = _frame_bytes(31, num_frames, 8, 8)
+    for module in (mlx_reference, torch_reference):
+        sampled, timestamps = module.sample_reference_video_frames(frames)
+        np.testing.assert_array_equal(np.stack(sampled), frames[::12])
+        assert timestamps == expected_timestamps
+
+
+@pytest.mark.parametrize("shape", [(0, 8, 8, 3), (8, 8, 3)])
+def test_sample_reference_video_frames_rejects_invalid_input(shape: tuple[int, ...]) -> None:
+    for module in (mlx_reference, torch_reference):
+        with pytest.raises(ValueError, match="must contain frames"):
+            module.sample_reference_video_frames(np.empty(shape, dtype=np.uint8))
 
 
 def test_trim_reference_num_frames_matches_upstream() -> None:
@@ -166,39 +181,45 @@ def test_reference_validation_matches_upstream() -> None:
 
 
 def test_presentation_matches_upstream() -> None:
-    """Labels, vision blocks and tags are emitted in the same order."""
+    """Number each modality independently, including a soundtrack before its video."""
+
+    def references(prepared):
+        return [
+            prepared(media_type="image"),
+            prepared(media_type="video", has_audio=True, block_timestamps=[0.25, 1.0]),
+            prepared(media_type="audio", has_audio=True),
+            prepared(media_type="video", block_timestamps=[0.0]),
+            prepared(media_type="image"),
+        ]
+
     tokenizer = _FakeTokenizer()
-    torch_references = [_prepared_image()[0], _prepared_video()[0]]
-    mlx_references = [_prepared_image()[1], _prepared_video()[1]]
+    torch_refs = references(torch_reference.MiniMaxH3PreparedReference)
+    mlx_refs = references(mlx_reference.MiniMaxH3PreparedReference)
+    torch_result = torch_presentation(tokenizer, "a prompt", torch_refs, [2, 1], [1, 3])
+    mlx_result = mlx_reference.build_ref2va_presentation(tokenizer, "a prompt", mlx_refs, [2, 1], [1, 3])
 
-    expected_ids, expected_tags = torch_presentation(tokenizer, "a prompt", torch_references, [3], [2])
-    actual_ids, actual_tags = mlx_reference.build_ref2va_presentation(
-        tokenizer, "a prompt", mlx_references, [3], [2])
-
-    assert actual_ids == expected_ids
-    assert actual_tags == expected_tags
+    expected_ids = [
+        *map(ord, "<Picture 1>: "), 1000, 1001, 1001, 1003,
+        *map(ord, "<Audio 1>: <Video 1>: <0.2 seconds>"), 1000, 1002, 1003,
+        *map(ord, "<1.0 seconds>"), 1000, 1002, 1003,
+        *map(ord, "<Audio 2>: <Video 2>: <0.0 seconds>"), 1000, 1002, 1002, 1002, 1003,
+        *map(ord, "<Picture 2>: "), 1000, 1001, 1003,
+        *map(ord, "a prompt"),
+    ]
+    # The fake tokenizer reserves IDs 1000 through 1003 for vision tokens.
+    expected_tags = [0 if 1000 <= token <= 1003 else 1 for token in expected_ids]
+    assert mlx_result == torch_result == (expected_ids, expected_tags)
 
 
 class _FakeTokenizer:
     """Character-level stand-in; both builders only need ids and pad lookups."""
 
     def __call__(self, text: str, *, add_special_tokens: bool = False) -> dict[str, list[int]]:
+        assert not add_special_tokens
         return {"input_ids": [ord(character) for character in text]}
 
     def convert_tokens_to_ids(self, token: str) -> int:
         return {"<|vision_start|>": 1000, "<|image_pad|>": 1001, "<|video_pad|>": 1002, "<|vision_end|>": 1003}[token]
-
-
-def _prepared_image():
-    prepared = mlx_reference.MiniMaxH3PreparedReference(media_type="image")
-    torch_prepared = torch_reference.MiniMaxH3PreparedReference(media_type="image")
-    return torch_prepared, prepared
-
-
-def _prepared_video():
-    prepared = mlx_reference.MiniMaxH3PreparedReference(media_type="video", block_timestamps=[0.5, 1.5])
-    torch_prepared = torch_reference.MiniMaxH3PreparedReference(media_type="video", block_timestamps=[0.5, 1.5])
-    return torch_prepared, prepared
 
 
 def test_presentation_uses_upstream_vision_tokens() -> None:
