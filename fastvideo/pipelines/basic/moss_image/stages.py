@@ -76,7 +76,7 @@ class MossImageTextEncodingStage(TextEncodingStage):
         try:
             with set_forward_context(current_timestep=0, attn_metadata=None):
                 output = encoder(input_ids=inputs["input_ids"].to(target), output_hidden_states=False)
-            embeds = output.last_hidden_state.to(device=target, dtype=dtype)
+            embeds = output.last_hidden_state.to(device=target, dtype=dtype, copy=True)
         finally:
             if move and fastvideo_args.text_encoder_cpu_offload:
                 encoder.to("cpu")

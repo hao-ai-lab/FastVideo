@@ -3,7 +3,6 @@
 
 from fastvideo.api.presets import InferencePreset, PresetStageSpec
 
-# Width, height at the reference UI's 1024² pixel budget, rounded to the 16-pixel latent grid.
 CANVASES = {
     "1:1": (1024, 1024),
     "3:4": (880, 1184),

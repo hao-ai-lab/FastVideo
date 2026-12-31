@@ -218,7 +218,6 @@ class MOSSImageTransformer(BaseDiT):
             x = self.final_norm_video(x[:, :height * width])
             shift, scale = head[row:row + 1].chunk(2, dim=1)
             outputs.append(self.final_linear_video(x * (1 + scale) + shift))
-        # Both branches enter CFG in fp32, before the subtraction and Euler update.
         return torch.cat(outputs).transpose(1, 2).reshape_as(hidden_states).float()
 
 

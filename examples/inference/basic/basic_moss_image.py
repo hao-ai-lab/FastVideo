@@ -36,7 +36,6 @@ def main() -> None:
             ),
         ))
     try:
-        # Leave steps, guidance and prompt length to the checkpoint's registered preset.
         generator.generate({
             "prompt": args.prompt,
             "negative_prompt": args.negative_prompt,

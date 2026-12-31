@@ -78,3 +78,43 @@ def test_renamed_local_checkpoint(tmp_path):
     assert get_default_preset(str(root)) == "moss_image"
     info = get_model_info(str(root), workload_type=WorkloadType.T2I)
     assert info.pipeline_cls.__name__ == "MossImagePipeline"
+
+
+def test_text_encoding_copies_output_tensor():
+    from types import SimpleNamespace
+
+    import torch
+
+    from fastvideo.configs.pipelines.moss_image import MossImagePipelineConfig
+    from fastvideo.pipelines.basic.moss_image.stages import MossImageTextEncodingStage
+
+    class _Tokenizer:
+        def apply_chat_template(self, messages, **_kwargs):
+            return messages[0]["content"]
+
+        def __call__(self, text, **_kwargs):
+            return {"input_ids": torch.tensor([[1, 2, 3]])}
+
+    shared_buf = torch.full((1, 3, 4), 1.0, dtype=torch.float32)
+
+    class _Encoder:
+        def __init__(self):
+            self.weight = torch.zeros(1, dtype=torch.float32)
+            self.calls = 0
+
+        def parameters(self):
+            return iter((self.weight,))
+
+        def __call__(self, input_ids, output_hidden_states=False):
+            self.calls += 1
+            shared_buf.fill_(float(self.calls))
+            return SimpleNamespace(last_hidden_state=shared_buf)
+
+    stage = MossImageTextEncodingStage(text_encoders=[_Encoder()], tokenizers=[_Tokenizer()])
+    args = SimpleNamespace(pipeline_config=MossImagePipelineConfig(), text_encoder_cpu_offload=False)
+    pos = stage.encode_text("pos", args, device="cpu", dtype=torch.float32)[0]
+    neg = stage.encode_text("neg", args, device="cpu", dtype=torch.float32)[0]
+    assert pos.data_ptr() != shared_buf.data_ptr()
+    assert neg.data_ptr() != shared_buf.data_ptr()
+    assert torch.equal(pos, torch.full_like(pos, 1.0))
+    assert torch.equal(neg, torch.full_like(neg, 2.0))
