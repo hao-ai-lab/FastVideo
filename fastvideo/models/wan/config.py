@@ -102,6 +102,11 @@ class WanVideoArchConfig(DiTArchConfig):
     r_embedder_gate_value: float = 0.25
     r_embedder_deltatime_type: Literal["r", "t-r"] = "r"
 
+    # AnyFlow 2.0 continuous-horizon curvature head (disabled when 0).
+    num_horizon_basis: int = 0
+    horizon_basis_shift: float = 10.0
+    horizon_num_train_timesteps: int = 1000
+
     def __post_init__(self):
         super().__post_init__()
         self.out_channels = self.out_channels or self.in_channels
