@@ -29,7 +29,7 @@ from fastvideo.pipelines.basic.minimax_h3.packing import (
 )
 from fastvideo.pipelines.basic.minimax_h3.stages.minimax_h3_conditioning import MINIMAX_H3_TEXT_TOKEN_TAGS_KEY
 from fastvideo.pipelines.basic.minimax_h3.stages.minimax_h3_latent_preparation import MINIMAX_H3_LAYOUT_KEY
-from fastvideo.pipelines.pipeline_batch_info import ForwardBatch
+from fastvideo.pipelines.pipeline_batch_info import DECODE_ON_ALL_RANKS_KEY, ForwardBatch
 from fastvideo.pipelines.stages.base import PipelineStage
 from fastvideo.pipelines.stages.validators import StageValidators as V
 from fastvideo.pipelines.stages.validators import VerificationResult
@@ -48,7 +48,11 @@ def _layout(batch: ForwardBatch) -> MiniMaxH3PackedLayout:
     return layout
 
 
-def _decode_participation(fastvideo_args: FastVideoArgs, want_parallel: bool) -> tuple[Any, bool, bool]:
+def _decode_participation(
+    fastvideo_args: FastVideoArgs,
+    want_parallel: bool,
+    decode_all_ranks: bool = False,
+) -> tuple[Any, bool, bool]:
     """Resolve (sp_group, is_output_rank, parallel) for the VAE decode stages.
 
     The output rank is ``h3_output_worker_rank``: global rank zero, or the
@@ -58,11 +62,19 @@ def _decode_participation(fastvideo_args: FastVideoArgs, want_parallel: bool) ->
     rank. Every rank in any other SP group skips the decode uniformly.
     ``parallel`` is only true when every rank in the active group will run the
     decode body, because its collectives require group-uniform participation.
+    Training validation sets ``decode_all_ranks`` because every rank holds a
+    distinct sample that needs its own media; that path always runs serially on
+    every rank so ranks outside the output group also decode.
     """
     if not model_parallel_is_initialized():
         return None, True, False
     sp_group = get_sp_group()
     is_output_rank = h3_is_output_worker(fastvideo_args)
+    if decode_all_ranks:
+        # Training validation gives every rank its own sample, and parallel
+        # decode assembles only on the output rank, so each rank takes the
+        # serial decode path.
+        return sp_group, True, False
     if bool(want_parallel) and sp_group.world_size > 1:
         return sp_group, is_output_rank, h3_output_worker_rank(fastvideo_args) in sp_group.ranks
     return sp_group, is_output_rank, False
@@ -165,7 +177,11 @@ class MiniMaxH3VideoDecodingStage(PipelineStage):
         """Decode H3 video latents into normalized CPU pixels."""
         batch.extra.pop(_IDLE_AUDIO_KEY, None)
         placeholder = torch.empty((0, 3, 0, 0, 0), device="cpu", dtype=torch.float32)
-        sp_group, is_output_rank, parallel = _decode_participation(fastvideo_args, fastvideo_args.vae_parallel_decode)
+        sp_group, is_output_rank, parallel = _decode_participation(
+            fastvideo_args,
+            fastvideo_args.vae_parallel_decode,
+            decode_all_ranks=bool(batch.extra.get(DECODE_ON_ALL_RANKS_KEY, False)),
+        )
         if not is_output_rank and not parallel:
             # Consumers read the output rank's ForwardBatch. Keep a
             # verifier-compatible placeholder on other ranks and avoid
@@ -323,7 +339,8 @@ class MiniMaxH3AudioDecodingStage(PipelineStage):
         if _IDLE_AUDIO_KEY in batch.extra:
             group = get_sp_group()
             produced = group.broadcast_object(batch.extra.pop(_IDLE_AUDIO_KEY), src=1)
-        is_output = not model_parallel_is_initialized() or h3_is_output_worker(fastvideo_args)
+        is_output = (not model_parallel_is_initialized() or h3_is_output_worker(fastvideo_args)
+                     or bool(batch.extra.get(DECODE_ON_ALL_RANKS_KEY, False)))
         if not is_output:
             batch.extra["audio"] = torch.empty((0, 2), device="cpu", dtype=torch.float32)
             batch.extra["audio_sample_rate"] = self.audio_vae.sampling_rate
