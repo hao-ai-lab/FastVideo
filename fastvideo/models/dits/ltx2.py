@@ -25,6 +25,7 @@ from fastvideo.distributed.communication_op import (
 )
 from fastvideo.distributed.parallel_state import get_sp_parallel_rank, get_sp_world_size
 from fastvideo.forward_context import ForwardContext, get_forward_context, set_forward_context
+from fastvideo.layers import triton_fused_norm
 from fastvideo.layers.linear import ReplicatedLinear
 from fastvideo.layers.quantization.base_config import QuantizationConfig
 from fastvideo.logger import init_logger
@@ -42,15 +43,8 @@ except Exception:  # pragma: no cover - optional dependency
     _quack_rmsnorm = None
 
 
-def _is_ltx2_refine_stage() -> bool:
-    """Return True when running LTX-2 stage-2 refinement denoising.
-
-    Only the refine stage uses the QuACK fast path; everything else (and any
-    install lacking QuACK) uses the standard Torch RMSNorm, which reproduces
-    LTX-2.0 numerics exactly.
-    """
-    if _quack_rmsnorm is None:
-        return False
+def _in_ltx2_refine_stage() -> bool:
+    """Return True when running LTX-2 stage-2 refinement denoising."""
     try:
         forward_ctx = get_forward_context()
     except AssertionError:
@@ -59,6 +53,16 @@ def _is_ltx2_refine_stage() -> bool:
     if forward_batch is None:
         return False
     return forward_batch.extra.get("ltx2_fp4_stage_profile") == "refine"
+
+
+def _is_ltx2_refine_stage() -> bool:
+    """Return True when running LTX-2 stage-2 refinement with QuACK available.
+
+    Only the refine stage uses the QuACK fast path; everything else (and any
+    install lacking QuACK) uses the standard Torch RMSNorm, which reproduces
+    LTX-2.0 numerics exactly.
+    """
+    return _quack_rmsnorm is not None and _in_ltx2_refine_stage()
 
 
 def _functional_rms_norm(
@@ -103,6 +107,77 @@ def _rms_norm_dispatch(
     # autocast(bfloat16) forward returns float32 instead. Restore the input
     # dtype to match the official numerics (and torch <= 2.11 behavior).
     return _functional_rms_norm(x, eps, weight)
+
+
+def _ltx2_rmsnorm_mod(
+    x: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    eps: float,
+    *,
+    fuse_norm: bool,
+) -> torch.Tensor:
+    if fuse_norm and triton_fused_norm.fused_rmsnorm_supported(x, shift=shift, scale=scale):
+        return triton_fused_norm.fused_rmsnorm_mod(x, shift=shift, scale=scale, eps=eps)
+    return _rms_norm_dispatch(x, eps=eps) * (1 + scale) + shift
+
+
+def _ltx2_residual_rmsnorm_mod(
+    residual: torch.Tensor,
+    x: torch.Tensor,
+    gate: torch.Tensor | int,
+    shift: torch.Tensor | None,
+    scale: torch.Tensor | None,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if triton_fused_norm.fused_rmsnorm_supported(x, residual=residual, gate=gate, shift=shift, scale=scale):
+        return triton_fused_norm.fused_residual_rmsnorm_mod(
+            residual,
+            x,
+            gate,
+            shift=shift,
+            scale=scale,
+            eps=eps,
+        )
+    residual_out = residual + x if isinstance(gate, int) and gate == 1 else residual + x * gate
+    normed = _rms_norm_dispatch(residual_out, eps=eps)
+    if shift is None or scale is None:
+        return normed, residual_out
+    return normed * (1 + scale) + shift, residual_out
+
+
+def _ltx2_residual_rmsnorm_dual_mod(
+    residual: torch.Tensor,
+    x: torch.Tensor,
+    gate: torch.Tensor | int,
+    shift1: torch.Tensor,
+    scale1: torch.Tensor,
+    shift2: torch.Tensor,
+    scale2: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if triton_fused_norm.fused_rmsnorm_supported(
+        x,
+        residual=residual,
+        gate=gate,
+        shift=shift1,
+        scale=scale1,
+        shift2=shift2,
+        scale2=scale2,
+    ):
+        return triton_fused_norm.fused_residual_rmsnorm_dual_mod(
+            residual,
+            x,
+            gate,
+            shift1,
+            scale1,
+            shift2,
+            scale2,
+            eps=eps,
+        )
+    residual_out = residual + x if isinstance(gate, int) and gate == 1 else residual + x * gate
+    normed = _rms_norm_dispatch(residual_out, eps=eps)
+    return normed * (1 + scale1) + shift1, normed * (1 + scale2) + shift2, residual_out
 
 
 class StageAwareRMSNorm(nn.RMSNorm):
@@ -2010,6 +2085,49 @@ class BasicAVTransformerBlock(torch.nn.Module):
             mask=context_mask,
         )
 
+    def _apply_fused_text_cross_attention(
+        self,
+        residual: torch.Tensor,
+        delta: torch.Tensor,
+        gate: torch.Tensor,
+        context: torch.Tensor,
+        attn: Callable,
+        scale_shift_table: torch.Tensor,
+        prompt_scale_shift_table: torch.Tensor | None,
+        timestep: torch.Tensor,
+        prompt_timestep: torch.Tensor | None,
+        context_mask: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fuse post-self-attn gated residual with text cross-attention RMSNorm (+ optional LTX-2.3 AdaLN)."""
+        if self.cross_attention_adaln:
+            if prompt_scale_shift_table is None:
+                raise ValueError("cross_attention_adaln requires a prompt scale/shift table.")
+            shift_q, scale_q, q_gate = self.get_ada_values(scale_shift_table, residual.shape[0], timestep, slice(6, 9))
+            attn_input, residual_out = _ltx2_residual_rmsnorm_mod(
+                residual,
+                delta,
+                gate,
+                shift_q,
+                scale_q,
+                self.norm_eps,
+            )
+            batch_size = residual_out.shape[0]
+            kv_modulation = prompt_scale_shift_table[None, None].to(device=residual_out.device, dtype=residual_out.dtype)
+            if prompt_timestep is not None:
+                kv_modulation = kv_modulation + prompt_timestep.reshape(batch_size, prompt_timestep.shape[1], 2, -1)
+            shift_kv, scale_kv = kv_modulation.unbind(dim=2)
+            encoder_hidden_states = context * (1 + scale_kv) + shift_kv
+            return attn(attn_input, context=encoder_hidden_states, mask=context_mask) * q_gate, residual_out
+        attn_input, residual_out = _ltx2_residual_rmsnorm_mod(
+            residual,
+            delta,
+            gate,
+            None,
+            None,
+            self.norm_eps,
+        )
+        return attn(attn_input, context=context, mask=context_mask), residual_out
+
     def forward(
         self,
         video: TransformerArgs | None,
@@ -2041,6 +2159,9 @@ class BasicAVTransformerBlock(torch.nn.Module):
         run_ax = audio is not None and audio.enabled and ax.numel() > 0
         run_a2v = run_vx and run_ax
         run_v2a = run_ax and run_vx
+        fuse_norm = not _in_ltx2_refine_stage() and triton_fused_norm.fused_norm_enabled()
+        vx_pending: tuple[torch.Tensor, torch.Tensor | int] | None = None
+        ax_pending: tuple[torch.Tensor, torch.Tensor | int] | None = None
 
         def _build_attn_keep_mask(
             values: torch.Tensor,
@@ -2082,7 +2203,7 @@ class BasicAVTransformerBlock(torch.nn.Module):
         if run_vx:
             vshift_msa, vscale_msa, vgate_msa = self.get_ada_values(self.scale_shift_table, vx.shape[0],
                                                                     video.timesteps, slice(0, 3))
-            norm_vx = _rms_norm_dispatch(vx, eps=self.norm_eps) * (1 + vscale_msa) + vshift_msa
+            norm_vx = _ltx2_rmsnorm_mod(vx, vshift_msa, vscale_msa, self.norm_eps, fuse_norm=fuse_norm)
             video_self_attn_mask = _build_attn_keep_mask(vx, skip_video_self_attn)
             if self.use_distributed_attention:
                 vx_attn1_out = self.attn1(
@@ -2092,23 +2213,38 @@ class BasicAVTransformerBlock(torch.nn.Module):
                 )
             else:
                 vx_attn1_out = self.attn1(norm_vx, pe=video.positional_embeddings)
-            vx = vx + vx_attn1_out * vgate_msa * video_self_attn_mask
-            # Text cross-attention: no SP mask needed (text is replicated).
-            vx = vx + self._apply_text_cross_attention(
-                x=vx,
-                context=video.context,
-                attn=self.attn2,
-                scale_shift_table=self.scale_shift_table,
-                prompt_scale_shift_table=getattr(self, "prompt_scale_shift_table", None),
-                timestep=video.timesteps,
-                prompt_timestep=video.prompt_timestep,
-                context_mask=video.context_mask,
-            )
+            if fuse_norm:
+                vx_attn2_out, vx = self._apply_fused_text_cross_attention(
+                    residual=vx,
+                    delta=vx_attn1_out,
+                    gate=vgate_msa * video_self_attn_mask,
+                    context=video.context,
+                    attn=self.attn2,
+                    scale_shift_table=self.scale_shift_table,
+                    prompt_scale_shift_table=getattr(self, "prompt_scale_shift_table", None),
+                    timestep=video.timesteps,
+                    prompt_timestep=video.prompt_timestep,
+                    context_mask=video.context_mask,
+                )
+                vx_pending = (vx_attn2_out, 1)
+            else:
+                vx = vx + vx_attn1_out * vgate_msa * video_self_attn_mask
+                # Text cross-attention: no SP mask needed (text is replicated).
+                vx = vx + self._apply_text_cross_attention(
+                    x=vx,
+                    context=video.context,
+                    attn=self.attn2,
+                    scale_shift_table=self.scale_shift_table,
+                    prompt_scale_shift_table=getattr(self, "prompt_scale_shift_table", None),
+                    timestep=video.timesteps,
+                    prompt_timestep=video.prompt_timestep,
+                    context_mask=video.context_mask,
+                )
 
         if run_ax:
             ashift_msa, ascale_msa, agate_msa = self.get_ada_values(self.audio_scale_shift_table, ax.shape[0],
                                                                     audio.timesteps, slice(0, 3))
-            norm_ax = _rms_norm_dispatch(ax, eps=self.norm_eps) * (1 + ascale_msa) + ashift_msa
+            norm_ax = _ltx2_rmsnorm_mod(ax, ashift_msa, ascale_msa, self.norm_eps, fuse_norm=fuse_norm)
             audio_self_attn_mask = _build_attn_keep_mask(ax, skip_audio_self_attn)
             if self.use_distributed_attention:
                 ax_attn1_out = self.audio_attn1(
@@ -2118,23 +2254,35 @@ class BasicAVTransformerBlock(torch.nn.Module):
                 )
             else:
                 ax_attn1_out = self.audio_attn1(norm_ax, pe=audio.positional_embeddings)
-            ax = ax + ax_attn1_out * agate_msa * audio_self_attn_mask
-            # Text cross-attention: no SP mask needed (text is replicated).
-            ax = ax + self._apply_text_cross_attention(
-                x=ax,
-                context=audio.context,
-                attn=self.audio_attn2,
-                scale_shift_table=self.audio_scale_shift_table,
-                prompt_scale_shift_table=getattr(self, "audio_prompt_scale_shift_table", None),
-                timestep=audio.timesteps,
-                prompt_timestep=audio.prompt_timestep,
-                context_mask=audio.context_mask,
-            )
+            if fuse_norm:
+                ax_attn2_out, ax = self._apply_fused_text_cross_attention(
+                    residual=ax,
+                    delta=ax_attn1_out,
+                    gate=agate_msa * audio_self_attn_mask,
+                    context=audio.context,
+                    attn=self.audio_attn2,
+                    scale_shift_table=self.audio_scale_shift_table,
+                    prompt_scale_shift_table=getattr(self, "audio_prompt_scale_shift_table", None),
+                    timestep=audio.timesteps,
+                    prompt_timestep=audio.prompt_timestep,
+                    context_mask=audio.context_mask,
+                )
+                ax_pending = (ax_attn2_out, 1)
+            else:
+                ax = ax + ax_attn1_out * agate_msa * audio_self_attn_mask
+                # Text cross-attention: no SP mask needed (text is replicated).
+                ax = ax + self._apply_text_cross_attention(
+                    x=ax,
+                    context=audio.context,
+                    attn=self.audio_attn2,
+                    scale_shift_table=self.audio_scale_shift_table,
+                    prompt_scale_shift_table=getattr(self, "audio_prompt_scale_shift_table", None),
+                    timestep=audio.timesteps,
+                    prompt_timestep=audio.prompt_timestep,
+                    context_mask=audio.context_mask,
+                )
 
         if (run_a2v or run_v2a) and not skip_cross_modal_attn:
-            vx_norm3 = _rms_norm_dispatch(vx, eps=self.norm_eps)
-            ax_norm3 = _rms_norm_dispatch(ax, eps=self.norm_eps)
-
             (
                 scale_ca_audio_hidden_states_a2v,
                 shift_ca_audio_hidden_states_a2v,
@@ -2161,9 +2309,41 @@ class BasicAVTransformerBlock(torch.nn.Module):
                 video.cross_gate_timestep,
             )
 
+            fused_cross_modal = vx_pending is not None and ax_pending is not None
+            if fused_cross_modal:
+                vx_a2v, vx_v2a, vx = _ltx2_residual_rmsnorm_dual_mod(
+                    vx,
+                    vx_pending[0],
+                    vx_pending[1],
+                    shift_ca_video_hidden_states_a2v,
+                    scale_ca_video_hidden_states_a2v,
+                    shift_ca_video_hidden_states_v2a,
+                    scale_ca_video_hidden_states_v2a,
+                    self.norm_eps,
+                )
+                ax_a2v, ax_v2a, ax = _ltx2_residual_rmsnorm_dual_mod(
+                    ax,
+                    ax_pending[0],
+                    ax_pending[1],
+                    shift_ca_audio_hidden_states_a2v,
+                    scale_ca_audio_hidden_states_a2v,
+                    shift_ca_audio_hidden_states_v2a,
+                    scale_ca_audio_hidden_states_v2a,
+                    self.norm_eps,
+                )
+                vx_pending = None
+                ax_pending = None
+            else:
+                vx_norm3 = _rms_norm_dispatch(vx, eps=self.norm_eps)
+                ax_norm3 = _rms_norm_dispatch(ax, eps=self.norm_eps)
+
             if run_a2v:
-                vx_scaled = vx_norm3 * (1 + scale_ca_video_hidden_states_a2v) + shift_ca_video_hidden_states_a2v
-                ax_scaled = ax_norm3 * (1 + scale_ca_audio_hidden_states_a2v) + shift_ca_audio_hidden_states_a2v
+                if fused_cross_modal:
+                    vx_scaled = vx_a2v
+                    ax_scaled = ax_a2v
+                else:
+                    vx_scaled = vx_norm3 * (1 + scale_ca_video_hidden_states_a2v) + shift_ca_video_hidden_states_a2v
+                    ax_scaled = ax_norm3 * (1 + scale_ca_audio_hidden_states_a2v) + shift_ca_audio_hidden_states_a2v
                 # Audio-to-video cross-attention: Q from video (sharded), K/V from audio
                 # For SP, gather audio context from all ranks before cross-attention
                 if self.use_distributed_attention:
@@ -2183,26 +2363,34 @@ class BasicAVTransformerBlock(torch.nn.Module):
                     if audio_k_pe is not None:
                         original_audio_len = audio_k_pe[0].shape[2]
                         ax_context = ax_context[:, :original_audio_len, :]
-                    vx = vx + (self.audio_to_video_attn(
+                    a2v_out = self.audio_to_video_attn(
                         vx_scaled,
                         context=ax_context,
                         pe=video_q_pe,
                         k_pe=audio_k_pe,
-                    ) * gate_out_a2v)
+                    )
                 else:
                     ax_context = ax_scaled
                     video_q_pe = video.cross_positional_embeddings
                     audio_k_pe = audio.cross_positional_embeddings
-                    vx = vx + (self.audio_to_video_attn(
+                    a2v_out = self.audio_to_video_attn(
                         vx_scaled,
                         context=ax_context,
                         pe=video_q_pe,
                         k_pe=audio_k_pe,
-                    ) * gate_out_a2v)
+                    )
+                if fuse_norm:
+                    vx_pending = (a2v_out, gate_out_a2v)
+                else:
+                    vx = vx + (a2v_out * gate_out_a2v)
 
             if run_v2a:
-                ax_scaled = ax_norm3 * (1 + scale_ca_audio_hidden_states_v2a) + shift_ca_audio_hidden_states_v2a
-                vx_scaled = vx_norm3 * (1 + scale_ca_video_hidden_states_v2a) + shift_ca_video_hidden_states_v2a
+                if fused_cross_modal:
+                    ax_scaled = ax_v2a
+                    vx_scaled = vx_v2a
+                else:
+                    ax_scaled = ax_norm3 * (1 + scale_ca_audio_hidden_states_v2a) + shift_ca_audio_hidden_states_v2a
+                    vx_scaled = vx_norm3 * (1 + scale_ca_video_hidden_states_v2a) + shift_ca_video_hidden_states_v2a
                 # Video-to-audio cross-attention: Q from audio, K/V from video
                 # For SP, gather both modalities and run cross-attention on full sequences
                 # (audio is short, so no need to keep it sharded for cross-attention)
@@ -2229,17 +2417,20 @@ class BasicAVTransformerBlock(torch.nn.Module):
                     )
                     # Shard the output back to match ax's sharding
                     v2a_out, _ = sequence_model_parallel_shard(v2a_out_full, dim=1)
-                    ax = ax + v2a_out * gate_out_v2a
                 else:
                     vx_context = vx_scaled
                     audio_q_pe = audio.cross_positional_embeddings
                     video_k_pe = video.cross_positional_embeddings
-                    ax = ax + (self.video_to_audio_attn(
+                    v2a_out = self.video_to_audio_attn(
                         ax_scaled,
                         context=vx_context,
                         pe=audio_q_pe,
                         k_pe=video_k_pe,
-                    ) * gate_out_v2a)
+                    )
+                if fuse_norm:
+                    ax_pending = (v2a_out, gate_out_v2a)
+                else:
+                    ax = ax + (v2a_out * gate_out_v2a)
 
         if run_vx:
             # slice(3, 6) selects the FFN shift/scale/gate. Identical to
@@ -2247,13 +2438,33 @@ class BasicAVTransformerBlock(torch.nn.Module):
             # 9-row cross_attention_adaln table (rows 6..9 are the cross-attn).
             vshift_mlp, vscale_mlp, vgate_mlp = self.get_ada_values(self.scale_shift_table, vx.shape[0],
                                                                     video.timesteps, slice(3, 6))
-            vx_scaled = _rms_norm_dispatch(vx, eps=self.norm_eps) * (1 + vscale_mlp) + vshift_mlp
+            if vx_pending is not None:
+                vx_scaled, vx = _ltx2_residual_rmsnorm_mod(
+                    vx,
+                    vx_pending[0],
+                    vx_pending[1],
+                    vshift_mlp,
+                    vscale_mlp,
+                    self.norm_eps,
+                )
+            else:
+                vx_scaled = _rms_norm_dispatch(vx, eps=self.norm_eps) * (1 + vscale_mlp) + vshift_mlp
             vx = vx + self.ff(vx_scaled) * vgate_mlp
 
         if run_ax:
             ashift_mlp, ascale_mlp, agate_mlp = self.get_ada_values(self.audio_scale_shift_table, ax.shape[0],
                                                                     audio.timesteps, slice(3, 6))
-            ax_scaled = _rms_norm_dispatch(ax, eps=self.norm_eps) * (1 + ascale_mlp) + ashift_mlp
+            if ax_pending is not None:
+                ax_scaled, ax = _ltx2_residual_rmsnorm_mod(
+                    ax,
+                    ax_pending[0],
+                    ax_pending[1],
+                    ashift_mlp,
+                    ascale_mlp,
+                    self.norm_eps,
+                )
+            else:
+                ax_scaled = _rms_norm_dispatch(ax, eps=self.norm_eps) * (1 + ascale_mlp) + ashift_mlp
             ax = ax + self.audio_ff(ax_scaled) * agate_mlp
 
         # Register FSDP2 backward hooks on output tensors (module-level hooks don't
