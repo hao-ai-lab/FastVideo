@@ -8,6 +8,7 @@ The interactive catalog groups models by family and generates YAML for supported
 - [LTX](ltx.md)
 - [PAN 2 and FastPAN2](pan.md)
 - [FLUX](flux.md)
+- [Pyramid-JiT](pjit.md)
 - [Qwen-Image-2.1](qwen-image21.md)
 - [Stable Diffusion](stable-diffusion.md)
 - [Stable Audio](stable-audio.md)

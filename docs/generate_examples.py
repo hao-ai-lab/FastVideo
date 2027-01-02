@@ -36,6 +36,7 @@ COOKBOOK_FAMILIES = {
     "kandinsky5",
     "kandinsky6",
     "pan2",
+    "pjit",
     "flux",
     "qwen_image21",
     "sd35",

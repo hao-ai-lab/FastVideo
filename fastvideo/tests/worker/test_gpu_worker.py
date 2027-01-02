@@ -123,7 +123,7 @@ def _worker_returning(output_batch: ForwardBatch) -> Worker:
 
 
 def test_execute_forward_drops_metadata_only_output_before_transport():
-    output = torch.ones((1, 3, 2, 4, 4))
+    output = torch.ones((1, 3, 1, 33, 65))
     output_batch = ForwardBatch(data_type="video", output=output)
     worker = _worker_returning(output_batch)
     request_batch = ForwardBatch(data_type="video", save_video=False, return_frames=False)
@@ -133,6 +133,7 @@ def test_execute_forward_drops_metadata_only_output_before_transport():
     assert result.output is not None
     assert result.output.device.type == "cpu"
     assert result.output.numel() == 0
+    assert result.extra["decoded_size"] == (33, 65, 1)
 
 
 def test_execute_forward_preserves_missing_metadata_only_output():

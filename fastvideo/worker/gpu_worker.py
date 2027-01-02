@@ -173,12 +173,14 @@ class Worker:
             forward_batch.return_trajectory_decoded = False
             forward_batch.return_continuation_state = False
         output_batch = self.pipeline.forward(forward_batch, self.fastvideo_args)
-        needs_output = forward_batch.return_frames or forward_batch.return_samples or (
-            forward_batch.save_video and fastvideo_args.output_type != "latent"
-            and not output_batch.extra.get("audio_only"))
+        pixel_output = fastvideo_args.output_type != "latent" and not output_batch.extra.get("audio_only")
+        needs_output = (forward_batch.return_frames or forward_batch.return_samples
+                        or (forward_batch.save_video and pixel_output))
         if output_batch.output is not None and not needs_output:
-            # Drop the decoded tensor before multiprocessing or Ray transports
-            # the worker result back to the generator.
+            # Keep the decoded dimensions before dropping pixels from a metadata-only result.
+            if self.fastvideo_args.is_output_rank and pixel_output and output_batch.output.ndim == 5:
+                frames, height, width = output_batch.output.shape[-3:]
+                output_batch.extra["decoded_size"] = (height, width, frames)
             output_batch.output = torch.empty(0, device="cpu")
         if not self.fastvideo_args.is_output_rank:
             for key in _NON_OUTPUT_EXTRA_KEYS:
