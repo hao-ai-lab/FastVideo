@@ -5,6 +5,7 @@ import copy
 from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Any
 
+from fastvideo.api.schema import normalize_fps
 from fastvideo.logger import init_logger
 from fastvideo.utils import StoreBoolean
 
@@ -12,6 +13,10 @@ if TYPE_CHECKING:
     from fastvideo.api.schema import ContinuationState
 
 logger = init_logger(__name__)
+
+
+def _parse_fps(value: str) -> int | float:
+    return normalize_fps(float(value))
 
 
 @dataclass
@@ -88,7 +93,7 @@ class SamplingParam:
     width: int = 1280
     height_sr: int = 1072
     width_sr: int = 1920
-    fps: int = 24
+    fps: int | float = 24
 
     # Denoising parameters
     num_inference_steps: int = 50
@@ -329,7 +334,7 @@ class SamplingParam:
         )
         parser.add_argument(
             "--fps",
-            type=int,
+            type=_parse_fps,
             default=SamplingParam.fps,
             help="Frames per second for saved video",
         )

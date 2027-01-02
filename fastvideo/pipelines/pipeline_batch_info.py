@@ -182,7 +182,7 @@ class ForwardBatch:
     width: list[int] | int | None = None
     height_sr: list[int] | int | None = None
     width_sr: list[int] | int | None = None
-    fps: list[int] | int | None = None
+    fps: list[int] | int | float | None = None
 
     # Timesteps
     timesteps: torch.Tensor | None = None
