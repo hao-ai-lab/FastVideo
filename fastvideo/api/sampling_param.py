@@ -5,6 +5,7 @@ import copy
 from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Any
 
+from fastvideo.api.schema import normalize_fps
 from fastvideo.logger import init_logger
 from fastvideo.utils import StoreBoolean
 
@@ -15,9 +16,7 @@ logger = init_logger(__name__)
 
 
 def _parse_fps(value: str) -> int | float:
-    """Integral rates stay ints; MAGI-2's 12.5 fps is a float."""
-    fps = float(value)
-    return int(fps) if fps.is_integer() else fps
+    return normalize_fps(float(value))
 
 
 @dataclass
