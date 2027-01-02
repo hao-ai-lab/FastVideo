@@ -1017,6 +1017,10 @@ FASTVIDEO_PERFORMANCE_DASHBOARD_FRONTEND_DIST = EnvStr(
     category="path",
     doc="Built performance dashboard frontend dist directory (e.g. from fastvideo-project/fastvideo-apps).",
 )
+FASTVIDEO_TEST_NPU_VSA_SP4 = EnvBool(False,
+                                     category="test",
+                                     doc="Run the Ascend VSA SP4 tests under an explicit four-NPU lease.",
+                                     deprecated_names=("VSA_RUN_SP4_TESTS", ))
 FASTVIDEO_TEST_SSIM_REFERENCE_HF_REPO = EnvStr("FastVideo/ssim-reference-videos",
                                                category="test",
                                                doc="Hugging Face repository that holds the SSIM reference videos.",
