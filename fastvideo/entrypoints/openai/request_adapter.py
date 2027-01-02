@@ -26,8 +26,10 @@ from fastvideo.api.compat import (
     legacy_generate_call_to_request,
     request_to_sampling_param,
 )
+from fastvideo.api.presets import get_preset
 from fastvideo.api.schema import GenerationRequest
 from fastvideo.entrypoints.openai.protocol import (
+    DEFAULT_FPS,
     FileImageReference,
     FileVideoReference,
     UrlImageReference,
@@ -624,6 +626,10 @@ def build_generation_request(
     workload_type = getattr(args, "workload_type", "")
     workload_value = str(getattr(workload_type, "value", workload_type) or "")
     is_audio = workload_value.endswith("2a")
+    try:
+        preset_name, model_family = get_preset_selection(args.model_path)
+    except (RuntimeError, ValueError):
+        preset_name = model_family = None
     kwargs: dict[str, Any] = {}
     if default_request is not None:
         kwargs.update(explicit_request_updates(default_request))
@@ -650,7 +656,11 @@ def build_generation_request(
         fps = request.fps if "fps" in body_set else request.video_params.fps
         if fps is not None:
             kwargs["fps"] = fps
-    kwargs.setdefault("fps", 24)
+    default_fps = DEFAULT_FPS
+    if model_family == "magi2" and preset_name is not None:
+        # MAGI-2 rejects every other rate, so the server default cannot apply.
+        default_fps = get_preset(preset_name, model_family).defaults["fps"]
+    kwargs.setdefault("fps", default_fps)
 
     frames_explicit = ("num_frames" in body_set
                        and request.num_frames is not None) or ("video_params" in body_set and "num_frames" in nested_set
@@ -694,10 +704,6 @@ def build_generation_request(
     if "n" in body_set or "num_outputs_per_prompt" in body_set:
         kwargs["num_videos_per_prompt"] = request.resolved_num_outputs
 
-    try:
-        _, model_family = get_preset_selection(args.model_path)
-    except (RuntimeError, ValueError):
-        model_family = None
     if request.resolved_num_outputs != 1:
         raise RequestAdaptationError("FastVideo serving currently supports exactly one video output per request.")
     if "short_edge" in body_set and request.short_edge is not None and request.aspect_ratio is None:

@@ -60,6 +60,12 @@ def test_more_than_one_video_per_prompt_is_rejected():
         _validate(_batch(num_videos_per_prompt=2))
 
 
+@pytest.mark.parametrize("option", ["return_trajectory_latents", "return_trajectory_decoded"])
+def test_trajectory_outputs_are_rejected(option):
+    with pytest.raises(ValueError, match="denoising trajectory"):
+        _validate(_batch(**{option: True}))
+
+
 @pytest.mark.parametrize("video_scale, audio_scale, expected", [
     (5.0, 7.0, True),
     (1.0, 7.0, True),

@@ -123,3 +123,26 @@ def test_preset_sampling_param_converts_to_a_request():
         setattr(sampling, name, value)
     request = legacy_generate_call_to_request("a fox", sampling)
     assert (request.sampling.num_frames, request.sampling.fps) == (125, 12.5)
+
+
+@pytest.mark.parametrize("class_name, body, expected", [
+    ("Magi2Pipeline", {}, (12.5, None)),
+    ("Magi2Pipeline", {"seconds": "10"}, (12.5, 125)),
+    ("Magi2Pipeline", {"fps": 24}, (24, None)),
+    ("WanPipeline", {"seconds": "2"}, (24, 48)),
+])
+def test_openai_requests_default_to_the_magi2_frame_rate(tmp_path, class_name, body, expected):
+    from types import SimpleNamespace
+
+    from fastvideo.api.compat import explicit_request_updates
+    from fastvideo.entrypoints.openai.protocol import VideoGenerationRequest
+    from fastvideo.entrypoints.openai.request_adapter import build_generation_request
+
+    repo = tmp_path / "converted"
+    repo.mkdir()
+    (repo / "model_index.json").write_text(json.dumps({"_class_name": class_name, "_diffusers_version": "0.33.0"}))
+    request = build_generation_request("req-1", VideoGenerationRequest(prompt="a fox", **body),
+                                       SimpleNamespace(model_path=str(repo), workload_type="t2v"),
+                                       served_model_name=str(repo), output_dir=str(tmp_path))
+    updates = explicit_request_updates(request)
+    assert (updates["fps"], updates.get("num_frames")) == expected
