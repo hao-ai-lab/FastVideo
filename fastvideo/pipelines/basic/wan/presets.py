@@ -80,6 +80,29 @@ WAN_T2V_14B = InferencePreset(
     },
 )
 
+WAN_ANYFLOW_T2V_1_3B = InferencePreset(
+    name="wan_anyflow_t2v_1_3b",
+    version=1,
+    model_family="wan",
+    description="AnyFlow Wan 2.1 T2V 1.3B at 480p",
+    workload_type="t2v",
+    stage_schemas=(PresetStageSpec(
+        name="denoise",
+        kind="denoising",
+        description="Flow-map Euler sampling",
+        allowed_overrides=frozenset({"num_inference_steps"}),
+    ), ),
+    defaults={
+        "height": 480,
+        "width": 832,
+        "num_frames": 81,
+        "fps": 16,
+        "guidance_scale": 1.0,
+        "num_inference_steps": 4,
+        "negative_prompt": "",
+    },
+)
+
 # -------------------------------------------------------------------
 # Wan 2.1 I2V presets
 # -------------------------------------------------------------------
@@ -387,6 +410,7 @@ WAN_S2V_14B = InferencePreset(
 
 # Collect all presets for bulk registration.
 ALL_PRESETS = (
+    WAN_ANYFLOW_T2V_1_3B,
     WAN_T2V_1_3B,
     WAN_T2V_14B,
     WAN_I2V_14B_480P,

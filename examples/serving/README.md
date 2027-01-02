@@ -57,6 +57,7 @@ checkpoint:
 | Config | Model | GPUs | Served alias |
 | --- | --- | --- | --- |
 | `openai_fastwan21_1_3b.yaml` | FastWan2.1 T2V 1.3B (DMD, VSA) | 1 | `fastwan21-1.3b` |
+| `openai_wan_anyflow_1_3b.yaml` | AnyFlow Wan2.1 T2V 1.3B | 1 | `wan-anyflow-1.3b` |
 | `openai_wan21_t2v_14b.yaml` | Wan2.1 T2V 14B 720P | 1 | `wan21-t2v-14b` |
 | `openai_wan21_i2v_14b.yaml` | Wan2.1 I2V 14B 480P | 2 | `wan21-i2v-14b` |
 | `openai_wan22_t2v_a14b.yaml` | Wan2.2 T2V A14B | 2 | `wan22-t2v-a14b` |

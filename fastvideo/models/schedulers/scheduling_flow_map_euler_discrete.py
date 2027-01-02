@@ -158,6 +158,26 @@ class FlowMapEulerDiscreteScheduler(BaseScheduler):
         self.timesteps = ts
         self.sigmas = ts / self.num_train_timesteps
 
+    def set_inference_timesteps(self, num_inference_steps: int, device: torch.device) -> None:
+        """Keep the terminal zero and FP64 sigmas used by the released inference pipeline."""
+        if num_inference_steps <= 0:
+            raise ValueError("num_inference_steps must be positive")
+        sigmas = torch.linspace(1.0, 0.0, num_inference_steps + 1, device="cpu", dtype=torch.float64)
+        dtype = torch.float32 if device.type in {"mps", "npu"} else torch.float64
+        self.sigmas = self.apply_shift(sigmas).to(device=device, dtype=dtype)
+        self.timesteps = self.sigmas * self.num_train_timesteps
+
+    def step_inference(
+        self,
+        model_output: torch.Tensor,
+        sample: torch.Tensor,
+        step_index: int,
+    ) -> torch.Tensor:
+        """Apply the scheduled sigma interval before rounding to the DiT dtype."""
+        delta = self.sigmas[step_index] - self.sigmas[step_index + 1]
+        delta = delta.reshape((1, ) * model_output.ndim)
+        return (sample - delta * model_output).to(model_output.dtype)
+
     def step(
         self,
         model_output: torch.Tensor,
@@ -192,3 +212,6 @@ class FlowMapEulerDiscreteScheduler(BaseScheduler):
         view: list[int] = [-1] + [1] * (original_samples.ndim - 1)
         sigma = sigma.view(*view)
         return (1.0 - sigma) * original_samples + sigma * noise
+
+
+EntryClass = FlowMapEulerDiscreteScheduler

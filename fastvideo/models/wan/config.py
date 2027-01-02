@@ -2,7 +2,7 @@
 """Wan transformer architecture and checkpoint-name mappings."""
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 from fastvideo.configs.models.dits.base import DiTArchConfig, DiTConfig
 
@@ -114,3 +114,17 @@ class WanVideoConfig(DiTConfig):
     arch_config: DiTArchConfig = field(default_factory=WanVideoArchConfig)
 
     prefix: str = "Wan"
+
+
+@dataclass
+class WanAnyFlowVideoConfig(WanVideoConfig):
+    arch_config: DiTArchConfig = field(
+        default_factory=lambda: WanVideoArchConfig(r_embedder=True, r_embedder_fusion="gated"))
+
+    def update_model_arch(self, source_model_dict: dict[str, Any]) -> None:
+        config = dict(source_model_dict)
+        if "gate_value" in config:
+            config["r_embedder_gate_value"] = config["gate_value"]
+        if "deltatime_type" in config:
+            config["r_embedder_deltatime_type"] = config["deltatime_type"]
+        super().update_model_arch(config)

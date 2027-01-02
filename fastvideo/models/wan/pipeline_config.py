@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Wan pipeline and component defaults; sampling presets stay pipeline-local."""
 
+import html
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+import ftfy
 import torch
 
 from fastvideo.configs.models import DiTConfig, EncoderConfig, VAEConfig
 from fastvideo.configs.models.dits.wan_animate import WanAnimateConfig as WanAnimateDiTConfig
 from fastvideo.configs.models.dits.wan_s2v import WanS2VConfig as WanS2VDiTConfig
-from fastvideo.models.wan.config import WanVideoArchConfig, WanVideoConfig
+from fastvideo.models.wan.config import WanAnyFlowVideoConfig, WanVideoArchConfig, WanVideoConfig
 from fastvideo.configs.models.encoders import (BaseEncoderOutput, CLIPVisionConfig, T5Config,
                                                WAN2_1ControlCLIPVisionConfig)
 from fastvideo.configs.pipelines.base import PipelineConfig
@@ -69,6 +71,18 @@ class WanT2V480PConfig(PipelineConfig):
     def __post_init__(self):
         self.vae_config.load_encoder = False
         self.vae_config.load_decoder = True
+
+
+def anyflow_preprocess_text(prompt: str) -> str:
+    text = html.unescape(html.unescape(ftfy.fix_text(prompt)))
+    return " ".join(text.split())
+
+
+@dataclass
+class WanAnyFlowT2VConfig(WanT2V480PConfig):
+    dit_config: DiTConfig = field(default_factory=WanAnyFlowVideoConfig)
+    flow_shift: float | None = None
+    preprocess_text_funcs: tuple[Callable[[str], str], ...] = (anyflow_preprocess_text, )
 
 
 @dataclass
