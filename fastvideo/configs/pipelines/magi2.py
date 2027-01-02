@@ -42,7 +42,7 @@ MAGI2_NEGATIVE_PROMPT = (
 
 @dataclass
 class Magi2T2VConfig(PipelineConfig):
-    """MAGI-2 Preview text-to-video (with generated audio)."""
+    """MAGI-2 Preview text/image-to-video (with generated audio)."""
 
     dit_config: DiTConfig = field(default_factory=Magi2PreviewConfig)
     vae_config: VAEConfig = field(default_factory=WanVAEConfig)

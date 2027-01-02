@@ -16,7 +16,8 @@ builds one, without copying the large tensors:
 * ``tokenizer/``    <- the Qwen3.5 tokenizer files.
 * ``vae/``          <- the Wan2.2 (z=48) VAE in Diffusers layout
   (``Wan-AI/Wan2.2-TI2V-5B-Diffusers/vae``). The release ships the same VAE
-  as an official ``.pth``; MAGI-2 only uses it to decode video here.
+  as an official ``.pth``. It decodes the 540p video and encodes the
+  image-to-video reference image.
 * ``audio_vae/``    <- Stable Audio Open 1.0 ``pretransform.model.*``,
   renamed to FastVideo's ``OobleckVAE`` keys (see ``_oobleck_key``).
 * ``scheduler/``    <- ``FlowUniPCMultistepScheduler`` with the preview

@@ -7,6 +7,7 @@ import json
 from types import SimpleNamespace
 
 import numpy as np
+import PIL.Image
 import pytest
 import torch
 
@@ -16,6 +17,7 @@ from fastvideo.models.dits.magi2 import Magi2PreviewTransformer, attention, moe
 from fastvideo.pipelines.basic.magi2 import stages
 from fastvideo.pipelines.basic.magi2.magi2_pipeline import Magi2Pipeline
 from fastvideo.pipelines.basic.magi2.prompt import normalize_prompt
+from fastvideo.pipelines.basic.magi2.reference_image import preprocess_reference_image
 from fastvideo.pipelines.composed_pipeline_base import ComposedPipelineBase
 from fastvideo.pipelines.pipeline_batch_info import ForwardBatch
 
@@ -205,3 +207,59 @@ def test_fractional_fps_survives_the_single_pass_mp4_writer(tmp_path):
         video = container.streams.video[0]
         assert video.average_rate == 12.5
         assert float(video.duration * video.time_base) == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize("size, expected", [
+    ((100, 4000), (896, 32)),
+    ((4000, 100), (32, 896)),
+    ((1, 4000), (896, 32)),
+    ((896, 512), (512, 896)),
+])
+def test_narrow_reference_images_keep_one_block(size, expected):
+    pixels = preprocess_reference_image(PIL.Image.new("RGB", size), 512, 896)
+    assert tuple(pixels.shape) == (1, 3, 1, *expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_reference_image_is_encoded_in_the_vae_dtype(monkeypatch, dtype):
+    monkeypatch.setattr(stages, "get_local_torch_device", lambda: torch.device("cpu"))
+
+    class VAE(torch.nn.Module):
+        shift_factor = torch.zeros(1)
+        scaling_factor = torch.ones(1)
+
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.Conv3d(3, 4, (1, 16, 16), stride=(1, 16, 16), dtype=dtype)
+
+        def encode(self, pixels):
+            return SimpleNamespace(mean=self.conv(pixels))
+
+    args = _args()
+    args.vae_cpu_offload = False
+    batch = _batch(pil_image=PIL.Image.new("RGB", (896, 512)))
+    batch = stages.Magi2ReferenceImageStage(VAE()).forward(batch, args)
+    assert batch.image_latent.shape == (1, 4, 1, 32, 56)
+    assert batch.image_latent.dtype == torch.float32
+
+
+# "<Figure 1>" spans tokens 3-7; a limit of 2 cuts it off.
+@pytest.mark.parametrize("limit, pooled", [(None, 5.0), (8, 5.0), (4, 3.0), (2, 0.0)])
+def test_figure_token_pooling_uses_the_request_token_limit(monkeypatch, limit, pooled):
+    prompt = "a fox <Figure 1>"
+
+    def tokenizer(texts, *, max_length, **kwargs):
+        offsets = [(i, i + 2) for i in range(0, len(prompt), 2)]
+        return {"offset_mapping": torch.tensor([offsets[:max_length]])}
+
+    def encode(self, batch, fastvideo_args):
+        length = min(8, batch.max_sequence_length or 7000)
+        batch.prompt_embeds = [torch.arange(float(length)).view(1, length, 1)]
+        return batch
+
+    monkeypatch.setattr(stages, "isolate_cjk_characters", lambda tokenizer: tokenizer)
+    monkeypatch.setattr(stages.TextEncodingStage, "forward", encode)
+    batch = _batch(prompt=prompt, max_sequence_length=limit)
+    batch.image_latent = torch.zeros(1)
+    batch = stages.Magi2TextEncodingStage([None], [tokenizer]).forward(batch, _args())
+    assert batch.extra[stages.REF_SPECIAL_TOKENS_KEY].item() == pooled

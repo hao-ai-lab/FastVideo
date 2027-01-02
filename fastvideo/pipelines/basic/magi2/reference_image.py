@@ -77,8 +77,8 @@ def reference_image_size(image: PIL.Image.Image, height: int, width: int, ref_im
         raise ValueError(f"Invalid ref_image_type: {ref_image_type}")
     max_length = max(height, width)
     if image.width > image.height:
-        return int(image.height * max_length / image.width), max_length
-    return max_length, int(image.width * max_length / image.height)
+        return max(1, int(image.height * max_length / image.width)), max_length
+    return max_length, max(1, int(image.width * max_length / image.height))
 
 
 def preprocess_reference_image(image: PIL.Image.Image,
@@ -89,12 +89,13 @@ def preprocess_reference_image(image: PIL.Image.Image,
     """Pixels in ``[-1, 1]`` as ``[1, 3, 1, H, W]`` float32, ready for the VAE.
 
     ``height``/``width`` are the generation size. The release rounds the
-    pixels through the pipeline dtype (bf16) before the fp32 VAE encode.
+    pixels through the pipeline dtype (bf16) before the fp32 VAE encode. An
+    edge too short for one multiple of 32 is stretched to 32.
     """
     target_h, target_w = reference_image_size(image, height, width, ref_image_type)
     canvas = resizepad(image, target_h, target_w)
-    out_h = target_h - target_h % _SIZE_MULTIPLE
-    out_w = target_w - target_w % _SIZE_MULTIPLE
+    out_h = max(_SIZE_MULTIPLE, target_h - target_h % _SIZE_MULTIPLE)
+    out_w = max(_SIZE_MULTIPLE, target_w - target_w % _SIZE_MULTIPLE)
     canvas = resize(canvas, out_h, out_w)
     pixels = normalize(numpy_to_pt(pil_to_numpy(canvas)))
     return pixels.to(dtype=dtype).unsqueeze(2)[:, :3].float()

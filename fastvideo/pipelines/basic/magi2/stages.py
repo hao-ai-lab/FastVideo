@@ -108,9 +108,10 @@ class Magi2ReferenceImageStage(PipelineStage):
                                             _first(batch.height),
                                             _first(batch.width),
                                             ref_image_type=pipeline_config.ref_image_type).to(device)
-        original_device = next(self.vae.parameters()).device
+        vae_param = next(self.vae.parameters())
+        original_device = vae_param.device
         self.vae = self.vae.to(device)
-        latent = self.vae.encode(pixels).mean.float()
+        latent = self.vae.encode(pixels.to(vae_param.dtype)).mean.float()
         if fastvideo_args.vae_cpu_offload:
             self.vae = self.vae.to(original_device)
         shift = self.vae.shift_factor
@@ -192,8 +193,12 @@ class Magi2TextEncodingStage(TextEncodingStage):
             # The image's special token: the prompt embedding pooled over the
             # tokens that spell "<Figure 1>" (zeros if the prompt lacks it).
             tokenizer = isolate_cjk_characters(self.tokenizers[0])
-            indices = figure_token_indices(tokenizer, normalize_prompt(batch.prompt), FIGURE_TOKEN,
-                                           fastvideo_args.pipeline_config.text_max_sequence_length)
+            max_length = batch.max_sequence_length or fastvideo_args.pipeline_config.text_max_sequence_length
+            indices = figure_token_indices(tokenizer, normalize_prompt(batch.prompt), FIGURE_TOKEN, max_length)
+            if not indices:
+                logger.warning(
+                    "MAGI-2 image-to-video: %s is not in the first %d prompt tokens, so the image's special "
+                    "token is zero. Shorten the prompt or raise max_sequence_length.", FIGURE_TOKEN, max_length)
             special = pool_special_token(batch.prompt_embeds[0], indices)
             batch.extra[REF_SPECIAL_TOKENS_KEY] = special.unsqueeze(0)
         return batch
