@@ -1,1 +1,5 @@
 blank_issues_enabled: false
+contact_links:
+  - name: DreamVerse Harness app questions
+    url: https://github.com/fastvideo-project/dreamverse-harness/issues
+    about: Ask about the DreamVerse Harness app, its install, or its UI here. Use FastVideo issues for the library, models, and CI.
