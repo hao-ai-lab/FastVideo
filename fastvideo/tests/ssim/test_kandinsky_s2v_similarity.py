@@ -1,15 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """SSIM regression test for Kandinsky S2V 1.0 Lite-distill (speech-to-video).
 
-A reference frame plus a 5 s speech track, with a fixed seed, compared against a
-device-specific reference video via MS-SSIM. The track makes two 5 s chunks, so
-the FramePack memory hand-over between chunks is covered; the video is trimmed to
-the track (125 frames at 25 fps).
+The official Lite portrait and 11.5 s speech sample keep the speaker's mouth
+visible and exercise two FramePack hand-overs across three chunks. MS-SSIM
+checks visual regression against the device-specific reference. It does not
+measure audio-video synchronization.
 
-The output size and length follow the inputs, not the request: the bucket closest
-to the frame's aspect (512x768 here) and the track's length. ``height``,
-``width`` and ``num_frames`` below only satisfy the generator's argument checks,
-so the full-quality tier is the same run.
+The output bucket (512x768) and frame count (287 at 25 fps) follow the inputs.
+The full-quality tier uses the same parameters.
 
 Generating and uploading the reference video needs a GPU run against the
 checkpoint plus the fastvideo/tests/ssim/reference_videos_cli.py upload flow
@@ -55,13 +53,16 @@ KANDINSKY_S2V_MODEL_TO_PARAMS = {
 }
 FULL_QUALITY_KANDINSKY_S2V_MODEL_TO_PARAMS = KANDINSKY_S2V_MODEL_TO_PARAMS
 
-# (prompt, reference frame, speech track): the reference prompt, a 1184x880 frame
-# and Wan2.2's 5.02 s example speech.
+# Pin the official Lite example inputs so future demo edits cannot change the SSIM baseline.
+_EXAMPLE_INPUTS = (
+    "https://raw.githubusercontent.com/kandinskylab/kandinsky-s2v/"
+    "98ce73d4cb7efdff99b1564d60ef34c9b1ad0a58/dev/comfyui/example_inputs"
+)
 KANDINSKY_S2V_TEST_CASES = [
     (
         DEFAULT_PROMPT.strip(),
-        "https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/diffusers/astronaut.jpg",
-        "https://raw.githubusercontent.com/Wan-Video/Wan2.2/main/examples/talk.wav",
+        f"{_EXAMPLE_INPUTS}/kandinsky_s2v_reference.png",
+        f"{_EXAMPLE_INPUTS}/kandinsky_s2v_speech.wav",
     ),
 ]
 
