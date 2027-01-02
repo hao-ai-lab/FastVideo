@@ -112,7 +112,13 @@ your_raw_data/
 
 ## Output Format
 
-Preprocessing outputs Parquet files in the `combined_parquet_dataset/` subdirectory containing:
+The Wan preprocessing workflow writes training shards under
+`training_dataset/worker_<rank>/` and any validation shards under
+`validation_dataset/worker_<rank>/` within the output directory. Pass the
+`training_dataset/` subdirectory as `--data_path`. The training loader scans
+recursively, so passing the output directory also picks up any validation shards.
+
+Each Parquet file contains the following fields.
 
 - `vae_latent_bytes` — VAE-encoded video latent
 - `text_embedding_bytes` — text encoder output

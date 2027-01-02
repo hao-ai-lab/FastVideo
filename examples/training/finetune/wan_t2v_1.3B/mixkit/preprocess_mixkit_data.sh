@@ -1,15 +1,14 @@
 #!/bin/bash
 # Build the HD-Mixkit-Finetune-Wan parquet shards from raw MixKit videos.
 #
-# Mirrors examples/datasets/mixkit/download_dataset.sh's *output* layout so finetune_qat.sh and
-# distill_dmd_qat.sh can consume the result without any change. Use this when
-# you want to reproduce the encoding from raw videos end-to-end, verify the
+# Pass "${DATA_ROOT}/training_dataset" to finetune_qat.sh or distill_dmd_qat.sh.
+# Use this script to reproduce the encoding from raw videos, verify the
 # published preprocessed dataset, or substitute your own captions.
 #
 # Pipeline:
 #   FastVideo/Mixkit-Src (raw .mp4 + caption JSON)
 #     -> v1_preprocessing_new (Wan2.1-T2V-1.3B VAE + text encoder)
-#     -> ${DATA_ROOT}/{combined,validation}_parquet_dataset/
+#     -> ${DATA_ROOT}/{training,validation}_dataset/
 #
 # Usage (run from the repo root):
 #   bash examples/training/finetune/wan_t2v_1.3B/mixkit/preprocess_mixkit_data.sh \
@@ -86,9 +85,7 @@ with open(dst, "w") as f:
 print(f"[preprocess] staged {len(rows)} caption rows ({filled} num_frames filled) -> {dst}")
 PY
 
-# 3. VAE + text encode at 480x832, 77 frames, 16 fps. ``samples_per_file=8``
-#    matches the published HD-Mixkit-Finetune-Wan shard layout
-#    (worker_0/data_chunk_*.parquet).
+# 3. VAE + text encode at 480x832, 77 frames, 16 fps.
 echo "[preprocess] running v1_preprocessing_new on ${NUM_GPUS} GPU(s)"
 # FastVideoArgs / PreprocessConfig register dash-separated CLI flags
 # (--model-path, --preprocess.dataset-type, ...); the underscore spellings are
@@ -114,6 +111,6 @@ torchrun --nproc_per_node="${NUM_GPUS}" \
 
 echo
 echo "Done."
-echo "  Train data:      ${DATA_ROOT}/combined_parquet_dataset"
-echo "  Validation data: ${DATA_ROOT}/validation_parquet_dataset"
-echo "Point your training script's data path at the combined_parquet_dataset directory."
+echo "  Train data:      ${DATA_ROOT}/training_dataset"
+echo "  Validation data: ${DATA_ROOT}/validation_dataset (if generated)"
+echo "Point your training script's data path at the training_dataset directory."
