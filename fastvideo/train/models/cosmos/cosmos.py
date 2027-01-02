@@ -259,7 +259,7 @@ class CosmosModel(WanModel):
 
         # Padding mask: zeros (no padding).
         padding_mask = torch.zeros(
-            1,
+            b,
             1,
             h,
             w,
