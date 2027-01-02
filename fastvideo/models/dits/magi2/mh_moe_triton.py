@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Vendored from SandAI-org/MAGI-2-preview (Apache-2.0), revision 073c84f2,
 # inference/flash_mh_moe/triton/mh_moe_fwd.py. Copyright (c) 2025-2026 SandAI.
-# Verbatim apart from this header and the Blackwell tile choice (marked "FastVideo change").
+# Verbatim apart from this header, removed section banners and the Blackwell tile choice (marked "FastVideo change").
 # Copyright (c) 2025-2026 SandAI. All Rights Reserved.
 # Apache-2.0.
 """Triton kernel for multi-head MoE forward (inference).
@@ -185,11 +185,6 @@ def _mh_moe_fwd_kernel(
         )
 
 
-# ═══════════════════════════════════════════════════════════════════════════
-#  Host-side scatter_back (deterministic path)
-# ═══════════════════════════════════════════════════════════════════════════
-
-
 def _scatter_back(
     y_sorted: torch.Tensor,
     ref_y: torch.Tensor,
@@ -217,11 +212,6 @@ def _scatter_back(
     y.scatter_add_(0, scatter_idx, y_sorted.to(y.dtype))
 
     return y.view_as(ref_y)
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-#  Public forward function
-# ═══════════════════════════════════════════════════════════════════════════
 
 
 def _select_block_config() -> tuple[int, int, int, int, int]:

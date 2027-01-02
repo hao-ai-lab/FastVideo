@@ -41,6 +41,9 @@ class Magi2Pipeline(ComposedPipelineBase):
         lazy ``SAAudioVAEModel`` shared with daVinci-MagiHuman instead of the
         generic audio-decoder loader.
         """
+        if fastvideo_args.use_fsdp_inference and fastvideo_args.sp_size > 1:
+            raise ValueError("MAGI-2 does not support use_fsdp_inference with more than one GPU: sequence parallelism "
+                             "already gives each GPU its own slice of the experts. Set use_fsdp_inference=False.")
         modules = super().load_modules(fastvideo_args, loaded_modules)
         if loaded_modules and "audio_vae" in loaded_modules:
             modules["audio_vae"] = loaded_modules["audio_vae"]

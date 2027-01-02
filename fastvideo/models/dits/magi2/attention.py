@@ -50,15 +50,19 @@ def _attention_with_lse(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     q4, k4, v4 = q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0)
     if q.is_cuda:
         key = (q.device.index, q.dtype, q.shape[-1])
-        order = (_lse_kernel_cache[key], ) if key in _lse_kernel_cache else _LSE_KERNEL_ORDER
+        cached = _lse_kernel_cache.get(key)
+        # The key omits the shape, so a later shape can still need another kernel.
+        order = sorted(_LSE_KERNEL_ORDER, key=lambda name: name != cached)
         last_error: Exception | None = None
         for name in order:
             try:
                 out, lse = _call_lse_kernel(name, q4, k4, v4, scale)
+            except torch.OutOfMemoryError:
+                raise
             except RuntimeError as exc:  # kernel not available for this GPU / shape
                 last_error = exc
                 continue
-            _lse_kernel_cache[key] = name
+            _lse_kernel_cache.setdefault(key, name)
             return out[0].transpose(0, 1), lse[0].transpose(0, 1).float()
         raise RuntimeError("No fused SDPA kernel returned a log-sum-exp for MAGI-2 attention") from last_error
     # CPU / reference path.

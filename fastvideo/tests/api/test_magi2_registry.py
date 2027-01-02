@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 
 import pytest
@@ -70,3 +71,37 @@ def test_stable_audio_keys_map_to_oobleck(raw, expected):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     assert module._oobleck_key(raw) == expected
+
+
+def test_fractional_fps_passes_the_request_boundary():
+    from fastvideo.api.parser import ConfigValidationError, parse_config
+    from fastvideo.api.sampling_param import SamplingParam
+    from fastvideo.api.schema import GenerationRequest
+    from fastvideo.entrypoints.openai.protocol import VideoGenerationRequest
+
+    def fps_of(value):
+        return parse_config(GenerationRequest, {"prompt": "a fox", "sampling": {"fps": value}}).sampling.fps
+
+    assert fps_of(12.5) == 12.5
+    assert isinstance(fps_of(24), int)
+    with pytest.raises(ConfigValidationError):
+        fps_of("fast")
+
+    parser = SamplingParam.add_cli_args(argparse.ArgumentParser())
+    assert parser.parse_args(["--fps", "12.5"]).fps == 12.5
+    assert isinstance(parser.parse_args(["--fps", "24"]).fps, int)
+
+    params = VideoGenerationRequest(prompt="a fox", fps=12.5, seconds="10").resolve_video_params()
+    assert (params.fps, params.num_frames) == (12.5, 125)
+    assert isinstance(VideoGenerationRequest(prompt="a fox", fps=24).fps, int)
+
+
+def test_preset_sampling_param_converts_to_a_request():
+    from fastvideo.api.compat import legacy_generate_call_to_request
+    from fastvideo.api.sampling_param import SamplingParam
+
+    sampling = SamplingParam()
+    for name, value in get_preset("magi2_preview_540p", "magi2").defaults.items():
+        setattr(sampling, name, value)
+    request = legacy_generate_call_to_request("a fox", sampling)
+    assert (request.sampling.num_frames, request.sampling.fps) == (125, 12.5)

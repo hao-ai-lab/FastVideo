@@ -40,15 +40,12 @@ class Magi2PreviewArchConfig(DiTArchConfig):
     text_in_channels: int = 5120
     intermediate_factor: int = 4
     mm_layers: tuple[int, ...] = (0, 1, 38, 39)
-    # Attention
     attn_softcap: float = -1.0
     sink_token_num: int = 1
-    # Manifold-constrained hyper-connections (mHC)
     mhc_num_stream: int = 4
     mhc_alpha_init: float = 0.01
     mhc_sinkhorn_iters: int = 20
     mhc_sinkhorn_eps: float = 1e-12
-    # Multi-head MoE
     moe_num_experts: int = 256
     moe_top_k: int = 6
     moe_score_func: str = "sigmoid"

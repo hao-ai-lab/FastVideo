@@ -14,6 +14,12 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _parse_fps(value: str) -> int | float:
+    """Integral rates stay ints; MAGI-2's 12.5 fps is a float."""
+    fps = float(value)
+    return int(fps) if fps.is_integer() else fps
+
+
 @dataclass
 class SamplingParam:
     """
@@ -88,7 +94,7 @@ class SamplingParam:
     width: int = 1280
     height_sr: int = 1072
     width_sr: int = 1920
-    fps: int = 24
+    fps: int | float = 24
 
     # Denoising parameters
     num_inference_steps: int = 50
@@ -329,7 +335,7 @@ class SamplingParam:
         )
         parser.add_argument(
             "--fps",
-            type=int,
+            type=_parse_fps,
             default=SamplingParam.fps,
             help="Frames per second for saved video",
         )

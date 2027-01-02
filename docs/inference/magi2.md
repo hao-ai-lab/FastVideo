@@ -31,10 +31,11 @@ pipeline. The defaults come from the `magi2_preview_540p` preset:
 | Setting | Default |
 |---|---|
 | Resolution | 512x896 (multiples of 16) |
-| Length | 10 s, 125 frames at 12.5 fps. 10 s is the only duration the model supports |
+| Length | 10 s, 125 frames at 12.5 fps. 10 s is the only duration the model supports; other `num_frames` or `fps` values are rejected |
 | Audio | Stereo, 44.1 kHz, generated jointly with the video |
 | Steps | 100, flow UniPC (order 2, bh2) with shift 7 |
-| Guidance | Video 5.0 (`guidance_scale`), audio 7.0 (`audio_guidance_scale` on the pipeline config) |
+| Guidance | Video 5.0 (`guidance_scale`), audio 7.0 (`audio_guidance_scale` on the pipeline config). A scale of 1 or less turns guidance off for that modality only |
+| Videos per request | 1; a larger `num_videos_per_prompt` is rejected |
 | Negative prompt | The release's default, covering picture, sound and speech defects; used when the request's negative prompt is empty |
 
 MAGI-2 is trained on long structured captions (`global_layer`, `dynamic_layer`, ...). A JSON prompt is rendered to the
@@ -66,7 +67,7 @@ generator.generate({
 
 The preview DiT is 228 GB in bf16, almost all of it routed experts. Sequence parallelism also shards the experts: with
 `num_gpus=N` each GPU keeps 217 GB / N of routed experts plus a replicated copy of the remaining 11 GB, so `N` must
-divide 12. The 27B text encoder stays on the CPU and visits the GPU only to encode the prompts. The checkpoint is
+divide 12. `use_fsdp_inference=True` is rejected with more than one GPU. The 27B text encoder stays on the CPU and visits the GPU only to encode the prompts. The checkpoint is
 staged in host memory while each GPU keeps its slice, so loading needs about 150 GB of RAM.
 
 Measured for the default 540p, 10 s, 100-step request (video and audio, CFG for both in one pass):
