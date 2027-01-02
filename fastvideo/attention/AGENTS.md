@@ -16,9 +16,12 @@ resolved. Guide: `docs/contributing/attention_backend.md`.
   Do not switch it at runtime, set `FASTVIDEO_ATTENTION_BACKEND` mid-process, or
   add `cache_clear()`. `_component_attention_backend_scope` is transitional; do
   not build on it.
-- **A component that picks its own structure by backend** (Wan's VSA block) calls
+- **A component that picks its own structure by backend** (LTX-2's VSA path) calls
   `effective_attention_backend(config)`. Reading
   `_resolved_attention_backend` alone lets structure and layers disagree.
+  `WanTransformer3DModel` instead resolves once in its constructor and passes that
+  value to every attention layer as `requested_backend`, where `None` means
+  automatic selection and `NO_REQUEST` means no opinion.
 - **Metadata is not automatic.** The shared `pipelines/stages/denoising.py`
   builds it only for VSA and VMoBA, and other denoising stages build their own.
   Wire a backend that needs it into every stage that runs it.
