@@ -43,9 +43,12 @@ def _run_worker(output_path: Path, height: int, width: int) -> None:
     from fastvideo.pipelines.pipeline_batch_info import ForwardBatch
     from fastvideo.platforms.cpu import CpuPlatform
 
-    # Keep the workers on CPU/gloo even when the host exposes GPUs: platform
-    # detection uses NVML, so hiding CUDA devices alone would still pick NCCL.
+    # Keep the workers on CPU/gloo even when the host exposes GPUs: pin the
+    # platform and the local device resolver (same as test_sp_matrixgame2.py)
+    # so distributed init picks gloo and the SP group stays on CPU.
+    from fastvideo.distributed import parallel_state
     platforms._current_platform = CpuPlatform()
+    parallel_state.get_local_torch_device = lambda: torch.device("cpu")
 
     sp_size = int(os.environ.get("WORLD_SIZE", "1"))
     try:
@@ -114,7 +117,9 @@ def _torchrun(nproc: int, output_path: Path, height: int, width: int) -> None:
         str(height), "--width",
         str(width)
     ]
-    with envs.FASTVIDEO_ATTENTION_BACKEND.override("TORCH_SDPA"), envs.override_external("CUDA_VISIBLE_DEVICES", ""):
+    # Don't hide CUDA: importing fastvideo pulls in fastvideo_kernel, whose Triton
+    # autotune setup needs a visible driver. The workers pin CPU/gloo instead.
+    with envs.FASTVIDEO_ATTENTION_BACKEND.override("TORCH_SDPA"):
         process = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     if process.returncode != 0:
         raise RuntimeError(f"torchrun with {nproc} rank(s) failed with code {process.returncode}\n"
