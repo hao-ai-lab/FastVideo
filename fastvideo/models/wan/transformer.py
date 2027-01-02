@@ -685,6 +685,24 @@ class WanTransformerBlock_VSA(nn.Module):
         if hidden_states.is_cuda and torch.compiler.is_compiling():
             shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (
                 torch.ops.fastvideo._wan_modulation_forward(self.scale_shift_table, temb))
+            if temb.dim() == 4:
+                shift_msa = shift_msa.squeeze(2)
+                scale_msa = scale_msa.squeeze(2)
+                gate_msa = gate_msa.squeeze(2)
+                c_shift_msa = c_shift_msa.squeeze(2)
+                c_scale_msa = c_scale_msa.squeeze(2)
+                c_gate_msa = c_gate_msa.squeeze(2)
+        elif temb.dim() == 4:
+            # temb: batch_size, seq_len, 6, inner_dim (wan2.2 ti2v / AnyFlow 2 frame-wise)
+            shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (
+                self.scale_shift_table.unsqueeze(0) + temb.float()).chunk(6, dim=2)
+            # batch_size, seq_len, 1, inner_dim
+            shift_msa = shift_msa.squeeze(2)
+            scale_msa = scale_msa.squeeze(2)
+            gate_msa = gate_msa.squeeze(2)
+            c_shift_msa = c_shift_msa.squeeze(2)
+            c_scale_msa = c_scale_msa.squeeze(2)
+            c_gate_msa = c_gate_msa.squeeze(2)
         else:
             e = self.scale_shift_table + temb.float()
             shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = e.chunk(6, dim=1)
@@ -919,8 +937,8 @@ class WanTransformer3DModel(BaseDiT):
                 repeat = original_seq_len // ts_seq_len
                 temb = temb.repeat_interleave(repeat, dim=1)
                 timestep_proj = timestep_proj.repeat_interleave(repeat, dim=1)
-                temb, _ = sequence_model_parallel_shard(temb, dim=1)
-                timestep_proj, _ = sequence_model_parallel_shard(timestep_proj, dim=1)
+            temb, _ = sequence_model_parallel_shard(temb, dim=1)
+            timestep_proj, _ = sequence_model_parallel_shard(timestep_proj, dim=1)
             # batch_size, seq_len, 6, inner_dim
             timestep_proj = timestep_proj.unflatten(2, (6, -1))
         else:

@@ -70,16 +70,13 @@ def init_single_rank() -> None:
 
 def merge_anyflow2_lora_into_fastvideo_sd(base_sd: dict[str, torch.Tensor], lora_sd: dict[str, torch.Tensor], scale: float = 1.0) -> dict[str, torch.Tensor]:
     """Merge official PEFT AnyFlow 2.0 LoRA weights (rank=256, alpha=256) into diffusers-keyed Wan state_dict."""
-    # Expand base proj_out.{weight,bias} -> proj_out.basis_proj.{weight,bias} (128x)
     if "proj_out.weight" in base_sd:
         base_sd["proj_out.basis_proj.weight"] = base_sd.pop("proj_out.weight").repeat(128, 1)
     if "proj_out.bias" in base_sd:
         base_sd["proj_out.basis_proj.bias"] = base_sd.pop("proj_out.bias").repeat(128)
 
-    # Group LoRA A/B pairs by base diffusers module path
     lora_pairs: dict[str, dict[str, torch.Tensor]] = {}
     for k, v in lora_sd.items():
-        # Format: base_model.model.<path>.lora_A.real.weight
         clean = k.replace("base_model.model.", "")
         if ".lora_A." in clean:
             mod = clean.split(".lora_A.")[0]
@@ -108,7 +105,6 @@ def main() -> None:
     torch.cuda.manual_seed_all(SEED)
     init_single_rank()
 
-    # 1. Encode prompt with UMT5-XXL
     print("[1/4] Encoding prompt with UMT5-XXL...", flush=True)
     tok = AutoTokenizer.from_pretrained(str(WAN14B_LOCAL), subfolder="tokenizer")
     te = UMT5EncoderModel.from_pretrained(str(WAN14B_LOCAL), subfolder="text_encoder", torch_dtype=DTYPE).to(DEVICE).eval()
@@ -121,7 +117,6 @@ def main() -> None:
     gc.collect()
     torch.cuda.empty_cache()
 
-    # 2. Build FastVideo native WanTransformer3DModel with AnyFlow2CurvatureHead
     print("[2/4] Building FastVideo native WanTransformer3DModel (num_horizon_basis=128)...", flush=True)
     from fastvideo.models.wan.config import WanVideoConfig
     from fastvideo.models.wan.transformer import WanTransformer3DModel
@@ -137,7 +132,6 @@ def main() -> None:
     arch.horizon_num_train_timesteps = 1000
     arch.__post_init__()
 
-    # Load & merge base + AnyFlow 2.0 LoRA
     base_sd: dict[str, torch.Tensor] = {}
     for shard in sorted((WAN14B_LOCAL / "transformer").glob("diffusion_pytorch_model-*.safetensors")):
         base_sd.update(load_file(str(shard), device="cpu"))
@@ -150,7 +144,7 @@ def main() -> None:
     del merged_sd
     gc.collect()
 
-    # Instantiate directly in BF16 on meta/CPU with assign=True to avoid 56GB FP32 RAM peak
+    # Instantiate directly in BF16 on CPU with assign=True to avoid 56GB FP32 RAM peak
     prev_dtype = torch.get_default_dtype()
     torch.set_default_dtype(DTYPE)
     try:
@@ -167,7 +161,6 @@ def main() -> None:
     gc.collect()
     model = model.to(DEVICE, dtype=DTYPE).eval()
 
-    # 3. Sample 4-step with FastVideo FlowMapEulerDiscreteScheduler (shift=10.0, final_step_scale=0.3)
     print(f"[3/4] Sampling 14B NFE={NFE} natively inside FastVideo...", flush=True)
     from fastvideo.forward_context import set_forward_context
     from fastvideo.models.schedulers.scheduling_flow_map_euler_discrete import FlowMapEulerDiscreteScheduler
@@ -195,7 +188,6 @@ def main() -> None:
     gc.collect()
     torch.cuda.empty_cache()
 
-    # 4. Decode with Wan VAE
     print("[4/4] Decoding with Wan VAE...", flush=True)
     vae = AutoencoderKLWan.from_pretrained(str(WAN14B_LOCAL), subfolder="vae", torch_dtype=DTYPE).to(DEVICE).eval()
     mean = torch.tensor(vae.config.latents_mean, device=DEVICE, dtype=DTYPE).view(1, -1, 1, 1, 1)
