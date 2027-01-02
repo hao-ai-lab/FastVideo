@@ -178,7 +178,6 @@ def _build_pipeline(model_name: str, sp_size: int, checkpointing: bool):
     else:
         generator.register_forward_pre_hook(_isolate_kv_cache, with_kwargs=True)
 
-    # Skip checkpoint loading and set only the state that the two losses read.
     pipeline = pipeline_cls.__new__(pipeline_cls)
     vae_arch_config = SimpleNamespace(temporal_compression_ratio=VAE_TIME_COMPRESSION_RATIO)
     state = {
