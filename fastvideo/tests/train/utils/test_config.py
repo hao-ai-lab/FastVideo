@@ -160,6 +160,7 @@ def test_full_yaml_populates_all_training_fields(tmp_path: Path) -> None:
             "weighting_scheme": "logit_normal",
             "logit_mean": 0.5,
             "logit_std": 1.5,
+            "mode_scale": 1.25,
             "precondition_outputs": True,
             "enable_torch_compile": True,
             "compile_train_fn": True,
@@ -206,6 +207,8 @@ def test_full_yaml_populates_all_training_fields(tmp_path: Path) -> None:
 
     assert t.vsa_sparsity == pytest.approx(0.5)
     assert t.model.weighting_scheme == "logit_normal"
+    assert t.model.logit_std == pytest.approx(1.5)
+    assert t.model.mode_scale == pytest.approx(1.25)
     assert t.model.precondition_outputs is True
     assert t.model.enable_torch_compile is True
     assert t.model.compile_train_fn is True
@@ -214,6 +217,62 @@ def test_full_yaml_populates_all_training_fields(tmp_path: Path) -> None:
         "dynamic": False,
     }
     assert t.dit_precision == "bf16"
+
+
+@pytest.mark.parametrize(
+    "section, key, default",
+    [
+        pytest.param("optimizer", "eps", 1e-8, id="eps"),
+        pytest.param("optimizer", "min_lr_ratio", 0.5, id="min_lr_ratio"),
+        pytest.param("optimizer", "lr_gamma", 0.1, id="lr_gamma"),
+        pytest.param("model", "logit_std", 1.0, id="logit_std"),
+        pytest.param("model", "mode_scale", 1.0, id="mode_scale"),
+    ],
+)
+@pytest.mark.parametrize(
+    "include_key, value",
+    [
+        pytest.param(True, 0, id="zero"),
+        pytest.param(False, None, id="missing"),
+        pytest.param(True, None, id="null"),
+    ],
+)
+def test_optional_training_float(
+    tmp_path: Path, section: str, key: str, default: float, include_key: bool, value: float | None
+) -> None:
+    data = _minimal_yaml()
+    data["training"][section] = {key: value} if include_key else {}
+    training = load_run_config(_write_yaml(tmp_path, data)).training
+    assert getattr(getattr(training, section), key) == (default if value is None else value)
+
+
+def test_cosine_with_min_lr_uses_zero_floor(tmp_path: Path) -> None:
+    import torch
+
+    from fastvideo.train.utils.optimizer import build_optimizer_and_scheduler
+
+    data = _minimal_yaml()
+    data["training"] = {
+        "optimizer": {"learning_rate": 1e-4, "lr_scheduler": "cosine_with_min_lr", "min_lr_ratio": 0},
+        "loop": {"max_train_steps": 4},
+    }
+    training = load_run_config(_write_yaml(tmp_path, data)).training
+    config = training.optimizer
+    optimizer, scheduler = build_optimizer_and_scheduler(
+        params=[torch.nn.Parameter(torch.zeros((), device="cpu"))],
+        optimizer_config=config,
+        loop_config=training.loop,
+        learning_rate=config.learning_rate,
+        betas=config.betas,
+        scheduler_name=config.lr_scheduler,
+    )
+    assert optimizer.param_groups[0]["lr"] == 1e-4
+
+    for _ in range(training.loop.max_train_steps):
+        optimizer.step()
+        scheduler.step()
+
+    assert optimizer.param_groups[0]["lr"] == 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -259,6 +318,13 @@ def test_method_without_target_raises(tmp_path: Path) -> None:
 def test_missing_config_file_raises(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         load_run_config(str(tmp_path / "does_not_exist.yaml"))
+
+
+def test_optimizer_eps_rejects_boolean(tmp_path: Path) -> None:
+    data = _minimal_yaml()
+    data["training"]["optimizer"] = {"eps": False}
+    with pytest.raises(ValueError, match="eps"):
+        load_run_config(_write_yaml(tmp_path, data))
 
 
 def test_non_positive_peak_tflops_raises(tmp_path: Path) -> None:
