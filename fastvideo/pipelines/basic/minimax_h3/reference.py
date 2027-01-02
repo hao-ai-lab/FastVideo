@@ -14,6 +14,11 @@ import numpy as np
 from PIL import Image, ImageOps
 import torch
 
+from fastvideo._minimax_h3_sampling import (
+    MINIMAX_H3_QWEN_TEMPORAL_PATCH,
+    MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS,
+    sample_reference_video_frames as _sample_reference_video_frames,
+)
 from fastvideo.models.vision_utils import load_image
 from fastvideo.pipelines.basic.minimax_h3.packing import (
     MINIMAX_H3_AUDIO_CHANNELS,
@@ -28,8 +33,6 @@ from fastvideo.pipelines.basic.minimax_h3.packing import (
 )
 
 MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE = 2048
-MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS = 2.0
-MINIMAX_H3_QWEN_TEMPORAL_PATCH = 2
 MINIMAX_H3_MAX_REFERENCE_IMAGES = 9
 MINIMAX_H3_MAX_REFERENCE_VIDEOS = 3
 MINIMAX_H3_MAX_REFERENCE_AUDIOS = 3
@@ -280,20 +283,7 @@ def prepare_reference_frames(
 
 def sample_reference_video_frames(frames: np.ndarray) -> tuple[list[np.ndarray], list[float]]:
     """Sample the released 2-fps Qwen presentation and its block timestamps."""
-    if frames.ndim != 4 or frames.shape[0] == 0:
-        raise ValueError("A prepared reference video must contain frames.")
-    stride = MINIMAX_H3_FPS / MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS
-    indices: list[int] = []
-    cursor = 0.0
-    while round(cursor) < frames.shape[0]:
-        if not indices or round(cursor) > indices[-1]:
-            indices.append(round(cursor))
-        cursor += stride
-    timestamps = [index / MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS for index in range(len(indices))]
-    timestamps += [timestamps[-1]] * (-len(timestamps) % MINIMAX_H3_QWEN_TEMPORAL_PATCH)
-    block_timestamps = [(timestamps[index] + timestamps[index + MINIMAX_H3_QWEN_TEMPORAL_PATCH - 1]) / 2
-                        for index in range(0, len(timestamps), MINIMAX_H3_QWEN_TEMPORAL_PATCH)]
-    return [frames[index] for index in indices], block_timestamps
+    return _sample_reference_video_frames(frames, source_fps=MINIMAX_H3_FPS)
 
 
 def prepare_reference_waveform(
