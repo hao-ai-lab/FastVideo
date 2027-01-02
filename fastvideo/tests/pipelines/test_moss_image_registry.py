@@ -118,3 +118,20 @@ def test_text_encoding_copies_output_tensor():
     assert neg.data_ptr() != shared_buf.data_ptr()
     assert torch.equal(pos, torch.full_like(pos, 1.0))
     assert torch.equal(neg, torch.full_like(neg, 2.0))
+
+
+def test_default_generator_config_preserves_moss_disable_autocast(tmp_path):
+    from fastvideo.api.compat import generator_config_to_fastvideo_args
+    from fastvideo.api.schema import EngineConfig, GeneratorConfig
+    from fastvideo.configs.pipelines.moss_image import MossImagePipelineConfig
+
+    root = tmp_path / "moss"
+    root.mkdir()
+    (root / "model_index.json").write_text('{"_class_name": "MOSSImagePipeline", "_diffusers_version": "0.38.0"}')
+    engine = EngineConfig()
+    assert engine.disable_autocast is False
+    config = GeneratorConfig(model_path=str(root), engine=engine)
+    args = generator_config_to_fastvideo_args(config)
+    assert isinstance(args.pipeline_config, MossImagePipelineConfig)
+    assert args.pipeline_config.disable_autocast is True
+    assert args.disable_autocast is True

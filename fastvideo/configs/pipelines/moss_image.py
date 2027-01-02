@@ -38,3 +38,7 @@ class MossImagePipelineConfig(PipelineConfig):
     # Zero-based main blocks to omit on the negative branch. An empty tuple gives ordinary CFG.
     slg_layers: tuple[int, ...] = (22, )
     slg_start_step: int = 0
+
+    def resolve_checkpoint_settings(self, fastvideo_args: Any) -> None:
+        self.disable_autocast = True
+        fastvideo_args.disable_autocast = True
