@@ -3,7 +3,9 @@
 
 The real generator and critic losses run on tiny randomly initialized models
 with activation checkpointing, as the shipped recipes do. Every rank must match
-a single-process run without checkpointing. That covers two contracts:
+a single-process run without checkpointing in which each grad-enabled generator
+call gets its own copy of the KV cache. That run is a reference for the
+gradients, not a mode the Wan pipeline supports. This covers two contracts:
 
 * The DiTs handle sequence parallelism themselves, so the pipelines give every
   rank the full latents and keep an SP group on one random stream.
@@ -162,9 +164,11 @@ def _matrixgame2_classes():
 
 
 MODEL_CLASSES = {"wan": _wan_classes, "matrixgame2": _matrixgame2_classes}
+# The shipped recipes set same_step_across_blocks; the argument defaults to False.
+CASES = [(model_name, same_step) for model_name in sorted(MODEL_CLASSES) for same_step in (True, False)]
 
 
-def _build_pipeline(model_name: str, sp_size: int, checkpointing: bool):
+def _build_pipeline(model_name: str, same_step: bool, sp_size: int, checkpointing: bool):
     from fastvideo.models.schedulers.scheduling_self_forcing_flow_match import SelfForcingFlowMatchScheduler
     from fastvideo.training.activation_checkpoint import apply_activation_checkpointing
 
@@ -220,7 +224,7 @@ def _build_pipeline(model_name: str, sp_size: int, checkpointing: bool):
         "timestep_shift": 5.0,
         "num_frame_per_block": 3,
         "independent_first_frame": False,
-        "same_step_across_blocks": False,
+        "same_step_across_blocks": same_step,
         "last_step_only": False,
         "context_noise": 0,
     }
@@ -261,10 +265,10 @@ def _collect_grads(prefix: str, model: torch.nn.Module, sp_size: int) -> dict[st
     return grads
 
 
-def _run_case(model_name: str, sp_size: int, checkpointing: bool) -> dict[str, torch.Tensor]:
+def _run_case(model_name: str, same_step: bool, sp_size: int, checkpointing: bool) -> dict[str, torch.Tensor]:
     from fastvideo.forward_context import set_forward_context
 
-    pipeline = _build_pipeline(model_name, sp_size, checkpointing)
+    pipeline = _build_pipeline(model_name, same_step, sp_size, checkpointing)
     batch = _build_batch(model_name, pipeline)
 
     # The training loop seeds every rank of an SP group identically.
@@ -300,9 +304,9 @@ def _run_worker(sp_size: int, output_dir: Path) -> None:
     try:
         maybe_init_distributed_environment_and_model_parallel(1, sp_size)
         if sp_size == 1:
-            reference = {name: _run_case(name, sp_size, checkpointing=False) for name in MODEL_CLASSES}
+            reference = {case: _run_case(*case, sp_size, checkpointing=False) for case in CASES}
             torch.save(reference, output_dir / "reference.pt")
-        results = {name: _run_case(name, sp_size, checkpointing=True) for name in MODEL_CLASSES}
+        results = {case: _run_case(*case, sp_size, checkpointing=True) for case in CASES}
         torch.save(results, output_dir / f"sp{sp_size}_rank{dist.get_rank()}.pt")
         dist.barrier()
     finally:
@@ -330,23 +334,33 @@ def _run_torchrun(sp_size: int, output_dir: Path) -> None:
     ]
     # The torchrun workers inherit the override from this process.
     with envs.FASTVIDEO_ATTENTION_BACKEND.override("TORCH_SDPA"):
-        process = subprocess.run(cmd, capture_output=True, text=True, timeout=TORCHRUN_TIMEOUT_SECONDS)
-    if process.returncode != 0:
-        raise RuntimeError(f"sp_size={sp_size} worker failed with code {process.returncode}\n"
-                           f"STDOUT:\n{process.stdout}\nSTDERR:\n{process.stderr}")
+        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    timed_out = False
+    try:
+        stdout, stderr = process.communicate(timeout=TORCHRUN_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        # torchrun starts each worker in its own session, so killing the launcher
+        # or its process group leaves them running. On SIGTERM it stops them.
+        process.terminate()
+        stdout, stderr = process.communicate()
+    if timed_out or process.returncode != 0:
+        reason = f"timed out after {TORCHRUN_TIMEOUT_SECONDS}s" if timed_out else f"failed with code {process.returncode}"
+        raise RuntimeError(f"sp_size={sp_size} worker {reason}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}")
 
 
 @pytest.fixture(scope="module")
-def results(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict[str, dict[str, torch.Tensor]]]:
+def results(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict[tuple[str, bool], dict[str, torch.Tensor]]]:
     output_dir = tmp_path_factory.mktemp("sp_self_forcing")
     for sp_size in (1, SP_WORLD_SIZE):
         _run_torchrun(sp_size, output_dir)
     return {path.stem: torch.load(path) for path in output_dir.glob("*.pt")}
 
 
-@pytest.mark.parametrize("model_name", sorted(MODEL_CLASSES))
-def test_self_forcing_step_matches_plain_autograd(model_name: str, results) -> None:
-    reference = results["reference"][model_name]
+@pytest.mark.parametrize(("model_name", "same_step"), CASES)
+def test_self_forcing_step_matches_plain_autograd(model_name: str, same_step: bool, results) -> None:
+    case = (model_name, same_step)
+    reference = results["reference"][case]
     for name, tensor in reference.items():
         assert torch.isfinite(tensor).all(), f"reference {name} has non-finite values"
         assert tensor.abs().max() > 0, f"reference {name} is all zero"
@@ -354,7 +368,7 @@ def test_self_forcing_step_matches_plain_autograd(model_name: str, results) -> N
     failures = []
     for run in ("sp1_rank0", *(f"sp{SP_WORLD_SIZE}_rank{rank}" for rank in range(SP_WORLD_SIZE))):
         for name, expected in reference.items():
-            actual = results[run][model_name][name]
+            actual = results[run][case][name]
             if actual.shape != expected.shape:
                 failures.append(f"{run}: {name} shape {tuple(actual.shape)} != {tuple(expected.shape)}")
             elif not torch.allclose(actual, expected, rtol=1e-4, atol=1e-6):
