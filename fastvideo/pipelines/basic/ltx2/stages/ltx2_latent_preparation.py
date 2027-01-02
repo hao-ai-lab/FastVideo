@@ -19,6 +19,7 @@ from fastvideo.pipelines.basic.ltx2.stages.ltx2_image_conditioning import (LTX2_
                                                                            LTX2_VIDEO_DENOISE_MASK_KEY,
                                                                            apply_ltx2_gaussian_noiser,
                                                                            build_ltx2_image_conditioning)
+from fastvideo.pipelines.stages.input_checks import verify_latent_preparation_input
 from fastvideo.pipelines.stages.validators import StageValidators as V
 from fastvideo.pipelines.stages.validators import VerificationResult
 
@@ -267,22 +268,7 @@ class LTX2LatentPreparationStage(PipelineStage):
         logger.info("[LTX2] Saved initial latent to %s", path)
 
     def verify_input(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> VerificationResult:
-        result = VerificationResult()
-        result.add_check(
-            "prompt_or_embeds",
-            None,
-            lambda _: V.string_or_list_strings(batch.prompt) or not batch.prompt_embeds or V.list_not_empty(
-                batch.prompt_embeds),
-        )
-        if batch.prompt_embeds:
-            result.add_check("prompt_embeds", batch.prompt_embeds, V.list_of_tensors)
-        result.add_check("num_videos_per_prompt", batch.num_videos_per_prompt, V.positive_int)
-        result.add_check("generator", batch.generator, V.generator_or_list_generators)
-        result.add_check("num_frames", batch.num_frames, V.positive_int)
-        result.add_check("height", batch.height, V.positive_int)
-        result.add_check("width", batch.width, V.positive_int)
-        result.add_check("latents", batch.latents, V.none_or_tensor)
-        return result
+        return verify_latent_preparation_input(batch)
 
     def verify_output(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> VerificationResult:
         result = VerificationResult()
