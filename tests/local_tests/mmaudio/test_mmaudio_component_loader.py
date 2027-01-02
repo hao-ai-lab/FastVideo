@@ -37,10 +37,8 @@ def test_indexed_image_encoder_uses_matching_config_and_precision(tmp_path) -> N
             dtype="fp16",
             use_text_encoder_override=False,
             cpu_offload=None,
-            offload_flag="text_encoder_cpu_offload",
         ):
             del model_path, target_device, fastvideo_args, use_text_encoder_override
-            assert offload_flag == "image_encoder_cpu_offload"
             return model_config, dtype, cpu_offload
 
     vision_config = MMAudioDFNCLIPVisionConfig()

@@ -22,9 +22,48 @@ from fastvideo.models.vaes import cosmos25wanvae, gen3c_tokenizer_vae
 from fastvideo.pipelines.stages import decoding
 
 
+def test_declared_capability_flags_on_production_classes():
+    assert PipelineConfig.vae_decode_reciprocal_std_fp32 is False
+    assert PipelineConfig.vae_decode_channels_last_3d is False
+    assert PipelineConfig.prefer_tokenizer_vae is False
+    assert PipelineConfig.load_wan_vae_from_tokenizer_safetensors is False
+    assert LingBotVideoT2VConfig.vae_decode_reciprocal_std_fp32 is True
+    assert LingBotVideoT2VConfig.vae_decode_channels_last_3d is True
+    assert Gen3CConfig.prefer_tokenizer_vae is True
+    assert Gen3CInferenceConfig.prefer_tokenizer_vae is True
+    assert Cosmos25Config.load_wan_vae_from_tokenizer_safetensors is True
+    assert Cosmos25_14BConfig.load_wan_vae_from_tokenizer_safetensors is False
+    assert BaseDiT.supports_prequantized_fp8 is False
+    assert BaseDiT.load_on_cpu_for_layerwise_offload is False
+    assert MiniMaxH3Transformer3DModel.supports_prequantized_fp8 is True
+    assert MiniMaxH3Transformer3DModel.load_on_cpu_for_layerwise_offload is True
+
+
+class LingBotVideoLookalikeConfig(PipelineConfig):
+    pass
+
+
+class Gen3CLookalikeConfig(PipelineConfig):
+    pass
+
+
+class Cosmos25LookalikeConfig(PipelineConfig):
+    pass
+
+
+class MiniMaxH3LayerwiseLookalike(BaseDiT):
+    param_names_mapping = {}
+    reverse_param_names_mapping = {}
+    hidden_size = 1
+
+    def forward(self, *args, **kwargs):
+        return None
+
+
 @pytest.mark.parametrize("config,reciprocal,channels_last", [
     (PipelineConfig(vae_tiling=False), False, False),
     (LingBotVideoT2VConfig(), True, True),
+    (LingBotVideoLookalikeConfig(vae_tiling=False), False, False),
     (SimpleNamespace(), False, False),
     (Mock(), False, False),
     (SimpleNamespace(vae_decode_reciprocal_std_fp32=True), True, False),
@@ -98,9 +137,23 @@ def test_tokenizer_vae_prefers_jit_then_checkpoint(monkeypatch, tmp_path, config
     assert adapter.from_tokenizer_checkpoint.call_count == 1
 
 
+def test_gen3c_name_lookalike_does_not_dispatch_to_tokenizer_vae(monkeypatch, tmp_path):
+    (tmp_path / "config.json").write_text('{"_class_name":"AutoencoderKLWan"}')
+    (tmp_path / "tokenizer.pth").touch()
+    adapter = Mock()
+    monkeypatch.setattr(gen3c_tokenizer_vae, "AutoencoderKLGen3CTokenizer", adapter)
+    monkeypatch.setattr(component_loader.ModelRegistry, "resolve_model_cls", lambda name: (torch.nn.Identity, name))
+    args = SimpleNamespace(pipeline_config=Gen3CLookalikeConfig(), model_paths={}, vae_cpu_offload=True)
+    with pytest.raises(ValueError, match=f"No safetensors files found in {tmp_path}"):
+        component_loader.VAELoader().load(str(tmp_path), args)
+    adapter.from_tokenizer_checkpoint.assert_not_called()
+    adapter.from_jit_tokenizer.assert_not_called()
+
+
 @pytest.mark.parametrize("config,special", [
     (Cosmos25Config(), True),
     (Cosmos25_14BConfig(), False),
+    (Cosmos25LookalikeConfig(), False),
     (SimpleNamespace(vae_precision="bf16", vae_config=Mock()), False),
 ])
 def test_wan_vae_checkpoint_dispatch(monkeypatch, tmp_path, config, special):
@@ -119,6 +172,7 @@ def test_wan_vae_checkpoint_dispatch(monkeypatch, tmp_path, config, special):
 @pytest.mark.parametrize("model_cls,split,device", [
     (MiniMaxH3Transformer3DModel, False, "cpu"),
     (torch.nn.Identity, False, "meta"),
+    (MiniMaxH3LayerwiseLookalike, False, "meta"),
     (MiniMaxH3Transformer3DModel, True, "meta"),
 ])
 def test_layerwise_loading_and_split_mesh(monkeypatch, tmp_path, model_cls, split, device):
