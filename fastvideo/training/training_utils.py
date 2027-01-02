@@ -1002,14 +1002,17 @@ def _get_total_norm(
     # rank derives the same clip coefficient: sum the squared norms over sharded
     # dims (each rank holds a disjoint slice) and average them over replicated
     # dims (every rank holds the same values).
-    mesh_dims: dict[tuple[int, int], tuple[torch.distributed.device_mesh.DeviceMesh, int, bool]] = {}
+    # Key by mesh value, not identity: each loaded model builds an equal mesh, and
+    # DTensor's op cache can leave several of them on one model's gradients.
+    mesh_dims: dict[tuple[torch.distributed.device_mesh.DeviceMesh, int],
+                    tuple[torch.distributed.device_mesh.DeviceMesh, int, bool]] = {}
     for tensor in tensors:
         if not isinstance(tensor, torch.distributed.tensor.DTensor):
             continue
         for mesh_dim, placement in enumerate(tensor.placements):
             if tensor.device_mesh.size(mesh_dim) <= 1:
                 continue
-            key = (id(tensor.device_mesh), mesh_dim)
+            key = (tensor.device_mesh, mesh_dim)
             replicate = isinstance(placement, torch.distributed.tensor.Replicate)
             previous = mesh_dims.get(key)
             mesh_dims[key] = (tensor.device_mesh, mesh_dim,
