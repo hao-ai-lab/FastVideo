@@ -6,7 +6,6 @@ from typing import Any, cast
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from einops import rearrange
 
 from fastvideo.api.sampling_param import SamplingParam
 from fastvideo.dataset.dataloader.schema import (pyarrow_schema_matrixgame2)
@@ -339,9 +338,6 @@ class MatrixGame2SelfForcingDistillationPipeline(SelfForcingDistillationPipeline
 
         noise_shape = [batch_size, num_generated_frames, *self.video_latent_shape[2:]]
         noise = torch.randn(noise_shape, device=self.device, dtype=dtype)
-        if self.sp_world_size > 1:
-            noise = rearrange(noise, "b (n t) c h w -> b n t c h w", n=self.sp_world_size).contiguous()
-            noise = noise[:, self.rank_in_sp_group, :, :, :, :]
 
         batch_size, num_frames, num_channels, height, width = noise.shape
 
@@ -453,11 +449,13 @@ class MatrixGame2SelfForcingDistillationPipeline(SelfForcingDistillationPipeline
                         snap_kv_cache_mouse = self._snapshot_streaming_kv_cache(self.kv_cache_mouse)
                         snap_kv_cache_keyboard = self._snapshot_streaming_kv_cache(self.kv_cache_keyboard)
 
+                        # Skip the cross-attention cache: its k/v carry no gradient,
+                        # and its state changes before backward recomputes this call.
                         pred_flow = current_model(**training_batch_temp.input_kwargs,
                                                   kv_cache=snap_kv_cache,
                                                   kv_cache_mouse=snap_kv_cache_mouse,
                                                   kv_cache_keyboard=snap_kv_cache_keyboard,
-                                                  crossattn_cache=self.crossattn_cache,
+                                                  crossattn_cache=None,
                                                   current_start=current_start_frame * self.frame_seq_length,
                                                   start_frame=current_start_frame).permute(0, 2, 1, 3, 4)
 
@@ -675,17 +673,6 @@ class MatrixGame2SelfForcingDistillationPipeline(SelfForcingDistillationPipeline
         elif image_latents.shape[1] != expected_cond_channels:
             raise ValueError("Unexpected first_frame_latent channels, "
                              "Expected {expected_cond_channels} (cond_concat), got {image_latents.shape[1]}.")
-
-        if self.sp_world_size > 1:
-            total_frames = image_latents.shape[2]
-            # Split cond latents to local SP shard only when tensor is still global.
-            if total_frames == self.training_args.num_latent_t:
-                if total_frames % self.sp_world_size != 0:
-                    raise ValueError("image_latents temporal dim is not divisible by SP world size: "
-                                     f"frames={total_frames}, sp_world_size={self.sp_world_size}")
-                image_latents = rearrange(image_latents, "b c (n t) h w -> b c n t h w",
-                                          n=self.sp_world_size).contiguous()
-                image_latents = image_latents[:, :, self.rank_in_sp_group, :, :, :]
 
         training_batch.image_latents = image_latents
 
