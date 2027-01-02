@@ -58,6 +58,14 @@ narrowest one.
 - The full workflow, CI tiers and `/test` commands are in
   `docs/contributing/pull_requests.md`.
 
+## Review and ownership
+
+[REVIEW.md](REVIEW.md) lists what reviewers check, the evidence to include and
+what CI already covers. [MAINTAINERS.md](MAINTAINERS.md) names the current
+maintainers and the proposed path from contributor to reviewer to maintainer.
+[.github/CODEOWNERS](.github/CODEOWNERS) lists the paths that need a maintainer
+review.
+
 ## Add a model or pipeline
 
 `docs/contributing/coding_agents.md` walks through a new port with a reference
