@@ -51,6 +51,13 @@ test("documentation navigation opens transferred guides", async ({ page }) => {
   await expect(page.getByRole("heading", { level: 1 })).toBeVisible({ timeout: 30000 });
 });
 
+test("the installation guide links to CUDA troubleshooting", async ({ page }) => {
+  await page.goto("/FastVideo/getting_started/installation");
+  await page.getByRole("main").getByRole("link", { name: "Installation troubleshooting", exact: true }).click();
+  await expect(page).toHaveURL(/\/getting_started\/installation\/troubleshooting\/?$/);
+  await expect(page.getByRole("heading", { name: "PyTorch cannot see the GPU" })).toBeVisible();
+});
+
 test("the home page leads to the docs, the cookbook and the blog", async ({ page }) => {
   for (const [name, url] of [
     ["Get started", /getting_started\/quick_start/],
