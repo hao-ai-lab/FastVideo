@@ -125,8 +125,6 @@ def _clip_with_equal_meshes_worker(rank: int, init_method: str) -> None:
             module.register_parameter(name, parameter)
         mesh_a, mesh_b = module.a.grad.device_mesh, module.b.grad.device_mesh
         assert mesh_a == mesh_b and mesh_a is not mesh_b
-
-        # sqrt(4 * 3**2 + 16 * 2**2) over both ranks
         grad_norm = clip_grad_norm_if_needed(module, max_grad_norm=5.0)
         assert grad_norm == pytest.approx(10.0), f"grad norm {grad_norm}"
         torch.testing.assert_close(module.a.grad.to_local(), torch.full((2, ), 1.5))
