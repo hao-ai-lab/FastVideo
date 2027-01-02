@@ -16,6 +16,7 @@ exec pytest \
   ./fastvideo/tests/entrypoints/ \
   ./fastvideo/tests/loader/ \
   ./fastvideo/tests/pipelines/ \
+  ./tests/models/test_moss_image.py \
   ./fastvideo/tests/platforms/ \
   ./fastvideo/tests/schedulers/ \
   ./fastvideo/tests/train/ \

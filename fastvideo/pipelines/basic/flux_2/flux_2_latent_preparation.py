@@ -69,7 +69,7 @@ class Flux2LatentPreparationStage(LatentPreparationStage):
             batch.negative_prompt_embeds = []
             batch.do_classifier_free_guidance = False
 
-        dtype = batch.prompt_embeds[0].dtype
+        dtype = self.latent_dtype or batch.prompt_embeds[0].dtype
         device = get_local_torch_device()
         generator = batch.generator
         latents = batch.latents
@@ -119,7 +119,7 @@ class Flux2LatentPreparationStage(LatentPreparationStage):
             if hasattr(self.scheduler, "init_noise_sigma"):
                 latents = latents * self.scheduler.init_noise_sigma
         else:
-            latents = latents.to(device)
+            latents = latents.to(device=device, dtype=self.latent_dtype)
             if hasattr(self.scheduler, "init_noise_sigma"):
                 latents = latents * self.scheduler.init_noise_sigma
 

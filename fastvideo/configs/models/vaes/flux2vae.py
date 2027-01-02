@@ -25,6 +25,7 @@ class Flux2VAEArchConfig(VAEArchConfig):
         "UpDecoderBlock2D",
     )
     block_out_channels: tuple[int, ...] = (128, 256, 512, 512)
+    decoder_block_out_channels: tuple[int, ...] | None = None
     layers_per_block: int = 2
     act_fn: str = "silu"
     latent_channels: int = 16

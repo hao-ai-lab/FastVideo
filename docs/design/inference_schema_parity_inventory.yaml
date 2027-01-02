@@ -504,6 +504,14 @@ surfaces:
       pika_resolution_tier:
         target: generator.pipeline.experimental.pika_resolution_tier
         sources: [fastvideo.configs.pipelines.pika_h3_flex.PikaH3FlexPipelineConfig]
+      max_seq_len:
+        sources: [fastvideo.configs.pipelines.moss_image.MossImagePipelineConfig]
+      slg_layers:
+        target: generator.pipeline.experimental.slg_layers
+        sources: [fastvideo.configs.pipelines.moss_image.MossImagePipelineConfig]
+      slg_start_step:
+        target: generator.pipeline.experimental.slg_start_step
+        sources: [fastvideo.configs.pipelines.moss_image.MossImagePipelineConfig]
     compatibility_only:
       batch_size: "Gen3C inference-only tuning field pending typed batching design."
       gradient_checkpointing: "Gen3C inference-only compatibility field pending typed batching design."
