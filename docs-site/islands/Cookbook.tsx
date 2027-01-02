@@ -15,10 +15,23 @@ import {
   gpuCountFrom,
   readHardwareSelection,
   resolveHardware,
+  singleGpuDevice,
   useHardwareCatalog,
   writeHardwareSelection,
   type HardwareSelection,
 } from "@/lib/hardware";
+import {
+  clearLink,
+  copiedNote,
+  encode,
+  ignoredNote,
+  linkName,
+  readPage,
+  readSettings,
+  replaceUrl,
+  writeLink,
+  type Setting,
+} from "@/lib/share-link";
 import {
   api,
   deploymentFromUrl,
@@ -72,6 +85,87 @@ function choiceLabel(path: string, choice: Value) {
 
 function errorText(error: unknown) {
   return error instanceof Error ? error.message : "Unable to load this recipe.";
+}
+
+function runModes(catalog: Catalog) {
+  const servingOnly =
+    catalog.runtime.backend === "mlx" || catalog.runtime.interface === "websocket" || catalog.workload === "v2v";
+  return servingOnly ? ["serving"] : ["sdk", "inference", "serving"];
+}
+
+function isAdvanced(path: string) {
+  return path.startsWith("server.") || path.startsWith("streaming.") || path.includes(".parallelism.");
+}
+
+function fieldSetting(field: Field): Setting {
+  const kind = types(field.schema);
+  return {
+    name: linkName(field.path),
+    label: field.schema.title ?? linkName(field.path),
+    type: kind.includes("boolean")
+      ? "boolean"
+      : kind.includes("integer") || kind.includes("number")
+        ? "number"
+        : "string",
+    baseline: field.value,
+    choices: field.schema.enum,
+    nullable: kind.includes("null"),
+  };
+}
+
+/** Applies edits in the recipe's field order, so the same settings always produce the same YAML. */
+function inFieldOrder(catalog: Catalog, edits: Record<string, Value>) {
+  return Object.fromEntries(
+    catalog.controls.filter(({ path }) => Object.hasOwn(edits, path)).map(({ path }) => [path, edits[path]]),
+  );
+}
+
+/** Drops edits until the shared resolver accepts the rest, so links follow the same rules as typed values. */
+function acceptEdits(catalog: Catalog, edits: Record<string, Value>) {
+  const accepted = { ...edits };
+  const refused: string[] = [];
+  while (Object.keys(accepted).length) {
+    try {
+      api.resolveConfig(catalog, accepted);
+      break;
+    } catch (error) {
+      const { path, errors } = error as { path?: string; errors?: { params?: { relatedPaths?: string[] } }[] };
+      const culprit =
+        [path, ...(errors?.[0]?.params?.relatedPaths ?? [])].find((key) => key && Object.hasOwn(accepted, key)) ??
+        Object.keys(accepted).at(-1)!;
+      delete accepted[culprit];
+      refused.push(culprit);
+    }
+  }
+  return { accepted, refused };
+}
+
+function readCatalogLink(catalog: Catalog) {
+  const search = new URL(window.location.href).searchParams;
+  const fields = api.getOptions(catalog);
+  const settings = fields.map(fieldSetting);
+  const { values, ignored } = readSettings(search, settings);
+  const { accepted, refused } = acceptEdits(
+    catalog,
+    Object.fromEntries(
+      fields
+        .filter((field) => values.has(linkName(field.path)))
+        .map((field) => [field.path, values.get(linkName(field.path))!]),
+    ),
+  );
+  const page = readPage(search, runModes(catalog));
+  const deployment = deploymentFromUrl();
+  return {
+    edits: accepted,
+    mode: page.mode ?? "serving",
+    tab: page.file ? "yaml" : "commands",
+    note: ignoredNote([
+      ...(deployment && deployment !== catalog.id ? ["hardware backend"] : []),
+      ...page.ignored,
+      ...ignored,
+      ...refused.map((path) => settings[fields.findIndex((field) => field.path === path)].label),
+    ]),
+  };
 }
 
 function FieldControl({
@@ -215,18 +309,21 @@ function Editor({
   deployments: Index["models"][number]["deployments"];
   selectRuntime: (id: string) => void;
 }) {
-  const [advanced, setAdvanced] = useState(false);
-  const [runMode, setRunMode] = useState("serving");
+  const [link] = useState(() => readCatalogLink(catalog));
+  const [pagePath] = useState(() => window.location.pathname);
+  const [linkNote, setLinkNote] = useState(link.note);
+  const [advanced, setAdvanced] = useState(() => Object.keys(link.edits).some(isAdvanced));
+  const [runMode, setRunMode] = useState(link.mode);
   const [sourceImage, setSourceImage] = useState("");
   const sourceImageId = useId();
   const [showEnv, setShowEnv] = useState(false);
   const [showClient, setShowClient] = useState(false);
-  const [outputTab, setOutputTab] = useState("commands");
+  const [outputTab, setOutputTab] = useState(link.tab);
   const [hardware, setHardware] = useState<HardwareSelection>(() =>
     readHardwareSelection(new URL(window.location.href).searchParams),
   );
   const hardwareCatalog = useHardwareCatalog();
-  const [edits, setEdits] = useState<Record<string, Value>>({});
+  const [edits, setEdits] = useState<Record<string, Value>>(link.edits);
   const [parseErrors, setParseErrors] = useState<Record<string, string>>({});
   const [reset, setReset] = useState(0);
   const [notice, setNotice] = useState("");
@@ -236,7 +333,7 @@ function Editor({
   let failedPath: string | undefined;
   try {
     if (Object.keys(parseErrors).length) throw new Error("Correct the highlighted fields to generate a configuration.");
-    result = api.resolveConfig(catalog, edits);
+    result = api.resolveConfig(catalog, inFieldOrder(catalog, edits));
     output =
       runMode === "serving" ? result : inferenceOutput(result, catalog.workload === "i2v" ? sourceImage : undefined);
   } catch (error) {
@@ -287,14 +384,40 @@ function Editor({
     setEdits(next);
     setParseErrors(errors);
   }
-  async function copy(text: string, message = "Copied to clipboard.") {
+  async function copy(
+    text: string,
+    message = "Copied to clipboard.",
+    failed = "Copy failed. Select and copy the text below.",
+  ) {
     try {
       await navigator.clipboard.writeText(text);
       setNotice(message);
     } catch {
-      setNotice("Copy failed. Select and copy the text below.");
+      setNotice(failed);
     }
   }
+  function shareLink() {
+    const url = new URL(window.location.href);
+    if (url.searchParams.has("deployment")) url.searchParams.set("deployment", catalog.id);
+    const { accepted } = acceptEdits(
+      catalog,
+      Object.fromEntries(Object.entries(edits).filter(([path]) => !parseErrors[path])),
+    );
+    const omitted = writeLink(
+      url,
+      { mode: runMode === "serving" ? undefined : runMode, file: outputTab === "yaml" },
+      api.getOptions(catalog).map(fieldSetting),
+      new Map(Object.entries(accepted).map(([path, value]) => [linkName(path), value])),
+    );
+    return { url, omitted };
+  }
+  function copyLink() {
+    const { url, omitted } = shareLink();
+    if (sourceImage && runMode !== "serving") omitted.push("Source image path");
+    replaceUrl(url);
+    copy(url.href, copiedNote(omitted), "Copy failed. Copy the address from your browser instead.");
+  }
+  useEffect(() => replaceUrl(shareLink().url), [edits, parseErrors, runMode, outputTab]);
   function download() {
     if (!output) return;
     const url = URL.createObjectURL(new Blob([output.yaml], { type: "application/yaml" }));
@@ -370,13 +493,32 @@ function Editor({
     }
   }
   useEffect(() => {
-    const restore = () => setHardware(readHardwareSelection(new URL(window.location.href).searchParams));
+    const restore = () => {
+      if (window.location.pathname !== pagePath) return;
+      const requested = deploymentFromUrl();
+      const shown = deployments.find((deployment) => deployment.id === requested) ?? deployments[0];
+      if (shown?.id !== catalog.id) return;
+      const next = readCatalogLink(catalog);
+      const settings = new Map(api.getOptions(catalog).map((field) => [field.path, fieldSetting(field)]));
+      setHardware(readHardwareSelection(new URL(window.location.href).searchParams));
+      setEdits((current) => ({
+        ...Object.fromEntries(
+          Object.entries(current).filter(([path, value]) => encode(settings.get(path)!, value) === undefined),
+        ),
+        ...next.edits,
+      }));
+      setRunMode(next.mode);
+      setOutputTab(next.tab);
+      setLinkNote(next.note);
+      setParseErrors({});
+      setReset((count) => count + 1);
+      setNotice("");
+    };
     window.addEventListener("popstate", restore);
     return () => window.removeEventListener("popstate", restore);
-  }, []);
+  }, [catalog, deployments]);
   const videoInput = catalog.workload === "v2v";
-  const modes =
-    mlx || catalog.runtime.interface === "websocket" || videoInput ? ["serving"] : ["sdk", "inference", "serving"];
+  const modes = runModes(catalog);
   const modeNote = mlx
     ? "Apple Silicon runs through the native MLX server in this recipe. There is no CUDA CLI or Python SDK launch for this deployment."
     : catalog.runtime.interface === "websocket"
@@ -427,6 +569,11 @@ function Editor({
         </div>
       }
       {modeNote && <p className="recipe-mode-note">{modeNote}</p>}
+      {linkNote && (
+        <p className="recipe-mode-note recipe-link-note" role="status">
+          {linkNote}
+        </p>
+      )}
       <section className="recipe-command-box" aria-label="Generated configuration">
         <Tabs.Root value={outputTab} onValueChange={setOutputTab}>
           <div className="recipe-command-toolbar">
@@ -439,6 +586,9 @@ function Editor({
                 }
               >
                 Copy config + command
+              </button>
+              <button type="button" disabled={!result} onClick={copyLink}>
+                Copy link
               </button>
               {runMode === "serving" && (
                 <button
@@ -692,6 +842,7 @@ function Editor({
             setEdits({});
             setSourceImage("");
             setParseErrors({});
+            setLinkNote("");
             setReset(reset + 1);
             setNotice("Restored the baseline configuration.");
           }}
@@ -760,6 +911,7 @@ export default function Cookbook({ modelId }: { modelId: string }) {
     setCatalog(undefined);
     setError("");
     const url = new URL(window.location.href);
+    clearLink(url);
     url.searchParams.set("deployment", value);
     window.history.pushState(null, "", url);
   }
@@ -831,10 +983,6 @@ export default function Cookbook({ modelId }: { modelId: string }) {
 }
 
 const GPU_COUNT_PATH = "generator.engine.num_gpus";
-function singleGpuDevice(record: { form_factor?: string; kind?: string }) {
-  return record.kind === "system" || record.form_factor === "soc" || record.form_factor === "laptop";
-}
-
 /** Returns new edits where every fixed parallel size that no longer divides `gpus` becomes automatic. */
 function fitParallelism(fields: Field[], edits: Record<string, Value>, gpus: number): Record<string, Value> {
   const stale = fields.filter((field) => {

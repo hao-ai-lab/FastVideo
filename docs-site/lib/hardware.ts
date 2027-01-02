@@ -337,6 +337,10 @@ export function gpuScopeNote(record: HardwareRecord | undefined, gpuCount: numbe
   return `${gpuCount} GPUs × ${record.memory_gb} ${record.memory_unit} VRAM. Memory is per device, not a combined pool.`;
 }
 
+export function singleGpuDevice(record: { form_factor?: string; kind?: string }): boolean {
+  return record.kind === "system" || record.form_factor === "soc" || record.form_factor === "laptop";
+}
+
 export function gpuCountFrom(config: Record<string, unknown> | undefined): number {
   const generator = config?.generator;
   if (!generator || typeof generator !== "object" || Array.isArray(generator)) return 1;

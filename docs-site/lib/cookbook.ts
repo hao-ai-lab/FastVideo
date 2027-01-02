@@ -39,6 +39,7 @@ export interface Catalog {
   workload: string;
   env: Record<string, string>;
   base_config: Record<string, Value>;
+  controls: { path: string }[];
   runtime: {
     label: string;
     backend: string;

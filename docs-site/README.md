@@ -92,8 +92,10 @@ adding fields or recipes.
   Do not add another recipe database or hardcode field lists in the UI.
 - Use `getOptions` for field metadata and `resolveConfig` for validated YAML,
   server commands, and client instructions. Clear generated output when invalid.
-- The URL stores the selected deployment. Edit values stay local to the page;
-  URL serialization of all edited values is follow-up work.
+- The URL stores the selected deployment, hardware, run mode, output tab, recipe
+  variant and the settings that differ from the recipe, so a copied link reopens
+  them. `lib/share-link.ts` parses link values against the recipe's fields.
+  Prompts, local paths, keys and host addresses are never written or accepted.
 - Reset restores the baseline. Missing fields remain inherited. Explicit `false`,
   `0`, and `null` keep their meanings. Switching deployments discards edits.
 - Installation and deployment guides resolve against the current origin and

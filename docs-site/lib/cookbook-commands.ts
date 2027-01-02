@@ -17,6 +17,9 @@ export function pythonSource(
   return source;
 }
 
+/** Quotes words that PyYAML, which reads YAML 1.1, would otherwise load as a boolean, number or date. */
+export const pythonYaml = (value: unknown) => stringify(value, { compat: "yaml-1.1" });
+
 /** Quoted heredocs preserve prompts literally, including shell substitutions. */
 export function configAndLaunch(yaml: string, command: string) {
   return fileAndLaunch("config.yaml", yaml, command);
@@ -65,7 +68,7 @@ export function inferenceOutput(result: Result, imagePath?: string) {
     throw new Error("Enter a source image path before copying a CLI or Python SDK example.");
   }
   return {
-    yaml: stringify({
+    yaml: pythonYaml({
       generator: result.config.generator,
       request: {
         ...defaults,

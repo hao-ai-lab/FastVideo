@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { modelDirectory, recipePages, recentlyAdded, sitePath } from "@/lib/cookbook-pages";
 import type { Index } from "@/lib/cookbook";
 import { Button } from "@/components/ui/button";
@@ -32,6 +32,18 @@ export default function CookbookDirectory() {
   const [family, setFamily] = useState(initial.get("family") ?? "All families");
   const [runtime, setRuntime] = useState(initial.get("runtime") ?? "all");
   const [task, setTask] = useState(initial.get("task") ?? "All tasks");
+  const directory = useRef<HTMLDivElement>(null);
+  // The server-rendered controls take input before this component is interactive.
+  useEffect(() => {
+    const restore = (label: string, untouched: string, apply: (value: string) => void) => {
+      const value = directory.current?.querySelector<HTMLInputElement>(`[aria-label="${label}"]`)?.value;
+      if (value && value !== untouched) apply(value);
+    };
+    restore("Search recipes", "", setQuery);
+    restore("Model family", "All families", setFamily);
+    restore("Task", "All tasks", setTask);
+    restore("Runtime", "all", setRuntime);
+  }, []);
   useEffect(() => {
     const url = new URL(window.location.href);
     const search = url.searchParams;
@@ -84,7 +96,7 @@ export default function CookbookDirectory() {
   const categoryCount = (value: string) =>
     modelDirectory.filter((model) => !model.hidden && (value === "All models" || model.category === value)).length;
   return (
-    <div className="cookbook not-prose recipe-directory">
+    <div ref={directory} className="cookbook not-prose recipe-directory">
       <div className="recipe-directory-tools">
         <div className="recipe-family-filters" aria-label="Filter recipes by category">
           {["All models", "Video", "Image", "Audio", "World"].map((value) => (
