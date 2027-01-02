@@ -13,6 +13,7 @@ from fastvideo.configs.models.encoders.siglip import SiglipVisionConfig
 from fastvideo.configs.models.encoders.reason1 import Reason1ArchConfig, Reason1Config
 from fastvideo.configs.models.encoders.gemma import LTX2GemmaConfig
 from fastvideo.configs.models.encoders.mistral3 import Mistral3TextConfig
+from fastvideo.configs.models.encoders.qwen2_5_omni import Qwen2_5OmniThinkerConfig
 from fastvideo.configs.models.encoders.minimax_h3_qwen3_vl import (MiniMaxH3Qwen3VLArchConfig, MiniMaxH3Qwen3VLConfig)
 from fastvideo.configs.models.encoders.qwen3 import Qwen3TextConfig
 from fastvideo.configs.models.encoders.qwen_image21 import QwenImage21Qwen3VLArchConfig, QwenImage21Qwen3VLConfig
@@ -56,6 +57,7 @@ __all__ = [
     "Qwen3_5TextArchConfig",
     "Qwen3_5TextConfig",
     "Mistral3TextConfig",
+    "Qwen2_5OmniThinkerConfig",
     "LingBotWorld2UMT5ArchConfig",
     "LingBotWorld2UMT5Config",
     "LingBotVideoQwen3VLTextConfig",

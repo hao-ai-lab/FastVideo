@@ -57,6 +57,25 @@ def test_model_family_change_selects_focused_golden_and_ssim(path, goldens):
         "test_wan_ti2v_similarity.py")
 
 
+@pytest.mark.parametrize("path", [
+    "fastvideo/models/dits/kandinsky_s2v.py",
+    "fastvideo/configs/pipelines/kandinsky_s2v.py",
+    "fastvideo/pipelines/basic/kandinsky_s2v/stages.py",
+])
+def test_kandinsky_s2v_change_selects_its_ssim_test(path):
+    plan = PLAN_MERGE_CI.classify_paths([path])
+
+    assert plan.encoded_lanes() == ",golden-gate,ssim,"
+    assert plan.encoded_ssim_tests() == "test_kandinsky_s2v_similarity.py"
+
+
+def test_kandinsky_s2v_sp_test_uses_the_four_gpu_ssim_lane():
+    plan = PLAN_MERGE_CI.classify_paths(["fastvideo/tests/distributed/test_sp_kandinsky_s2v.py"])
+
+    assert plan.encoded_lanes() == ",ssim,"
+    assert plan.encoded_ssim_tests() == "test_kandinsky_s2v_similarity.py"
+
+
 def test_hunyuan15_change_selects_its_i2v_ssim_test():
     plan = PLAN_MERGE_CI.classify_paths(["fastvideo/pipelines/basic/hunyuan15/hunyuan15_i2v_pipeline.py"])
 

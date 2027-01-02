@@ -165,5 +165,7 @@ WAN_MODEL_DEFINITIONS = (
         hf_model_paths=("FastVideo/Wan2.2-S2V-14B-Diffusers", ),
         workload_types=(),
         match_any=("s2v", ),
+        # Kandinsky S2V checkpoints carry "s2v" too.
+        exclude=("kandinsky", ),
     ),
 )

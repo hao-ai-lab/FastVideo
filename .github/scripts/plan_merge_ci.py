@@ -159,6 +159,11 @@ FAMILY_COVERAGE = (
         ("test_kandinsky5_similarity.py", ),
     ),
     FamilyCoverage(
+        re.compile(r"(^|[/_.-])kandinsky[_-]?s2v([/_.-]|$)"),
+        (),
+        ("test_kandinsky_s2v_similarity.py", ),
+    ),
+    FamilyCoverage(
         re.compile(r"(^|[/_.-])lingbot([a-z0-9_-]*)([/_.-]|$)"),
         ("test_lingbot.py", ),
         ("test_lingbot_similarity.py", ),
@@ -362,6 +367,11 @@ def classify_paths(paths: list[str], removed_paths: Iterable[str] = ()) -> Merge
             else:
                 plan.golden_all = True
                 plan.add_lanes("golden-gate", reason=f"shared golden harness/reference: {path}")
+            continue
+
+        if path == "fastvideo/tests/distributed/test_sp_kandinsky_s2v.py":
+            if path not in removed:
+                plan.add_ssim(("test_kandinsky_s2v_similarity.py", ), reason=f"Kandinsky S2V SP coverage: {path}")
             continue
 
         if path.startswith("fastvideo/tests/ssim/"):

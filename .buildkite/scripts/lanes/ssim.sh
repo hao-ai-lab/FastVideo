@@ -37,4 +37,10 @@ fi
 uv pip install git+https://github.com/microsoft/MoGe.git
 uv pip install k_diffusion einops_exts alias_free_torch torchsde
 
+# Run the tiny 2/4-rank parity check before the scheduler assigns GPUs to SSIM jobs.
+if [[ "$selected" == all || ",$selected," == *,test_kandinsky_s2v_similarity.py,* ]]; then
+  uv pip install "librosa>=0.10.0"
+  python -m pytest -q fastvideo/tests/distributed/test_sp_kandinsky_s2v.py
+fi
+
 exec python fastvideo/tests/ssim/ci_runner.py "${args[@]}"

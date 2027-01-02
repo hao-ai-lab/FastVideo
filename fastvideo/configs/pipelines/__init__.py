@@ -8,6 +8,7 @@ from fastvideo.configs.pipelines.hyworld import HYWorldConfig
 from fastvideo.configs.pipelines.kandinsky5 import Kandinsky5DMDConfig, Kandinsky5I2VConfig, Kandinsky5T2VConfig
 from fastvideo.configs.pipelines.kandinsky6 import Kandinsky6TI2VAConfig
 from fastvideo.configs.pipelines.kandinsky6_sr import Kandinsky6SRPipelineConfig
+from fastvideo.configs.pipelines.kandinsky_s2v import KandinskyS2VDistilledConfig, KandinskyS2VDistilledHDConfig
 from fastvideo.configs.pipelines.lingbotworld2 import LingBotWorld2CausalFastI2V480PConfig
 from fastvideo.configs.pipelines.lingbotworld_fast import LingBotWorldFastI2V480PConfig
 from fastvideo.configs.pipelines.lingbot_video import LingBotVideoT2VConfig
@@ -26,7 +27,8 @@ __all__ = [
     "WanT2V480PConfig", "WanI2V480PConfig", "WanT2V720PConfig", "WanI2V720PConfig", "SelfForcingWanT2V480PConfig",
     "LucyEditDevConfig", "CosmosConfig", "Cosmos25Config", "LTX2T2VConfig", "HeliosPipelineConfig", "HYWorldConfig",
     "Kandinsky5T2VConfig", "Kandinsky5I2VConfig", "Kandinsky5DMDConfig", "Kandinsky6TI2VAConfig",
-    "Kandinsky6SRPipelineConfig", "LingBotWorld2CausalFastI2V480PConfig", "LingBotWorldFastI2V480PConfig",
-    "LingBotVideoT2VConfig", "MatrixGame2I2V480PConfig", "MatrixGame3I2V720PConfig", "MMAudioV2AConfig",
-    "QwenImage21PipelineConfig", "PAN2PipelineConfig", "get_pipeline_config_cls_from_name"
+    "Kandinsky6SRPipelineConfig", "KandinskyS2VDistilledConfig", "KandinskyS2VDistilledHDConfig",
+    "LingBotWorld2CausalFastI2V480PConfig", "LingBotWorldFastI2V480PConfig", "LingBotVideoT2VConfig",
+    "MatrixGame2I2V480PConfig", "MatrixGame3I2V720PConfig", "MMAudioV2AConfig", "QwenImage21PipelineConfig",
+    "PAN2PipelineConfig", "get_pipeline_config_cls_from_name"
 ]
