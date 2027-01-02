@@ -162,6 +162,11 @@ class ReplicaRegistry:
                 h.status = ReplicaStatus.UNHEALTHY
 
 
+def join_replica_url(base_url: str, path: str) -> str:
+    """Append a backend path to a replica base URL."""
+    return f"{base_url.rstrip('/')}/{path.removeprefix('/')}"
+
+
 async def run_health_check_loop(
     registry: ReplicaRegistry,
     config: RouterConfig,
@@ -198,8 +203,10 @@ async def _run_loop(
         replicas = registry.all()
         results = await asyncio.gather(
             *[
-                http_get(replica.url + config.health_check_path, timeout=config.health_check_timeout_seconds)
-                for replica in replicas
+                http_get(
+                    join_replica_url(replica.url, config.health_check_path),
+                    timeout=config.health_check_timeout_seconds,
+                ) for replica in replicas
             ],
             return_exceptions=True,
         )
@@ -264,5 +271,6 @@ __all__ = [
     "ReplicaHealth",
     "ReplicaRegistry",
     "ReplicaStatus",
+    "join_replica_url",
     "run_health_check_loop",
 ]
