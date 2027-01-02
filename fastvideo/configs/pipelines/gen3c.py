@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 import torch
 
@@ -72,6 +73,7 @@ class Gen3CConfig(PipelineConfig):
     dit_config: DiTConfig = field(default_factory=Gen3CVideoConfig)
 
     vae_config: VAEConfig = field(default_factory=Gen3CVAEConfig)
+    prefer_tokenizer_vae: ClassVar[bool] = True
 
     text_encoder_configs: tuple[EncoderConfig, ...] = field(default_factory=lambda: (_Gen3CT5LargeConfig(), ))
     postprocess_text_funcs: tuple[Callable[[BaseEncoderOutput], torch.Tensor],

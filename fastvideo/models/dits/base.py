@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 from torch import nn
@@ -13,6 +13,8 @@ from fastvideo.platforms import AttentionBackendEnum
 class BaseDiT(nn.Module, ABC):
     _fsdp_shard_conditions: list = []
     _compile_conditions: list = []
+    supports_prequantized_fp8: ClassVar[bool] = False
+    load_on_cpu_for_layerwise_offload: ClassVar[bool] = False
     param_names_mapping: dict
     reverse_param_names_mapping: dict
     hidden_size: int

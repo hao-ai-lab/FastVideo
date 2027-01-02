@@ -15,7 +15,8 @@ from fastvideo.layers.quantization.fp8_config import FP8Config, FP8QuantizeMetho
 from fastvideo.models.loader.fsdp_load import maybe_load_fsdp_model
 
 
-class MiniMaxH3Tiny(torch.nn.Module):
+class TinyFP8Transformer(torch.nn.Module):
+    supports_prequantized_fp8 = True
     # Different checkpoint names exercise source-to-runtime name mapping.
     param_names_mapping = {r"^export_main\.": "main.", r"^export_refiner\.": "refiner."}
 
@@ -38,7 +39,7 @@ def device(request):
 
 def _load(paths, device, quant_config):
     return maybe_load_fsdp_model(
-        model_cls=MiniMaxH3Tiny,
+        model_cls=TinyFP8Transformer,
         init_params={"config": SimpleNamespace(quant_config=quant_config)},
         weight_dir_list=[str(p) for p in paths],
         device=device,

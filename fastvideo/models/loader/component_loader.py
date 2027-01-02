@@ -924,13 +924,12 @@ class VAELoader(ComponentLoader):
 
         with set_default_torch_dtype(PRECISION_TO_TYPE[fastvideo_args.pipeline_config.vae_precision] if fastvideo_args.
                                      pipeline_config.vae_precision else torch.bfloat16):
-            pipeline_name = fastvideo_args.pipeline_config.__class__.__name__
-            is_gen3c = pipeline_name.startswith("Gen3C")
-            is_cosmos25 = pipeline_name == "Cosmos25Config"
+            pipeline_config = fastvideo_args.pipeline_config
 
             # GEN3C: prefer tokenizer-backed VAE checkpoint when available.
             # This aligns latent conditioning with the GEN3C temporal contract.
-            if is_gen3c and class_name in ("AutoencoderKLWan", "AutoencoderKLGen3CTokenizer"):
+            if (getattr(pipeline_config, "prefer_tokenizer_vae", False) is True
+                    and class_name in ("AutoencoderKLWan", "AutoencoderKLGen3CTokenizer")):
                 from fastvideo.models.vaes.gen3c_tokenizer_vae import (AutoencoderKLGen3CTokenizer)
 
                 dtype = PRECISION_TO_TYPE[fastvideo_args.pipeline_config.vae_precision]
@@ -979,7 +978,8 @@ class VAELoader(ComponentLoader):
                 )
 
             # Cosmos2.5 uses a Wan2.1 VAE stored as `tokenizer.safetensors` under the VAE folder.
-            if class_name == "AutoencoderKLWan" and is_cosmos25:
+            if (class_name == "AutoencoderKLWan"
+                    and getattr(pipeline_config, "load_wan_vae_from_tokenizer_safetensors", False) is True):
                 from fastvideo.models.vaes.cosmos25wanvae import Cosmos25WanVAE
 
                 dtype = PRECISION_TO_TYPE[fastvideo_args.pipeline_config.vae_precision]
@@ -1365,7 +1365,7 @@ class TransformerLoader(ComponentLoader):
         device_mesh = None
         if (getattr(fastvideo_args, "h3_encoder_split", False)
                 and (fastvideo_args.use_fsdp_inference or fastvideo_args.training_mode)):
-            from fastvideo.pipelines.basic.minimax_h3.encoder_split import h3_denoise_device_mesh
+            from fastvideo.distributed.h3_encoder_split import h3_denoise_device_mesh
 
             device_mesh = h3_denoise_device_mesh(fastvideo_args)
         with attention_context:
@@ -1384,7 +1384,8 @@ class TransformerLoader(ComponentLoader):
             # DiT resident once, which is exactly what offload exists to avoid on small cards.
             packed_kandinsky6 = (cls_name == "Kandinsky6Transformer3DModel"
                                  and getattr(dit_config.quant_config, "layer_profile", None) == "kandinsky6")
-            layerwise_load = ((cls_name.startswith("MiniMaxH3") or packed_kandinsky6)
+            load_on_cpu = getattr(model_cls, "load_on_cpu_for_layerwise_offload", False) is True
+            layerwise_load = ((load_on_cpu or packed_kandinsky6)
                               and fastvideo_args.inference_mode and fastvideo_args.dit_layerwise_offload
                               and not fastvideo_args.use_fsdp_inference)
             # The AdaLN host cache also needs the projection weights to stay off the device from the start.

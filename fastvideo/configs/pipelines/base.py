@@ -62,6 +62,10 @@ class PipelineConfig:
     # encode seeds the denoising trajectory, so lowering its precision can shift
     # the output for I2V/causal models — decode is output-only and safe to lower).
     vae_decode_precision: str | None = None
+    vae_decode_reciprocal_std_fp32: ClassVar[bool] = False
+    vae_decode_channels_last_3d: ClassVar[bool] = False
+    prefer_tokenizer_vae: ClassVar[bool] = False
+    load_wan_vae_from_tokenizer_safetensors: ClassVar[bool] = False
     vae_tiling: bool = True
     vae_sp: bool = True
     output_channels: int = 3
