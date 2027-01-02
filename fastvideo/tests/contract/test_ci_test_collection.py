@@ -375,6 +375,8 @@ def test_weekly_performance_api_build_keeps_scheduled_baseline_policy():
                     'TEST_CALLS_FILE': str(calls),
                     'TEST_REPORTS_DIR': str(directory / 'reports'),
                 }
+                if policy == 'always':
+                    env['HF_TOKEN'] = 'test-only-placeholder'
                 result = subprocess.run(['bash', '-c', lane], cwd=root, env=env, text=True, capture_output=True)
                 assert result.returncode == pytest_rc, result.stderr
                 records = [line.split('|') for line in calls.read_text().splitlines()]

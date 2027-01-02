@@ -25,6 +25,13 @@ else
   export PERF_UPLOAD_POLICY=never
 fi
 
+if [[ $PERF_UPLOAD_POLICY == always ]] \
+  && [[ -z ${HF_TOKEN:+present} && -z ${HUGGING_FACE_HUB_TOKEN:+present} \
+    && -z ${HUGGINGFACE_HUB_TOKEN:+present} && -z ${HF_API_KEY:+present} ]]; then
+  printf '%s\n' 'Performance publication requires HF_TOKEN with write access to the tracking dataset; aborting before benchmarks.' >&2
+  exit 1
+fi
+
 nvidia-smi \
   --query-gpu=index,timestamp,clocks.sm,clocks.max.sm,power.draw,power.limit,temperature.gpu \
   --format=csv -l 10 > "$PERF_REPORTS_DIR/gpu_telemetry.csv" 2>/dev/null &
