@@ -59,7 +59,7 @@ def collect_references(references: list[Any] | None, image_path: Any, pil_image:
     shortcuts = [value for value in (image_path, pil_image) if value is not None]
     if len(shortcuts) > 1 or (references and shortcuts):
         raise ValueError("Supply references, image_path, or pil_image as a single source of reference images")
-    values = list(references or shortcuts)
+    values = list(image_path) if isinstance(image_path, list | tuple) else list(references or shortcuts)
     if len(values) > 10:
         raise ValueError("Qwen-Image-2.1 supports at most 10 ordered reference images")
     return [load_reference(value) for value in values]
