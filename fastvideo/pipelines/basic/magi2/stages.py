@@ -49,8 +49,9 @@ def clip_seconds(batch: ForwardBatch) -> float:
 class Magi2InputValidationStage(InputValidationStage):
     """Checks the request and fills MAGI-2's default negative prompt.
 
-    Rejects timings and video counts the model cannot produce, and enables the
-    negative branch when either the video or the audio scale needs it.
+    Rejects timings, video counts and trajectory outputs the pipeline cannot
+    produce, and enables the negative branch when either the video or the audio
+    scale needs it.
     """
 
     def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
@@ -67,6 +68,9 @@ class Magi2InputValidationStage(InputValidationStage):
         if batch.num_videos_per_prompt != 1:
             raise ValueError("MAGI-2 generates one video per request, got "
                              f"num_videos_per_prompt={batch.num_videos_per_prompt}.")
+        if batch.return_trajectory_latents or batch.return_trajectory_decoded:
+            raise ValueError("MAGI-2 does not record the denoising trajectory; omit return_trajectory_latents "
+                             "and return_trajectory_decoded.")
         if batch.pil_image is not None or batch.image_path is not None:
             raise ValueError("MAGI-2 image-to-video is not supported yet; omit image_path.")
         # ForwardBatch derives this from the video scale alone.

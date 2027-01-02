@@ -31,11 +31,12 @@ pipeline. The defaults come from the `magi2_preview_540p` preset:
 | Setting | Default |
 |---|---|
 | Resolution | 512x896 (multiples of 16) |
-| Length | 10 s, 125 frames at 12.5 fps. 10 s is the only duration the model supports; other `num_frames` or `fps` values are rejected |
+| Length | 10 s, 125 frames at 12.5 fps. 10 s is the only duration the model supports; other `num_frames` or `fps` values are rejected. The OpenAI server uses 12.5 fps when a request omits `fps` |
 | Audio | Stereo, 44.1 kHz, generated jointly with the video |
 | Steps | 100, flow UniPC (order 2, bh2) with shift 7 |
 | Guidance | Video 5.0 (`guidance_scale`), audio 7.0 (`audio_guidance_scale` on the pipeline config). A scale of 1 or less turns guidance off for that modality only |
 | Videos per request | 1; a larger `num_videos_per_prompt` is rejected |
+| Trajectory output | Not recorded; `return_trajectory_latents` and `return_trajectory_decoded` are rejected |
 | Negative prompt | The release's default, covering picture, sound and speech defects; used when the request's negative prompt is empty |
 
 MAGI-2 is trained on long structured captions (`global_layer`, `dynamic_layer`, ...). A JSON prompt is rendered to the
