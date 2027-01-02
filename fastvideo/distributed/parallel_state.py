@@ -739,6 +739,40 @@ def set_custom_all_reduce(enable: bool):
     _ENABLE_CUSTOM_ALL_REDUCE = enable
 
 
+def _platform_backend() -> str:
+    """Return the torch.distributed backend to use for the current platform.
+
+    Raises:
+        RuntimeError: If torch.distributed or a backend supported by the current
+            platform is not available in this PyTorch build.
+    """
+    if not torch.distributed.is_available():
+        raise RuntimeError("torch.distributed is not available in this PyTorch build. "
+                           "Install a PyTorch build with distributed support (NCCL or Gloo) to use FastVideo.")
+
+    from fastvideo.platforms import current_platform
+
+    if current_platform.is_cuda_alike():
+        if torch.distributed.is_nccl_available():
+            logger.info("Using nccl backend for CUDA platform")
+            return "nccl"
+        if torch.distributed.is_gloo_available():
+            logger.warning("NCCL is not available; falling back to the gloo backend for %s platform",
+                           current_platform.device_name)
+            return "gloo"
+        raise RuntimeError("Neither NCCL nor Gloo is available in this PyTorch build. "
+                           "Install a PyTorch build with NCCL or Gloo support to use distributed on CUDA/ROCm.")
+    if current_platform.is_npu():
+        logger.info("Using hccl backend for NPU platform")
+        return "hccl"
+    if not torch.distributed.is_gloo_available():
+        raise RuntimeError(
+            "The gloo backend is not available in this PyTorch build. "
+            f"Install a PyTorch build with Gloo support to use distributed on {current_platform.device_name}.")
+    logger.info("Using gloo backend for %s platform", current_platform.device_name)
+    return "gloo"
+
+
 def init_distributed_environment(
     world_size: int = 1,
     rank: int = 0,
@@ -749,16 +783,7 @@ def init_distributed_environment(
     timeout: timedelta | None = None,
 ):
     # Determine the appropriate backend based on the platform
-    from fastvideo.platforms import current_platform
-    backend = "nccl"
-    if current_platform.is_cuda_alike():
-        logger.info("Using nccl backend for CUDA platform")
-    elif current_platform.is_npu():
-        backend = "hccl"
-        logger.info("Using hccl backend for NPU platform")
-    else:
-        backend = "gloo"
-        logger.info("Using gloo backend for %s platform", current_platform.device_name)
+    backend = _platform_backend()
 
     logger.debug("world_size=%d rank=%d local_rank=%d "
                  "distributed_init_method=%s backend=%s", world_size, rank, local_rank, distributed_init_method,
