@@ -66,7 +66,7 @@ class VideoParams(BaseModel):
     width: int | None = Field(default=None, ge=1, le=_INT64_MAX)
     height: int | None = Field(default=None, ge=1, le=_INT64_MAX)
     num_frames: int | None = Field(default=None, ge=1, le=_INT64_MAX)
-    fps: int | None = Field(default=None, ge=1, le=_INT64_MAX)
+    fps: int | float | None = Field(default=None, ge=1, le=_INT64_MAX)
 
     @property
     def size(self) -> str | None:
@@ -140,7 +140,7 @@ class VideoGenerationRequest(BaseModel):
 
     width: int | None = Field(default=None, ge=1, le=_INT64_MAX)
     height: int | None = Field(default=None, ge=1, le=_INT64_MAX)
-    fps: int | None = Field(default=None, ge=1, le=_INT64_MAX)
+    fps: int | float | None = Field(default=None, ge=1, le=_INT64_MAX)
     num_frames: int | None = Field(default=None, ge=1, le=_INT64_MAX)
     aspect_ratio: str | None = None
     short_edge: int | None = Field(default=None, ge=1, le=_INT64_MAX)
@@ -203,7 +203,7 @@ class VideoGenerationRequest(BaseModel):
         if params.fps is None:
             params.fps = DEFAULT_FPS
         if params.num_frames is None and self.seconds is not None:
-            params.num_frames = int(self.seconds) * params.fps
+            params.num_frames = round(int(self.seconds) * params.fps)
         return params
 
     @property

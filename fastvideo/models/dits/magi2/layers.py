@@ -148,11 +148,6 @@ class ModalityGroupedLinear(nn.Module):
         return torch.cat(outputs, dim=0)
 
 
-# ---------------------------------------------------------------------------
-# Element-wise 3D RoPE
-# ---------------------------------------------------------------------------
-
-
 def freq_bands(num_bands: int,
                temperature: float = 10000.0,
                step: int = 2,

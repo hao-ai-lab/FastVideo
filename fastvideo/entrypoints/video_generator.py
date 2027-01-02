@@ -1279,7 +1279,7 @@ class VideoGenerator:
         cls,
         output_path: str,
         frames: list[np.ndarray],
-        fps: int,
+        fps: int | float,
         audio: torch.Tensor | np.ndarray,
         sample_rate: int,
     ) -> bool:
@@ -1377,7 +1377,7 @@ class VideoGenerator:
         cls,
         output_path: str,
         frames: list[np.ndarray],
-        fps: int,
+        fps: int | float,
         audio: torch.Tensor | np.ndarray,
         sample_rate: int,
     ) -> bool:

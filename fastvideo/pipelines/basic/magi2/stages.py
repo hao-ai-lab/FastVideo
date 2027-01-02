@@ -34,6 +34,9 @@ _SPATIAL_STRIDE = 16
 # The preview latent advances one step per 8 frames of a 25 fps clip.
 _PREVIEW_TEMPORAL_STRIDE = 8
 _BASE_FPS = 25.0
+# The only clip the model supports: 10 s, which the Wan2.2 VAE decodes to 125 frames at 12.5 fps.
+_NUM_FRAMES = 125
+_OUTPUT_FPS = 12.5
 # ForwardBatch.extra key of the reference images' special tokens, [M, C_text].
 REF_SPECIAL_TOKENS_KEY = "magi2_ref_image_special_tokens"
 
@@ -48,8 +51,12 @@ def clip_seconds(batch: ForwardBatch) -> float:
 
 
 class Magi2InputValidationStage(InputValidationStage):
-    """Checks the 540p geometry, fills MAGI-2's default negative prompt and
-    loads the request's ``image_path`` into ``batch.pil_image``."""
+    """Checks the request and fills MAGI-2's default negative prompt.
+
+    Rejects timings and video counts the model cannot produce, and enables the
+    negative branch when either the video or the audio scale needs it. Loads
+    the request's ``image_path`` into ``batch.pil_image``.
+    """
 
     def forward(self, batch: ForwardBatch, fastvideo_args: FastVideoArgs) -> ForwardBatch:
         if not batch.negative_prompt:
@@ -58,6 +65,16 @@ class Magi2InputValidationStage(InputValidationStage):
         height, width = _first(batch.height), _first(batch.width)
         if height % _SPATIAL_STRIDE or width % _SPATIAL_STRIDE:
             raise ValueError(f"MAGI-2 height and width must be multiples of {_SPATIAL_STRIDE}, got {height}x{width}.")
+        num_frames, fps = _first(batch.num_frames), _first(batch.fps)
+        if num_frames != _NUM_FRAMES or fps != _OUTPUT_FPS:
+            raise ValueError(f"MAGI-2 generates {_NUM_FRAMES} frames at {_OUTPUT_FPS} fps (10 s), "
+                             f"got num_frames={num_frames}, fps={fps}.")
+        if batch.num_videos_per_prompt != 1:
+            raise ValueError("MAGI-2 generates one video per request, got "
+                             f"num_videos_per_prompt={batch.num_videos_per_prompt}.")
+        # ForwardBatch derives this from the video scale alone.
+        batch.do_classifier_free_guidance = (batch.guidance_scale > 1.0
+                                             or fastvideo_args.pipeline_config.audio_guidance_scale > 1.0)
         return batch
 
 
@@ -231,8 +248,9 @@ class Magi2DenoisingStage(PipelineStage):
     """Joint video/audio flow-UniPC sampling with packed CFG.
 
     Every step packs ``[cond, uncond]`` into one varlen sequence, runs the DiT
-    once, and guides video and audio with their own scales. Video and audio
-    have separate scheduler instances with the same timesteps.
+    once, and guides video and audio with their own scales; a scale of 1 or
+    less leaves that modality unguided. Video and audio have separate
+    scheduler instances with the same timesteps.
     """
 
     def __init__(self, transformer, scheduler) -> None:
@@ -285,8 +303,9 @@ class Magi2DenoisingStage(PipelineStage):
                                        time_token_sequence=packed.time_tokens)
             videos, audios = unpack(packed, out)
             v_video, v_audio = videos[0].unsqueeze(0), audios[0].unsqueeze(0)
-            if uncond_text is not None:
+            if uncond_text is not None and video_scale > 1.0:
                 v_video = videos[1].unsqueeze(0) + video_scale * (v_video - videos[1].unsqueeze(0))
+            if uncond_text is not None and audio_scale > 1.0:
                 v_audio = audios[1].unsqueeze(0) + audio_scale * (v_audio - audios[1].unsqueeze(0))
             latent = video_scheduler.step(v_video, t, latent, return_dict=False)[0]
             audio = audio_scheduler.step(v_audio, t, audio, return_dict=False)[0]

@@ -660,7 +660,7 @@ def build_generation_request(
         if num_frames is not None:
             kwargs["num_frames"] = num_frames
     elif not is_audio and "seconds" in body_set and request.seconds is not None:
-        kwargs["num_frames"] = int(request.seconds) * int(kwargs["fps"])
+        kwargs["num_frames"] = round(int(request.seconds) * kwargs["fps"])
 
     direct_fields = (
         "seed",

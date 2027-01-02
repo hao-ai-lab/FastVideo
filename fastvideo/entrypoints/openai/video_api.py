@@ -107,7 +107,7 @@ def _build_generation_kwargs(
     elif "video_params" in body_set and "num_frames" in nested_set and req.video_params.num_frames is not None:
         kwargs["num_frames"] = req.video_params.num_frames
     elif "seconds" in body_set and req.seconds is not None:
-        kwargs["num_frames"] = int(req.seconds) * int(kwargs["fps"])
+        kwargs["num_frames"] = round(int(req.seconds) * kwargs["fps"])
 
     for name in (
             "seed",

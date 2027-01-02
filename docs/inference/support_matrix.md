@@ -128,6 +128,10 @@ reference videos as sparse VSA regions) run through
 [basic_fasth3_omniref_pdd.py](https://github.com/hao-ai-lab/FastVideo/blob/main/examples/inference/basic/basic_fasth3_omniref_pdd.py);
 see [FastH3 distilled checkpoint schedules](fasth3-distilled.md#ref2va-pdd-students).
 
+**Note (MAGI-2)**: `magi2` generates a 10 s video with audio. No converted model ID is public yet: convert
+`sand-ai/MAGI-2-preview` locally and pass the converted directory. `num_gpus` must divide 12; 2x 180 GB and 4x 94 GB
+GPUs are tested. See the [MAGI-2 guide](magi2.md).
+
 **Note (Kandinsky 6)**: the `kandinsky6` IDs (Pro 30.1B and Lite 3.2B, each base
 and distilled) generate video with audio from text, optionally plus an image (see the [T2IVA guide](kandinsky6.md)); the
 `kandinsky6_sr` IDs upscale an existing video (see the

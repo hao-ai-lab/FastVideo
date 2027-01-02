@@ -187,7 +187,7 @@ class SamplingConfig:
     width: int = 1280
     height_sr: int = 1072
     width_sr: int = 1920
-    fps: int = 24
+    fps: int | float = 24
     audio_start_in_s: float | None = None
     audio_end_in_s: float | None = None
     num_inference_steps: int = 50
