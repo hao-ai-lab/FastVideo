@@ -15,6 +15,7 @@ exec pytest \
   ./fastvideo/tests/workflow/ \
   ./fastvideo/tests/entrypoints/ \
   ./fastvideo/tests/loader/ \
+  ./fastvideo/tests/models/ \
   ./fastvideo/tests/pipelines/ \
   ./fastvideo/tests/platforms/ \
   ./fastvideo/tests/schedulers/ \
