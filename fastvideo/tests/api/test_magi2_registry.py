@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: Apache-2.0
+"""MAGI-2 Preview registry, preset and converter-key contracts (CPU only)."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from fastvideo.api.presets import get_preset
+from fastvideo.configs.pipelines.magi2 import Magi2T2VConfig
+from fastvideo.registry import get_default_preset, get_model_family, get_pipeline_config_cls_from_name
+
+
+@pytest.mark.parametrize("dirname", ["MAGI-2-preview-FastVideo", "converted"])
+def test_converted_repo_resolves_to_magi2_config(tmp_path, dirname):
+    # Matched by the directory name or by model_index.json's _class_name.
+    repo = tmp_path / dirname
+    repo.mkdir()
+    (repo / "model_index.json").write_text(json.dumps({"_class_name": "Magi2Pipeline", "_diffusers_version": "0.33.0"}))
+    path = str(repo)
+    assert get_pipeline_config_cls_from_name(path) is Magi2T2VConfig
+    assert get_model_family(path) == "magi2"
+    assert get_default_preset(path) == "magi2_preview_540p"
+
+
+def test_magi2_preset_matches_release_540p():
+    preset = get_preset("magi2_preview_540p", "magi2")
+    defaults = preset.defaults
+    # 512x896 preview grid, 10 s decoded at 12.5 fps, 100 steps, video CFG 5.
+    assert (defaults["height"], defaults["width"]) == (512, 896)
+    assert defaults["num_frames"] / defaults["fps"] == 10.0
+    assert defaults["num_inference_steps"] == 100
+    assert defaults["guidance_scale"] == 5.0
+
+
+def test_magi2_pipeline_config_defaults():
+    config = Magi2T2VConfig()
+    arch = config.dit_config.arch_config
+    assert (arch.num_layers, arch.hidden_size, arch.num_heads_q) == (40, 3072, 24)
+    assert list(arch.moe_layers) == list(range(2, 38))
+    assert config.audio_guidance_scale == 7.0
+    assert config.text_encoder_skip_layers == 2
+    assert config.text_encoder_configs[0].arch_config.output_hidden_states
+    assert not config.vae_config.load_encoder
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("decoder.layers.0.weight_v", "decoder.conv1.weight_v"),
+        ("decoder.layers.1.layers.0.alpha", "decoder.block.0.snake1.alpha"),
+        ("decoder.layers.1.layers.1.weight_g", "decoder.block.0.conv_t1.weight_g"),
+        ("decoder.layers.3.layers.2.layers.3.bias", "decoder.block.2.res_unit1.conv2.bias"),
+        ("decoder.layers.5.layers.4.layers.2.beta", "decoder.block.4.res_unit3.snake2.beta"),
+        ("decoder.layers.6.alpha", "decoder.snake1.alpha"),
+        ("decoder.layers.7.weight_v", "decoder.conv2.weight_v"),
+        ("encoder.layers.1.layers.0.layers.1.weight_v", "encoder.block.0.res_unit1.conv1.weight_v"),
+        ("encoder.layers.2.layers.3.alpha", "encoder.block.1.snake1.alpha"),
+        ("encoder.layers.5.layers.4.bias", "encoder.block.4.conv1.bias"),
+        ("bottleneck.foo", None),
+    ],
+)
+def test_stable_audio_keys_map_to_oobleck(raw, expected):
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[3] / "scripts" / "checkpoint_conversion" / "convert_magi2_to_fastvideo.py"
+    spec = importlib.util.spec_from_file_location("convert_magi2_to_fastvideo", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module._oobleck_key(raw) == expected
