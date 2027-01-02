@@ -6,7 +6,9 @@ import uuid
 from enum import Enum
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, field_validator
+
+from fastvideo.api.schema import normalize_fps
 
 
 class ImageResponseData(BaseModel):
@@ -57,6 +59,7 @@ class VideoGenerationStatus(str, Enum):
 
 SizeStr = Annotated[str, StringConstraints(pattern=r"^\d+x\d+$")]
 SecondStr = Annotated[str, StringConstraints(pattern=r"^[1-9]\d*$")]
+Fps = Annotated[int | float, Field(ge=1, le=_INT64_MAX), AfterValidator(normalize_fps)]
 DEFAULT_FPS = 24
 
 
@@ -66,7 +69,7 @@ class VideoParams(BaseModel):
     width: int | None = Field(default=None, ge=1, le=_INT64_MAX)
     height: int | None = Field(default=None, ge=1, le=_INT64_MAX)
     num_frames: int | None = Field(default=None, ge=1, le=_INT64_MAX)
-    fps: int | float | None = Field(default=None, ge=1, le=_INT64_MAX)
+    fps: Fps | None = None
 
     @property
     def size(self) -> str | None:
@@ -140,7 +143,7 @@ class VideoGenerationRequest(BaseModel):
 
     width: int | None = Field(default=None, ge=1, le=_INT64_MAX)
     height: int | None = Field(default=None, ge=1, le=_INT64_MAX)
-    fps: int | float | None = Field(default=None, ge=1, le=_INT64_MAX)
+    fps: Fps | None = None
     num_frames: int | None = Field(default=None, ge=1, le=_INT64_MAX)
     aspect_ratio: str | None = None
     short_edge: int | None = Field(default=None, ge=1, le=_INT64_MAX)

@@ -105,13 +105,20 @@ def test_fractional_fps_passes_the_request_boundary():
     with pytest.raises(ConfigValidationError):
         fps_of("fast")
 
+    assert isinstance(fps_of(24.0), int)
+
     parser = SamplingParam.add_cli_args(argparse.ArgumentParser())
     assert parser.parse_args(["--fps", "12.5"]).fps == 12.5
     assert isinstance(parser.parse_args(["--fps", "24"]).fps, int)
 
     params = VideoGenerationRequest(prompt="a fox", fps=12.5, seconds="10").resolve_video_params()
     assert (params.fps, params.num_frames) == (12.5, 125)
-    assert isinstance(VideoGenerationRequest(prompt="a fox", fps=24).fps, int)
+    for value in (24, 24.0, "24"):
+        request = VideoGenerationRequest(prompt="a fox", fps=value, video_params={"fps": value})
+        assert (request.fps, request.video_params.fps) == (24, 24)
+        assert isinstance(request.fps, int) and isinstance(request.video_params.fps, int)
+    with pytest.raises(ValueError):
+        VideoGenerationRequest(prompt="a fox", fps=0.5)
 
 
 def test_preset_sampling_param_converts_to_a_request():

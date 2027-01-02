@@ -177,6 +177,11 @@ class InputConfig:
     action_path: str | None = None
 
 
+def normalize_fps(fps: int | float) -> int | float:
+    """Integral rates become ints, which some pipelines require; 12.5 stays a float."""
+    return int(fps) if isinstance(fps, float) and fps.is_integer() else fps
+
+
 @dataclass
 class SamplingConfig:
     num_videos_per_prompt: int = 1
@@ -210,6 +215,9 @@ class SamplingConfig:
     use_zero_init: bool = True
     zero_steps: int = 1
     is_amplify_first_chunk: bool = False
+
+    def __post_init__(self) -> None:
+        self.fps = normalize_fps(self.fps)
 
 
 @dataclass
