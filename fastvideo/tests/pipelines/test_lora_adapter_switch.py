@@ -44,6 +44,9 @@ def setup(monkeypatch: pytest.MonkeyPatch, env_overrides) -> tuple[_Pipe, torch.
     transformer = torch.nn.Module()
     transformer.first = ReplicatedLinear(DIM, DIM, bias=False, params_dtype=torch.float32)
     transformer.second = ReplicatedLinear(DIM, DIM, bias=False, params_dtype=torch.float32)
+    # ReplicatedLinear leaves its weight uninitialized, which can hold NaN or huge values.
+    torch.nn.init.normal_(transformer.first.weight)
+    torch.nn.init.normal_(transformer.second.weight)
     pipe = _Pipe.__new__(_Pipe)
     attributes = dict(lora_adapters={"a": _adapter(["first", "second"], 1), "b": _adapter(["first"], 2)},
                       lora_adapter_paths={}, lora_layers={}, cur_adapter_name="", cur_adapter_path="",
@@ -211,6 +214,7 @@ def test_clear_after_a_partial_failure_in_a_block_mixing_side_branch_and_merged_
     transformer.packed = _packed_linear()
     transformer.dense = ReplicatedLinear(_packed_linear().input_size, _packed_linear().output_size, bias=False,
                                          params_dtype=torch.float32)
+    torch.nn.init.normal_(transformer.dense.weight)
     in_dim, out_dim = transformer.packed.input_size, transformer.packed.output_size
     dense_original = transformer.dense.weight.detach().clone()
     generator = torch.Generator().manual_seed(3)

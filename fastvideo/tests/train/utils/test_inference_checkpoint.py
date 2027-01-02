@@ -42,6 +42,8 @@ class _TinyLoraModule(torch.nn.Module):
             "arch_config": type("ArchConfig", (), {"exclude_lora_layers": []})()
         })()
         self.to_q = ReplicatedLinear(4, 4, bias=False)
+        # ReplicatedLinear leaves its weight uninitialized, which can hold NaN or huge values.
+        torch.nn.init.normal_(self.to_q.weight)
         self.reverse_param_names_mapping: dict = {}
 
     def forward(self, value: torch.Tensor) -> torch.Tensor:
