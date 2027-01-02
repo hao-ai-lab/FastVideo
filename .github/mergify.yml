@@ -17,6 +17,8 @@ merge_protections:
       - or:
           - files~=^\.github/workflows/ci-macos-mlx\.yml$
           - files~=^fastvideo/mlx_runtime/
+          - files~=^fastvideo/_minimax_h3_sampling\.py$
+          - files~=^fastvideo/pipelines/basic/minimax_h3/reference\.py$
           - files~=^fastvideo/tests/mlx/
           - files~=^fastvideo/tests/platforms/test_mps_vsa_error\.py$
           - files~=^fastvideo/tests/platforms/test_cpu_sdpa\.py$

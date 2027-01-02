@@ -481,6 +481,11 @@ def classify_paths(paths: list[str], removed_paths: Iterable[str] = ()) -> Merge
         }:
             _select_output_coverage(plan, path)
             continue
+        if path == "fastvideo/_minimax_h3_sampling.py":
+            plan.add_golden(("test_minimax_h3_t2v.py", ), reason=f"shared MiniMax-H3 sampling golden coverage: {path}")
+            plan.add_ssim(("test_minimax_h3_similarity.py", ), reason=f"shared MiniMax-H3 sampling SSIM coverage: {path}")
+            plan.reasons.append(f"covered by the path-filtered macOS MLX workflow: {path}")
+            continue
         if path.startswith("fastvideo/mlx_runtime/"):
             plan.reasons.append(f"covered by the path-filtered macOS MLX workflow: {path}")
             continue

@@ -9,6 +9,8 @@ on:
     paths:
       - ".github/workflows/ci-macos-mlx.yml"
       - "fastvideo/mlx_runtime/**"
+      - "fastvideo/_minimax_h3_sampling.py"
+      - "fastvideo/pipelines/basic/minimax_h3/reference.py"
       - "fastvideo/tests/mlx/**"
       - "fastvideo/tests/platforms/test_mps_vsa_error.py"
       - "fastvideo/tests/platforms/test_cpu_sdpa.py"

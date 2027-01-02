@@ -263,3 +263,21 @@ def test_reference_video_canvas_cap_scales_down_only() -> None:
 def test_reference_cap_rejects_nonpositive() -> None:
     with pytest.raises(ValueError, match="max_pixels"):
         mlx_reference.resolve_reference_image_size(800, 600, max_pixels=0)
+
+
+@pytest.mark.parametrize("source_fps", [0, -1])
+def test_sample_reference_video_frames_rejects_nonpositive_fps(source_fps: int) -> None:
+    from fastvideo._minimax_h3_sampling import sample_reference_video_frames
+
+    frames = np.zeros((2, 4, 4, 3), dtype=np.uint8)
+    with pytest.raises(ValueError, match="positive frame rate"):
+        sample_reference_video_frames(frames, source_fps=source_fps)
+
+
+@pytest.mark.parametrize("shape", [(0, 4, 4, 3), (2, 4, 3)])
+def test_sample_reference_video_frames_rejects_invalid_frames(shape: tuple[int, ...]) -> None:
+    from fastvideo._minimax_h3_sampling import sample_reference_video_frames
+
+    frames = np.zeros(shape, dtype=np.uint8)
+    with pytest.raises(ValueError, match="must contain frames"):
+        sample_reference_video_frames(frames, source_fps=24)
