@@ -1,4 +1,4 @@
-# Kandinsky 6 Video Super-Resolution
+# Kandinsky 6 upscaling
 
 `Kandinsky6SRPipeline` upscales a low-resolution video by x2, x2.25 or x4 (video-to-video, no text prompt). The clip is
 encoded once with the SR VAE (KVAE); its latent is cut into overlapping tiles, each tile is enlarged by the *latent

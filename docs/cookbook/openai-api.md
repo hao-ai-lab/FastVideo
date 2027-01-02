@@ -1,4 +1,4 @@
-# Run H3 with a server and playground
+# Server and API clients
 
 Start FastH3 on CUDA, one DGX Spark, or Apple Silicon MLX, then send requests from a
 browser, cURL, or your app. Several clients can share one server process.

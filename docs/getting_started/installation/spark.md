@@ -1,4 +1,4 @@
-# NVIDIA DGX Spark (GB10)
+# NVIDIA DGX Spark
 
 Instructions to install FastVideo on an **NVIDIA DGX Spark** — the GB10
 Grace-Blackwell platform.
@@ -137,7 +137,7 @@ uv pip install "https://github.com/mjun0812/flash-attention-prebuild-wheels/rele
 
 If you hit other issues, please open an issue on our
 [GitHub repository](https://github.com/hao-ai-lab/FastVideo). You can also join
-our [Slack community](https://join.slack.com/t/fastvideo/shared_invite/zt-3f4lao1uq-u~Ipx6Lt4J27AlD2y~IdLQ)
+our [Slack community](https://join.slack.com/t/fastvideo/shared_invite/zt-4m601plfq-HPkoAJQ_EYpcdVmeEzhCVg)
 for additional support.
 
 ## Next: performance & tuning

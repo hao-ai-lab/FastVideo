@@ -298,7 +298,7 @@ def test_performance_trigger_rejects_head_and_sends_a_pinned_direct_build():
 
     workflow = yaml.safe_load((REPO_ROOT / '.github/workflows/ci-scheduled-performance.yml').read_text())
     job = workflow['jobs']['trigger']
-    assert "github.repository == 'hao-ai-lab/FastVideo'" in job['if']
+    assert "github.event.repository.fork == false" in job['if']
     assert "github.ref == 'refs/heads/main'" in job['if']
     step = job['steps'][-1]
     assert step['env']['SOURCE_SHA'] == '${{ github.sha }}'

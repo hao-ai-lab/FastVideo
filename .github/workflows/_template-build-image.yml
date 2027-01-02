@@ -47,6 +47,8 @@ on:
 
 jobs:
   build-and-push:
+    # Skip forks; the canonical repository is never a fork.
+    if: github.event.repository.fork == false
     runs-on: ${{ inputs.runner }}
     permissions:
       contents: read

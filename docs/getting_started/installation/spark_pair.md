@@ -1,4 +1,4 @@
-# Pair two NVIDIA DGX Sparks
+# Two DGX Sparks
 
 One GB10 is 128 GB of unified LPDDR5X. FastH3 still fits on a single Spark with
 [`lazy_module_load`](../../inference/offloading.md) (auto on GB10; sequential

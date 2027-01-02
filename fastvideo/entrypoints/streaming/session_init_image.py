@@ -58,7 +58,7 @@ def persist_session_init_image(
         raise ValueError("session init image must be an object")
 
     mime = payload.get("mime")
-    if mime not in _ACCEPTED_MIMES:
+    if not isinstance(mime, str) or mime not in _ACCEPTED_MIMES:
         raise ValueError(f"session init image mime {mime!r} is not one of "
                          f"{sorted(_ACCEPTED_MIMES)}")
     data_b64 = payload.get("data")

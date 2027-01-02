@@ -1,4 +1,4 @@
-# DGX Spark (GB10): Performance & Tuning
+# DGX Spark tuning
 
 You have FastVideo [installed on a DGX Spark](spark.md) — this page is what to
 run next. It covers **which models are practical on the GB10, what actually

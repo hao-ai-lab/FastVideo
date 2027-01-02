@@ -8,7 +8,6 @@ import torch.nn as nn
 
 from fastvideo.attention import DistributedAttention
 from fastvideo.configs.models.dits.matrixgame2 import MatrixGame2WanVideoConfig
-from fastvideo.distributed.parallel_state import get_sp_world_size
 from fastvideo.layers.layernorm import (
     FP32LayerNorm,
     LayerNormScaleShift,
@@ -428,12 +427,18 @@ class MatrixGame2WanModel(BaseDiT):
         post_patch_height = height // p_h
         post_patch_width = width // p_w
 
-        # Get rotary embeddings
+        # Get rotary embeddings. forward never shards the token sequence, so
+        # every SP rank holds all of it and needs the full, unsharded RoPE
+        # table. DistributedAttention's all-to-all then gathers sp_size copies
+        # of the sequence; attending over identical copies gives the SP=1
+        # result at sp_size times the attention cost. Sharding the sequence
+        # like Wan would remove that, but ActionModule attends over all
+        # frames per spatial position and would need a gather (see #2136).
         d = self.hidden_size // self.num_attention_heads
         rope_dim_list = [d - 4 * (d // 6), 2 * (d // 6), 2 * (d // 6)]
         freqs_cos, freqs_sin = get_rotary_pos_embed(
             (
-                post_patch_num_frames * get_sp_world_size(),
+                post_patch_num_frames,
                 post_patch_height,
                 post_patch_width,
             ),
@@ -442,7 +447,6 @@ class MatrixGame2WanModel(BaseDiT):
             rope_dim_list,
             dtype=torch.float32 if current_platform.is_mps() else torch.float64,
             rope_theta=10000,
-            do_sp_sharding=True,
         )
         freqs_cos = freqs_cos.to(hidden_states.device)
         freqs_sin = freqs_sin.to(hidden_states.device)

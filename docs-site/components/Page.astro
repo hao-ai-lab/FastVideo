@@ -1,0 +1,136 @@
+---
+/** Header, theme and footer around a framed page. Design rules are in docs-site/README.md. */
+import PageLayout from "blume/components/layout/PageLayout.astro";
+import data from "blume:data";
+import { fade } from "../lib/dot-images.ts";
+
+interface Props {
+  title: string;
+  description: string;
+}
+const { title, description } = Astro.props;
+const { config } = data;
+---
+
+<PageLayout
+  site={{ title: config.title, description: config.description }}
+  logo={config.logo}
+  banner={config.banner}
+  analytics={config.analytics}
+  navigation={data.navigation}
+  favicon={config.favicon}
+  fontCssVars={data.fontCssVars}
+  themeMode={config.theme.mode}
+  searchEnabled={config.search.enabled}
+  siteUrl={config.site}
+  ogEnabled={config.og.enabled}
+  structuredDataEnabled={config.structuredData}
+  page={{ title, description }}
+>
+  <div class="frame" style={`--fv-dots: url("${fade()}")`}><slot /></div>
+</PageLayout>
+
+<style is:global>
+  .frame {
+    max-inline-size: 75rem;
+    margin-inline: auto;
+    border-inline: 1px solid var(--fv-line);
+  }
+  .frame > * + * {
+    border-block-start: 1px solid var(--fv-line);
+  }
+  .frame .cell {
+    min-inline-size: 0;
+    padding: var(--fv-pad);
+  }
+  /* Cells share their edges, so each line is drawn once. */
+  .frame .grid {
+    display: grid;
+    gap: 1px;
+    background: var(--fv-line);
+  }
+  .frame .grid > :not(.grid) {
+    background: var(--blume-background);
+  }
+
+  .frame :is(h1, h2, h3) {
+    margin: 0;
+    font-weight: 500;
+    text-wrap: balance;
+  }
+  .frame h1 {
+    font-size: clamp(2.25rem, 5vw, 3.5rem);
+    line-height: 1.05;
+    letter-spacing: -0.045em;
+  }
+  .frame h2 {
+    font-size: 1.75rem;
+    line-height: 1.2;
+    letter-spacing: -0.035em;
+  }
+  .frame h3 {
+    font-size: 1.125rem;
+    line-height: 1.4;
+    letter-spacing: -0.015em;
+  }
+  .frame p {
+    margin: 0;
+    color: var(--blume-muted-foreground);
+    line-height: 1.6;
+    text-wrap: pretty;
+  }
+  .frame .small {
+    color: var(--blume-muted-foreground);
+    font-size: 0.875rem;
+    line-height: 1.5;
+  }
+  .frame .link {
+    color: var(--blume-foreground);
+    text-decoration: underline;
+    text-decoration-color: color-mix(in srgb, currentColor 30%, transparent);
+    text-underline-offset: 0.25em;
+  }
+  .frame .link:hover {
+    color: var(--blume-accent);
+    text-decoration-color: currentColor;
+  }
+  .frame :is(a, button):focus-visible {
+    outline: 2px solid var(--blume-accent);
+    outline-offset: 2px;
+  }
+  /* Dots in our colours that rise from the bottom of a tile, behind what is in it. */
+  .frame .dotted {
+    position: relative;
+    isolation: isolate;
+    overflow: hidden;
+    padding-block-end: 5rem;
+  }
+  @media (max-width: 39.99rem) {
+    .frame .dotted {
+      padding-block-end: 3.5rem;
+    }
+  }
+  .frame .dotted::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    inset: auto 0 0;
+    block-size: 6rem;
+    background: var(--fv-run);
+    mask: var(--fv-dots) left bottom / 12px 6rem repeat-x;
+    opacity: 0.45;
+    transform: translateY(45%);
+    transition:
+      transform 0.3s cubic-bezier(0.16, 1, 0.3, 1),
+      opacity 0.3s;
+  }
+  .frame .dotted:hover::before {
+    opacity: 1;
+    transform: translateY(20%);
+  }
+  .frame ul {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+</style>

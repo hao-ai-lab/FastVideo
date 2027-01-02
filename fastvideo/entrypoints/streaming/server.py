@@ -218,7 +218,8 @@ async def _handle_session(
     if init is None:
         return
 
-    await _apply_session_init(session, init, state)
+    if not await _apply_session_init(websocket, session, init, state):
+        return
     await _send_json(websocket, QueueStatus(position=0, queue_depth=0))
     session.transition(SessionState.GPU_BINDING)
     try:
@@ -307,10 +308,11 @@ async def _reject_init(
 
 
 async def _apply_session_init(
+    websocket: WebSocket,
     session: Session,
     init: SessionInitV2,
     state: ServerState,
-) -> None:
+) -> bool:
     session.client_id = init.client_id
     session.preset = init.preset
     session.preset_label = init.preset_label
@@ -323,7 +325,11 @@ async def _apply_session_init(
 
     if init.initial_image is not None:
         # Decode + disk write off the event loop; payload is up to 32 MiB.
-        image = await asyncio.to_thread(persist_session_init_image, init.initial_image)
+        try:
+            image = await asyncio.to_thread(persist_session_init_image, init.initial_image)
+        except ValueError as exc:
+            await _reject_init(websocket, session, f"initial_image rejected: {exc}", "invalid_init")
+            return False
         if image is not None:
             session.metadata["session_init_image"] = image.path
 
@@ -331,6 +337,7 @@ async def _apply_session_init(
         session.continuation_state = _coerce_state(init.continuation_state)
         if session.continuation_state is not None:
             state.session_store.store(session.id, session.continuation_state)
+    return True
 
 
 async def _run_segment_loop(

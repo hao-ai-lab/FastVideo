@@ -1,4 +1,4 @@
-# Install FastVideo with MLX
+# Apple silicon
 
 Install FastVideo on a Mac, then generate from the cookbook. Local video uses
 the native MLX runtime, not CUDA, and not the old PyTorch MPS demo at
@@ -148,4 +148,4 @@ choosing a limit on another Mac.
 
 If that does not match what you see, open an issue on the
 [GitHub repository](https://github.com/hao-ai-lab/FastVideo) or ask in the
-[Slack community](https://join.slack.com/t/fastvideo/shared_invite/zt-3f4lao1uq-u~Ipx6Lt4J27AlD2y~IdLQ).
+[Slack community](https://join.slack.com/t/fastvideo/shared_invite/zt-4m601plfq-HPkoAJQ_EYpcdVmeEzhCVg).

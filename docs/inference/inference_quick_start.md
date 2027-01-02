@@ -1,4 +1,4 @@
-# Inference Quick Start
+# Inference guide
 
 This page contains step-by-step instructions to get you quickly started with video generation using FastVideo.
 
@@ -143,4 +143,4 @@ If the generated video doesn't match your prompt:
 - Learn about [Advanced Inference Configurations](configuration.md)
 - Learn about using [Optimizations](optimizations.md)
 - See [Examples](examples/examples_inference_index.md) for more usage scenarios
-- Join our [Community Slack](https://join.slack.com/t/fastvideo/shared_invite/zt-3f4lao1uq-u~Ipx6Lt4J27AlD2y~IdLQ).
+- Join our [Community Slack](https://join.slack.com/t/fastvideo/shared_invite/zt-4m601plfq-HPkoAJQ_EYpcdVmeEzhCVg).

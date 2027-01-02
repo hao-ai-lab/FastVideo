@@ -6,10 +6,12 @@ weights). Skips the fMP4 assertions when ``ffmpeg`` is missing.
 """
 from __future__ import annotations
 
+import base64
 import contextlib
 import shutil
 import signal
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -122,6 +124,31 @@ class TestSessionHandshake:
             assert err["code"] == "invalid_message"
             assert ws.receive() == {"type": "websocket.close", "code": 1003, "reason": "invalid_init"}
 
+    @pytest.mark.parametrize("image", [
+        {"mime": "image/gif", "data": "R0lGODlh"},
+        {"mime": "image/png", "data": "not base64 !!"},
+        {"mime": "image/png", "data": ""},
+        {"mime": [], "data": "eA=="},
+        {"mime": {}, "data": "eA=="},
+    ],
+                             ids=["unsupported_mime", "invalid_base64", "empty_data", "mime_array", "mime_object"])
+    def test_rejects_invalid_initial_image_and_releases_slot(self, image):
+        client, _ = _build_client()
+        with _deadline(), client.websocket_connect("/v1/stream") as ws:
+            ws.send_json({"type": "session_init_v2", "initial_image": image})
+            err = ws.receive_json()
+            assert err["type"] == "error"
+            assert err["code"] == "invalid_message"
+            assert err["message"].startswith("initial_image rejected:")
+            assert err["retryable"] is False
+            assert ws.receive() == {"type": "websocket.close", "code": 1003, "reason": "invalid_init"}
+
+        with _deadline(), client.websocket_connect("/v1/stream") as ws:
+            ws.send_json({"type": "session_init_v2"})
+            assert ws.receive_json()["type"] == "queue_status"
+            assert ws.receive_json()["type"] == "gpu_assigned"
+            assert ws.receive_json()["type"] == "ltx2_stream_start"
+
     def test_emits_queue_and_gpu_assigned_on_valid_init(self):
         client, _ = _build_client()
         with client.websocket_connect("/v1/stream") as ws:
@@ -133,6 +160,20 @@ class TestSessionHandshake:
             assert ws.receive_json()["type"] == "queue_status"
             assert ws.receive_json()["type"] == "gpu_assigned"
             assert ws.receive_json()["type"] == "ltx2_stream_start"
+
+    def test_accepts_valid_initial_image(self):
+        client, _ = _build_client()
+        png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg=="
+        with _deadline(), client.websocket_connect("/v1/stream") as ws:
+            ws.send_json({
+                "type": "session_init_v2",
+                "initial_image": {"mime": "image/png", "data": png_b64},
+            })
+            assert ws.receive_json()["type"] == "queue_status"
+            assert ws.receive_json()["type"] == "gpu_assigned"
+            assert ws.receive_json()["type"] == "ltx2_stream_start"
+            (session,) = client.app.state.server_state.sessions.active_sessions()
+            assert Path(session.metadata["session_init_image"]).read_bytes() == base64.b64decode(png_b64)
 
     def test_init_hydrates_continuation_state(self):
         client, _ = _build_client()

@@ -2,11 +2,13 @@
 # Sync .agents/skills/ into .claude/skills/ via per-skill symlinks.
 #
 # Why: Claude Code only scans .claude/skills/ and ~/.claude/skills/ for
-# user-invocable skills (no skillsPath config exists — see
-# https://code.claude.com/docs/en/skills.md). This repo's skills live
-# in .agents/skills/ so they travel with the repo and stay under git.
-# Run this once after cloning (or after adding/removing a skill) to
-# expose them to Claude Code without maintaining a parallel tree.
+# skills (no skillsPath config exists — see
+# https://code.claude.com/docs/en/skills.md). This repo's skills live in
+# .agents/skills/, and the links are tracked in git, so a fresh clone needs
+# nothing. Run this after adding or removing a skill, then commit the links:
+# `git add -f .claude/skills/<name>` (.claude/ is gitignored).
+# Do not replace .claude/skills/ itself with one symlink: checking that out
+# can delete a contributor's own ignored skills.
 #
 # Usage:
 #   .agents/scripts/sync-skills.sh

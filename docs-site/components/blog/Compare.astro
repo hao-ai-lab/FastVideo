@@ -1,0 +1,35 @@
+---
+/** Clips or images side by side: <Compare labels={["50 steps", "8 steps"]}> two or more <video> or <img> </Compare> */
+import Figure from "./Figure.astro";
+
+interface Props {
+  labels: string[];
+  caption?: string;
+  id?: string;
+  sound?: boolean;
+}
+const { labels, ...rest } = Astro.props;
+---
+
+<Figure {...rest}>
+  <div class="compare" style={`--columns: ${labels.length}`}>
+    {labels.map((label) => <span>{label}</span>)}
+    <slot />
+  </div>
+</Figure>
+
+<style>
+  .compare {
+    display: grid;
+    grid-template-columns: repeat(var(--columns), minmax(0, 1fr));
+    gap: 0.5rem;
+    align-items: end;
+  }
+  span {
+    font-size: 0.875rem;
+    font-weight: 500;
+  }
+  .compare :global(p) {
+    display: contents;
+  }
+</style>

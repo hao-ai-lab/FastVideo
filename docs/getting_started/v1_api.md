@@ -1,4 +1,4 @@
-# V1 API
+# Python API basics
 
 FastVideo's V1 API provides a streamlined interface for video generation tasks with powerful customization options. This page documents the primary components of the API.
 

@@ -13,14 +13,13 @@ past errors.
 
 ## File Naming
 
-`<YYYY-MM-DD>_<short-slug>.md` — e.g., `2026-03-02_lr-too-high-for-lora.md`
+`<YYYY-MM-DD>_<short-slug>.md` — e.g., `2026-10-23_compiled-forward-deepcopy.md`
 
 ## Template
 
 ```markdown
 ---
 date: <ISO-8601>
-experiment: <reference to experiment_journal.md entry, if applicable>
 category: hyperparameter | data | infrastructure | evaluation | porting | other
 severity: critical | important | minor
 ---

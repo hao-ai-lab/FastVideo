@@ -1,0 +1,10 @@
+# Names a post can put in `authors`. Anyone else can be written out in full there.
+aryan:
+  name: Aryan Kumar
+  url: https://github.com/aryan5v
+will:
+  name: Will Lin
+  url: https://github.com/SolitaryThinker
+hao:
+  name: Hao Zhang
+  url: https://github.com/zhisbug

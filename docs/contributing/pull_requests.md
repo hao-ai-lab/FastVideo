@@ -63,7 +63,8 @@ filters, and workflow files.
 ## Merge Flow
 
 1. Open a PR with a valid `[type]` title.
-2. Push your changes. Pre-commit and Fastcheck run for the PR.
+2. Push your changes. Pre-commit and Fastcheck run for the PR. On your first PR,
+   a maintainer may need to approve the pre-commit run before it starts.
 3. Fix pre-commit failures locally with `pre-commit run --all-files`.
 4. Wait for at least one approving review.
 5. When the PR is approved and ready, comment `/merge`.
